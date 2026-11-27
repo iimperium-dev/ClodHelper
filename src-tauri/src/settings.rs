@@ -43,10 +43,28 @@ where
     let _g = SETTINGS_LOCK
         .lock()
         .map_err(|_| "settings lock poisoned".to_string())?;
-    let mut s = if strict { load_checked()? } else { load_recovering(&settings_path()?)? };
+    let path = settings_path()?;
+    // Что сейчас в файле - как значение JSON: порядок ключей (HashMap) и
+    // отступы не важны. Нет файла или он битый - None, тогда пишем всегда.
+    let before = fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    let mut s = if strict { load_checked()? } else { load_recovering(&path)? };
     f(&mut s)?;
-    save(&s)?;
+    // Ничего не поменялось - файл не переписываем. Фоновые проверки
+    // (обновления, рассылки, телеметрия) зовут with_settings каждые
+    // несколько минут, и каждый раз файл менялся, а за ним сбрасывался
+    // кэш пула в мониторе (метка файла).
+    if !unchanged(before.as_ref(), &s) {
+        save(&s)?;
+    }
     Ok(s)
+}
+
+/// Записанное в файл совпало бы с тем, что там уже лежит.
+fn unchanged(before: Option<&serde_json::Value>, s: &Settings) -> bool {
+    match (before, serde_json::to_value(s)) {
+        (Some(b), Ok(after)) => *b == after,
+        _ => false,
+    }
 }
 
 const SETTINGS_FILE: &str = "settings.json";
@@ -1143,6 +1161,22 @@ pub fn set_route_mode(mode: String) -> Result<Settings, String> {
 mod tests {
     use super::*;
     use crate::apps::LaunchKind;
+
+    #[test]
+    fn unchanged_ignores_key_order_and_spots_changes() {
+        let mut s = Settings::default();
+        for i in 0..20 {
+            s.proxy_labels.insert(format!("http://h{i}:1"), format!("p{i}"));
+        }
+        // Файл, записанный раньше: тот же HashMap, но в другом порядке ключей.
+        let text = serde_json::to_string_pretty(&s).unwrap();
+        let mut again: Settings = serde_json::from_str(&text).unwrap();
+        let before: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(unchanged(Some(&before), &again));
+        again.telegram_prompted = true;
+        assert!(!unchanged(Some(&before), &again));
+        assert!(!unchanged(None, &s), "нет файла - пишем");
+    }
 
     #[test]
     fn broken_settings_are_backed_up_for_user_writes() {
