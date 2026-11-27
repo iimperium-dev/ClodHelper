@@ -1905,7 +1905,7 @@ where
     B: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
     let mut counted = Counted(client, bytes);
-    let _ = tokio::io::copy_bidirectional(&mut counted, server).await;
+    let _ = tokio::io::copy_bidirectional_with_sizes(&mut counted, server, 32 * 1024, 32 * 1024).await;
 }
 
 // ─── /healthz ────────────────────────────────────────────────────
