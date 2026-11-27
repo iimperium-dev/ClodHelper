@@ -5,6 +5,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+  # Раз в неделю на main: собрать и сохранить кэш Cargo для следующих
+  # выпусков (см. «Restore cargo cache»). Релиз при этом не публикуется:
+  # задача release идёт только от тега.
+  schedule:
+    - cron: "17 3 * * 1"
 
 jobs:
   build:
@@ -27,16 +32,32 @@ jobs:
         with:
           toolchain: stable
 
-      - name: Cache cargo
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      # Кэш Cargo. Выпуск идёт от тега, а кэш, сохранённый на теге, виден
+      # только этому тегу и main - следующий тег его не находил, собирал всё
+      # с нуля и тратил 30-60 с на сохранение кэша, который никто не прочтёт.
+      # Теперь тег кэш только читает, а сохраняет его прогон на main
+      # (расписание раз в неделю или Run workflow на main). Ключ - версия
+      # rustc и Cargo.toml (Cargo.lock не в git, его хэш всегда пустой):
+      # новый stable или новые зависимости - новый кэш.
+      - name: Rust version
+        id: rustc
+        shell: pwsh
+        run: |
+          "v=$((rustc -V).Split(' ')[1])" >> $env:GITHUB_OUTPUT
+
+      - name: Restore cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
-            ~/.cargo/bin/
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             src-tauri/target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+            bridge/target/
+          key: cargo-${{ runner.os }}-${{ steps.rustc.outputs.v }}-${{ hashFiles('src-tauri/Cargo.toml', 'bridge/Cargo.toml') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ steps.rustc.outputs.v }}-
 
       - name: Install npm dependencies
         run: npm ci
@@ -109,6 +130,24 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
+      # Сохранить кэш - только на main и только если точного совпадения не
+      # было. Установщики в кэш не кладём (урок 0.8.12).
+      - name: Drop installers before caching
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: Remove-Item -Recurse -Force src-tauri/target/release/bundle -ErrorAction SilentlyContinue
+      - name: Save cargo cache
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            src-tauri/target/
+            bridge/target/
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
   build-macos:
     runs-on: macos-latest
     steps:
@@ -126,17 +165,30 @@ jobs:
           toolchain: stable
           targets: aarch64-apple-darwin,x86_64-apple-darwin
 
-      - name: Cache cargo
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      # Кэш Cargo. Выпуск идёт от тега, а кэш, сохранённый на теге, виден
+      # только этому тегу и main - следующий тег его не находил, собирал всё
+      # с нуля и тратил 30-60 с на сохранение кэша, который никто не прочтёт.
+      # Теперь тег кэш только читает, а сохраняет его прогон на main
+      # (расписание раз в неделю или Run workflow на main). Ключ - версия
+      # rustc и Cargo.toml (Cargo.lock не в git, его хэш всегда пустой):
+      # новый stable или новые зависимости - новый кэш.
+      - name: Rust version
+        id: rustc
+        run: echo "v=$(rustc -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
-            ~/.cargo/bin/
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             src-tauri/target/
             bridge/target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: cargo-${{ runner.os }}-${{ steps.rustc.outputs.v }}-${{ hashFiles('src-tauri/Cargo.toml', 'bridge/Cargo.toml') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ steps.rustc.outputs.v }}-
 
       - name: Install npm dependencies
         run: npm ci
@@ -196,6 +248,23 @@ jobs:
           name: build-sums-macos
           path: build-sums/sums-macos.txt
           if-no-files-found: error
+
+      # Сохранить кэш - только на main и только если точного совпадения не
+      # было. Установщики в кэш не кладём (урок 0.8.12).
+      - name: Drop installers before caching
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        run: rm -rf src-tauri/target/universal-apple-darwin/release/bundle
+      - name: Save cargo cache
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            src-tauri/target/
+            bridge/target/
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
   # Один job публикует релиз: два параллельных softprops/action-gh-release
   # гонялись бы за создание одного релиза. Ждёт оба билда; упавший macOS-билд
