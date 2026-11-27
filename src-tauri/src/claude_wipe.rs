@@ -1292,11 +1292,16 @@ struct Procs {
     cli: Vec<u32>,
 }
 
-/// Все процессы с путём, владельцем и командной строкой.
+/// Все процессы с путём, владельцем и командной строкой. Перебор свежий на
+/// каждый вызов, но таблица общая: путь, владелец и командная строка
+/// читаются один раз на процесс, а не заново каждые 5 с опроса
+/// «Инструментов» (замер: 33-42 мс на новую таблицу, 15-21 мс на общую).
 #[cfg(any(target_os = "windows", target_os = "macos"))]
-fn process_list() -> sysinfo::System {
+fn process_list() -> std::sync::MutexGuard<'static, sysinfo::System> {
+    use std::sync::{Mutex, OnceLock};
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
-    let mut sys = System::new();
+    static SYS: OnceLock<Mutex<System>> = OnceLock::new();
+    let mut sys = SYS.get_or_init(|| Mutex::new(System::new())).lock().unwrap_or_else(|e| e.into_inner());
     sys.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
