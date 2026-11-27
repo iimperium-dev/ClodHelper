@@ -284,10 +284,39 @@ mod backend {
 mod backend {
     /// Туннель из таблицы маршрутов: интерфейс utun/ipsec/tun/tap, через
     /// который идёт default или 0/1, 128.0/1.
+    /// Имя - у подключённой службы VPN из `scutil --nc list`: запущенный
+    /// процесс ещё не значит, что его VPN включён (Happ открыт, а подключён
+    /// Outline).
     pub fn tunnel() -> Option<Option<String>> {
         let out = std::process::Command::new("/usr/sbin/netstat").args(["-rn", "-f", "inet"]).output().ok()?;
-        super::mac_tunnel(&String::from_utf8_lossy(&out.stdout)).map(|_| None)
+        super::mac_tunnel(&String::from_utf8_lossy(&out.stdout))?;
+        let name = std::process::Command::new("/usr/sbin/scutil")
+            .args(["--nc", "list"])
+            .output()
+            .ok()
+            .and_then(|o| super::mac_connected_vpn(&String::from_utf8_lossy(&o.stdout)));
+        Some(name)
     }
+}
+
+/// Разбор `scutil --nc list` на Mac: имя подключённого VPN. Сначала по id
+/// приложения ([VPN:org.outline.macos.client] - Outline), потом по имени
+/// службы, иначе само имя службы.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn mac_connected_vpn(scutil: &str) -> Option<String> {
+    scutil.lines().filter(|l| l.contains("(Connected)")).find_map(|line| {
+        let bundle = line
+            .split_once("[VPN:")
+            .and_then(|(_, r)| r.split_once(']'))
+            .map(|(b, _)| b)
+            .or_else(|| line.split_once("VPN (").and_then(|(_, r)| r.split_once(')')).map(|(b, _)| b))
+            .unwrap_or("");
+        let service = line.split('"').nth(1).unwrap_or("").trim();
+        brand_of(bundle)
+            .or_else(|| brand_of(service))
+            .map(str::to_string)
+            .or_else(|| (!service.is_empty()).then(|| service.to_string()))
+    })
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -425,5 +454,20 @@ mod tests {
         // utun0-3 есть у macOS всегда (iCloud, Handoff), но без маршрута по умолчанию.
         let normal = "Destination  Gateway  Flags  Netif\ndefault      192.168.1.1  UGScg  en0\n169.254      link#6   UCS    en0\nfe80::%utun0 fe80::1  UcI    utun0\n";
         assert_eq!(mac_tunnel(normal), None);
+    }
+
+    #[test]
+    fn mac_name_from_connected_service_not_running_app() {
+        // Happ открыт, но не подключён; подключён Outline (имя службы - id сервера).
+        let list = "Available network connection services in the current set (*=enabled):\n\
+* (Disconnected)   A1B2C3D4-0000-0000-0000-000000000001 VPN (su.ffg.happ)              \"Happ\"        [VPN:su.ffg.happ]\n\
+* (Connected)      A1B2C3D4-0000-0000-0000-000000000002 VPN (org.outline.macos.client) \"a942b845dd\"  [VPN:org.outline.macos.client]\n";
+        assert_eq!(mac_connected_vpn(list).as_deref(), Some("Outline"));
+        // Неизвестное приложение - имя службы.
+        let other = "* (Connected)      X VPN (com.example.tunnel) \"Офисный VPN\"  [VPN:com.example.tunnel]\n";
+        assert_eq!(mac_connected_vpn(other).as_deref(), Some("Офисный VPN"));
+        // Ничего не подключено.
+        let none = "* (Disconnected)   X VPN (su.ffg.happ) \"Happ\"  [VPN:su.ffg.happ]\n";
+        assert_eq!(mac_connected_vpn(none), None);
     }
 }
