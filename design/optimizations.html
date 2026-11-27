@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clod Helper: где тратится лишнее</title>
+<style>
+  :root{
+    --bg:#f7f7f5;--card:#fff;--ink:#1b1b1f;--muted:#666a73;--line:#e3e3df;
+    --good:#16794a;--good-bg:#e6f4ec;--warn:#9a5b00;--warn-bg:#fbf1df;--bad:#b42318;--bad-bg:#fdecea;
+    --accent:#2457c5;--code:#f0f0ec;
+  }
+  @media (prefers-color-scheme: dark){
+    :root:not([data-theme="light"]){
+      --bg:#111214;--card:#1a1b1e;--ink:#e8e8ea;--muted:#9a9ca3;--line:#2b2d31;
+      --good:#5fd19a;--good-bg:#15291f;--warn:#e8b25c;--warn-bg:#2b2213;--bad:#ff8a80;--bad-bg:#2e1716;
+      --accent:#8fb0ff;--code:#232428;
+    }
+  }
+  :root[data-theme="dark"]{
+    --bg:#111214;--card:#1a1b1e;--ink:#e8e8ea;--muted:#9a9ca3;--line:#2b2d31;
+    --good:#5fd19a;--good-bg:#15291f;--warn:#e8b25c;--warn-bg:#2b2213;--bad:#ff8a80;--bad-bg:#2e1716;
+    --accent:#8fb0ff;--code:#232428;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 "Segoe UI",Inter,system-ui,sans-serif}
+  main{max-width:980px;margin:0 auto;padding:32px 16px 64px}
+  h1{font-size:26px;margin:0 0 6px}
+  h2{font-size:19px;margin:40px 0 12px}
+  .lead{color:var(--muted);margin:0 0 20px}
+  code,.mono{font-family:"JetBrains Mono",Consolas,ui-monospace,monospace;font-size:13px}
+  code{background:var(--code);padding:1px 5px;border-radius:4px;word-break:break-word}
+  .summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin:18px 0 8px}
+  .stat{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+  .stat b{display:block;font-size:22px;font-variant-numeric:tabular-nums}
+  .stat span{color:var(--muted);font-size:13px}
+  .item{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px 18px;margin:12px 0}
+  .item h3{margin:0 0 8px;font-size:16px;display:flex;gap:10px;align-items:baseline}
+  .num{color:var(--muted);font-variant-numeric:tabular-nums;min-width:22px}
+  .item p{margin:6px 0}
+  dl{display:grid;grid-template-columns:150px 1fr;gap:4px 12px;margin:10px 0 0}
+  dt{color:var(--muted);font-size:13px}
+  dd{margin:0}
+  .tag{display:inline-block;font-size:12px;padding:1px 8px;border-radius:999px;margin-left:auto;white-space:nowrap}
+  .done{background:var(--good-bg);color:var(--good)}
+  .todo{background:var(--warn-bg);color:var(--warn)}
+  .hyp{background:var(--bad-bg);color:var(--bad)}
+  table{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden;font-size:14px}
+  th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+  th{color:var(--muted);font-weight:600;font-size:13px}
+  td.n{font-variant-numeric:tabular-nums;white-space:nowrap}
+  .wrap{overflow-x:auto}
+  ul{margin:6px 0;padding-left:20px}
+  @media (max-width:600px){dl{grid-template-columns:1fr}dt{margin-top:6px}}
+</style>
+</head>
+<body>
+<main>
+<h1>Clod Helper: где тратится лишнее</h1>
+<p class="lead">Замеры 27 ноября 2026, Windows 11, 16 ядер, машина нагружена соседними сессиями. Ветка <code>claude/optimizations-0f6d3d</code>, версия 0.9.4. Время повторялось по 2-3 раза, в отчёте медианы. Гипотезы без числа помечены отдельно.</p>
+
+<div class="summary">
+  <div class="stat"><b>~80% ядра</b><span>тратит WebView2 программы, когда оба окна скрыты (живая установленная 0.9.4)</span></div>
+  <div class="stat"><b>0,1-0,3%</b><span>столько же на стенде, если скрывать ещё и сам webview</span></div>
+  <div class="stat"><b>0 из 4</b><span>последних выпусков взяли кэш Cargo в CI</span></div>
+  <div class="stat"><b>минус 56-75 с</b><span>на каждой release-сборке без лишних staticlib и cdylib (сделано)</span></div>
+</div>
+
+<h2>Находки по убыванию выгоды</h2>
+
+<div class="item">
+<h3><span class="num">1</span>Скрытые и свёрнутые окна продолжают рисовать на полной частоте<span class="tag todo">только в отчёте, перепроверено</span></h3>
+<p>Tauri при <code>window.hide()</code> прячет только рамку окна (<code>tauri-runtime-wry</code>: <code>WindowMessage::Hide =&gt; window.set_visible(false)</code>). Сам WebView2 об этом не узнаёт: <code>SetIsVisible(false)</code> вызывается только у <code>Webview::hide()</code>. Поэтому в скрытом окне страница считает себя видимой: <code>document.visibilityState</code> остаётся <code>visible</code>, кадры идут с частотой монитора, бесконечные анимации (дыхание <code>StatusOrb</code>, <code>warn-pulse</code>, счётчик кадров <code>uiWatchdog</code>) не останавливаются. Заодно не срабатывает ни одна проверка <code>document.hidden</code> в интерфейсе: опрос статусов, пинг пула прокси и прочее идут и в скрытом окне, причём в двух окнах сразу (главное и трей-попап).</p>
+<dl>
+<dt>Замер на живой программе</dt><dd>Оба окна скрыты (проверено через <code>IsWindowVisible</code>: главное 715x589 и трей 332x404, оба <code>vis=False</code>). За 20 с: видеопроцесс WebView2 8,7 с процессора (43% ядра), две страницы 4,3 с и 2,8 с (21% и 14%). Всего 47 с процессора в минуту, около 80% одного ядра. Сам <code>clod-helper.exe</code> за минуту 0,48 с, мост 0,17 с. Проверяющий позже повторил замер, окна по-прежнему скрыты: видеопроцесс 11,3 с за 20 с, страницы 6,2 с и 3,5 с, около 105% ядра.</dd>
+<dt>Опыт на стенде</dt><dd>Свой стенд на тех же wry 0.57.0 и tao 0.37.1: страница с анимацией, окно прячется так же, как в Tauri. Два прогона:
+<ul>
+<li>скрыто только окно: 46% и 53% ядра, страница видит <code>visible</code>, 173 кадра в секунду;</li>
+<li>скрыто окно и webview (<code>webview.set_visible(false)</code>): 0,1% и 0,3% ядра, <code>hidden</code>, 0 кадров;</li>
+<li>окно свёрнуто: 40% ядра, <code>visible</code>, 172 кадра в секунду.</li>
+</ul></dd>
+<dt>Что ускорится</dt><dd>Скрытая программа перестанет тратить около 80% ядра и видеокарту. Ноутбук дольше живёт от батареи, вентилятор не шумит. Опросы из интерфейса в скрытом состоянии остановятся сами, без новых правок: проверки <code>document.hidden</code> уже есть. Например, повторный пинг лежащего прокси: сейчас около 1 270 соединений в час из скрытой программы (пункт 8).</dd>
+<dt>Где в коде</dt><dd>Прячут окна: <code>src-tauri/src/lib.rs:367</code> (старт с <code>--tray</code>), <code>lib.rs:379</code> (крестик), <code>lib.rs:387</code> (трей потерял фокус), <code>src/pages/TrayPopup.tsx:100</code>, <code>:124</code>, <code>:161</code>. Сворачивает: <code>src/components/Titlebar.tsx:46</code>. Показывают: <code>lib.rs:655</code>, <code>lib.rs:675</code>, <code>lib.rs:717-722</code>. Трей-попап создаётся скрытым (<code>tauri.conf.json</code>, <code>visible: false</code>), но его webview рисует с первой секунды. Не нужно трогать: <code>update_notify.rs:277</code> работает только на macOS (на Windows тост закрывается через <code>destroy()</code>), за <code>update_splash.rs:124</code> сразу идёт выход из программы.</dd>
+<dt>Как чинить</dt><dd>Одна функция в Rust «спрятать окно»: <code>w.hide()</code> и затем <code>w.as_ref().hide()</code> (это <code>Webview::hide</code>, он не за флагом unstable). Парная «показать»: сначала <code>w.as_ref().show()</code>, потом <code>w.show()</code> и <code>set_focus()</code>. Все места выше перевести на неё, JS-вызовы <code>getCurrentWindow().hide()</code> заменить командой. Для сворачивания: в <code>on_window_event</code> на <code>Resized</code> проверять <code>is_minimized()</code> и прятать или показывать webview. Только Windows; на macOS WebKit сам знает о скрытии.</dd>
+<dt>Риск</dt><dd>Средний. Если где-то забыть показать webview, окно откроется пустым. Проверяющий не нашёл, что ломается: светлое закрытие трея (<code>Focused(false)</code> приходит до скрытия), порядок показа (сначала webview, потом окно), <code>uiWatchdog</code> не поднимет ложную тревогу (он молчит при <code>visibilityState !== "visible"</code>, <code>uiWatchdog.ts:118</code>). Но поведение заметно поменяется:
+<ul>
+<li>на Windows впервые заработает код <code>src/App.tsx:340-348</code>: скрыл или свернул главное окно, и баннер рассылки помечается прочитанным и пропадает (по комментарию так задумано, но до сих пор не срабатывало);</li>
+<li>таймеры скрытой страницы Chromium замедлит до раза в секунду, а через 5 минут до раза в минуту: задуманные опросы в скрытом окне станут реже;</li>
+<li>если прятать webview при сворачивании, миниатюра в панели задач и Alt-Tab будет пустой;</li>
+<li>трей-попап прозрачный: проверить, что при показе нет пустого или старого первого кадра.</li>
+</ul>
+Вручную пройти: трей-попап (открыть, клик мимо), крестик и показ из трея, старт с <code>--tray</code>, свернуть и развернуть.</dd>
+<dt>Объём</dt><dd>Полдня кода и час ручной проверки.</dd>
+</dl>
+</div>
+
+<div class="item">
+<h3><span class="num">2</span>Крейт программы собирается три раза с полным LTO<span class="tag done">сделано: b6b351e, перепроверено</span></h3>
+<p>В <code>src-tauri/Cargo.toml:10</code> стоит <code>crate-type = ["staticlib", "cdylib", "rlib"]</code>, это заготовка шаблона Tauri для мобильных сборок. Настольной программе нужен только <code>rlib</code>: <code>main.rs</code> вызывает <code>clod_helper_lib::run()</code>, а файлы <code>.lib</code> и <code>.dll</code> никто не использует. С <code>lto = true</code> и <code>codegen-units = 1</code> каждый лишний тип запускает свою полную оптимизацию всей программы со всеми зависимостями.</p>
+<dl>
+<dt>Замер</dt><dd>Пересборка после правки одного файла (<code>touch src/lib.rs</code>), <code>cargo build --release --timings</code>, варианты по очереди, по 4 прогона общего времени и по 2 прогона по шагам. Шаг библиотеки программы: 204 и 162 с со всеми типами, 129 и 106 с с одним <code>rlib</code>, то есть минус 56-75 с (около 35%). Шаг exe не меняется (141-177 с). Общее время шумное из-за соседних сессий: 398, 368, 382, 312 с против 423, 253, 297, 249 с, медиана около 375 с против 275 с. Холодная сборка с нуля: 6 мин 40 с, из них 285 с два шага самой программы. Кроме времени: <code>clod_helper_lib.lib</code> весил 210 МБ на диске при каждой сборке.</dd>
+<dt>Что ускорится</dt><dd>Каждая release-сборка: локально и в CI. На macOS сборка universal делает это для двух архитектур. Заодно <code>cargo test</code> в <code>tests.yml</code> перестаёт собирать лишние типы. Проверяющий не нашёл ни одного потребителя <code>.lib</code> и <code>.dll</code> ни в скриптах, ни в CI, ни в <code>build.rs</code>. Размер exe почти тот же (9 515 008 байт против 9 522 176). <code>cargo test</code> в <code>src-tauri</code>: 271 прошёл.</dd>
+<dt>Где в коде</dt><dd><code>src-tauri/Cargo.toml:10</code></dd>
+<dt>Риск</dt><dd>Низкий. Мобильных сборок нет. Проверка: <code>cargo test</code> в <code>src-tauri</code> зелёный.</dd>
+<dt>Объём</dt><dd>Одна строка.</dd>
+</dl>
+</div>
+
+<div class="item">
+<h3><span class="num">3</span>Кэш Cargo в CI выпусков ни разу не срабатывает<span class="tag todo">только в отчёте, диагноз перепроверен</span></h3>
+<p>Ключ кэша: <code>${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}</code>. Но <code>Cargo.lock</code> не хранится в git (<code>.gitignore</code>), поэтому хэш пустой и ключ всегда <code>Windows-cargo-</code> / <code>macOS-cargo-</code>. Главное: выпуск запускается от тега, а кэш, сохранённый на теге, виден только этому тегу и ветке по умолчанию. Каждый новый тег начинает с пустого кэша, собирает всё с нуля, а в конце ещё и тратит время на загрузку 670-740 МБ, которые никто не прочитает.</p>
+<dl>
+<dt>Замер</dt><dd>API GitHub, шаги последних выпусков: «Cache cargo» 0-1 с (промах; восстановление 670 МБ заняло бы десятки секунд), «Post Cache cargo» (сохранение) 57 с и 30 с на Windows, 12 с и 29 с на macOS. В хранилище 26 кэшей, восемь из них по 662-740 МБ: <code>Windows-cargo-</code> и <code>macOS-cargo-</code> от 21, 22, 25 и 26 ноября, по одному на каждый выпуск. Сборка Tauri: Windows 440 с и 560 с, macOS 362 с и 739 с.</dd>
+<dt>Что ускорится</dt><dd>Сразу: минус 30-57 с на каждом выпуске, если не сохранять бесполезный кэш. Чтобы кэш работал, нужны две вещи сразу. Первая: сохранять его с <code>main</code>, например отдельной задачей на push в <code>main</code>, тогда тег сможет его прочитать. Вторая: ключ, который меняется (например, <code>hashFiles('**/Cargo.toml')</code> или номер прогона) вместе с <code>restore-keys</code>. С постоянным ключом кэш сохранится один раз и застынет: <code>actions/cache</code> не перезаписывает кэш при точном совпадении ключа. Так уже застыл кэш тестов: в <code>tests.yml:43</code> тот же пустой <code>hashFiles('**/Cargo.lock')</code>. Сколько это даст: в локальной сборке зависимости занимают около трети времени, остальное съедает LTO самой программы (пункт 2), так что ждать стоит 1-3 минуты на систему. Это оценка, в CI не проверено.</dd>
+<dt>Где в коде</dt><dd><code>.github/workflows/release.yml</code>: шаги «Cache cargo» в обеих задачах. Windows к тому же не кэширует <code>bridge/target</code>, а мост на Windows каждый раз собирается с нуля 69-82 с.</dd>
+<dt>Риск</dt><dd>Низкий для сборки, но проверить можно только на реальном выпуске. Помнить про старый урок 0.8.12: из кэша не должны попадать прежние установщики (шаг «Clean old installers» уже есть).</dd>
+<dt>Объём</dt><dd>Час, плюс один тестовый прогон CI.</dd>
+</dl>
+</div>
+
+<div class="item">
+<h3><span class="num">4</span>Шрифты лежали в программе дважды<span class="tag done">сделано: 9a55b33, перепроверено</span></h3>
+<p><code>@fontsource</code> описывает каждый шрифт парой woff2 + woff. WebView2 и WebKit всегда берут woff2, а 36 файлов woff только лежали в <code>dist</code>, который Tauri вшивает в exe.</p>
+<dl>
+<dt>Замер</dt><dd><code>dist</code>: было 2 261 304 байт, стало 1 640 158 (минус 621 КБ). Честный <code>tauri build --bundles nsis</code> в одной папке, два варианта подряд: установщик был 7 017 664 байт, стал 6 405 887 (минус 612 КБ, 8,7%), <code>clod-helper.exe</code> был 11 166 720 байт, стал 10 548 224. Значит, и скачивание каждого обновления на столько же меньше. Проверяющий собрал заново: <code>dist</code> ровно 1 640 158 байт, 36 woff2 и 0 woff. В собранной странице проверено: шрифты Inter и JetBrains Mono грузятся из woff2, ошибок загрузки 0.</dd>
+<dt>Где в коде</dt><dd><code>vite.config.ts</code>, плагин <code>dropWoffFallback</code>. Шрифты подключаются в <code>src/index.css:2-7</code>.</dd>
+<dt>Риск</dt><dd>Низкий: набор начертаний и диапазоны символов не менялись. Стенд <code>npm run mock</code> и тесты Playwright не затронуты: они идут через dev-сервер, а плагин работает только при сборке. macOS: минимальная версия 11.0 (<code>tauri.macos.conf.json:43</code>), там woff2 есть.</dd>
+<dt>Дальше можно</dt><dd>Убрать греческие и вьетнамские наборы (около 30% оставшихся файлов шрифтов). Не делал: если в тексте попадётся редкий символ, он молча нарисуется другим шрифтом.</dd>
+</dl>
+</div>
+
+<div class="item">
+<h3><span class="num">5</span>Туннель моста гонял данные кусками по 8 КБ<span class="tag done">сделано: 57d2b72, выгода скромнее</span></h3>
+<p><code>tokio::io::copy_bidirectional</code> по умолчанию берёт буфер 8 КБ на каждую сторону. Для больших ответов (скачивание обновлений, файлов, длинные стримы) это лишние системные вызовы на каждый мегабайт.</p>
+<dl>
+<dt>Замер</dt><dd>Свой бенчмарк: заглушка-сайт и заглушка-прокси с CONNECT на 127.0.0.1, мост между ними, по 1,5 ГБ в каждую сторону, три прогона, медиана:
+<div class="wrap"><table>
+<tr><th>Буфер</th><th>Скачивание</th><th>Отдача</th><th>Память на 100 туннелей</th></tr>
+<tr><td>8 КБ (было)</td><td class="n">347 МБ/с</td><td class="n">257 МБ/с</td><td class="n">+3,1 МБ</td></tr>
+<tr><td>32 КБ (стало)</td><td class="n">650 МБ/с</td><td class="n">433 МБ/с</td><td class="n">+7,7 МБ</td></tr>
+<tr><td>64 КБ</td><td class="n">577 МБ/с</td><td class="n">404 МБ/с</td><td class="n">+14,1 МБ</td></tr>
+</table></div>
+Для сравнения: сама заглушка-прокси без моста отдаёт около 1150 МБ/с. Проверяющий повторил на менее загруженной машине (медиана трёх прогонов, скачивание и отдача): 8 КБ 423 и 497 МБ/с, 32 КБ 712 и 964, 64 КБ 826 и 1101. Выигрыш от 8 до 32 КБ подтвердился, а мой вывод «64 КБ не быстрее» нет: 64 КБ быстрее ещё примерно на 15%. 32 КБ оставлены ради памяти, не скорости.</dd>
+<dt>Что ускорится</dt><dd>Честно: немного. Бенчмарк лучший случай, заглушки пишут кусками по 256 КБ, и буфер моста всегда полный. Через интернет чтения обычно приходят меньше 8 КБ, и буфер почти не важен. При 100 Мбит/с старый вариант и так тратил около 3% ядра (12,5 МБ/с из 423 МБ/с потолка), новый примерно вдвое меньше. Ощутимо только когда данные идут быстрее, чем уходят: локальная сеть, быстрая отдача больших файлов.</dd>
+<dt>Где в коде</dt><dd><code>bridge/src/main.rs:1908</code></dd>
+<dt>Риск</dt><dd>Низкий. Цена: около 46 КБ памяти на открытый туннель. Тесты моста: 57 прошли.</dd>
+<dt>Перед выпуском</dt><dd>Поднять версию в <code>bridge/Cargo.toml</code>, иначе программа не поставит новый мост поверх старого.</dd>
+</dl>
+</div>
+
+<div class="item">
+<h3><span class="num">6</span>Окно «Обзор» ходит на GitHub чаще фоновых проверок<span class="tag todo">только в отчёте, перепроверено</span></h3>
+<p><code>PromoBanner</code> на «Обзоре» раз в 5 минут вызывает <code>notices_refresh</code>. Команда сама сдерживает рассылки только до раза в минуту, а проверку обновления до раза в 10 минут. Поэтому при открытом «Обзоре» рассылки качаются каждые 5 минут, а манифест обновления каждые 10 (2-4 запроса через прокси пользователя). Фоновые циклы и так делают это раз в 3 часа и раз в 30 минут. До правки пункта 1 это идёт и в скрытом окне.</p>
+<dl>
+<dt>Замер</dt><dd>По константам: <code>BANNER_POLL_MS</code> = 300 000 (<code>src/components/PromoBanner.tsx:30</code>), <code>NOTICES_MIN_GAP</code> = 60 с и <code>UPDATE_MIN_GAP</code> = 600 с (<code>src-tauri/src/update_notify.rs:36</code>, <code>:43</code>), фон <code>CHECK_EVERY</code> = 1800 с, <code>NOTICES_EVERY</code> = 10 800 с. Итого до 12 запросов рассылок и 12-24 запроса манифеста в час против примерно 0,33 и 4-8 в фоне. Живым счётом не проверить: запросы идут через прокси пользователя, по соединениям их не отличить от пинга.</dd>
+<dt>Что уменьшится</dt><dd>Запросов к GitHub в несколько раз меньше, пока открыт «Обзор». После пункта 1 таймер баннера в скрытом окне и так встанет, так что остаток выгоды небольшой.</dd>
+<dt>Как чинить</dt><dd>Поднять порог рассылок по фокусу и по баннеру до 30-60 минут. Проверку обновления из <code>notices_refresh</code> делать только по фокусу окна, не по таймеру баннера.</dd>
+<dt>Риск</dt><dd>Низкий. Новая рассылка придёт на 30-60 минут позже.</dd>
+<dt>Объём</dt><dd>Полчаса.</dd>
+</dl>
+</div>
+
+<div class="item">
+<h3><span class="num">7</span>Свежая таблица процессов на каждый опрос «Инструментов»<span class="tag todo">только в отчёте, перепроверено</span></h3>
+<p><code>claude_wipe::process_list</code> каждый раз создаёт новый <code>System</code> и читает путь, владельца и командную строку всех процессов. «Инструменты» спрашивают <code>claude_wipe_running</code> раз в 5 секунд.</p>
+<dl>
+<dt>Замер</dt><dd>Свой замер на sysinfo 0.32.1 (как в программе), 520 процессов, три прогона: свежая таблица с exe+user+cmd 33-42 мс; общая таблица с теми же полями 16-22 мс. Для сравнения: <code>shim::status</code> 14-17 мс, <code>running_processes</code> 15-21 мс. На «Инструментах» это около 0,7% ядра, с общей таблицей вдвое меньше.</dd>
+<dt>Где в коде</dt><dd><code>src-tauri/src/claude_wipe.rs:1297-1310</code>, опрос в <code>src/pages/Tools.tsx:416-428</code>.</dd>
+<dt>Риск</dt><dd>Низкий: держать таблицу как в <code>apps::running_processes</code> (общая, обновление по TTL 2 с).</dd>
+<dt>Объём</dt><dd>Час.</dd>
+</dl>
+</div>
+
+<div class="item">
+<h3><span class="num">8</span>Два окна опрашивают одно и то же<span class="tag todo">только в отчёте, число уточнено</span></h3>
+<p>У главного окна и у трей-попапа свой <code>StatusProvider</code> (<code>src/App.tsx:583</code>, <code>src/TrayRoot.tsx:7</code>). На старте оба делают полный опрос: на Windows это по два перебора процессов в каждом окне (<code>shim_status</code> и <code>bridge_task_status</code>, по 14-17 мс). Пока пункт 1 не сделан, скрытый трей-попап продолжает опрос: <code>vpn_status</code> каждые 10 с (перебор процессов 15-21 мс), <code>system_pac_status</code> каждые 15 с, <code>shim_status</code> каждые 30 с, пинг пула раз в 5 минут.</p>
+<dl>
+<dt>Замер</dt><dd>Живая программа, оба окна скрыты, <code>netstat</code> раз в секунду 11 минут: 233 новых соединения <code>clod-helper.exe</code> к прокси пользователя, пачками примерно каждые 28 секунд. 250 замеченных попыток к одному прокси висели в <code>SYN_SENT</code>, то есть он не отвечает. Это повторный пинг пула через <code>POOL_RECHECK_MS</code> = 20 с после неответившего прокси (<code>src/lib/status.tsx:341-346</code>) плюс таймаут проверки. Он должен вставать, пока окно скрыто (<code>if (!document.hidden)</code>), но из-за пункта 1 не встаёт. Выходит около 1 270 соединений в час, круглые сутки, пока один прокси пула лежит. Не всё это из интерфейса: монитор в Rust раз в минуту меряет задержку до первого прокси тремя коннектами (<code>monitor.rs:291-294</code>), если первым стоит лежащий, это около 150 в час. Они останутся и после пункта 1. Цена одного перебора процессов измерена отдельно (пункт 7).</dd>
+<dt>Как чинить</dt><dd>Сначала пункт 1, он снимает почти всё. Потом трей-попап может не делать полный опрос на старте, а только при первом открытии.</dd>
+<dt>Риск</dt><dd>Низкий.</dd>
+</dl>
+</div>
+
+<div class="item">
+<h3><span class="num">9</span>framer-motion целиком в общем чанке<span class="tag hyp">гипотеза по выгоде, размеры перепроверены</span></h3>
+<p>Чанк с обманчивым именем <code>createLucideIcon-*.js</code> (115 КБ) почти целиком framer-motion: 107 КБ, по карте исходников. Около 45 файлов используют полный <code>motion</code>, нет ни <code>LazyMotion</code>, ни <code>m</code>. Остальное: <code>react-dom</code> 176 КБ, <code>App</code> 114 КБ (из них lucide 20 КБ), страницы 24-64 КБ.</p>
+<dl>
+<dt>Замер</dt><dd>Размеры чанков из <code>npm run build</code> и разбор карт исходников своим скриптом. Сколько миллисекунд это стоит при открытии окна, не мерил: файлы читаются с диска, разбор 100 КБ обычно занимает единицы миллисекунд.</dd>
+<dt>Как чинить</dt><dd><code>LazyMotion</code> с <code>domAnimation</code> и замена <code>motion.</code> на <code>m.</code>. Обещанный выигрыш около 60 КБ взят из документации framer-motion, у нас не проверен.</dd>
+<dt>Риск</dt><dd>Средний: правка в 47 файлах, в 25 местах есть <code>layout</code> или жесты, а им нужен <code>domMax</code>, и выигрыш станет меньше.</dd>
+<dt>Объём</dt><dd>День. Выгода маленькая, делать в последнюю очередь.</dd>
+</dl>
+</div>
+
+<div class="item">
+<h3><span class="num">10</span>settings.json переписывается при каждой проверке обновлений и рассылок<span class="tag todo">только в отчёте, перепроверено</span></h3>
+<p><code>with_settings_mode</code> всегда сохраняет файл, даже если функция ничего не поменяла (<code>src-tauri/src/settings.rs:48</code>). Через неё идут <code>set_update_seq</code> (каждая проверка обновления), <code>update_notices_caches</code> и <code>mark_notices_toasted</code> (каждая загрузка рассылок). Каждая запись меняет метку файла, и монитор заново разбирает настройки (<code>pool_len</code>).</p>
+<dl>
+<dt>Замер</dt><dd>Не мерил: это запись маленького файла, на SSD доли миллисекунды. С пунктом 6 записей до 36 в час.</dd>
+<dt>Как чинить</dt><dd>Сравнивать до и после и не сохранять без изменений.</dd>
+<dt>Риск</dt><dd>Средний, поэтому не делал: часть тихих миграций полей может полагаться на эту запись.</dd>
+</dl>
+</div>
+
+<h2>Вторая проверка</h2>
+<p>Отдельный агент получил только этот отчёт, код и инструменты замеров. Он пытался опровергнуть каждый пункт: перепроверял код, повторял замеры, искал, что ломают правки. Ничего не опровергнуто целиком. Итог:</p>
+<ul>
+<li>Устояли: 1 (живой замер повторён, вышло даже больше, около 105% ядра), 2, 4.</li>
+<li>Ослаблены: 3 (одного сохранения с <code>main</code> мало, нужен меняющийся ключ), 5 (выгода в основном на петле, через интернет около 1% ядра; 64 КБ всё же быстрее 32 КБ), 8 (часть соединений из монитора в Rust, они останутся).</li>
+<li>Мелкие поправки: 6 (фоновые рассылки раз в 3 часа, а не 2 раза в час), 8 (строка в <code>TrayRoot.tsx</code>), 9 (размер чанка <code>App</code>).</li>
+</ul>
+<p>Что проверяющий нашёл сверх отчёта:</p>
+<ul>
+<li><code>Cargo.lock</code> не хранится в git, поэтому CI каждый раз берёт свежие версии зависимостей. Локальные замеры шли на tauri 2.12.5 и wry 0.57.0, а в CI может оказаться другой код. Это же мешает кэшу (пункт 3).</li>
+<li>Кэш тестов в <code>tests.yml</code> застыл на первом сохранении по той же причине.</li>
+</ul>
+
+<h2>Проверил, лишнего не нашёл</h2>
+<div class="wrap"><table>
+<tr><th>Что</th><th>Замер</th><th>Вывод</th></tr>
+<tr><td>Мост: задержка одного соединения</td><td class="n">p50 1,12-1,43 мс через мост против 0,75-0,98 мс напрямую к заглушке (по 300-1000 соединений)</td><td>Мост добавляет около 0,4 мс на CONNECT с чтением заголовков и вторым коннектом. Норма.</td></tr>
+<tr><td>Мост: старт</td><td class="n">42-56 мс от запуска до ответа <code>/healthz</code> (5 прогонов)</td><td>Быстро.</td></tr>
+<tr><td>Мост: память</td><td class="n">2,3-2,5 МБ частной памяти в простое, 22 потока</td><td>Потоков по числу ядер (tokio по умолчанию), но стек резервируется, а не тратится. Можно ограничить 2-4 потоками, выигрыш копеечный.</td></tr>
+<tr><td>Живая программа в простое</td><td class="n"><code>clod-helper.exe</code> 0,48 с процессора в минуту (0,8% ядра), мост 0,17 с (0,3%)</td><td>Сам Rust почти ничего не тратит. Всё лишнее в WebView2 (пункт 1).</td></tr>
+<tr><td>Монитор и отказы портов</td><td class="n">Отказ закрытого порта на 127.0.0.1 в Windows приходит через 2050 мс</td><td>Все проверки портов в мониторе уже с <code>connect_timeout</code> (300-800 мс). Когда мост лежит, тик стоит до 0,6 с потока монитора. Терпимо.</td></tr>
+<tr><td>Иконки lucide и simple-icons</td><td class="n">lucide 20 КБ в <code>App</code>, simple-icons 4,7 КБ в <code>Apps</code></td><td>Импорт по именам, лишнего не тянется. Карта исходников <code>Apps</code> весит 5,5 МБ из-за simple-icons, но в программу не попадает.</td></tr>
+<tr><td>Установщик</td><td class="n">0.9.4 с GitHub: <code>x64-setup.exe</code> 6,82 МБ, <code>universal.dmg</code> 14,45 МБ. Локально: <code>clod-helper.exe</code> 10,5 МБ, мост 2,1 МБ</td><td>Профили release уже на размер (<code>opt-level</code> s и z, LTO, strip). Кроме шрифтов (пункт 4) крупного нет: флаги стран (248 PNG, 989 КБ) нужны, JS всего около 600 КБ.</td></tr>
+</table></div>
+
+<h2>Что не удалось замерить</h2>
+<ul>
+<li>macOS: запуски <code>netstat</code>, <code>scutil</code>, <code>lsof</code>, <code>ps</code> из опроса статусов (их нашёл разбор кода, <code>vpn.rs:291</code>, <code>system_pac.rs:263</code>, <code>traffic.rs:261</code>, <code>:272</code>). Мака под рукой нет. Ведёт ли себя WebKit так же, как WebView2 в пункте 1, тоже не проверено.</li>
+<li>Время холодного старта до окна: живую программу владельца не перезапускал, а вторая копия с тем же идентификатором не запускается (одна копия на систему).</li>
+<li>Выигрыш от рабочего кэша CI (пункт 3): нужен реальный прогон на GitHub.</li>
+<li>Насколько уменьшится память WebView2 (сейчас 309 МБ частной памяти на 7 процессов) после пункта 1. Скорее всего меньше, но числа нет.</li>
+<li>Скорость моста на настоящем прокси и в интернете: мерил только на петле.</li>
+</ul>
+
+<h2>Как мерил</h2>
+<ul>
+<li>Мост: свой бенчмарк на tokio (заглушки сайта и прокси, задержка соединения, скачивание и отдача 1,5-2 ГБ, удержание 100 туннелей), сборки моста в отдельной папке <code>E:\cargo-target-opt</code>, чтобы соседние сессии не подменили файл. Память через <code>Get-Process</code>.</li>
+<li>Скрытые окна: <code>Get-Process</code> по процессам <code>msedgewebview2.exe</code> с папкой данных программы, состояние окон через <code>IsWindowVisible</code>. Стенд на wry и tao тех же версий, что в <code>Cargo.lock</code>.</li>
+<li>Сборка: <code>cargo build --release --timings</code>, холодная сборка 6 мин 40 с; два прогона на каждый вариант <code>crate-type</code>.</li>
+<li>CI: шаги и кэши через API GitHub (только чтение).</li>
+<li>Интерфейс: <code>npm run build</code> и разбор карт исходников по пакетам.</li>
+<li>Перебор процессов: sysinfo 0.32.1 теми же вызовами, что в программе, по 15 повторов.</li>
+</ul>
+</main>
+</body>
+</html>
