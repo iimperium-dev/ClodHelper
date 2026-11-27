@@ -47,6 +47,7 @@ mod update_notify;
 mod update_splash;
 mod updater;
 mod vscode_config;
+mod webview_vis;
 mod vpn;
 #[cfg(target_os = "windows")]
 mod win;
@@ -284,6 +285,7 @@ pub fn run() {
             commands::proxy_speedtest,
             // Окна (трей-попап)
             commands::show_main_window,
+            webview_vis::window_hide_self,
             commands::quit_app,
             // Купленный прокси по ссылке
             shop::shop_link_take,
@@ -364,9 +366,14 @@ pub fn run() {
             let args: Vec<String> = std::env::args().collect();
             if args.iter().any(|a| a == "--tray") {
                 if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.hide();
+                    webview_vis::hide(&win);
                 }
                 set_dock_visible(app.handle(), false);
+            }
+            // Трей-попап создаётся скрытым (visible:false), но страница в нём
+            // при этом считалась видимой и рисовала кадры. Прячем и её.
+            if let Some(win) = app.get_webview_window("tray") {
+                webview_vis::park(&win);
             }
             Ok(())
         })
@@ -376,7 +383,7 @@ pub fn run() {
                     // Close-to-tray: крестик прячет окно, не закрывает приложение.
                     // Полный выход - только через меню трея "Выход".
                     api.prevent_close();
-                    let _ = window.hide();
+                    webview_vis::hide_by_label(window.app_handle(), window.label());
                     if window.label() == "main" {
                         set_dock_visible(window.app_handle(), false);
                     }
@@ -384,9 +391,14 @@ pub fn run() {
                 // Трей-попап: light dismiss - потерял фокус → спрятался
                 // (паттерн Tailscale/WARP).
                 WindowEvent::Focused(false) if window.label() == "tray" => {
-                    let _ = window.hide();
+                    webview_vis::hide_by_label(window.app_handle(), "tray");
                     #[cfg(target_os = "macos")]
                     mac_highlight_tray(window.app_handle(), false);
+                }
+                // Свернули или развернули главное окно (кнопка в заголовке,
+                // панель задач, Win+M): свёрнутое - без страницы.
+                WindowEvent::Resized(_) if window.label() == "main" => {
+                    webview_vis::on_resized(window.app_handle(), "main");
                 }
                 _ => {}
             }
@@ -652,7 +664,7 @@ fn show_tray_popup(app: &tauri::AppHandle, cx: f64, cy: f64, icon: tauri::Rect) 
             mac_show_panel(&win);
             mac_highlight_tray(app, true);
         } else {
-            let _ = win.show();
+            webview_vis::show(&win);
             let _ = win.set_focus();
         }
     }
@@ -672,7 +684,7 @@ fn show_tray_popup(app: &tauri::AppHandle, cx: f64, cy: f64, icon: tauri::Rect) 
                 let _ = win.set_position(tauri::PhysicalPosition::new(x2, y2));
             }
         }
-        let _ = win.show();
+        webview_vis::show(&win);
         let _ = win.set_focus();
     }
 }
@@ -717,7 +729,7 @@ fn setup_deep_link(app: &tauri::AppHandle) {
 pub(crate) fn show_main_window(app: &tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         set_dock_visible(app, true);
-        let _ = win.show();
+        webview_vis::show(&win);
         let _ = win.unminimize();
         let _ = win.set_focus();
     }
