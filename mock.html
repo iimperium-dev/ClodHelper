@@ -44,6 +44,9 @@
   ?notask - задача автозапуска моста пропала (?taskfail - «Исправить» падает); ?checkfail - проверка
   приватности падает, связь есть; ?testfail - тест соединения не прошёл; ?removefail - «Убрать из
   списка» падает. Остановка моста идёт 0,7 с (видно спиннер).
+  ?trafficfail - «Обзор»: соединения приложений не читаются (window.__trafficFailOff = true - снова
+  читаются); ?noapps - ни одно приложение не запущено;
+  window.__appsListCalls - сколько раз спросили apps_list.
   Используется тестами tests/ui (Playwright).
 -->
 <script>
@@ -345,6 +348,13 @@
         await wait(params.has("still") ? 200 : 600);
         if (params.has("taskfail")) throw "Планировщик заданий отказал: нет прав администратора";
         return (R.bridge_task_status = { registered: true, state: "Ready" });
+      }
+      // ?trafficfail - соединения приложений не читаются, пока window.__trafficFailOff не true;
+      // ?noapps - ни одно приложение не запущено.
+      if (cmd === "apps_list") window.__appsListCalls = (window.__appsListCalls || 0) + 1;
+      if (cmd === "apps_traffic") {
+        if (params.has("trafficfail") && !window.__trafficFailOff) throw "Не удалось прочитать соединения";
+        if (params.has("noapps")) return R.apps_traffic.map((t) => ({ ...t, running: false }));
       }
       // ?checkfail - проверка приватности падает, связь через мост есть.
       if (cmd === "privacy_check" && params.has("checkfail")) { await wait(100); throw "Сервис проверки не ответил"; }

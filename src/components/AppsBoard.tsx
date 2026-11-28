@@ -350,6 +350,7 @@ export function AppsBoard({
   const content = (app: AppProfileStatus, info: RowInfo, ghost = false) =>
     grid ? (
       <AppTile
+        appId={app.id}
         name={app.name}
         icon={app.location ? icons[app.location] : undefined}
         installed={app.installed}

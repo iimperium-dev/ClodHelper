@@ -19,6 +19,7 @@ import { UpdateBanner } from "../components/UpdateBanner";
 import { PromoBanner } from "../components/PromoBanner";
 import { BridgeFileNotice } from "../components/BridgeFileNotice";
 import { VpnNotice } from "../components/VpnNotice";
+import { WhoUsesProxy } from "../components/WhoUsesProxy";
 import { hostPort, loadGeoCache } from "../lib/proxyGeo";
 import { ACTION_LABEL, causeOf, isAuthReason, setProxyIntent, type CauseAction } from "../lib/proxyCause";
 import {
@@ -44,6 +45,8 @@ import { cn } from "../lib/cn";
 interface Props {
   /** Переход в раздел «Прокси» (клик по строке пула). */
   onOpenProxies: () => void;
+  /** Переход в раздел «Приложения» (клик по ряду «Приложения сейчас»). */
+  onOpenApps: () => void;
 }
 
 /** Названия сервисов назначений - как в «Прокси». */
@@ -158,7 +161,7 @@ function errorGroups(
   поверхностью с hairline-разделителями (вместо трёх отдельных карточек).
   Описания «для чайника» живут в «?»-подсказках, не в инлайн-тексте.
 */
-export function Overview({ onOpenProxies }: Props) {
+export function Overview({ onOpenProxies, onOpenApps }: Props) {
   const {
     status,
     health,
@@ -759,6 +762,7 @@ export function Overview({ onOpenProxies }: Props) {
                     </motion.ul>
                   )}
                 </AnimatePresence>
+                <WhoUsesProxy onOpenApps={onOpenApps} />
               </>
             );
           })()}

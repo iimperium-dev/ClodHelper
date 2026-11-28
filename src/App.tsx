@@ -179,6 +179,13 @@ function App() {
     });
   }, []);
 
+  // «Настроить» на «Обзоре»: открыть «Приложения» и показать строку этого приложения.
+  const [appsFocus, setAppsFocus] = useState<{ id: string; n: number } | null>(null);
+  const openApps = (id?: string) => {
+    if (id) setAppsFocus((old) => ({ id, n: (old?.n ?? 0) + 1 }));
+    navigate("apps");
+  };
+
   const navigate = (next: AppView) => {
     const nextIdx = NAV_ORDER.indexOf(next);
     const prevIdx = prevIndex.current;
@@ -543,11 +550,11 @@ function App() {
                 <PageBoundary>
                   <Suspense fallback={<LoadingScreen label="Загружаю…" />}>
                     {view === "overview" ? (
-                      <Overview onOpenProxies={() => navigate("proxies")} />
+                      <Overview onOpenProxies={() => navigate("proxies")} onOpenApps={openApps} />
                     ) : view === "proxies" ? (
                       <Proxies />
                     ) : view === "apps" ? (
-                      <Apps />
+                      <Apps focus={appsFocus} />
                     ) : view === "sites" ? (
                       <Sites onOpenApps={() => navigate("apps")} />
                     ) : view === "tools" ? (
