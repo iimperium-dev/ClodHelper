@@ -17,7 +17,9 @@ interface Props {
   у иконки в трее. Используется в titlebar и сайдбаре.
 */
 export function BrandMark({ size = 32, withStatus = true, className }: Props) {
-  const { orb: st, orbPulse } = useStatus();
+  const { orb, orbPulse, pause } = useStatus();
+  // Намеренная пауза - бейдж приглушённый, не красный.
+  const st = pause.paused ? "paused" : orb;
   const reduce = useReducedMotion();
   const dotColor =
     st === "ok"

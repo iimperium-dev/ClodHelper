@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   AlertCircle,
@@ -20,9 +20,12 @@ import { PromoBanner } from "../components/PromoBanner";
 import { BridgeFileNotice } from "../components/BridgeFileNotice";
 import { VpnNotice } from "../components/VpnNotice";
 import { WhoUsesProxy } from "../components/WhoUsesProxy";
+import { PauseMenu } from "../components/PauseMenu";
+import { pauseResumePhrase } from "../lib/pause";
 import { hostPort, loadGeoCache } from "../lib/proxyGeo";
 import { ACTION_LABEL, causeOf, isAuthReason, setProxyIntent, type CauseAction } from "../lib/proxyCause";
 import {
+  bridgePauseFor,
   bridgeTaskRegister,
   bridgeUpdate,
   shimRestart,
@@ -46,7 +49,7 @@ interface Props {
   /** Переход в раздел «Прокси» (клик по строке пула). */
   onOpenProxies: () => void;
   /** Переход в раздел «Приложения» (клик по ряду «Приложения сейчас»). */
-  onOpenApps: () => void;
+  onOpenApps: (appId?: string) => void;
 }
 
 /** Названия сервисов назначений - как в «Прокси». */
@@ -177,9 +180,10 @@ export function Overview({ onOpenProxies, onOpenApps }: Props) {
     refreshPoolPing,
     bridgeFile,
     setAlertMuted,
+    pause,
   } = useStatus();
 
-  const [busy, setBusy] = useState<"start" | "stop" | "restart" | "test" | null>(null);
+  const [busy, setBusy] = useState<"start" | "stop" | "restart" | "extend" | "test" | null>(null);
   const [testResult, setTestResult] = useState<ShimTestResult | null>(null);
   const [report, setReport] = useState<PrivacyReport | null>(null);
   const [taskBusy, setTaskBusy] = useState(false);
@@ -202,6 +206,24 @@ export function Overview({ onOpenProxies, onOpenApps }: Props) {
 
   const loading = status === null;
   const running = status?.running ?? false;
+  // Пауза с таймером: когда мост включится сам (состояние общее, в StatusProvider).
+  const { paused, at: pauseAt, overdue: pauseOverdue } = pause;
+  const [pauseMenu, setPauseMenu] = useState(false);
+  const closePauseMenu = useCallback(() => setPauseMenu(false), []);
+  const pauseBtn = useRef<HTMLButtonElement | null>(null);
+  const startBtn = useRef<HTMLButtonElement | null>(null);
+  /** После выбора в меню паузы фокус - на «Запустить» (кнопка паузы исчезает). */
+  const [focusAfterPause, setFocusAfterPause] = useState(false);
+  useEffect(() => {
+    if (!focusAfterPause || busy !== null) return;
+    (running ? pauseBtn.current : startBtn.current)?.focus();
+    setFocusAfterPause(false);
+  }, [focusAfterPause, busy, running]);
+  /** Пауза на время не поставилась (старая программа): мост просто остановлен. */
+  const [pauseUnavailable, setPauseUnavailable] = useState(false);
+  useEffect(() => {
+    if (running) setPauseUnavailable(false);
+  }, [running]);
   // Страна прокси - из кэша «Прокси» (проверка гео идёт там).
   const [geo] = useState(loadGeoCache);
   const inRussia = (p: ProxyState) => geo[hostPort(p.url)]?.country_code?.toUpperCase() === "RU";
@@ -263,7 +285,7 @@ export function Overview({ onOpenProxies, onOpenApps }: Props) {
   const [actionError, setActionError] = useState<string | null>(null);
 
   const bridgeAction = async (
-    kind: "start" | "stop" | "restart",
+    kind: "start" | "stop" | "restart" | "extend",
     fn: () => Promise<unknown>,
   ) => {
     setBusy(kind);
@@ -276,6 +298,27 @@ export function Overview({ onOpenProxies, onOpenApps }: Props) {
     } finally {
       setBusy(null);
     }
+  };
+
+  /** Пауза из меню: мост встаёт, с таймером или без. */
+  const pauseBridge = (minutes: number | null) => {
+    setPauseMenu(false);
+    setFocusAfterPause(true);
+    void bridgeAction("stop", async () => {
+      try {
+        await bridgePauseFor(minutes);
+      } catch {
+        // Команды паузы нет в этой версии программы: просто останавливаем мост.
+        await shimStop();
+        if (minutes !== null) setPauseUnavailable(true);
+      }
+    });
+  };
+  /** «+15 мин»: таймер переставляется на остаток плюс 15 минут. */
+  const extendPause = () => {
+    if (pauseAt === null) return;
+    const minutes = Math.ceil(Math.max(pauseAt - Date.now(), 0) / 60_000) + 15;
+    void bridgeAction("extend", () => bridgePauseFor(minutes));
   };
 
   /** «Проверить»: связь через мост + проверка приватности (IP, DNS, утечки). */
@@ -384,21 +427,33 @@ export function Overview({ onOpenProxies, onOpenApps }: Props) {
     >
       {/* ── Статус ── */}
       <motion.section variants={fadeInUp} className="flex items-center gap-3">
-        <StatusOrb state={orb} pulse={orbPulse} size={12} />
+        <StatusOrb state={paused ? (pauseOverdue ? "warn" : "paused") : orb} pulse={orbPulse} size={12} />
         <div className="min-w-0 flex-1">
           <h1 className="text-[20px] font-semibold leading-tight tracking-[-0.02em] text-vb-fg">
-            {loading ? "Проверяю…" : running ? "Мост активен" : "Мост остановлен"}
+            {loading
+              ? "Проверяю…"
+              : running
+                ? "Мост активен"
+                : paused
+                  ? pauseOverdue
+                    ? "Пауза кончилась"
+                    : "Мост на паузе"
+                  : "Мост остановлен"}
           </h1>
-          <p className="tnum text-[12px] text-vb-silver-faint">
+          <p className={cn("tnum text-[12px]", paused && pauseOverdue && !running ? "text-vb-warn" : "text-vb-silver-faint")}>
             {busy === "stop"
-              ? "Останавливаю…"
+              ? "Ставлю на паузу…"
               : running
                 ? `работает ${formatUptime(health?.uptime_sec ?? status?.uptime_sec)}`
                 : loading
                   ? " "
                   : bridgeFile && bridgeFile.kind !== "restored"
                     ? "Антивирус удалил файл моста"
-                    : "Приложения идут напрямую"}
+                    : pauseAt !== null
+                      ? pauseOverdue
+                        ? "Приложения идут без прокси - запустите мост"
+                        : pauseResumePhrase(pauseAt, pause.now)
+                      : "Приложения идут напрямую"}
           </p>
         </div>
         {!loading &&
@@ -409,34 +464,59 @@ export function Overview({ onOpenProxies, onOpenApps }: Props) {
                 onClick={() => bridgeAction("restart", shimRestart)}
                 disabled={busy !== null}
                 title="Перезапустить мост"
+                aria-label="Перезапустить мост"
                 className="rounded-lg p-2 text-vb-silver-faint transition-colors hover:bg-vb-surface-2 hover:text-vb-silver active:scale-[0.94] disabled:opacity-40"
               >
                 <RotateCw className={cn("h-4 w-4", busy === "restart" && "animate-spin")} />
               </button>
-              <button
-                type="button"
-                onClick={() => bridgeAction("stop", shimStop)}
-                disabled={busy !== null}
-                title="Остановить мост"
-                aria-label={busy === "stop" ? "Останавливаю мост" : "Остановить мост"}
-                className={cn(
-                  "rounded-lg p-2 text-vb-silver-faint transition-colors hover:bg-vb-surface-2 hover:text-vb-silver active:scale-[0.94] disabled:opacity-40",
-                  busy === "stop" && "disabled:opacity-100",
-                )}
-              >
-                {busy === "stop" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Pause className="h-4 w-4" />}
-              </button>
+              {/* Не рядом вплотную: «перезапустить» и «пауза» - разные вещи. */}
+              <span className="mx-1.5 h-4 w-px bg-vb-border" aria-hidden />
+              <div className="relative">
+                <button
+                  ref={pauseBtn}
+                  type="button"
+                  onClick={() => setPauseMenu((v) => !v)}
+                  disabled={busy !== null}
+                  title="Поставить мост на паузу"
+                  aria-label={busy === "stop" ? "Ставлю мост на паузу" : "Поставить мост на паузу"}
+                  aria-haspopup="menu"
+                  aria-expanded={pauseMenu}
+                  className={cn(
+                    "rounded-lg p-2 text-vb-silver-faint transition-colors hover:bg-vb-surface-2 hover:text-vb-silver active:scale-[0.94] disabled:opacity-40",
+                    busy === "stop" && "disabled:opacity-100",
+                  )}
+                >
+                  {busy === "stop" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Pause className="h-4 w-4" />}
+                </button>
+                <AnimatePresence>
+                  {pauseMenu && <PauseMenu onPick={pauseBridge} onClose={closePauseMenu} anchorRef={pauseBtn} />}
+                </AnimatePresence>
+              </div>
             </div>
           ) : (
-            <Button
-              variant="primary"
-              size="sm"
-              onClick={() => bridgeAction("start", shimStart)}
-              disabled={busy !== null}
-            >
-              <Play className="h-3.5 w-3.5" />
-              {busy === "start" ? "Запуск…" : "Запустить"}
-            </Button>
+            <div className="flex shrink-0 items-center gap-1">
+              {pauseAt !== null && !pauseOverdue && (
+                <button
+                  type="button"
+                  onClick={extendPause}
+                  disabled={busy !== null}
+                  aria-label="+15 мин - продлить паузу"
+                  className="rounded-lg border border-vb-border px-2 py-1.5 text-[12px] text-vb-silver transition-colors hover:bg-vb-surface-2 hover:text-vb-fg focus-visible:border-vb-border-strong focus-visible:text-vb-fg focus-visible:outline-none active:scale-[0.94] disabled:opacity-40"
+                >
+                  {busy === "extend" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : "+15 мин"}
+                </button>
+              )}
+              <Button
+                ref={startBtn}
+                variant="primary"
+                size="sm"
+                onClick={() => bridgeAction("start", shimStart)}
+                disabled={busy !== null}
+              >
+                <Play className="h-3.5 w-3.5" />
+                {busy === "start" ? "Запуск…" : "Запустить"}
+              </Button>
+            </div>
           ))}
       </motion.section>
 
@@ -449,6 +529,20 @@ export function Overview({ onOpenProxies, onOpenApps }: Props) {
             className="mt-2 overflow-hidden text-[12px] text-vb-loss"
           >
             {actionError}
+          </motion.p>
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {pauseUnavailable && !running && (
+          <motion.p
+            role="status"
+            initial={{ opacity: 0, height: 0 }}
+            animate={{ opacity: 1, height: "auto" }}
+            exit={{ opacity: 0, height: 0 }}
+            className="mt-2 overflow-hidden text-[12px] text-vb-silver-faint"
+          >
+            Пауза на время пока недоступна - запустите мост сами, когда нужно
           </motion.p>
         )}
       </AnimatePresence>

@@ -12,10 +12,12 @@ import {
 } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { isMac } from "./platform";
+import { PAUSE_GRACE_MS, pauseOverdue, type PauseInfo } from "./pause";
 import {
   bridgeExeLegacy,
   bridgeFileIssue,
   bridgeHealth,
+  bridgePauseGet,
   bridgeTaskStatus,
   bridgeVersions,
   globalProxyEnv,
@@ -207,6 +209,8 @@ interface StatusContextValue {
   history: TrafficSample[];
   /** Последний TCP-пинг пула прокси (обновляется раз в 5 минут). */
   poolPing: ProxyPing[];
+  /** Пауза моста: одна на всё окно (боковая панель, логотип, «Обзор»). */
+  pause: PauseInfo;
   /** Принудительное обновление после действий (start/stop/toggle). */
   refresh: () => Promise<void>;
   /** Пингануть пул сейчас (после изменения пула / по кнопке). */
@@ -288,6 +292,11 @@ export function StatusProvider({ children }: { children: ReactNode }) {
   const qualityWindow = useRef<{ ok: number; fail: number }[][]>([]);
   const lastCounters = useRef<{ ok: number; fail: number }[] | null>(null);
   const tick = useRef(0);
+  /** Пауза, какой её сообщила программа: at - когда включится сам (null - без таймера). */
+  const [pauseRaw, setPauseRaw] = useState<{ at: number | null } | null>(null);
+  /** Событие bridge-pause уже приходило: ответ на первый вопрос его не затирает. */
+  const pauseEvent = useRef(false);
+  const [pauseNow, setPauseNow] = useState(() => Date.now());
   /** Когда пришло последнее событие bridge-health от монитора (мс). */
   const lastEvent = useRef(0);
   /** Сколько прокси моста были живы в прошлом снимке; стало меньше - проверить VPN сразу. */
@@ -572,6 +581,67 @@ export function StatusProvider({ children }: { children: ReactNode }) {
     };
   }, [refresh, refreshPoolPing, wantPoolPing, flush, setMutedUrls]);
 
+  // Пауза моста: спрашиваем один раз при открытии, дальше - события из программы.
+  // Не ответила (команды нет в старой версии) - паузы нет.
+  const refreshRef = useRef(refresh);
+  refreshRef.current = refresh;
+  useEffect(() => {
+    let alive = true;
+    void bridgePauseGet()
+      .then((p) => {
+        if (alive && !pauseEvent.current) setPauseRaw(p ? { at: p.resume_at } : null);
+      })
+      .catch(() => {});
+    const un = listen<{ resume_at: number | null } | null>("bridge-pause", (e) => {
+      pauseEvent.current = true;
+      setPauseRaw(e.payload ? { at: e.payload.resume_at } : null);
+      setPauseNow(Date.now());
+      // Пауза закончилась (мост включился сам или запущен вручную) - свежий статус.
+      if (!e.payload) void refreshRef.current();
+    });
+    return () => {
+      alive = false;
+      void un.then((f) => f());
+    };
+  }, []);
+  // Мост снова работает - паузы нет, даже если события не было (запуск из трея или планировщика).
+  // Смотрим на переход «стоял - работает»: событие о новой паузе может обогнать устаревший статус.
+  const wasRunning = useRef<boolean | null>(null);
+  useEffect(() => {
+    const r = status ? status.running : null;
+    if (r === true && wasRunning.current !== true) setPauseRaw(null);
+    if (r !== null) wasRunning.current = r;
+  }, [status]);
+  const pauseAtRaw = pauseRaw?.at ?? null;
+  // Тик раз в 15 с, пока идёт отсчёт; плюс точно к сроку (обновить статус) и к концу запаса.
+  useEffect(() => {
+    if (pauseAtRaw === null) return;
+    const bump = () => setPauseNow(Date.now());
+    bump();
+    const id = window.setInterval(bump, 15_000);
+    const left = Math.max(pauseAtRaw - Date.now(), 0);
+    const t1 = window.setTimeout(() => {
+      bump();
+      void refreshRef.current();
+    }, left + 500);
+    const t2 = window.setTimeout(bump, left + PAUSE_GRACE_MS + 500);
+    return () => {
+      window.clearInterval(id);
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
+  }, [pauseAtRaw]);
+  const running = status?.running ?? false;
+  const pause = useMemo<PauseInfo>(() => {
+    const at = running ? null : pauseAtRaw;
+    return {
+      paused: !running && pauseRaw !== null,
+      at,
+      overdue: at !== null && pauseOverdue(at, pauseNow),
+      now: pauseNow,
+    };
+  }, [running, pauseRaw, pauseAtRaw, pauseNow]);
+
   // Состояния прокси: новый массив, только если что-то правда поменялось -
   // иначе «Прокси» и «Сайты» перерисовывались бы на каждый снимок моста.
   const prevProxies = useRef<ProxyState[]>([]);
@@ -606,6 +676,7 @@ export function StatusProvider({ children }: { children: ReactNode }) {
       proxies,
       orb,
       orbPulse,
+      pause,
       history,
       poolPing,
       refresh,
@@ -621,7 +692,7 @@ export function StatusProvider({ children }: { children: ReactNode }) {
       setAlertMuted,
     }),
     [
-      status, health, healthErr, task, env, exeLegacy, versions, quality, proxies, orb, orbPulse,
+      status, health, healthErr, task, env, exeLegacy, versions, quality, proxies, orb, orbPulse, pause,
       history, poolPing, refresh, refreshPoolPing, setEnv, bridgeFile, setBridgeFile, pac, setPac,
       sitesBroken, poolDownSince, vpn, setAlertMuted,
     ],
