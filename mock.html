@@ -56,6 +56,12 @@
   window.__snoozed; ?snoozefail - команды нет, ошибка); n=proxy-down&t=...&s=...[&h=адрес] - «Прокси не отвечает» с кнопкой
   «Проверить» (настоящий запрос через мост, shim_test, 0,8 с; по умолчанию не прошёл, &testok - прошёл); n=proxy-back&t=...&s=... - «Прокси снова работает»
   без кнопок. window.__toastOpened - id, с которыми просили открыть главное окно (update_toast_open).
+  История связи (колокольчик, вкладка «Связь», команда connection_events): по умолчанию события за сегодня, вчера и
+  позавчера (по часам от текущего дня; будущие отбрасываются); ?events=empty - журнал пуст, ?events=fail - команда
+  падает, ?events=slow - ответ через 1,5 с, ?events=ongoing - связи нет уже 12 минут (net_down без пары, сбой идёт сейчас).
+  ?events=missing - команды connection_events нет (вкладки «Связь» нет); ?events=proxyonly - открыт только сбой одного прокси;
+  ?events=midnight - сбой 23:50-00:20 через полночь; ?events=overlap - два сбоя внахлёст; ?events=stale - сбой без пары трёхдневной давности.
+  События: net_down/net_up (ни один прокси не работает), bridge_down/bridge_up (мост), proxy_down/proxy_up (один прокси, только лента). window.__connCalls - вызовов команды. window.__emit("notices:open", "proxy-down") открывает вкладку «Связь».
   Используется тестами tests/ui (Playwright).
 -->
 <script>
@@ -588,6 +594,57 @@
       if (cmd === "vpn_happ_add") {
         window.__happ = args.hosts;
         return null;
+      }
+      if (cmd === "connection_events") {
+        const ev = params.get("events");
+        window.__connCalls = (window.__connCalls || 0) + 1;
+        if (ev === "missing") throw "Command connection_events not found";
+        if (ev === "slow") await wait(1500);
+        if (ev === "fail") throw "Не удалось прочитать журнал связи";
+        if (ev === "empty") return [];
+        const day = new Date(); day.setHours(0, 0, 0, 0);
+        const at = (back, h, m) => Math.floor(new Date(day.getFullYear(), day.getMonth(), day.getDate() - back, h, m).getTime() / 1000);
+        const FI = "Финляндия";
+        const DE = "Германия";
+        // ?events=proxyonly - открыт только сбой одного прокси (связь есть): итог обычный, точки нет.
+        if (ev === "proxyonly") return [{ t: Math.floor(Date.now() / 1000) - 12 * 60, kind: "proxy_down", proxy: DE }];
+        // ?events=midnight - сбой всей связи 23:50 - 00:20: сегодня 1 сбой и 20 мин.
+        if (ev === "midnight") return [{ t: at(1, 23, 50), kind: "net_down" }, { t: at(0, 0, 20), kind: "net_up" }];
+        // ?events=overlap - мост и вся связь лежали внахлёст (11:00-11:10 и 11:05-11:15): 1 сбой, 15 мин.
+        if (ev === "overlap") return [
+          { t: at(0, 11, 0), kind: "bridge_down" }, { t: at(0, 11, 5), kind: "net_down" },
+          { t: at(0, 11, 10), kind: "bridge_up" }, { t: at(0, 11, 15), kind: "net_up" },
+        ];
+        // ?events=twoproxies - связь пропала из-за двух прокси сразу: одна строка без имени.
+        if (ev === "twoproxies") return [
+          { t: at(0, 11, 5), kind: "proxy_down", proxy: FI }, { t: at(0, 11, 5) + 20, kind: "proxy_down", proxy: DE },
+          { t: at(0, 11, 5) + 25, kind: "net_down" }, { t: at(0, 11, 9), kind: "net_up" },
+          { t: at(0, 11, 9), kind: "proxy_up", proxy: FI }, { t: at(0, 11, 9) + 10, kind: "proxy_up", proxy: DE },
+        ];
+        // ?events=stale -сбой без пары трёхдневной давности (программу закрыли): не «идёт сейчас».
+        if (ev === "stale") return [{ t: at(3, 10, 0), kind: "net_down" }];
+        const all = [
+          { t: at(0, 8, 30), kind: "vpn_on" },
+          { t: at(0, 10, 20), kind: "proxy_down", proxy: DE },
+          { t: at(0, 10, 26), kind: "proxy_up", proxy: DE },
+          { t: at(0, 11, 5), kind: "net_down" },
+          { t: at(0, 11, 5), kind: "proxy_down", proxy: FI },
+          { t: at(0, 11, 9), kind: "net_up" },
+          { t: at(0, 11, 9), kind: "proxy_up", proxy: FI },
+          { t: at(0, 13, 40), kind: "proxy_slow", proxy: FI, ms: 2400 },
+          { t: at(0, 14, 2), kind: "bridge_down" },
+          { t: at(0, 14, 7), kind: "bridge_up" },
+          { t: at(1, 19, 30), kind: "vpn_on" },
+          { t: at(1, 21, 10), kind: "net_down" },
+          { t: at(1, 21, 10), kind: "proxy_down", proxy: FI },
+          { t: at(1, 22, 32), kind: "net_up" },
+          { t: at(1, 22, 32), kind: "proxy_up", proxy: FI },
+          { t: at(2, 8, 5), kind: "bridge_down" },
+          { t: at(2, 8, 6), kind: "bridge_restart" },
+          { t: at(2, 8, 7), kind: "bridge_up" },
+        ];
+        if (ev === "ongoing") return [...all.filter((e) => e.t < at(0, 0, 0)), { t: Math.floor(Date.now() / 1000) - 12 * 60, kind: "net_down" }, { t: Math.floor(Date.now() / 1000) - 12 * 60, kind: "proxy_down", proxy: FI }];
+        return all.filter((e) => e.t <= Date.now() / 1000);
       }
       if (cmd === "notices_quiet_get") return { ...(window.__quiet ||= { until: null, forever: false }) };
       if (cmd === "notices_quiet_set") {
