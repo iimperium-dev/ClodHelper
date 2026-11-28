@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
-import { Loader2, MessageSquareWarning } from "lucide-react";
+import { Loader2, MessageSquareWarning, Stethoscope } from "lucide-react";
 import { getVersion } from "@tauri-apps/api/app";
 import { Toggle } from "../components/Toggle";
 import { PrivacyCard } from "../components/PrivacyCard";
 import { ReportDialog } from "../components/ReportDialog";
+import { openCheckSteps } from "../components/CheckSteps";
 import { Button } from "../components/Button";
 import { UpdateBanner } from "../components/UpdateBanner";
 import { useStatus } from "../lib/status";
@@ -157,12 +158,18 @@ export function Settings() {
             </p>
           )}
         </div>
-        <div className="flex items-center justify-between px-4 py-2.5">
-          <span className="text-[13px] text-vb-silver-dim">Что-то не так</span>
-          <Button ref={reportBtn} variant="ghost" size="sm" onClick={() => setReportOpen(true)}>
-            <MessageSquareWarning className="h-3.5 w-3.5" aria-hidden />
-            Сообщить о проблеме
-          </Button>
+        <div className="flex flex-col items-start gap-1.5 px-4 py-2.5 min-[860px]:flex-row min-[860px]:items-center min-[860px]:justify-between">
+          <span className="whitespace-nowrap text-[13px] text-vb-silver-dim">Что-то не так</span>
+          <span className="flex flex-wrap items-center gap-1 [&_button]:whitespace-nowrap">
+            <Button variant="ghost" size="sm" onClick={openCheckSteps}>
+              <Stethoscope className="h-3.5 w-3.5" aria-hidden />
+              Проверка по шагам
+            </Button>
+            <Button ref={reportBtn} variant="ghost" size="sm" onClick={() => setReportOpen(true)}>
+              <MessageSquareWarning className="h-3.5 w-3.5" aria-hidden />
+              Сообщить о проблеме
+            </Button>
+          </span>
         </div>
       </motion.section>
 

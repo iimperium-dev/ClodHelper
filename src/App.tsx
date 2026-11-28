@@ -5,6 +5,7 @@ import { WizardShell } from "./components/WizardShell";
 import { LoadingScreen, PageBoundary, useCalmLoading } from "./components/LoadingScreen";
 import { UpdateDialogHost } from "./components/UpdateDialogHost";
 import { VpnHelpHost } from "./components/VpnHelp";
+import { CheckStepsHost } from "./components/CheckSteps";
 import {
   Apps,
   Overview,
@@ -601,6 +602,7 @@ function App() {
       {!isWizard && (
         <PageBoundary silent>
           <VpnHelpHost />
+          <CheckStepsHost onNavigate={navigate} />
         </PageBoundary>
       )}
     </StatusProvider>

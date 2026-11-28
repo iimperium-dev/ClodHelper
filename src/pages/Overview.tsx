@@ -19,6 +19,7 @@ import { UpdateBanner } from "../components/UpdateBanner";
 import { PromoBanner } from "../components/PromoBanner";
 import { BridgeFileNotice } from "../components/BridgeFileNotice";
 import { VpnNotice } from "../components/VpnNotice";
+import { openCheckSteps } from "../components/CheckSteps";
 import { WhoUsesProxy } from "../components/WhoUsesProxy";
 import { PauseMenu } from "../components/PauseMenu";
 import { pauseResumePhrase } from "../lib/pause";
@@ -895,11 +896,16 @@ export function Overview({ onOpenProxies, onOpenApps }: Props) {
       {/* Баннер из админки (объявление с оформлением) */}
       <PromoBanner className="mt-3" />
 
-      {health && (
-        <p className="mt-4 text-center font-mono text-[10px] text-vb-silver-faint">
-          мост {health.version}
-        </p>
-      )}
+      <div className="mt-4 flex flex-col items-center gap-1">
+        <button
+          type="button"
+          onClick={openCheckSteps}
+          className="rounded text-[12px] text-vb-silver-dim underline decoration-vb-border-strong underline-offset-2 transition-colors hover:text-vb-silver"
+        >
+          Claude не работает?
+        </button>
+        {health && <p className="font-mono text-[10px] text-vb-silver-faint">мост {health.version}</p>}
+      </div>
     </motion.div>
   );
 }

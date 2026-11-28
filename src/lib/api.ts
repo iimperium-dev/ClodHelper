@@ -32,6 +32,7 @@ import type {
   ProxyCheckResult,
   ProxyConfig,
   ProxyPing,
+  ReachResult,
   VpnStatus,
   ProxySpeed,
   PythonInfo,
@@ -450,6 +451,16 @@ export async function vpnStatus(): Promise<VpnStatus> {
 /** Открыть Happ ссылкой с правилом «к этим прокси - напрямую». */
 export async function vpnHappAdd(hosts: string[]): Promise<void> {
   return invoke("vpn_happ_add", { hosts });
+}
+
+/** «Проверка по шагам»: есть ли выход в интернет напрямую, мимо моста и прокси. */
+export function internetCheck(): Promise<ReachResult> {
+  return invoke<ReachResult>("internet_check");
+}
+
+/** «Проверка по шагам»: открывается ли сайт Claude через мост (через прокси Claude). */
+export function claudeReach(): Promise<ReachResult> {
+  return invoke<ReachResult>("claude_reach");
 }
 
 /** Блокируется ли телеметрия Claude (Sentry, Datadog). */
