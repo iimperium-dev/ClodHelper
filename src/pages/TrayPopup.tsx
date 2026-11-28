@@ -29,6 +29,7 @@ import { formatUptime, useStatus } from "../lib/status";
 import type { NoticeItem, ShimTestResult } from "../lib/types";
 import { cn } from "../lib/cn";
 import { TrayCause, useTrayProblem } from "../components/TrayCause";
+import { TrayLaunch, useTrayApps } from "../components/TrayLaunch";
 
 /*
   Трей-попап: компактная живая панель у иконки трея (левый клик) - паттерн
@@ -56,6 +57,7 @@ export function TrayPopup() {
   const loading = status === null;
   const running = status?.running ?? false;
   const problem = useTrayProblem();
+  const trayApps = useTrayApps();
   // Мост запустили или остановили (тут же, в окне, сам) - старая ошибка
   // уже не про то, что сейчас.
   useEffect(() => {
@@ -169,7 +171,13 @@ export function TrayPopup() {
         ref={panelRef}
         // shrink-0: высота панели - по содержимому, а не по окну. Иначе окно
         // подгонялось под панель, панель под окно - и футер обрезался.
-        className="flex shrink-0 flex-col overflow-hidden rounded-xl border border-vb-border bg-vb-bg shadow-[0_8px_28px_rgba(0,0,0,0.5)]"
+        className={cn(
+          "flex shrink-0 flex-col rounded-xl border border-vb-border bg-vb-bg shadow-[0_8px_28px_rgba(0,0,0,0.5)]",
+          // Windows: окно фиксированной высоты. Если всё сразу не помещается
+          // (причина, обновление, запуск с вопросом, тест), панель прокручивается,
+          // а не уходит за верх окна. На macOS окно подгоняется под панель.
+          isMac ? "overflow-hidden" : "max-h-full overflow-y-auto",
+        )}
       >
         {/* Статус */}
         <div className="flex items-center gap-3 px-4 pb-3 pt-4">
@@ -178,7 +186,7 @@ export function TrayPopup() {
             <div className="truncate text-[14px] font-semibold leading-tight text-vb-fg">
               {loading ? "Проверяю…" : running ? (problem?.title ?? "Мост активен") : "Мост остановлен"}
             </div>
-            <div className="tnum truncate text-[11px] text-vb-silver-faint">
+            <div className={cn("tnum text-[11px] text-vb-silver-faint", running || loading ? "truncate" : "leading-snug")}>
               {busy === "stop"
                 ? "Останавливаю…"
                 : running
@@ -252,6 +260,15 @@ export function TrayPopup() {
             <span className="shrink-0 text-[11px] font-semibold text-vb-emerald">Обновить</span>
           </button>
         )}
+
+        {/* Быстрый запуск приложений через мост */}
+        <TrayLaunch
+          apps={trayApps.apps}
+          icons={trayApps.icons}
+          running={loading ? null : running}
+          hidden={running && problem?.level === "all"}
+          onOpenMain={openApp}
+        />
 
         {/* Ошибка последнего действия */}
         <AnimatePresence>

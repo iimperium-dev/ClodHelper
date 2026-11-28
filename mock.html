@@ -48,6 +48,10 @@
   с карточкой причины; ?pingslow - проверка 0,6 с; window.__heal=true - проверка найдёт всё рабочим;
   window.__emitted - события для главного окна (tray:proxy-intent), window.__mainShown - вызовы show_main_window.
   Трей, причина: ?rupin - Claude закреплён за вторым прокси (не за первым), и он в России: карточка «в России» должна быть.
+  Трей, быстрый запуск: ряд значков берётся из apps_list (по умолчанию 5 приложений, в ряду 3 + «Ещё 2»);
+  клик - apps_launch (window.__launched), ?claudedirect - вопрос «Перезапустить». Окно трея 332x460.
+  ?longnames - имена «Telegram Desktop» и «Yandex Browser»; ?launchslow - запуск идёт 0,7 с; window.__mockApps - список
+  apps_list (можно дописать); window.__emit("tauri://focus"|"tauri://blur") - окно трея показали / спрятали.
   Используется тестами tests/ui (Playwright).
 -->
 <script>
@@ -78,6 +82,9 @@
         app("telegram", "Telegram", "exe_flag", true, "/Applications/Telegram.app"),
         app("custom-1", "Google Chrome", "custom", false, "/Applications/Google Chrome.app"),
       ];
+  // ?longnames - два приложения с именами не из таблицы коротких: «Telegram Desktop», «Yandex Browser».
+  if (params.has("longnames")) { apps[1].name = "Telegram Desktop"; apps[2].name = "Yandex Browser"; }
+  window.__mockApps = apps; // тест может дописать приложение и прислать tauri://focus
   const health = {
     status: "ok", version: "1.8.0", uptime_sec: 28000, listen: "127.0.0.1:8889", mode: "smart",
     active: 3, total: 700, via_upstream: 412, via_direct: 288, errors: 6,
@@ -553,7 +560,7 @@
       // перезапуска (тот же текст, что claude_desktop::RESTART_OFFER); ?relaunchfail - перезапуск
       // не вышел. window.__launched / __relaunched - что запускалось.
       if (cmd === "apps_launch") {
-        await wait(params.has("still") ? 30 : 400);
+        await wait(params.has("launchslow") ? 700 : params.has("still") ? 30 : 400);
         (window.__launched ||= []).push(args.id);
         if (args.id === "claude-desktop" && params.has("claudedirect") && !window.__claudeRelaunched) {
           throw "Claude Desktop открыт без прокси. Перезапустить его с прокси?";
