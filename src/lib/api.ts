@@ -1,4 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
+import { emit } from "@tauri-apps/api/event";
+import type { ProxyIntent } from "./proxyCause";
 import type {
   AppProfile,
   AppProfileStatus,
@@ -518,6 +520,14 @@ export async function proxyLabelSet(
 /** Показать главное окно (из трей-попапа). */
 export async function showMainWindow(): Promise<void> {
   return invoke<void>("show_main_window");
+}
+
+/** Событие трея: открыть в главном окне «Прокси» с готовым действием. */
+export const TRAY_PROXY_INTENT = "tray:proxy-intent";
+
+/** Трей просит главное окно открыть «Прокси» (замена пароля, запасной прокси). */
+export async function emitProxyIntent(intent: ProxyIntent): Promise<void> {
+  await emit(TRAY_PROXY_INTENT, intent);
 }
 
 /** Полный выход из приложения (мост продолжает работать - он отдельный процесс). */
