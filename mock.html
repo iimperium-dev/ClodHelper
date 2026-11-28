@@ -62,6 +62,8 @@
   ?events=missing - команды connection_events нет (вкладки «Связь» нет); ?events=proxyonly - открыт только сбой одного прокси;
   ?events=midnight - сбой 23:50-00:20 через полночь; ?events=overlap - два сбоя внахлёст; ?events=stale - сбой без пары трёхдневной давности.
   События: net_down/net_up (ни один прокси не работает), bridge_down/bridge_up (мост), proxy_down/proxy_up (один прокси, только лента). window.__connCalls - вызовов команды. window.__emit("notices:open", "proxy-down") открывает вкладку «Связь».
+  Мастер, «Готово»: блок «Программа остаётся у часов» (Windows - с кнопкой «Закрепить значок»; на Mac без ?platform=win - про строку меню).
+  tray_pin отвечает через 0,4 с, пишет window.__trayPinned = true; ?pinfail - tray_pin падает, ?pinmissing - команды нет (как в сборке без неё).
   Используется тестами tests/ui (Playwright).
 -->
 <script>
@@ -434,6 +436,13 @@
       }
       if (cmd === "shop_remember") { (window.__shopRemembered ||= []).push(args.item); return null; }
       if (cmd === "shop_meta_get") return structuredClone(shopMeta);
+      if (cmd === "tray_pin") {
+        await wait(400);
+        if (params.has("pinmissing")) throw "Command tray_pin not found"; // строкой, как отклоняет настоящий Tauri
+        if (params.has("pinfail")) throw "не удалось записать настройку значка";
+        window.__trayPinned = true;
+        return null;
+      }
       if (cmd === "shop_renew") { (window.__renewed ||= []).push(args.url); return null; }
       if (cmd === "proxies_set") {
         await wait(params.has("still") ? 20 : 400);
