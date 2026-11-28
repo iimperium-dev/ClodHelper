@@ -52,6 +52,10 @@
   клик - apps_launch (window.__launched), ?claudedirect - вопрос «Перезапустить». Окно трея 332x460.
   ?longnames - имена «Telegram Desktop» и «Yandex Browser»; ?launchslow - запуск идёт 0,7 с; window.__mockApps - список
   apps_list (можно дописать); window.__emit("tauri://focus"|"tauri://blur") - окно трея показали / спрятали.
+  Уведомление в углу (?view=toast&n=...): n=update-0.9.5 - обновление с кнопками «Обновить» и «Напомнить завтра» (update_snooze пишет в
+  window.__snoozed; ?snoozefail - команды нет, ошибка); n=proxy-down&t=...&s=...[&h=адрес] - «Прокси не отвечает» с кнопкой
+  «Проверить» (настоящий запрос через мост, shim_test, 0,8 с; по умолчанию не прошёл, &testok - прошёл); n=proxy-back&t=...&s=... - «Прокси снова работает»
+  без кнопок. window.__toastOpened - id, с которыми просили открыть главное окно (update_toast_open).
   Используется тестами tests/ui (Playwright).
 -->
 <script>
@@ -601,6 +605,19 @@
       // window.__heal = true - следующая проверка находит все прокси рабочими.
       if (cmd === "plugin:event|emit") { (window.__emitted ||= []).push({ event: args.event, payload: args.payload }); return null; }
       if (cmd === "show_main_window") { window.__mainShown = (window.__mainShown || 0) + 1; return null; }
+      // Уведомление «Прокси не отвечает»: настоящий запрос через мост (shim_test) идёт 0,8 с; прошёл только при &testok.
+      if (cmd === "shim_test" && params.get("view") === "toast") {
+        await wait(800);
+        return params.has("testok")
+          ? { ok: true, latency_ms: 420, external_ip: "185.68.187.138", error: null }
+          : { ok: false, latency_ms: null, external_ip: null, error: "Запрос через мост не прошёл" };
+      }
+      if (cmd === "update_snooze") {
+        if (params.has("snoozefail")) throw "Неизвестная команда";
+        (window.__snoozed ||= []).push(Date.now());
+        return null;
+      }
+      if (cmd === "update_toast_open") { (window.__toastOpened ||= []).push(args.id); return null; }
       if (cmd === "proxies_ping" && params.has("pingslow")) await wait(600);
       if (cmd === "proxies_ping" && window.__heal) health.upstreams.forEach((u) => { u.healthy = true; u.fail_streak = 0; });
       if (cmd === "proxies_ping" && window.__heal) return R.proxies_ping.map((x) => ({ ...x, ms: 74, alive: true, error: undefined }));

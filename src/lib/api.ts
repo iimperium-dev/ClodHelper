@@ -630,6 +630,11 @@ export function noticeEvent(id: string, ev: "shown" | "clicked" | "dismissed"): 
   return invoke<void>("notice_event", { id, ev });
 }
 
+/** «Позже» в уведомлении об обновлении: не напоминать до завтра. Команды может не быть - тогда ошибка. */
+export function updateSnooze(): Promise<void> {
+  return invoke<void>("update_snooze");
+}
+
 export function updateToastClose(): Promise<void> {
   return invoke<void>("update_toast_close");
 }

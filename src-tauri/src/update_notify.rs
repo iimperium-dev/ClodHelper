@@ -16,7 +16,7 @@ use crate::updater::UpdateInfo;
 pub const TOAST_LABEL: &str = "toast";
 /// Логический размер окна: карточка 340×88 + поля под тень.
 const TOAST_W: f64 = 372.0;
-const TOAST_H: f64 = 120.0;
+const TOAST_H: f64 = 180.0;
 /// Отступ от края рабочей области (над панелью задач).
 const MARGIN: f64 = 8.0;
 
