@@ -104,6 +104,23 @@ export interface SiteEntry {
   enabled: boolean;
 }
 
+/** Куда пойдёт адрес (mirror commands::sites::SiteRoute). Решение принимает мост. */
+export interface SiteRoute {
+  /** Хост после разбора ссылки; пустой, если это не адрес сайта. */
+  host: string;
+  /** proxy - через прокси; direct - напрямую; off - сайты сейчас не работают. */
+  route: "proxy" | "direct" | "off";
+  /** listed - сайт из списка; ai - встроенный AI-сервис; all - режим «весь трафик»;
+      not_listed - нет в списке; disabled - в списке, но выключен;
+      invalid - не адрес; sites_off - сайты не работают (нет подключённого браузера). */
+  reason: "listed" | "ai" | "all" | "not_listed" | "disabled" | "invalid" | "sites_off" | "local";
+  /** Сайт списка, под который попал адрес (listed, disabled). */
+  site_id?: string | null;
+  site_name?: string | null;
+  /** Прокси, которым пойдёт адрес (его url из пула; «Авто» уже раскрыто мостом). */
+  proxy?: string | null;
+}
+
 export interface SitesBrowser {
   id: string;
   name: string;
