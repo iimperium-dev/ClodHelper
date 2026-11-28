@@ -8,6 +8,7 @@ import { ReportDialog } from "../components/ReportDialog";
 import { openCheckSteps } from "../components/CheckSteps";
 import { Button } from "../components/Button";
 import { UpdateBanner } from "../components/UpdateBanner";
+import { SettingsTransfer } from "../components/SettingsTransfer";
 import { useStatus } from "../lib/status";
 import { autostartGet, autostartSet, bridgeTaskRegister } from "../lib/api";
 import { fadeInUp, staggerContainer } from "../lib/motion";
@@ -15,7 +16,7 @@ import { isMac } from "../lib/platform";
 import { cn } from "../lib/cn";
 
 /*
-  Настройки: автозапуск GUI и версии. Прокси-пул и назначения живут в
+  Настройки: автозапуск GUI, версии и перенос настроек. Прокси-пул и назначения живут в
   своём разделе «Прокси» (сайдбар) - здесь только системное.
 */
 export function Settings() {
@@ -172,6 +173,11 @@ export function Settings() {
           </span>
         </div>
       </motion.section>
+
+      {/* ── Перенос на другой компьютер: редкое действие, потому под версиями и над свёрнутым внизу ── */}
+      <motion.div variants={fadeInUp}>
+        <SettingsTransfer />
+      </motion.div>
 
       {/* ── Обновления и отчёты: свёрнуто, внизу ── */}
       <motion.div variants={fadeInUp}>

@@ -84,7 +84,7 @@ export function UpdateBanner({ compact }: { compact?: boolean }) {
         animate={{ opacity: 1, y: 0 }}
         className={compact ? "mt-3" : ""}
       >
-        <div className="flex items-center justify-between gap-3 rounded-xl border border-vb-border bg-vb-surface px-4 py-3">
+        <div data-update-card className="flex items-center justify-between gap-3 rounded-xl border border-vb-border bg-vb-surface px-4 py-3">
           <div className="min-w-0">
             <div className="text-[13px] font-medium text-vb-fg">
               {info ? `Доступна версия ${info.version}` : "Обновления"}
