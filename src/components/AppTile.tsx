@@ -110,6 +110,8 @@ export function IconWithGear({
 }
 
 interface Props {
+  /** Для перехода «к этому приложению» из других экранов. */
+  appId?: string;
   name: string;
   icon?: string;
   installed: boolean;
@@ -124,7 +126,7 @@ interface Props {
   иконка, подпись, точка статуса в углу. В режиме упорядочивания - «−»
   для удаления из списка (покачивание задаёт обёртка).
 */
-export function AppTile({ name, icon, installed, status, editing, onRemove, onSettings }: Props) {
+export function AppTile({ appId, name, icon, installed, status, editing, onRemove, onSettings }: Props) {
   const [hover, setHover] = useState(false);
   const dot =
     !installed || !status || status.tone === "muted"
@@ -134,7 +136,8 @@ export function AppTile({ name, icon, installed, status, editing, onRemove, onSe
         : "bg-vb-warn";
   return (
     <div
-      className="flex w-[84px] flex-col items-center gap-1.5 pt-2"
+      data-app-id={appId}
+      className="flex w-[84px] flex-col items-center gap-1.5 rounded-xl pt-2"
       title={status?.text}
       onMouseEnter={() => setHover(true)}
       onMouseLeave={() => setHover(false)}
