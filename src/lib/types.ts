@@ -628,3 +628,46 @@ export interface ReachResult {
   /** Понятная причина по-русски, если не вышло. */
   error: string | null;
 }
+
+// ─── Перенос настроек на другой компьютер ─────────────────────────
+
+/** Сколько чего в файле переноса (или сколько добавлено при загрузке). */
+export interface TransferCounts {
+  proxies: number;
+  sites: number;
+  apps: number;
+}
+
+/** Файл сохранён: куда и что в нём. */
+export interface SettingsExportResult {
+  path: string;
+  counts: TransferCounts;
+  /** false - логины и пароли прокси в файл не попали. */
+  with_secrets: boolean;
+}
+
+/** Что внутри файла, до загрузки (ничего не меняет). */
+export interface SettingsImportPreview {
+  /** Версия формата файла. */
+  version: number;
+  /** Когда сохранён, ISO 8601. */
+  saved_at: string;
+  /** Имя компьютера, на котором сохранили. */
+  computer: string;
+  counts: TransferCounts;
+  /** Файл сохранён более новой версией программы: загружать нельзя. */
+  newer: boolean;
+  /** В файле есть логины и пароли прокси. */
+  has_secrets: boolean;
+}
+
+export type SettingsImportMode = "merge" | "replace";
+
+/** Итог загрузки. При «replace» added - сколько стало загружено. */
+export interface SettingsImportResult {
+  added: TransferCounts;
+  /** Имена приложений из файла, которых нет на этом компьютере. */
+  skipped_apps: string[];
+  /** Копия прежних настроек, сделанная перед «Заменить всё»; null - копии нет. */
+  backup_path?: string | null;
+}

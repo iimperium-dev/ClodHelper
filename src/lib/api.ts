@@ -1,5 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  SettingsExportResult,
+  SettingsImportMode,
+  SettingsImportPreview,
+  SettingsImportResult,
   AppProfile,
   AppProfileStatus,
   AppSettings,
@@ -747,6 +751,23 @@ export async function claudeChatsExportProgress(): Promise<ChatsExportProgress> 
 /** Показать файл в Проводнике / Finder. */
 export async function revealInFolder(path: string): Promise<void> {
   return invoke<void>("reveal_in_folder", { path });
+}
+
+// ─── Перенос настроек на другой компьютер ─────────────────────────
+
+/** Сохранить прокси, сайты и приложения в файл. withSecrets=false - без логинов и паролей прокси. */
+export async function settingsExport(path: string, withSecrets: boolean): Promise<SettingsExportResult> {
+  return invoke<SettingsExportResult>("settings_export", { path, withSecrets });
+}
+
+/** Прочитать файл и показать, что в нём; ничего не меняет. Не тот файл - ошибка "bad_file". */
+export async function settingsImportPreview(path: string): Promise<SettingsImportPreview> {
+  return invoke<SettingsImportPreview>("settings_import_preview", { path });
+}
+
+/** Загрузить файл: «merge» добавляет новое, «replace» заменяет текущие. */
+export async function settingsImport(path: string, mode: SettingsImportMode): Promise<SettingsImportResult> {
+  return invoke<SettingsImportResult>("settings_import", { path, mode });
 }
 
 // ─── Купленный прокси по ссылке clodhelper://add?key=... ─────────
