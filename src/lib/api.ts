@@ -44,6 +44,7 @@ import type {
   WizardAppId,
   SiteEntry,
   SitesStatus,
+  SiteRoute,
   SeenHosts,
   SystemPacStatus,
   BrowserProxyExtensions,
@@ -367,6 +368,11 @@ export function sitesSet(sites: SiteEntry[]): Promise<SiteEntry[]> {
 /** «https://www.x.com/…» → «x.com»; null - не похоже на адрес сайта. */
 export function sitesNormalize(input: string): Promise<string | null> {
   return invoke<string | null>("sites_normalize", { input });
+}
+
+/** Куда пойдёт адрес или ссылка: решает мост по тому же правилу, что применяет к трафику. */
+export function siteRoute(input: string): Promise<SiteRoute> {
+  return invoke<SiteRoute>("site_route", { input });
 }
 
 export function sitesStatus(): Promise<SitesStatus> {
