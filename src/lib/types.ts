@@ -602,3 +602,12 @@ export interface WipeResult {
   /** Архив чатов, сохранённый перед их удалением. */
   archive: ChatsArchive | null;
 }
+
+/** «Проверка по шагам»: ответ на «есть ли выход в интернет» или «открывается ли сайт Claude». */
+export interface ReachResult {
+  ok: boolean;
+  /** Время ответа, мс; null - не ответил. */
+  ms: number | null;
+  /** Понятная причина по-русски, если не вышло. */
+  error: string | null;
+}
