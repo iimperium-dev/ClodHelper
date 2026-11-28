@@ -28,6 +28,7 @@ import {
 import { formatUptime, useStatus } from "../lib/status";
 import type { NoticeItem, ShimTestResult } from "../lib/types";
 import { cn } from "../lib/cn";
+import { TrayCause, useTrayProblem } from "../components/TrayCause";
 
 /*
   Трей-попап: компактная живая панель у иконки трея (левый клик) - паттерн
@@ -54,6 +55,7 @@ export function TrayPopup() {
 
   const loading = status === null;
   const running = status?.running ?? false;
+  const problem = useTrayProblem();
   // Мост запустили или остановили (тут же, в окне, сам) - старая ошибка
   // уже не про то, что сейчас.
   useEffect(() => {
@@ -149,6 +151,8 @@ export function TrayPopup() {
     };
   }, []);
 
+  const crowded = !!problem && running && (!!update || !!testResult || !!actionError);
+
   return (
     // Windows: трей внизу - панель прижата к низу окна и растёт ВВЕРХ.
     // Клик по прозрачной зоне - закрыть (как клик мимо).
@@ -171,14 +175,19 @@ export function TrayPopup() {
         <div className="flex items-center gap-3 px-4 pb-3 pt-4">
           <StatusOrb state={orb} pulse={orbPulse} size={11} />
           <div className="min-w-0 flex-1">
-            <div className="text-[14px] font-semibold leading-tight text-vb-fg">
-              {loading ? "Проверяю…" : running ? "Мост активен" : "Мост остановлен"}
+            <div className="truncate text-[14px] font-semibold leading-tight text-vb-fg">
+              {loading ? "Проверяю…" : running ? (problem?.title ?? "Мост активен") : "Мост остановлен"}
             </div>
-            <div className="tnum text-[11px] text-vb-silver-faint">
+            <div className="tnum truncate text-[11px] text-vb-silver-faint">
               {busy === "stop"
                 ? "Останавливаю…"
                 : running
-                  ? `работает ${formatUptime(health?.uptime_sec ?? status?.uptime_sec)}`
+                  ? (problem?.subName !== undefined ? (
+                      <span className="flex min-w-0 flex-wrap gap-x-1">
+                        <span className="max-w-full min-w-0 truncate">{problem.subName}</span>
+                        <span className="shrink-0 whitespace-nowrap">{problem.subTail?.trim()}</span>
+                      </span>
+                    ) : problem?.subtitle ?? `работает ${formatUptime(health?.uptime_sec ?? status?.uptime_sec)}`)
                   : "приложения идут напрямую"}
             </div>
           </div>
@@ -220,6 +229,14 @@ export function TrayPopup() {
           )}
         </div>
 
+        {/* Что не так и что делать */}
+        <TrayCause
+          problem={running ? problem : null}
+          restarting={busy === "restart"}
+          onRestart={() => act("restart", shimRestart)}
+          onOpenMain={openApp}
+        />
+
         {/* Вышло обновление - светящаяся строка */}
         {update && (
           <button
@@ -252,8 +269,18 @@ export function TrayPopup() {
           )}
         </AnimatePresence>
 
-        {/* Метрики */}
-        {health && (
+        {/* Метрики. Окно трея невысокое: когда карточке причины тесно (рядом
+            обновление или результат теста), цифры уходят - при сбое они не главное. */}
+        <AnimatePresence initial={false}>
+          {health && !crowded && (
+            <motion.div
+              key="metrics"
+              initial={{ opacity: 0, height: 0 }}
+              animate={{ opacity: 1, height: "auto" }}
+              exit={{ opacity: 0, height: 0, transition: { duration: 0.14, ease: [0.22, 1, 0.36, 1] } }}
+              transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+              className="overflow-hidden"
+            >
           <div className="mx-4 flex items-center justify-between rounded-lg bg-vb-surface px-3 py-2">
             <div className="text-center">
               <div className="font-mono text-[15px] font-semibold leading-none text-vb-fg">
@@ -293,7 +320,9 @@ export function TrayPopup() {
               </div>
             </div>
           </div>
-        )}
+            </motion.div>
+          )}
+        </AnimatePresence>
 
         {/* Тест */}
         <div className="px-4 pt-3">
