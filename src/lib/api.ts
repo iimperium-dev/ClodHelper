@@ -783,3 +783,12 @@ export async function shopMetaGet(): Promise<Record<string, import("./shopClaim"
 export async function shopRenew(url: string): Promise<void> {
   return invoke<void>("shop_renew", { url });
 }
+
+/**
+ * Windows: закрепить значок программы на панели задач (не прятать под «^»).
+ * Команды в Rust может не быть или система не даёт - тогда ошибка, а окно
+ * покажет ручной способ.
+ */
+export async function trayPin(): Promise<void> {
+  return invoke<void>("tray_pin");
+}

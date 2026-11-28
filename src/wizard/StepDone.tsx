@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { motion, useReducedMotion } from "framer-motion";
 import { AppWindow, ArrowRight, Check, Globe, Loader2, Monitor, Power } from "lucide-react";
 import { appsLaunch, appsRelaunch } from "../lib/api";
@@ -6,9 +6,10 @@ import { isRestartOffer } from "../lib/launch";
 import { Button } from "../components/Button";
 import { PrivacySwitches } from "../components/PrivacySwitches";
 import { WizardFooter, WizardTitle } from "../components/WizardShell";
+import { TrayLegend, TrayPicture, TrayPinControl, useTrayPin } from "./TrayHint";
 import type { PrivacyKey, WizardClaude, WizardInstallResult } from "../lib/types";
 import { cn } from "../lib/cn";
-import { osName } from "../lib/platform";
+import { isMac, osName } from "../lib/platform";
 
 interface Props {
   result: WizardInstallResult;
@@ -27,10 +28,13 @@ interface Props {
 export function StepDone({ result, privacy, onPrivacy, onFinish }: Props) {
   const ok = result.test.ok;
   const reduce = useReducedMotion();
+  const tray = useTrayPin();
+  const finishRef = useRef<HTMLButtonElement | null>(null);
 
   return (
     <>
       <WizardTitle
+        tight
         sub={
           ok
             ? undefined // успех виден по маршруту ниже; место нужно переключателям
@@ -41,7 +45,7 @@ export function StepDone({ result, privacy, onPrivacy, onFinish }: Props) {
       </WizardTitle>
 
       {/* Маршрут: этот компьютер → мост → выход в интернет. */}
-      <div className="mt-4 flex items-center gap-2 rounded-xl border border-vb-border bg-vb-surface px-4 py-2.5">
+      <div className="mt-3 flex items-center gap-2 rounded-xl border border-vb-border bg-vb-surface px-4 py-2.5">
         <RouteNode icon={<Monitor className="h-3.5 w-3.5" aria-hidden />} label="Этот компьютер" />
         <RouteLine ok reduce={!!reduce} delay={0.1} />
         <RouteNode icon={<Power className="h-3.5 w-3.5" aria-hidden />} label="Мост" />
@@ -63,8 +67,9 @@ export function StepDone({ result, privacy, onPrivacy, onFinish }: Props) {
       </div>
 
       <ul className="mt-2">
-        <Row icon={<Check className="h-4 w-4 text-vb-emerald" aria-hidden />}>
+        <Row icon={<Check className="h-4 w-4 text-vb-emerald" aria-hidden />} action={<TrayPicture mac={isMac} />}>
           Мост запускается сам при входе в {osName}
+          <TrayLegend />
         </Row>
         {result.env_on ? (
           <Row icon={<Globe className="h-4 w-4 text-vb-emerald" aria-hidden />}>
@@ -78,12 +83,12 @@ export function StepDone({ result, privacy, onPrivacy, onFinish }: Props) {
         <ClaudeRow claude={result.claude} running={result.claude_running} />
       </ul>
 
-      <div className="mt-2 border-t border-vb-border/60 pt-3">
+      <div className="mt-2 border-t border-vb-border/60 pt-2.5">
         <PrivacySwitches dense idPrefix="wizard" values={privacy} onChange={onPrivacy} />
       </div>
 
-      <WizardFooter>
-        <Button onClick={onFinish} autoFocus>
+      <WizardFooter left={<TrayPinControl pin={tray.pin} run={tray.run} onGone={() => finishRef.current?.focus()} />}>
+        <Button ref={finishRef} onClick={onFinish} autoFocus>
           Открыть Clod Helper
           <ArrowRight className="h-4 w-4" aria-hidden />
         </Button>
@@ -127,7 +132,7 @@ function Row({ icon, children, action }: { icon: React.ReactNode; children: Reac
     <li className="flex items-start gap-2.5 px-1 py-1 text-[13px] leading-snug text-vb-silver">
       <span className="mt-px shrink-0">{icon}</span>
       <span className="min-w-0 flex-1">{children}</span>
-      {action && <span className="-my-1 shrink-0">{action}</span>}
+      {action && <span className="-my-1 shrink-0 self-center">{action}</span>}
     </li>
   );
 }
