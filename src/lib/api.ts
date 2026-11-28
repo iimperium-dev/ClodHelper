@@ -49,6 +49,7 @@ import type {
   SystemPacStatus,
   BrowserProxyExtensions,
   BypassApp,
+  ConnectionEvent,
   NoticeItem,
   BannerView,
   SitesScope,
@@ -588,6 +589,11 @@ export function noticesMarkRead(ids: string[]): Promise<NoticeItem[]> {
 export interface NoticesQuiet {
   until: number | null;
   forever: boolean;
+}
+
+/** История связи за последние дни (журнал монитора). null - команды ещё нет. */
+export function connectionEvents(days = 7): Promise<ConnectionEvent[] | null> {
+  return invoke<ConnectionEvent[] | null>("connection_events", { days });
 }
 
 export function noticesQuietGet(): Promise<NoticesQuiet> {
