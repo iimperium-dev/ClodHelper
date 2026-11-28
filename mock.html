@@ -37,6 +37,13 @@
   прокси-переменные. window.__replaced - вызовы proxy_replace.
   ?down=1&oldname - у неработающего третьего прокси есть имя «CD - old2»; ?muted - предупреждение
   о нём скрыто (proxy_alerts_muted_get).
+  Куда пойдёт адрес («Сайты»): site_route по списку стенда (sites_set теперь запоминает список),
+  совпадение по суффиксу домена, AI-домены claude.ai/anthropic.com/chatgpt.com/openai.com и др.
+  ?sitesall - режим «весь трафик»; ?sitesdead - ни один браузер не подключён, автонастройка выключена;
+  ?routefail - site_route падает (как в программе, где команды ещё нет: окно считает ответ по списку
+  сайтов, с пометкой); ?statusslow - sites_status отвечает 2 с (пока ждём, «Куда пойдёт адрес» молчит);
+  window.__routeCalls - входы site_route. sites_get, sites_set и sites_normalize отвечает сам стенд (список
+  живёт в нём); подмена через window.__mockOverrides для них тоже работает, но целиком (список не запоминается).
   ?live - мост каждые 5 с шлёт событие bridge-health с растущими счётчиками (как монитор
   программы); ?live=same - один и тот же снимок; ?livems=1000 - другой период.
   window.__healthEvents - сколько событий отправлено. ?slowboot - settings_get отвечает 1,5 с
@@ -44,9 +51,30 @@
   ?notask - задача автозапуска моста пропала (?taskfail - «Исправить» падает); ?checkfail - проверка
   приватности падает, связь есть; ?testfail - тест соединения не прошёл; ?removefail - «Убрать из
   списка» падает. Остановка моста идёт 0,7 с (видно спиннер).
+  ?longapp - у браузера в списке очень длинное имя.
   ?trafficfail - «Обзор»: соединения приложений не читаются (window.__trafficFailOff = true - снова
   читаются); ?noapps - ни одно приложение не запущено;
   window.__appsListCalls - сколько раз спросили apps_list.
+  Пауза моста («Обзор»): ?paused=15 - мост уже на паузе, осталось 15 мин; bridge_pause ставит
+  running=false и таймер, по истечении стенд сам включает мост и шлёт событие bridge-pause;
+  window.__pauseFinish() - время паузы вышло прямо сейчас (для тестов); window.__bridgeUpQuiet() - мост поднят без события; window.__pauseCalls - аргументы bridge_pause;
+  ?nopause - команд паузы нет (старая программа), «Остановить» откатывается на shim_stop; ?pauseover=1 - с ?paused: мост не поднимется сам (срок вышел).
+  «Проверка по шагам» («Claude не работает?» на «Обзоре», «Найти причину» в «Настройках»):
+  ?nonet - нет выхода в интернет (internet_check), ?claudeblock - сайт Claude через прокси не открывается (при ?ru он тоже отказывает, как в жизни)
+  (claude_reach); вместе с ними работают ?ru (прокси в России), ?down=all, ?cause=..., ?vpn=wg, ?paused=15.
+  ?netcmdfail, ?reachcmdfail, ?pingfail - сами команды internet_check, claude_reach, proxies_ping отвечают ошибкой
+  (как в программе, где их ещё нет): шаг «Не удалось проверить», остальные идут дальше; ?startfail - shim_start падает.
+  ?vpn=wg&bypass=ok|blocked - мост ходит к прокси мимо VPN (ok) или VPN его не пускает (blocked).
+  Перенос настроек («Настройки»): окна выбора файла подменены (plugin:dialog|save и |open для
+  .clodhelper); settings_export / settings_import_preview / settings_import отвечают из подставного
+  файла (3 прокси, 4 сайта, 5 приложений, компьютер DESKTOP-4K7M2); загрузка реально добавляет
+  прокси и сайты стенда (видно на «Прокси» и «Сайтах»). ?importbad - файл не тот (bad_file);
+  ?importnewer - файл от более новой версии; ?importnosecrets - в файле нет паролей прокси;
+  ?dialogcancel - окно выбора закрыли без выбора; ?importfail - загрузка падает на последнем шаге.
+  window.__exports (path, withSecrets), __imports (path, mode), __revealed - что ушло в команды;
+  window.__dialogs - сколько раз открывали окна выбора файла. ?transfercmdmissing - команд переноса
+  в программе нет (ответ «Command settings_export not found»); ?importslow - загрузка идёт 1,5 с; ?importleak - загрузка падает с текстом,
+  где адрес прокси с логином и паролем (окно такой текст не показывает).
   Используется тестами tests/ui (Playwright).
 -->
 <script>
@@ -61,6 +89,8 @@
     id, name, kind, enabled: false, builtin, hidden: false, proxy: null,
     full_proxy: kind === "custom", installed: true, location, desktop_shortcut: false, process_names: [], ...extra,
   });
+  // ?longapp - у браузера в списке очень длинное имя (проверка обрезки на «Обзоре»).
+  const CHROME_NAME = params.has("longapp") ? "Google Chrome Beta Developer Edition для тестирования расширений" : "Google Chrome";
   // Пути - как их отдаёт бэкенд своей ОС (Windows: exe и AppID магазина).
   const apps = win
     ? [
@@ -68,20 +98,21 @@
         app("vscode", "VS Code", "exe_flag", true, "C:\\Users\\u\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe"),
         app("codex", "ChatGPT Codex", "msix", true, "OpenAI.Codex_2p2nqsd0c76g0!App"),
         app("telegram", "Telegram", "exe_flag", true, "C:\\Users\\u\\AppData\\Roaming\\Telegram Desktop\\Telegram.exe"),
-        app("custom-1", "Google Chrome", "custom", false, "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"),
+        app("custom-1", CHROME_NAME, "custom", false, "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"),
       ]
     : [
         app("claude-desktop", "Claude Desktop", "exe_flag", true, "/Applications/Claude.app"),
         app("vscode", "VS Code", "exe_flag", true, "/Applications/Visual Studio Code.app"),
         app("codex", "ChatGPT Codex", "exe_flag", true, "/Applications/ChatGPT.app"),
         app("telegram", "Telegram", "exe_flag", true, "/Applications/Telegram.app"),
-        app("custom-1", "Google Chrome", "custom", false, "/Applications/Google Chrome.app"),
+        app("custom-1", CHROME_NAME, "custom", false, "/Applications/Google Chrome.app"),
       ];
   const health = {
     status: "ok", version: "1.8.0", uptime_sec: 28000, listen: "127.0.0.1:8889", mode: "smart",
     active: 3, total: 700, via_upstream: 412, via_direct: 288, errors: 6,
     upstreams: [
-      { url: "http://185.68.187.138:8000", healthy: params.get("down") !== "all", ok: 900, fail: params.get("down") === "all" ? 60 : 6, fail_streak: params.get("down") === "all" ? 9 : 0, latency_ms: 66 },
+      // ?bypass=blocked с VPN: мост не может достучаться до прокси, как и при ?down=all.
+      { url: "http://185.68.187.138:8000", healthy: !(params.get("down") === "all" || (params.get("bypass") === "blocked" && params.has("vpn"))), ok: 900, fail: params.get("down") === "all" ? 60 : 6, fail_streak: params.get("down") === "all" || (params.get("bypass") === "blocked" && params.has("vpn")) ? 9 : 0, latency_ms: 66 },
       ...(params.get("cause") === "bridge" ? [{ url: "socks5://u:p@93.1.2.3:1080", healthy: false, ok: 10, fail: 40, fail_streak: 7, latency_ms: 0 }] : []),
     ],
     last_errors: [
@@ -157,6 +188,18 @@
     ...(BROWSERS_DEMO ? { sites_bypass_candidates: BROWSERS_DEMO.candidates, sites_bypass_get: [BROWSERS_DEMO.candidates[2]] } : {}),
     google_ads_get: true,
   };
+  let sitesState = structuredClone(SITES.sites_get);
+  if (params.has("sitesdead")) {
+    SITES.sites_status = { supported: true, browsers: [] };
+    SITES.system_pac_status = { supported: true, enabled: false, active: false, foreign: null };
+  }
+  const MOCK_AI = ["claude.ai", "anthropic.com", "chatgpt.com", "openai.com", "gemini.google.com", "perplexity.ai", "x.ai"];
+  // Разбор адреса как в sites_normalize: хост из ссылки, без www и порта; иначе null.
+  const mockHost = (input) => {
+    let t = String(input || "").trim().toLowerCase().replace(/^[a-z][a-z0-9+.-]*:\/\//, "");
+    t = t.split(/[/?#]/)[0].replace(/^.*@/, "").replace(/:\d+$/, "").replace(/^www\./, "");
+    return /^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/.test(t) || /^\d{1,3}(\.\d{1,3}){3}$/.test(t) ? t : null;
+  };
   // Фото и видео баннера: ключ - файл стенда в mock-assets.
   const MOCK_FILES = { ["a".repeat(64) + ".jpg"]: "cover.jpg", ["b".repeat(64) + ".mp4"]: "clip.mp4",
     ["c".repeat(64) + ".jpg"]: "clip-poster.jpg", ["d".repeat(64) + ".jpg"]: "photo2.jpg" };
@@ -183,9 +226,22 @@
       ...(params.has("down") ? [{ url: "http://u:p@193.8.114.42:8080", host: "193.8.114.42", port: 8080, ms: null }] : []),
     ]
       .map((x, i) => (params.get("down") === "all" && i === 0 ? { ...x, ms: null } : x))
+      .map((x) => (params.get("bypass") === "blocked" && params.has("vpn") ? { ...x, ms: null } : x))
       .map((x, i) => (i === 1 && CAUSES[cause] ? { ...x, ...CAUSES[cause] } : x))
       // ?cause=bridge - своей проверки второго прокси ещё нет, судим по мосту.
       .filter((_, i) => !(cause === "bridge" && i === 1)),
+    // «Проверка по шагам»: интернет напрямую и сайт Claude через мост.
+    internet_check: params.has("nonet")
+      ? { ok: false, ms: null, error: "Компьютер не выходит в интернет даже без прокси. Проверьте Wi-Fi или кабель." }
+      : { ok: true, ms: 38, error: null },
+    // ?bypass=blocked (с VPN): VPN не пускает мост к прокси - и прокси, и Claude недоступны, как в жизни.
+    claude_reach: params.get("bypass") === "blocked"
+      ? { ok: false, ms: null, error: "Мост не смог подключиться к прокси: соединение не прошло." }
+      : params.has("ru")
+      ? { ok: false, ms: null, error: "Claude недоступен в вашем регионе: сайт отказал через этот прокси (403)." }
+      : params.has("claudeblock")
+      ? { ok: false, ms: null, error: "Сайт Claude через прокси не открывается: он отвечает отказом (403). Возможно, этот прокси блокируют." }
+      : { ok: true, ms: 640, error: null },
     vpn_status: VPN[params.get("vpn")] || { active: false, name: null, sota: false },
     apps_list: apps,
     apps_traffic: [
@@ -264,12 +320,42 @@
     R.proxies_ping = [...R.proxies_ping, { url, host: "45.142.7.19", port: 8000, ms: expired ? null : 88, ...(expired ? { error: "Прокси не принял логин или пароль (407)" } : {}) }];
     shopMeta[url] = expired ? { expires_at: "2026-11-01T00:00:00Z", expired: true } : { expires_at: "2026-12-15T00:00:00Z", expired: false };
   }
+  // ?ru - живая проверка страны прокси тоже говорит «Россия» (как кэш).
+  if (params.has("ru")) R.check_proxy = { ...R.check_proxy, country_code: "RU", country_name: "Russia" };
   // Тесты подменяют ответы: page.addInitScript(() => { window.__mockOverrides = {...} }).
   Object.assign(R, window.__mockOverrides || {});
   if (params.has("fresh")) {
     R.settings_get = { proxy_url: null };
     R.shim_script_path = null;
     R.shim_status = { running: false };
+  }
+  // Пауза моста: таймер возобновления живёт тут, как в настоящей программе - в бэкенде, а не в окне.
+  let pause = null; // { resume_at, timer }
+  window.__pauseCalls = [];
+  const clearPause = () => { if (pause) clearTimeout(pause.timer); pause = null; };
+  const setPause = (minutes) => {
+    clearPause();
+    if (minutes == null) { pause = { resume_at: null, timer: 0 }; return null; }
+    const resume_at = Date.now() + minutes * 60000;
+    pause = { resume_at, timer: setTimeout(() => window.__pauseFinish(), minutes * 60000) };
+    return resume_at;
+  };
+  // Мост поднят снаружи (трей, планировщик): статус «работает», события bridge-pause нет.
+  window.__bridgeUpQuiet = () => { R.shim_status = { ...R.shim_status, running: true }; };
+  window.__pauseFinish = () => {
+    if (!pause) return;
+    clearPause();
+    R.shim_status = { ...R.shim_status, running: true };
+    window.__emit("bridge-pause", null);
+  };
+  if (params.has("paused")) {
+    R.shim_status = { running: false };
+    setPause(Number(params.get("paused")) || 15);
+    // ?pauseover - срок уже вышел, а мост не поднялся: таймер снят, resume_at в прошлом.
+    if (params.has("pauseover")) {
+      clearTimeout(pause.timer);
+      pause = { resume_at: Date.now() - 60000, timer: 0 };
+    }
   }
   // Автообновление: ?autooffer - установка до этой функции, ещё не спрашивали.
   let autoUpdate = params.has("autooffer") ? null : true;
@@ -340,9 +426,32 @@
     unregisterCallback: () => {},
     convertFileSrc: (p) => p,
     invoke: async (cmd, args) => {
+      // «Проверка по шагам»: команд нет в программе - ?netcmdfail (internet_check), ?reachcmdfail (claude_reach),
+      // ?pingfail (proxies_ping) отвечают ошибкой; ?startfail - «Запустить мост» падает.
+      if (cmd === "internet_check" && params.has("netcmdfail")) throw "unknown command: internet_check";
+      if (cmd === "claude_reach" && params.has("reachcmdfail")) throw "unknown command: claude_reach";
+      if (cmd === "proxies_ping" && params.has("pingfail")) throw "unknown command: proxies_ping";
+      if (cmd === "shim_start" && params.has("startfail")) { await wait(100); throw "os error 5: access denied (secret detail)"; }
       // Остановка и запуск моста: остановка идёт заметное время (кнопка со спиннером).
       if (cmd === "shim_stop") { await wait(700); R.shim_status = { ...R.shim_status, running: false }; return 0; }
-      if (cmd === "shim_start") { await wait(300); R.shim_status = { ...R.shim_status, running: true }; return 1; }
+      if (cmd === "shim_start") {
+        await wait(300);
+        clearPause();
+        R.shim_status = { ...R.shim_status, running: true };
+        window.__emit("bridge-pause", null);
+        return 1;
+      }
+      // ?nopause - как в программе без команд паузы: bridge_pause и bridge_pause_get отвечают ошибкой.
+      if ((cmd === "bridge_pause" || cmd === "bridge_pause_get") && params.has("nopause")) throw "unknown command: " + cmd;
+      if (cmd === "bridge_pause") {
+        window.__pauseCalls.push(args && args.minutes);
+        if (R.shim_status.running) await wait(700);
+        R.shim_status = { ...R.shim_status, running: false };
+        const resume_at = setPause(args && args.minutes);
+        window.__emit("bridge-pause", { resume_at });
+        return { resume_at };
+      }
+      if (cmd === "bridge_pause_get") return pause ? { resume_at: pause.resume_at } : null;
       // ?notask - задача автозапуска моста пропала; ?taskfail - «Исправить» не вышло.
       if (cmd === "bridge_task_register") {
         await wait(params.has("still") ? 200 : 600);
@@ -355,6 +464,8 @@
       if (cmd === "apps_traffic") {
         if (params.has("trafficfail") && !window.__trafficFailOff) throw "Не удалось прочитать соединения";
         if (params.has("noapps")) return R.apps_traffic.map((t) => ({ ...t, running: false }));
+        // Мост стоит (пауза, остановка): через него ничего не идёт, как в настоящем мосте.
+        if (!R.shim_status.running) return R.apps_traffic.map((t) => ({ ...t, via_bridge: 0 }));
       }
       // ?checkfail - проверка приватности падает, связь через мост есть.
       if (cmd === "privacy_check" && params.has("checkfail")) { await wait(100); throw "Сервис проверки не ответил"; }
@@ -564,7 +675,77 @@
         if (args.id === "claude-desktop") window.__claudeRelaunched = true;
         return null;
       }
-      if (cmd === "reveal_in_folder") return null;
+      // Перенос настроек: окна выбора файла. Отмена (?dialogcancel) - путь не выбран (null).
+      if (cmd === "plugin:dialog|save" || cmd === "plugin:dialog|open") window.__dialogs = (window.__dialogs || 0) + 1;
+      if (params.has("transfercmdmissing") && (cmd === "settings_export" || cmd === "settings_import_preview" || cmd === "settings_import")) {
+        throw "Command " + cmd + " not found";
+      }
+      if (cmd === "plugin:dialog|save") {
+        if (params.has("dialogcancel")) return null;
+        const name = String((args.options && args.options.defaultPath) || "настройки.clodhelper");
+        return "C:\\Users\\user\\Documents\\" + name;
+      }
+      if (cmd === "plugin:dialog|open") {
+        const ext = args.options && args.options.filters && args.options.filters[0] && args.options.filters[0].extensions;
+        if (params.has("dialogcancel") || !(ext && ext.includes("clodhelper"))) return null;
+        return "C:\\Users\\user\\Documents\\clod-helper-настройки-2026-11-20.clodhelper";
+      }
+      if (cmd === "settings_export") {
+        await wait(params.has("still") ? 20 : 500);
+        (window.__exports ||= []).push({ path: args.path, withSecrets: args.withSecrets });
+        return { path: args.path, with_secrets: args.withSecrets,
+          counts: { proxies: R.proxies_get.length, sites: sitesState.length, apps: apps.filter((a) => !a.hidden).length } };
+      }
+      if (cmd === "settings_import_preview") {
+        await wait(params.has("still") ? 20 : 400);
+        if (params.has("importbad")) throw "bad_file";
+        return { version: params.has("importnewer") ? 9 : 1, saved_at: "2026-11-20T09:14:00Z", computer: "DESKTOP-4K7M2",
+          counts: { proxies: 3, sites: 4, apps: 5 }, newer: params.has("importnewer"), has_secrets: !params.has("importnosecrets") };
+      }
+      if (cmd === "settings_import") {
+        await wait(params.has("still") ? 20 : 600);
+        (window.__imports ||= []).push({ path: args.path, mode: args.mode });
+        if (params.has("importslow")) await wait(1500);
+        if (params.has("importfail")) throw "Не получилось записать настройки: нет доступа к файлу";
+        if (params.has("importleak")) throw "Не удалось записать http://user:secret@185.68.187.138:8000: Access is denied. (os error 5)";
+        const fileProxies = [
+          ["http://u:p@185.68.187.138:8000", "Claude main"],
+          ["http://work:pw2@91.204.12.5:3128", "Работа"],
+          ["socks5://home:pw3@77.88.21.9:1080", "Домашний"],
+        ];
+        const fileSites = [
+          { id: "f1", name: "YouTube", domains: ["youtube.com"], proxy: null, enabled: true },
+          { id: "f2", name: "Twitch", domains: ["twitch.tv", "ttvnw.net"], proxy: null, enabled: true },
+          { id: "f3", name: "Reddit", domains: ["reddit.com", "redd.it"], proxy: null, enabled: true },
+          { id: "f4", name: "Netflix", domains: ["netflix.com", "nflxvideo.net"], proxy: null, enabled: true },
+        ];
+        const hostOf = (u) => u.slice(u.lastIndexOf("@") + 1).toLowerCase();
+        const skipped_apps = ["Cursor"];
+        if (args.mode === "replace") {
+          R.proxies_get = fileProxies.map((x) => x[0]);
+          R.proxy_labels_get = Object.fromEntries(fileProxies.map((x) => [x[0], x[1]]));
+          R.proxy_assignments_get = {};
+          // «Прокси» после замены: пинг по новому пулу, не по прежнему.
+          R.proxies_ping = fileProxies.map(([u], i) => ({ url: u, host: hostOf(u).split(":")[0], port: Number(hostOf(u).split(":")[1]), ms: 80 + i * 40 }));
+          sitesState = structuredClone(fileSites);
+          return { added: { proxies: 3, sites: 4, apps: 4 }, skipped_apps, backup_path: "C:/Users/user/AppData/Roaming/Clod Helper/backups/before-import-2026-12-01.clodhelper" };
+        }
+        const pool = [...R.proxies_get];
+        let np = 0;
+        for (const [u, label] of fileProxies) {
+          if (pool.some((x) => hostOf(x) === hostOf(u))) continue;
+          pool.push(u); R.proxy_labels_get = { ...R.proxy_labels_get, [u]: label }; np++;
+        }
+        R.proxies_get = pool;
+        R.proxies_ping = [...R.proxies_ping, ...pool.slice(pool.length - np).map((u) => ({ url: u, host: hostOf(u).split(":")[0], port: Number(hostOf(u).split(":")[1]), ms: 120 }))];
+        let ns = 0;
+        for (const st of fileSites) {
+          if (sitesState.some((x) => x.domains.some((d) => st.domains.includes(d)))) continue;
+          sitesState.push(structuredClone(st)); ns++;
+        }
+        return { added: { proxies: np, sites: ns, apps: 0 }, skipped_apps, backup_path: null };
+      }
+      if (cmd === "reveal_in_folder") { (window.__revealed ||= []).push(args.path); return null; }
       // Колокольчик: прочтение и «Очистить» меняют список, как в программе.
       if (cmd === "notices_mark_read") {
         for (const i of R.notices_list) if (!args.ids.length || args.ids.includes(i.id)) i.read = true;
@@ -702,6 +883,37 @@
         if (params.has("wizhold")) await new Promise((r) => (window.__wizRelease = r));
         const claude = !wizApps.claude ? "absent" : params.has("claudeerr") ? "err" : "ok";
         return { test: structuredClone(R.shim_test), env_on: true, claude, claude_running: claude === "ok" && params.has("claudeopen") };
+      }
+      // «Сайты»: список запоминается, чтобы «В список» и «Включить» были видны.
+      // Подмена из __mockOverrides для этих трёх команд работает тоже (по ней стенд список не ведёт).
+      if ((cmd === "sites_get" || cmd === "sites_set" || cmd === "sites_normalize") && window.__mockOverrides && cmd in window.__mockOverrides) {
+        return structuredClone(window.__mockOverrides[cmd]);
+      }
+      if (cmd === "sites_status" && params.has("statusslow")) await wait(2000);
+      if (cmd === "sites_get") return structuredClone(sitesState);
+      if (cmd === "sites_set") { sitesState = structuredClone(args.sites); return structuredClone(sitesState); }
+      if (cmd === "sites_normalize") return mockHost(args.input);
+      if (cmd === "site_route") {
+        (window.__routeCalls ||= []).push(args.input);
+        if (params.has("routefail")) throw "мост не ответил";
+        const host = mockHost(args.input);
+        if (!host) return { host: "", route: "direct", reason: "invalid" };
+        // Как программа: сайты не работают совсем - всё, что пошло бы через прокси, отвечает off / sites_off.
+        if (params.has("sitesdead")) {
+          const covers0 = (d) => host === d || host.endsWith("." + d);
+          const hit0 = sitesState.find((s) => s.domains.some(covers0));
+          if ((hit0 && hit0.enabled) || MOCK_AI.some(covers0) || params.has("sitesall")) {
+            return { host, route: "off", reason: "sites_off", site_id: hit0?.id ?? null, site_name: hit0?.name ?? null, proxy: null };
+          }
+        }
+        const covers = (d) => host === d || host.endsWith("." + d);
+        const proxyOf = (s) => R.proxies_get[s && s.proxy != null ? s.proxy : 0] ?? null;
+        const hit = sitesState.find((s) => s.domains.some(covers));
+        if (hit && hit.enabled) return { host, route: "proxy", reason: "listed", site_id: hit.id, site_name: hit.name, proxy: proxyOf(hit) };
+        if (MOCK_AI.some(covers)) return { host, route: "proxy", reason: "ai", proxy: proxyOf(null) };
+        if (hit) return { host, route: "direct", reason: "disabled", site_id: hit.id, site_name: hit.name };
+        if (params.has("sitesall")) return { host, route: "proxy", reason: "all", proxy: proxyOf(null) };
+        return { host, route: "direct", reason: "not_listed" };
       }
       if (cmd in R) return structuredClone(R[cmd]);
       if (cmd in SITES) return structuredClone(SITES[cmd]);

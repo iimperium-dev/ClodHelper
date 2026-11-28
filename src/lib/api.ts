@@ -124,6 +124,18 @@ export async function shimStop(): Promise<number> {
   return invoke<number>("shim_stop");
 }
 
+/** Остановить мост на время: minutes - через сколько включить сам, null - без таймера.
+ *  Таймер живёт в программе (работает и при закрытом окне). Повторный вызов при уже
+ *  идущей паузе просто переставляет таймер (так делается «+15 мин»). */
+export async function bridgePauseFor(minutes: number | null): Promise<{ resume_at: number | null }> {
+  return invoke<{ resume_at: number | null }>("bridge_pause", { minutes });
+}
+
+/** Текущая пауза (resume_at - мс эпохи, null - без таймера) или null, если паузы нет. */
+export async function bridgePauseGet(): Promise<{ resume_at: number | null } | null> {
+  return invoke<{ resume_at: number | null } | null>("bridge_pause_get");
+}
+
 export async function shimRestart(): Promise<void> {
   return invoke<void>("shim_restart");
 }

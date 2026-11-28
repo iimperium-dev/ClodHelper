@@ -1,7 +1,7 @@
 import { motion, useReducedMotion } from "framer-motion";
 import { cn } from "../lib/cn";
 
-export type OrbState = "loading" | "ok" | "warn" | "down";
+export type OrbState = "loading" | "ok" | "warn" | "down" | "paused";
 
 interface Props {
   state: OrbState;
@@ -20,6 +20,7 @@ interface Props {
 export function StatusOrb({ state, pulse, size = 14, className }: Props) {
   const reduce = useReducedMotion();
 
+  // «paused» - намеренная пауза: приглушённое ядро без свечения и движения.
   const core =
     state === "ok"
       ? "bg-vb-emerald"
