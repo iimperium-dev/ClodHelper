@@ -15,9 +15,11 @@ mod wizard;
 mod proxies;
 mod windows;
 mod sites;
+mod transfer;
 
 pub(crate) use setup::*;
 pub(crate) use sites::*;
+pub(crate) use transfer::*;
 pub(crate) use control::*;
 pub(crate) use apps::*;
 pub(crate) use killswitch::*;
