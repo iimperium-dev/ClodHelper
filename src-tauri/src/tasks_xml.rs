@@ -178,12 +178,32 @@ fn register_via_powershell(name: &str, command: &str, arguments: &str) -> Result
         arguments = q(arguments),
         name = q(name),
     );
-    let out = super::run_ps(&script)
+    let out = super::run_ps_full(&script)
         .ok_or_else(|| "powershell.exe не выполнил регистрацию задачи".to_string())?;
-    if !out.contains("TASK_REGISTERED") {
-        return Err(format!("Не удалось зарегистрировать задачу: {out}"));
+    if !out.stdout.contains("TASK_REGISTERED") {
+        return Err(format!("Не удалось зарегистрировать задачу: {}", ps_reason(&out)));
     }
     Ok(())
+}
+
+/// Причина отказа PowerShell. Ошибка командлета приходит в stderr, а stdout
+/// пуст - раньше в отчёт уходило «Не удалось зарегистрировать задачу: » без
+/// текста. Пусто везде - хотя бы код выхода.
+pub(super) fn ps_reason(out: &super::PsOutput) -> String {
+    let first = |s: &str| {
+        s.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            // Строки-указатели PowerShell («+ CategoryInfo», «At line:1») -
+            // шум, суть в первой строке ошибки.
+            .find(|l| !l.starts_with('+') && !l.starts_with("At line") && !l.starts_with("строка:"))
+            .map(str::to_string)
+    };
+    first(&out.stderr).or_else(|| first(&out.stdout)).unwrap_or_else(|| match (out.ok, out.code) {
+        (true, _) => "PowerShell не подтвердил регистрацию".to_string(),
+        (false, Some(c)) => format!("PowerShell завершился с кодом {c}"),
+        (false, None) => "PowerShell прерван".to_string(),
+    })
 }
 
 /// Зарегистрировать (или заменить) задачу `name`, которая при входе
@@ -193,7 +213,9 @@ pub(crate) fn register_task(name: &str, command: &str, arguments: &str) -> Resul
         Ok(()) => Ok(()),
         Err(e) => {
             tracing::warn!("регистрация задачи через schtasks не удалась ({e}), пробую PowerShell");
-            register_via_powershell(name, command, arguments)
+            // Оба пути отказали - в ошибку и ответ schtasks: часто он
+            // точнее (нет прав, служба планировщика выключена).
+            register_via_powershell(name, command, arguments).map_err(|ps| format!("{ps} (schtasks: {e})"))
         }
     }
 }
@@ -201,6 +223,21 @@ pub(crate) fn register_task(name: &str, command: &str, arguments: &str) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ps(ok: bool, code: Option<i32>, stdout: &str, stderr: &str) -> super::super::PsOutput {
+        super::super::PsOutput { ok, code, stdout: stdout.into(), stderr: stderr.into() }
+    }
+
+    #[test]
+    fn ps_reason_is_never_empty() {
+        // Ошибка командлета - в stderr, первая содержательная строка.
+        let err = "Register-ScheduledTask : Отказано в доступе.\r\nстрока:1 знак:5\r\n+ CategoryInfo : PermissionDenied\r\n";
+        assert_eq!(ps_reason(&ps(false, Some(1), "", err)), "Register-ScheduledTask : Отказано в доступе.");
+        assert_eq!(ps_reason(&ps(false, Some(1), "\r\n", "")), "PowerShell завершился с кодом 1");
+        assert_eq!(ps_reason(&ps(true, Some(0), "", "")), "PowerShell не подтвердил регистрацию");
+        assert_eq!(ps_reason(&ps(false, None, "", "")), "PowerShell прерван");
+        assert_eq!(ps_reason(&ps(true, Some(0), "что-то иное", "")), "что-то иное");
+    }
 
     #[test]
     fn xml_escapes_paths_and_args() {
