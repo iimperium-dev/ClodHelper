@@ -38,11 +38,21 @@ pub struct ProxyPing {
     pub error: Option<String>,
     /// Резерв какого прокси пула (индекс); None - сам прокси пула.
     pub backup_of: Option<usize>,
+    /// Каким путём шла проверка (для отчёта поддержки, в UI не уходит).
+    #[serde(skip)]
+    pub path: crate::diagnostics::CheckPath,
 }
 
 /// Настоящий запрос через прокси: маленький ответ 204 без TLS (быстро и
 /// дёшево по трафику). Любой ответ сайта - прокси работает.
+#[cfg(test)]
 async fn probe_through(url: &str) -> Result<(), String> {
+    probe_through_path(url).await.0
+}
+
+/// То же и каким путём шла проверка (для отчёта поддержки).
+async fn probe_through_path(url: &str) -> (Result<(), String>, crate::diagnostics::CheckPath) {
+    use crate::diagnostics::CheckPath;
     // SOCKS5: имя сайта пусть разрешает сам прокси (socks5h), как мост. Иначе
     // проверка зависела бы от DNS страны пользователя - в части стран он
     // подменяет или режет ответы, и рабочий прокси выглядел «мёртвым».
@@ -57,18 +67,31 @@ async fn probe_through(url: &str) -> Result<(), String> {
             .connect_timeout(std::time::Duration::from_secs(5))
             .timeout(std::time::Duration::from_secs(8)))
     };
+    let client = |b: reqwest::ClientBuilder| b.build().map_err(|e| format!("Внутренняя ошибка: {e}"));
+    let first = match builder() {
+        Ok(b) => b,
+        Err(e) => return (Err(e), CheckPath::Plain),
+    };
     // VPN включён - проверяем мимо него, как ходит мост. Мимо не пустил -
     // ещё раз обычным путём.
-    let (b, bound) = crate::net_bypass::apply(builder()?, &proxy_host(&url));
-    let r = probe_with(b.build().map_err(|e| format!("Внутренняя ошибка: {e}"))?).await;
+    let (b, bound) = crate::net_bypass::apply(first, &proxy_host(&url));
+    let r = match client(b) {
+        Ok(c) => probe_with(c).await,
+        Err(e) => Err(e),
+    };
     if bound && r.is_err() {
-        let plain = probe_with(builder()?.build().map_err(|e| format!("Внутренняя ошибка: {e}"))?).await;
+        let plain = match builder().and_then(client) {
+            Ok(c) => probe_with(c).await,
+            Err(e) => Err(e),
+        };
         if plain.is_ok() {
             crate::net_bypass::note_blocked();
+            return (plain, CheckPath::BypassRefused);
         }
-        return plain;
+        // Не прошло ни так, ни так: дело не в VPN.
+        return (plain, CheckPath::BothFailed);
     }
-    r
+    (r, if bound { CheckPath::Bypass } else { CheckPath::Plain })
 }
 
 /// Хост прокси из адреса (для решения, обходить ли VPN).
@@ -504,7 +527,7 @@ pub async fn proxies_ping() -> Vec<ProxyPing> {
                 let (host, port) = match proxy::parse(&url) {
                     Ok(c) => (c.host, c.port),
                     Err(e) => {
-                        return ProxyPing { url, host: String::new(), port: 0, ms: None, alive: None, error: Some(e), backup_of }
+                        return ProxyPing { url, host: String::new(), port: 0, ms: None, alive: None, error: Some(e), backup_of, path: crate::diagnostics::CheckPath::Plain }
                     }
                 };
                 let (h, p) = (host.clone(), port);
@@ -532,24 +555,43 @@ pub async fn proxies_ping() -> Vec<ProxyPing> {
                     _ => None,
                 };
                 // Порт не ответил - дальше проверять нечего.
-                let (alive, error) = if ms.is_none() {
-                    (None, Some("Прокси не отвечает - порт закрыт или сервер выключен".to_string()))
+                let (alive, error, path) = if ms.is_none() {
+                    (None, Some("Прокси не отвечает - порт закрыт или сервер выключен".to_string()), crate::diagnostics::CheckPath::Plain)
                 } else {
-                    match probe_through(&url).await {
-                        Ok(()) => (Some(true), None),
-                        Err(e) => (Some(false), Some(e)),
+                    match probe_through_path(&url).await {
+                        (Ok(()), p) => (Some(true), None, p),
+                        (Err(e), p) => (Some(false), Some(e), p),
                     }
                 };
-                ProxyPing { url, host, port, ms, alive, error, backup_of }
+                ProxyPing { url, host, port, ms, alive, error, backup_of, path }
             })
         })
         .collect();
     let mut out = Vec::new();
-    for h in handles {
+    // Номер в списке моста запоминаем до await: упавшая задача не сдвинет
+    // номера остальных в отчёте.
+    let mut indexed = Vec::new();
+    for (index, h) in handles.into_iter().enumerate() {
         if let Ok(p) = h.await {
+            indexed.push(index);
             out.push(p);
         }
     }
+    // Итог - в память для отчёта поддержки (без файлов).
+    let items: Vec<_> = out
+        .iter()
+        .zip(indexed)
+        .map(|(p, index)| crate::diagnostics::PingItem {
+            url: p.url.clone(),
+            index,
+            backup_of: p.backup_of,
+            ok: p.alive == Some(true),
+            error: p.error.clone(),
+            path: p.path,
+        })
+        .collect();
+    let tunnel = tokio::task::spawn_blocking(|| crate::net_bypass::route().is_some()).await.unwrap_or(false);
+    crate::diagnostics::note_pool_ping(&items, tunnel);
     // Скрытое предупреждение о прокси, который снова заработал, снимаем:
     // сломается ещё раз - человек увидит это как новую поломку.
     let alive: Vec<String> = out.iter().filter(|p| p.alive == Some(true)).map(|p| p.url.clone()).collect();
@@ -560,4 +602,10 @@ pub async fn proxies_ping() -> Vec<ProxyPing> {
         });
     }
     out
+}
+
+/// Что сейчас идёт через прокси (для «Обзора»: всё выключено - подсказать).
+#[tauri::command]
+pub async fn proxy_usage() -> crate::usage::ProxyUsage {
+    tokio::task::spawn_blocking(crate::usage::collect).await.unwrap_or_default()
 }

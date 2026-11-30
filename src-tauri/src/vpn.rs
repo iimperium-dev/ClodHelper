@@ -101,7 +101,7 @@ const IF_TYPE_PROP_VIRTUAL: u32 = 53;
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 const IF_TYPE_TUNNEL: u32 = 131;
 
-fn brand_of(text: &str) -> Option<&'static str> {
+pub(crate) fn brand_of(text: &str) -> Option<&'static str> {
     let t = text.to_lowercase();
     BRANDS.iter().find(|(k, _)| t.contains(k)).map(|(_, v)| *v)
 }

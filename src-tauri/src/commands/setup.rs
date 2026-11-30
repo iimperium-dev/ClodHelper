@@ -295,7 +295,11 @@ pub fn parse_proxy(url: String) -> Result<ProxyConfig, String> {
 
 #[tauri::command]
 pub async fn check_proxy(url: String) -> ProxyCheckResult {
-    proxy::check(&url).await
+    let r = proxy::check(&url).await;
+    // Для отчёта поддержки: итог и был ли VPN (эта проверка его не обходит).
+    let tunnel = tokio::task::spawn_blocking(|| crate::net_bypass::route().is_some()).await.unwrap_or(false);
+    crate::diagnostics::note_manual_check(&url, r.reachable, r.error.as_deref(), tunnel);
+    r
 }
 
 #[derive(Deserialize, Clone, Copy)]
