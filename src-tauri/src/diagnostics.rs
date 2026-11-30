@@ -167,7 +167,7 @@ fn build(redact: bool) -> String {
     if pool.is_empty() {
         let _ = writeln!(r, "пул пуст");
     }
-    let _ = writeln!(r, "Режим общего входа: {}", s.route_mode.as_deref().unwrap_or("all"));
+    let _ = writeln!(r, "Режим общего входа: {}", crate::settings::route_mode(&s));
     if !s.proxy_assignments.is_empty() {
         let mut a: Vec<_> = s.proxy_assignments.iter().collect();
         a.sort();
