@@ -486,7 +486,7 @@ fn swap_proxy(s: &mut Settings, old: &str, new: String) -> Result<(), String> {
 }
 
 /// Имена и данные магазина - только у прокси пула и их резервов.
-fn retain_labels(s: &mut Settings) {
+pub(crate) fn retain_labels(s: &mut Settings) {
     let keep = bridge_upstreams(s);
     s.proxy_labels.retain(|u, _| keep.contains(u));
     s.shop_proxies.retain(|u, _| keep.contains(u));

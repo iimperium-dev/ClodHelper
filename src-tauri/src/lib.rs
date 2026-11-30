@@ -32,6 +32,7 @@ mod proxy;
 mod reach;
 mod regval;
 mod settings;
+mod settings_transfer;
 mod shim;
 mod site_rule;
 mod shop;
@@ -256,6 +257,9 @@ pub fn run() {
             commands::claude_chats_export,
             commands::claude_chats_export_progress,
             commands::reveal_in_folder,
+            commands::settings_export,
+            commands::settings_import_preview,
+            commands::settings_import,
             commands::proxy_backups_set,
             commands::proxy_assignments_set,
             commands::sites_get,
