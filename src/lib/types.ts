@@ -376,7 +376,19 @@ export interface BridgeVpnBypass {
 
 // ─── Прокси-пул ──────────────────────────────────────────────────
 
-/** Проверка одного прокси из пула: TCP-пинг и настоящий запрос через него. */
+/** Что сейчас идёт через мост (для строки «ничего не идёт» на Обзоре). */
+export interface ProxyUsage {
+  claude_desktop: boolean;
+  claude_desktop_installed: boolean;
+  apps: string[];
+  browsers: string[];
+  all_browsers: boolean;
+  sites: number;
+  env: boolean;
+  /** Через прокси не идёт ничего (правило считает Rust). */
+  nothing: boolean;
+}
+
 /** VPN рядом с мостом. */
 export interface VpnStatus {
   /** Включён туннель, который забирает весь трафик. */
@@ -387,6 +399,7 @@ export interface VpnStatus {
   sota: boolean;
 }
 
+/** Проверка одного прокси из пула: TCP-пинг и настоящий запрос через него. */
 export interface ProxyPing {
   url: string;
   host: string;
