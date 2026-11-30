@@ -13,6 +13,22 @@ param(
     [switch]$ShowError
 )
 
+function Get-ClaudeRepositoryPackage {
+    # Packages registered for this user (newest first), straight from the
+    # registry: full_name = Name_Version_Arch_Resource_Publisher, root = folder.
+    param([Parameter(Mandatory = $true)][string]$Name)
+    $repository = 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages'
+    @(Get-ChildItem -LiteralPath $repository -ErrorAction SilentlyContinue |
+        Where-Object { $_.PSChildName -like ($Name + '_*') } |
+        Sort-Object -Property @{ Expression = {
+            try { [version]($_.PSChildName.Split('_')[1]) } catch { [version]'0.0' }
+        } } -Descending |
+        ForEach-Object {
+            $root = [string](Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction SilentlyContinue).PackageRootFolder
+            if ($root) { [pscustomobject]@{ full_name = $_.PSChildName; root = $root } }
+        })
+}
+
 function Resolve-ClaudeDesktopInstallation {
     # Modern Store package first; older MSIX builds used the name "Claude".
     foreach ($packageName in @('AnthropicPBC.Claude', 'Claude')) {
@@ -51,6 +67,40 @@ function Resolve-ClaudeDesktopInstallation {
             }
         } catch {
             # Get-AppxPackage may be unavailable, e.g. under PowerShell Core.
+        }
+    }
+
+    # Get-AppxPackage can fail or come back empty (module not loading, broken
+    # Appx deployment) while the package is installed. Clod Helper itself reads
+    # the per-user package repository in the registry, so it shows Claude Desktop
+    # as installed and offers "Open"; read the same place here, otherwise the
+    # launcher says "not found" for an app the window has just shown.
+    foreach ($packageName in @('AnthropicPBC.Claude', 'Claude')) {
+        foreach ($entry in @(Get-ClaudeRepositoryPackage -Name $packageName)) {
+            $root = $entry.root
+            $parts = $entry.full_name.Split('_')
+            $family = '{0}_{1}' -f $parts[0], $parts[-1]
+            try {
+                [xml]$manifest = Get-Content -LiteralPath (Join-Path $root 'AppxManifest.xml') -Raw -ErrorAction Stop
+                foreach ($application in @($manifest.Package.Applications.Application)) {
+                    $executable = [string]$application.Executable
+                    if ([IO.Path]::GetFileName($executable) -ine 'Claude.exe') { continue }
+                    $exePath = Join-Path $root $executable
+                    if (Test-Path -LiteralPath $exePath -PathType Leaf) {
+                        $appId = $null
+                        if ($application.Id) { $appId = '{0}!{1}' -f $family, $application.Id }
+                        return [pscustomobject]@{ exe_path = $exePath; app_id = $appId; kind = 'msix' }
+                    }
+                }
+            } catch {
+                # Same as above: a damaged manifest must not hide a usable exe.
+            }
+            foreach ($relativePath in @('app\Claude.exe', 'Claude.exe')) {
+                $exePath = Join-Path $root $relativePath
+                if (Test-Path -LiteralPath $exePath -PathType Leaf) {
+                    return [pscustomobject]@{ exe_path = $exePath; app_id = $null; kind = 'msix' }
+                }
+            }
         }
     }
 
