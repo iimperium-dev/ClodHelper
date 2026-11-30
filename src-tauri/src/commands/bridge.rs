@@ -471,6 +471,11 @@ pub fn open_windows_security() -> Result<(), String> {
 /// «Обновить мост» (а новые возможности - SOCKS, закреплённые входы -
 /// недоступны).
 pub(crate) async fn auto_update_bridge(app: AppHandle) {
+    // Мост на паузе: не перезапускать (это сняло бы паузу). Обновится при
+    // следующем запуске программы.
+    if crate::bridge_pause::active() {
+        return;
+    }
     if !tokio::task::spawn_blocking(crate::tasks::is_registered).await.unwrap_or(false) {
         return;
     }

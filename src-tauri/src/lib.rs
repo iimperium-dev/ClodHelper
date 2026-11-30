@@ -2,6 +2,7 @@ mod apps;
 mod auto_update;
 mod autostart;
 mod bridge_file;
+mod bridge_pause;
 mod claude_desktop;
 mod claude_policy;
 mod claude_proxy;
@@ -200,6 +201,8 @@ pub fn run() {
             commands::shim_status,
             commands::shim_start,
             commands::shim_stop,
+            commands::bridge_pause,
+            commands::bridge_pause_get,
             commands::shim_restart,
             commands::shim_test,
             commands::shim_script_path,
@@ -319,6 +322,9 @@ pub fn run() {
                 app.handle(),
                 commands::resolve_resource(app.handle(), shim::BRIDGE_EXE).ok(),
             );
+            // Пауза моста с прошлого запуска - до watchdog и автообновления
+            // моста: они не должны поднять мост на паузе.
+            bridge_pause::init(app.handle());
             shim::spawn_watchdog();
 
             // Миграция старых установок: .vbs в Startup → задача Планировщика
