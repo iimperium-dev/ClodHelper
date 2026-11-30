@@ -33,6 +33,7 @@ mod reach;
 mod regval;
 mod settings;
 mod shim;
+mod site_rule;
 mod shop;
 mod system;
 mod tasks;
@@ -260,6 +261,7 @@ pub fn run() {
             commands::sites_get,
             commands::sites_set,
             commands::sites_normalize,
+            commands::site_route,
             commands::sites_status,
             commands::sites_hosts,
             commands::sites_peek,

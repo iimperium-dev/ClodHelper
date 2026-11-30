@@ -47,21 +47,14 @@ const SITES_FILE: &str = "bridge-sites.json";
 /// сайты, 8889 общий, 8890 строгий (Claude), 8891 SOCKS, 8892+N закреплённые.
 pub const SITES_PORT: u16 = 8887;
 
-/// Записать bridge-sites.json из settings (только включённые сайты).
+/// Записать bridge-sites.json из settings (только включённые сайты - их
+/// отбирает site_rule, по нему же отвечает «Куда пойдёт адрес»).
 /// Атомарно: мост может перечитать файл в любой момент.
 pub fn write_sites_file() -> Result<PathBuf, String> {
     let s = crate::settings::load();
-    let pool_len = crate::settings::effective_proxies(&s).len();
-    let sites: Vec<serde_json::Value> = s
-        .sites
+    let sites: Vec<serde_json::Value> = crate::site_rule::bridge_sites(&s)
         .iter()
-        .filter(|x| x.enabled && !x.domains.is_empty())
-        .map(|x| {
-            serde_json::json!({
-                "domains": x.domains,
-                "proxy": x.proxy.filter(|i| *i < pool_len),
-            })
-        })
+        .map(|x| serde_json::json!({ "domains": x.site.domains, "proxy": x.proxy }))
         .collect();
     // Программы, которые «Сайты» не трогают (мост ≥1.11 шлёт их напрямую).
     let bypass: Vec<&str> = s.sites_bypass.iter().map(|a| a.dir.as_str()).collect();
@@ -257,26 +250,12 @@ pub fn write_rules_file_if_changed() -> Result<(PathBuf, bool), String> {
         .clone()
         .filter(|m| m == "smart")
         .unwrap_or_else(|| "all".into());
-    let pool_len = crate::settings::effective_proxies(&s).len();
-
     // Назначения: группа → индекс прокси; разворачиваем в домен → индекс.
-    let mut assignments = serde_json::Map::new();
-    for (group, idx) in &s.proxy_assignments {
-        if *idx >= pool_len {
-            continue;
-        }
-        if let Some((_, domains)) = SERVICE_GROUPS.iter().find(|(g, _)| g == group) {
-            for d in *domains {
-                assignments.insert((*d).to_string(), serde_json::json!(idx));
-            }
-        }
-    }
+    let assignments = crate::site_rule::assignment_domains(&s);
 
     // Все домены сервисов - через прокси и в умном режиме: у моста свой
     // встроенный список AI-доменов, а сюда попадают и новые (телеметрия).
-    let mut proxy_domains: Vec<&str> = SERVICE_GROUPS.iter().flat_map(|(_, d)| d.iter().copied()).collect();
-    proxy_domains.sort_unstable();
-    proxy_domains.dedup();
+    let proxy_domains = crate::site_rule::ai_domains();
     let fallbacks = crate::settings::bridge_fallbacks(&s);
     // Мост ≥1.13 перечитывает block_domains на лету; старый поле игнорирует.
     // Мост ≥1.14 ещё и ведёт их в себя через PAC «Сайтов».

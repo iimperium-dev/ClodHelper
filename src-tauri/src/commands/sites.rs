@@ -277,6 +277,104 @@ pub fn sites_normalize(input: String) -> Option<String> {
     normalize_domain(&input)
 }
 
+/// Куда пойдёт адрес (mirror SiteRoute в types.ts).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SiteRoute {
+    /// Хост после разбора; пустой - не адрес сайта.
+    pub host: String,
+    /// "proxy" | "direct" | "off".
+    pub route: &'static str,
+    /// "listed" | "ai" | "all" | "not_listed" | "disabled" | "invalid" | "sites_off".
+    pub reason: &'static str,
+    pub site_id: Option<String>,
+    pub site_name: Option<String>,
+    /// Прокси (URL из пула или резерв), которым пойдёт адрес.
+    pub proxy: Option<String>,
+}
+
+/// Ответ по решению правила. `sites_up` - вход сайтов моста слушается;
+/// `auto` - номер прокси, который мост возьмёт для «Авто» (в списке
+/// bridge_upstreams). Вход сайтов не работает - «пока напрямую».
+fn route_answer(
+    s: &settings::Settings,
+    host: String,
+    d: crate::site_rule::Decision,
+    sites_up: bool,
+    auto: Option<usize>,
+) -> SiteRoute {
+    use crate::site_rule::{Via, Why};
+    let (reason, site) = match d.why {
+        Why::Listed(i) => ("listed", s.sites.get(i)),
+        Why::Ai => ("ai", None),
+        Why::Disabled(i) => ("disabled", s.sites.get(i)),
+        Why::All => ("all", None),
+        Why::NotListed => ("not_listed", None),
+    };
+    let upstreams = settings::bridge_upstreams(s);
+    let (route, reason, proxy) = match d.via {
+        Via::Direct => ("direct", reason, None),
+        _ if !sites_up => ("off", "sites_off", None),
+        Via::Pinned(i) => ("proxy", reason, upstreams.get(i).cloned()),
+        Via::Auto => ("proxy", reason, auto.and_then(|i| upstreams.get(i)).or(upstreams.first()).cloned()),
+    };
+    SiteRoute {
+        host,
+        route,
+        reason,
+        site_id: site.map(|x| x.id.clone()),
+        site_name: site.map(|x| x.name.clone()),
+        proxy,
+    }
+}
+
+/// Номер прокси, который мост возьмёт для «Авто» (по его /healthz).
+async fn bridge_auto_pick() -> Option<usize> {
+    #[derive(serde::Deserialize)]
+    struct Health {
+        #[serde(default)]
+        upstreams: Vec<crate::site_rule::UpstreamHealth>,
+    }
+    let h: Health = crate::monitor::loopback_client()
+        .ok()?
+        .get(format!("http://127.0.0.1:{}/healthz", crate::shim::LISTEN_PORT))
+        .timeout(std::time::Duration::from_secs(2))
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    crate::site_rule::auto_pick(&h.upstreams)
+}
+
+/// «Куда пойдёт адрес»: по тому же правилу, что сайты для моста
+/// (site_rule). Режима «весь трафик» у входа сайтов нет - браузеры с
+/// «Сайтами» всегда ведут чужие адреса напрямую.
+#[tauri::command]
+pub async fn site_route(input: String) -> Result<SiteRoute, String> {
+    let Some(host) = normalize_domain(&input) else {
+        return Ok(SiteRoute {
+            host: String::new(),
+            route: "direct",
+            reason: "invalid",
+            site_id: None,
+            site_name: None,
+            proxy: None,
+        });
+    };
+    let (s, d, sites_up) = tokio::task::spawn_blocking(move || {
+        let s = settings::load();
+        let d = crate::site_rule::decide(&s, &host, false);
+        let up = d.via != crate::site_rule::Via::Direct && crate::tasks::sites_listener_up();
+        (s, (host, d), up)
+    })
+    .await
+    .map_err(|e| format!("Внутренняя ошибка: {e}"))?;
+    let (host, d) = d;
+    let auto = if sites_up && d.via == crate::site_rule::Via::Auto { bridge_auto_pick().await } else { None };
+    Ok(route_answer(&s, host, d, sites_up, auto))
+}
+
 /// Браузер для раздела «Сайты»: как он сейчас ходит через мост.
 #[derive(Debug, Serialize)]
 pub struct SitesBrowser {
@@ -359,6 +457,44 @@ pub async fn sites_hosts(since: u64, reset: Option<bool>) -> Result<SeenHosts, S
 #[cfg(test)]
 mod tests {
     use super::normalize_domain;
+
+    #[test]
+    fn route_answers() {
+        use super::route_answer;
+        use crate::settings::{Settings, SiteEntry};
+        use crate::site_rule::decide;
+        let s = Settings {
+            proxies: vec!["http://a:1@1.1.1.1:80".into(), "http://b:2@2.2.2.2:80".into()],
+            proxy_backups: [("http://a:1@1.1.1.1:80".to_string(), vec!["http://c:3@3.3.3.3:80".to_string()])].into(),
+            sites: vec![
+                SiteEntry { id: "yt".into(), name: "YouTube".into(), domains: vec!["youtube.com".into()], proxy: Some(1), enabled: true },
+                SiteEntry { id: "tw".into(), name: "Twitch".into(), domains: vec!["twitch.tv".into()], proxy: None, enabled: false },
+            ],
+            ..Default::default()
+        };
+        let ask = |input: &str, up: bool, auto: Option<usize>| {
+            let host = normalize_domain(input).unwrap();
+            let d = decide(&s, &host, false);
+            route_answer(&s, host, d, up, auto)
+        };
+        let r = ask("https://www.youtube.com/watch?v=1", true, None);
+        assert_eq!((r.host.as_str(), r.route, r.reason), ("youtube.com", "proxy", "listed"));
+        assert_eq!(r.site_name.as_deref(), Some("YouTube"));
+        assert_eq!(r.proxy.as_deref(), Some("http://b:2@2.2.2.2:80"));
+        // «Авто» - тот, что выберет мост (здесь резерв основного).
+        let r = ask("claude.ai", true, Some(2));
+        assert_eq!((r.route, r.reason, r.proxy.as_deref()), ("proxy", "ai", Some("http://c:3@3.3.3.3:80")));
+        // Мост не ответил - основной.
+        assert_eq!(ask("claude.ai", true, None).proxy.as_deref(), Some("http://a:1@1.1.1.1:80"));
+        let r = ask("twitch.tv", true, None);
+        assert_eq!((r.route, r.reason, r.site_id.as_deref()), ("direct", "disabled", Some("tw")));
+        assert_eq!(ask("example.org", true, None).reason, "not_listed");
+        // Вход сайтов молчит: через прокси сейчас не пойдёт.
+        let r = ask("youtube.com", false, None);
+        assert_eq!((r.route, r.reason, r.proxy), ("off", "sites_off", None));
+        // Напрямую - напрямую и без входа сайтов.
+        assert_eq!(ask("example.org", false, None).route, "direct");
+    }
 
     /// Живой список (только чтение): cargo test live_scope -- --ignored --nocapture
     #[test]
