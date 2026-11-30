@@ -3114,6 +3114,30 @@ mod tests {
         assert!(decide(&state, "api.anthropic.com") == Route::Upstream);
     }
 
+    /// Умный режим - теперь режим по умолчанию: даже без доменов из rules
+    /// основные адреса Claude Code идут через прокси, а игры - напрямую.
+    #[test]
+    fn smart_builtin_list_covers_claude_code_core() {
+        let mut state = test_state(RoutingPolicy::Rules, Vec::new());
+        state.mode = Mode::Smart;
+        state.direct_domains.clear();
+        state.proxy_domains = DEFAULT_PROXY_DOMAINS.iter().map(|s| s.to_string()).collect();
+        for host in [
+            "api.anthropic.com",
+            "mcp-proxy.anthropic.com",
+            "claude.ai",
+            "downloads.claude.ai",
+            "platform.claude.com",
+            "sso.claude.com",
+            "160.79.104.10",
+        ] {
+            assert!(decide(&state, host) == Route::Upstream, "{host}");
+        }
+        for host in ["epicgames.com", "fortnite.com", "unrealengine.com"] {
+            assert!(decide(&state, host) == Route::Direct, "{host}");
+        }
+    }
+
     #[test]
     fn reloaded_json_rules_cannot_downgrade_strict_listener() {
         let path = std::env::temp_dir().join(format!(
