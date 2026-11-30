@@ -194,7 +194,7 @@ pub(crate) async fn install_update(app: AppHandle, info: crate::updater::UpdateI
         // раз на версию: сетевые ошибки и откладывание в отчёты не идут.
         if silent {
             crate::auto_update::report_auto_error(&info.version, &e);
-        } else {
+        } else if !crate::auto_update::expected_update_error(&e) {
             crate::telemetry::report_update(&e);
         }
         return Err(e);
