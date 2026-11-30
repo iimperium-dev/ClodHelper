@@ -255,6 +255,7 @@ pub async fn apps_launch(id: String) -> Result<(), String> {
         .ok_or_else(|| "Профиль не найден".to_string())?
         .clone();
     let builtin = profile.builtin;
+    wait_claude_bridge(&profile.id).await;
     let r = tokio::task::spawn_blocking(move || apps::launch(&profile))
         .await
         .map_err(|e| format!("Внутренняя ошибка: {e}"))?;
@@ -278,13 +279,64 @@ pub async fn apps_relaunch(id: String) -> Result<(), String> {
     r
 }
 
+/// Claude Desktop открывается только через мост Claude, который подтвердил
+/// работу без прямых соединений. Сразу после смены прокси или VPN мост
+/// несколько секунд перезапускается, и лаунчер отказывал «Мост Claude ... не
+/// подтвердил работу без DIRECT», хотя через миг всё было бы готово. Ждём
+/// его до 6 секунд; не дождались - лаунчер сам объяснит причину.
+async fn wait_claude_bridge(id: &str) {
+    if id == crate::claude_desktop::PROFILE_ID && crate::claude_proxy::check_bridge().await.is_err() {
+        let _ = crate::claude_proxy::wait_for_bridge().await;
+    }
+}
+
 /// Настоящий сбой запуска или перезапуска - в отчёты об ошибках (только
 /// встроенные приложения: имя своего приложения - уже личное). Предложение
-/// перезапустить Claude Desktop - не сбой, его не отправляем.
+/// перезапустить Claude Desktop и ожидаемые состояния (is_expected_launch_error)
+/// - не сбой, их не отправляем: человек видит текст и знает, что сделать.
 fn report_launch_failure(r: &Result<(), String>, builtin: bool, place: &str) {
     if let Err(e) = r {
-        if builtin && e != crate::claude_desktop::RESTART_OFFER {
+        if builtin && e != crate::claude_desktop::RESTART_OFFER && !is_expected_launch_error(e) {
             crate::telemetry::report_app(e, place);
+        }
+    }
+}
+
+/// Отказ запуска, который описывает состояние у человека, а не поломку
+/// программы. Текст остаётся на экране, но в отчёты об ошибках не уходит:
+/// - «X не закрылся - закройте его…»: программа спросила о несохранённом
+///   или запущена от администратора, закрыть её может только человек;
+/// - мост Claude не готов / штатный прокси Claude не настроен: прокси не
+///   задан или Claude ещё не подключали («Подключить» в его карточке).
+///   Падение самого моста отдельно сообщает сторож моста.
+pub(crate) fn is_expected_launch_error(e: &str) -> bool {
+    e.contains("не закрылся - закройте")
+        || e.contains("не подтвердил работу без DIRECT")
+        || e.starts_with("Штатный прокси Claude ещё не настроен")
+}
+
+#[cfg(test)]
+mod launch_report_tests {
+    use super::is_expected_launch_error;
+
+    #[test]
+    fn user_states_are_not_reported_as_crashes() {
+        // Тексты групп из админки (ноябрь 2026).
+        for e in [
+            "ChatGPT Codex не закрылся - закройте его и нажмите «Открыть»",
+            "RiotClientServices не закрылся - закройте его и нажмите «Открыть»",
+            "Мост Claude на 127.0.0.1:8890 не подтвердил работу без DIRECT. Откройте Clod Helper → Приложения → Claude Desktop → «Подключить».",
+            "Штатный прокси Claude ещё не настроен или изменён другой программой. Откройте Clod Helper → Приложения → Claude Desktop → «Подключить».",
+        ] {
+            assert!(is_expected_launch_error(e), "{e}");
+        }
+        // Настоящие сбои по-прежнему уходят.
+        for e in [
+            "Не удалось запустить ChatGPT Codex: Отказано в доступе. (os error 5)",
+            "Claude Desktop не найден. Установите приложение из Microsoft Store или с claude.ai/download.",
+            "Не удалось запустить Telegram через Microsoft Store: Отказано в доступе. (os error 5)",
+        ] {
+            assert!(!is_expected_launch_error(e), "{e}");
         }
     }
 }
