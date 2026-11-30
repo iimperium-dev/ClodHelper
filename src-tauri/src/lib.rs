@@ -29,6 +29,7 @@ mod lnk;
 mod monitor;
 mod net_bypass;
 mod proxy;
+mod reach;
 mod regval;
 mod settings;
 mod shim;
@@ -283,6 +284,8 @@ pub fn run() {
             commands::proxies_ping,
             commands::proxy_replace,
             commands::vpn_status,
+            commands::internet_check,
+            commands::claude_reach,
             commands::vpn_happ_add,
             commands::proxy_speedtest,
             // Окна (трей-попап)
