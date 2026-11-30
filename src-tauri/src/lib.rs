@@ -8,6 +8,7 @@ mod claude_proxy;
 mod claude_chats_export;
 mod claude_wipe;
 mod commands;
+mod conn_log;
 mod diagnostics;
 mod media;
 mod notices;
@@ -36,6 +37,7 @@ mod system;
 mod tasks;
 mod telegram;
 mod traffic;
+mod tray_pin;
 mod browser_ext;
 mod browser_policy;
 mod leak_guard;
@@ -156,6 +158,9 @@ pub fn run() {
             commands::update_latest,
             commands::update_toast_open,
             commands::update_toast_close,
+            commands::update_snooze,
+            commands::connection_events,
+            commands::tray_pin,
             commands::whats_new_take,
             commands::auto_update_get,
             commands::auto_update_set,

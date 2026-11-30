@@ -25,6 +25,7 @@ use tauri::tray::TrayIcon;
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_notification::NotificationExt;
 
+use crate::conn_log::{self, Kind};
 use crate::shim::{self, LISTEN_PORT};
 
 #[cfg(not(target_os = "macos"))]
@@ -218,6 +219,15 @@ fn run(app: AppHandle, h: TrayHandles) {
     // О каком туннеле и итоге обхода VPN уже сказали (vpn_toast_due).
     let mut vpn_told: Option<(String, bool)> = None;
     let mut nf_vpn = Debounce::new(Duration::from_secs(600));
+    // Журнал связи (conn_log): что уже записали, чтобы писать только переходы.
+    let mut vpn_present = false;
+    let mut all_down_ticks: u32 = 0;
+    let mut net_logged_down = false;
+    let mut bridge_logged_down = false;
+    // Сколько тиков подряд не отвечает каждый прокси (ключ - адрес из healthz).
+    let mut proxy_bad_ticks: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    let mut proxy_logged_down: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut bridge_restarted = false;
 
     loop {
         let listening = port_listening();
@@ -233,6 +243,11 @@ fn run(app: AppHandle, h: TrayHandles) {
                     healthz_fail_streak = 0;
                     skip_healthz_until = None;
                     let bypass = raw.get("vpn_bypass").and_then(|v| serde_json::from_value::<BypassHealth>(v.clone()).ok());
+                    // Журнал: VPN появился / пропал (по ответу моста о туннеле).
+                    if bypass.is_some() != vpn_present {
+                        vpn_present = bypass.is_some();
+                        conn_log::record(if vpn_present { Kind::VpnOn } else { Kind::VpnOff }, None, None);
+                    }
                     if let Some(ok) = vpn_toast_due(&mut vpn_told, bypass) {
                         // Чаще раза в 10 минут не говорим: VPN, который то
                         // пускает, то нет, иначе сыпал бы уведомлениями.
@@ -246,6 +261,7 @@ fn run(app: AppHandle, h: TrayHandles) {
                     let uptime = raw.get("uptime_sec").and_then(|v| v.as_u64());
                     let restarted = matches!((last_uptime, uptime), (Some(a), Some(b)) if b < a);
                     last_uptime = uptime;
+                    bridge_restarted = restarted;
                     if restarted && !poll_extra {
                         // Остальные входы опросим на следующем тике, а пока не
                         // прибавляем ответы прежнего процесса.
@@ -294,9 +310,13 @@ fn run(app: AppHandle, h: TrayHandles) {
                     last_latency_ms = measure_latency_median(&addr);
                     let high = last_latency_ms.is_some_and(|ms| ms > LATENCY_WARN_MS);
                     ping_high_streak = if high { ping_high_streak + 1 } else { 0 };
-                    if ping_high_streak == PING_ALERT_STREAK && internet_ok() && nf_ping.ready() {
+                    if ping_high_streak == PING_ALERT_STREAK && internet_ok() {
                         let ms = last_latency_ms.unwrap_or_default();
-                        notify(&app, &format!("Прокси отвечает медленно ({ms} мс) уже пару минут - соединения могут тормозить"));
+                        let name = health_proxy_name(hh.upstreams.first().map(|u| u.url.as_str()));
+                        conn_log::record(Kind::ProxySlow, name.as_deref(), Some(ms.min(u128::from(u32::MAX)) as u32));
+                        if nf_ping.ready() {
+                            notify(&app, &format!("Прокси отвечает медленно ({ms} мс) уже пару минут - соединения могут тормозить"));
+                        }
                     }
                 }
             }
@@ -352,28 +372,85 @@ fn run(app: AppHandle, h: TrayHandles) {
         // ── Уведомления на переходах ──
         match (prev_state, state) {
             (Some(BridgeState::Ok | BridgeState::Warn), BridgeState::Down) => {
-                if !shim::manually_stopped() && nf_down.ready() {
-                    notify(&app, "Мост остановился - он перезапустится автоматически в течение ~5 секунд");
+                if !shim::manually_stopped() {
+                    conn_log::record(Kind::BridgeDown, None, None);
+                    bridge_logged_down = true;
+                    if nf_down.ready() {
+                        notify(&app, "Мост остановился - он перезапустится автоматически в течение ~5 секунд");
+                    }
                 }
             }
             (Some(BridgeState::Down), BridgeState::Ok | BridgeState::Warn) => {
+                if bridge_logged_down {
+                    conn_log::record(Kind::BridgeUp, None, None);
+                    bridge_logged_down = false;
+                }
                 if nf_up.ready() {
                     notify(&app, "Мост снова работает");
                 }
             }
             _ => {}
         }
+        // Мост перезапустился между двумя тиками (время работы сбросилось), а
+        // остановку мы не успели увидеть.
+        if bridge_restarted && state != BridgeState::Down && prev_state != Some(BridgeState::Down) {
+            conn_log::record(Kind::BridgeRestart, None, None);
+        }
+        bridge_restarted = false;
+        if state == BridgeState::Down {
+            // Мост лежит - его прокси мы не видим, счётчики по ним не ведём.
+            proxy_bad_ticks.clear();
+        }
+        // Журнал: «ни один прокси не отвечает» и отдельные прокси пула. Пишем,
+        // когда сбой держится UPSTREAM_ALERT_TICKS тиков (как и тревога) и
+        // интернет есть; возвращение - сразу, как только ответ пошёл.
+        all_down_ticks = if all_down { all_down_ticks + 1 } else { 0 };
+        let mut inet: Option<bool> = None;
+        let mut internet = || *inet.get_or_insert_with(internet_ok);
+        let pool_names: Vec<(String, bool)> = health
+            .as_ref()
+            .map(|hh| hh.upstreams.iter().map(|u| (u.url.clone(), u.healthy)).collect())
+            .unwrap_or_default();
+        if all_down_ticks == UPSTREAM_ALERT_TICKS && internet() {
+            let name = if pool_names.len() == 1 { health_proxy_name(Some(&pool_names[0].0)) } else { None };
+            conn_log::record(Kind::NetDown, name.as_deref(), None);
+            net_logged_down = true;
+        }
+        if net_logged_down && !all_down && health.is_some() {
+            conn_log::record(Kind::NetUp, None, None);
+            net_logged_down = false;
+        }
+        if pool_names.len() > 1 {
+            for (url, healthy) in &pool_names {
+                let n = proxy_bad_ticks.entry(url.clone()).or_insert(0);
+                *n = if *healthy { 0 } else { *n + 1 };
+                if *n == UPSTREAM_ALERT_TICKS && internet() {
+                    conn_log::record(Kind::ProxyDown, health_proxy_name(Some(url)).as_deref(), None);
+                    proxy_logged_down.insert(url.clone());
+                }
+                if *healthy && proxy_logged_down.remove(url) {
+                    conn_log::record(Kind::ProxyUp, health_proxy_name(Some(url)).as_deref(), None);
+                }
+            }
+        } else {
+            proxy_bad_ticks.clear();
+            proxy_logged_down.clear();
+        }
         upstream_bad_ticks = if upstream_ok { 0 } else { upstream_bad_ticks + 1 };
         // Тревога - только если сбой держится UPSTREAM_ALERT_TICKS тиков (~30с)
         // и интернет у самого Mac есть: при отвалившемся Wi‑Fi прокси ни при чём.
         if upstream_bad_ticks == UPSTREAM_ALERT_TICKS && internet_ok() && nf_upstream.ready() {
             let pool = health.as_ref().map(|hh| hh.upstreams.len()).unwrap_or(1);
-            notify(&app, &upstream_down_text(pool));
+            let bad = health.as_ref().and_then(|hh| hh.upstreams.iter().find(|u| !u.healthy)).map(|u| u.url.as_str());
+            let name = health_proxy_name(bad);
+            let (title, sub) = proxy_toast_text(false, pool, name.as_deref());
+            toast_or_notify(&app, "proxy-down", &title, &sub, &upstream_down_text(pool));
             upstream_alerted = true;
         }
         // Парное «отбой тревоги» - иначе пользователь не знает, кончилось ли.
         if upstream_alerted && !prev_upstream_ok && upstream_ok && nf_upstream_back.ready() {
-            notify(&app, "Прокси снова отвечает - соединения идут как обычно");
+            let (title, sub) = proxy_toast_text(true, 1, None);
+            toast_or_notify(&app, "proxy-back", &title, &sub, "Прокси снова отвечает - соединения идут как обычно");
             upstream_alerted = false;
         }
 
@@ -382,6 +459,44 @@ fn run(app: AppHandle, h: TrayHandles) {
         tick = tick.wrapping_add(1);
         std::thread::sleep(TICK);
     }
+}
+
+/// Имя прокси из ответа моста для журнала и уведомлений: метка человека или
+/// host:port. None - адреса нет.
+fn health_proxy_name(url: Option<&str>) -> Option<String> {
+    let url = url?;
+    let labels = crate::settings::load().proxy_labels;
+    Some(conn_log::display_name(&labels, url)).filter(|n| !n.is_empty())
+}
+
+/// Уведомление о сбое / возвращении прокси: наше окно в углу. «Не беспокоить» -
+/// молчим; окно не создалось - прежнее системное уведомление.
+fn toast_or_notify(app: &AppHandle, id: &str, title: &str, sub: &str, fallback: &str) {
+    if crate::update_notify::show_toast_text(app, id, title, sub) == crate::update_notify::ToastOutcome::Failed {
+        notify(app, fallback);
+    }
+}
+
+/// Тексты окна о прокси: заголовок и строка под ним (до ~70 знаков).
+/// `pool` - сколько прокси в пуле: при нескольких остальные сервисы идут на
+/// резервный, закреплённый Claude ждёт свой (IP не меняется).
+fn proxy_toast_text(back: bool, pool: usize, name: Option<&str>) -> (String, String) {
+    const MAX: usize = 70;
+    let (title, base) = if back {
+        ("Прокси снова работает", "Соединения идут как обычно")
+    } else if pool > 1 {
+        ("Прокси не отвечает", "Claude ждёт свой прокси, остальные идут на резервный")
+    } else {
+        ("Прокси не отвечает", "Мост повторяет подключение, IP не меняется")
+    };
+    let sub = match name.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(n) => {
+            let with = format!("{n}. {base}");
+            if with.chars().count() <= MAX { with } else { base.to_string() }
+        }
+        None => base.to_string(),
+    };
+    (title.to_string(), sub)
 }
 
 /// Текст тревоги по прокси. Закреплённый сервис (Claude) НИКОГДА не уходит
@@ -621,7 +736,29 @@ fn measure_connect_ms(addr: &str) -> Option<u128> {
 
 #[cfg(test)]
 mod tests {
-    use super::{extra_poll_due, merge_listener, vpn_toast_due, vpn_toast_text, BypassHealth, HIDDEN_EXTRA_EVERY_TICKS};
+    use super::{extra_poll_due, merge_listener, proxy_toast_text, vpn_toast_due, vpn_toast_text, BypassHealth, HIDDEN_EXTRA_EVERY_TICKS};
+
+    #[test]
+    fn proxy_toast_texts_are_short_and_plain() {
+        let (t, s) = proxy_toast_text(false, 1, Some("Немецкий"));
+        assert_eq!(t, "Прокси не отвечает");
+        assert!(s.starts_with("Немецкий. "), "{s}");
+        let (_, s) = proxy_toast_text(false, 3, None);
+        assert!(s.contains("Claude ждёт свой прокси"), "{s}");
+        // Длинное имя не раздувает строку: остаётся только пояснение.
+        let long = "ооооооооооооооооооооооооооооооооооооооооо";
+        let (_, s) = proxy_toast_text(false, 1, Some(long));
+        assert!(!s.contains(long));
+        for (back, pool, name) in [(false, 1, None), (false, 2, Some("1.2.3.4:8000")), (true, 1, Some("Резерв")), (true, 1, None)] {
+            let (t, s) = proxy_toast_text(back, pool, name);
+            assert!(s.chars().count() <= 70, "{s}");
+            for x in [&t, &s] {
+                assert!(!x.contains('\u{2014}') && !x.contains('\u{2013}') && !x.contains('\u{2192}'), "{x}");
+            }
+        }
+        let (t, s) = proxy_toast_text(true, 1, None);
+        assert_eq!((t.as_str(), s.as_str()), ("Прокси снова работает", "Соединения идут как обычно"));
+    }
 
     #[test]
     fn vpn_toast_once_per_tunnel_and_outcome() {
