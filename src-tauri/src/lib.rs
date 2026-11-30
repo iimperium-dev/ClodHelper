@@ -400,6 +400,12 @@ pub fn run() {
                 WindowEvent::Resized(_) if window.label() == "main" => {
                     webview_vis::on_resized(window.app_handle(), "main");
                 }
+                // Страховка: окно получило фокус, а страница почему-то
+                // спрятана (его показали в обход webview_vis) - вернуть её,
+                // а не держать пустое окно.
+                WindowEvent::Focused(true) => {
+                    webview_vis::on_resized(window.app_handle(), window.label());
+                }
                 _ => {}
             }
         })
