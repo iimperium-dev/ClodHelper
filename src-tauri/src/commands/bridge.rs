@@ -335,6 +335,33 @@ pub fn update_toast_close(app: AppHandle) {
     crate::update_notify::close_toast(&app);
 }
 
+/// «Напомнить завтра» в уведомлении об обновлении: до срока о новых версиях
+/// молчим (переживает перезапуск - срок лежит в настройках).
+#[tauri::command]
+pub fn update_snooze(app: AppHandle) -> Result<(), String> {
+    settings::snooze_update(crate::auto_update::now_secs(), UPDATE_SNOOZE_SECS)?;
+    crate::update_notify::close_toast(&app);
+    Ok(())
+}
+
+/// 22 часа, а не 24: проверка идёт раз в ~30 минут, и напоминание должно
+/// прийти завтра примерно в то же время, а не на следующий день.
+const UPDATE_SNOOZE_SECS: u64 = 22 * 3600;
+
+/// История связи за последние `days` суток (1-30), по возрастанию времени.
+#[tauri::command]
+pub async fn connection_events(days: u32) -> Vec<crate::conn_log::ConnectionEvent> {
+    tokio::task::spawn_blocking(move || crate::conn_log::read(days)).await.unwrap_or_default()
+}
+
+/// Windows 11: закрепить значок программы на панели задач.
+#[tauri::command]
+pub async fn tray_pin() -> Result<(), String> {
+    tokio::task::spawn_blocking(crate::tray_pin::pin)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 /// Версия для окна «Что нового», если приложение только что обновилось.
 #[tauri::command]
 pub fn whats_new_take() -> Result<Option<String>, String> {

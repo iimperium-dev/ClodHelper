@@ -122,6 +122,10 @@ pub struct Settings {
     /// фоновая проверка не повторяет его каждые несколько часов.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_notified: Option<String>,
+    /// «Напомнить завтра» в уведомлении об обновлении: до какого момента
+    /// (unix, с) всплывающее уведомление молчит. Прошло - показываем снова.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_snooze_until: Option<u64>,
     /// Последняя запущенная версия приложения: запуск более новой = окно
     /// «Что нового». None - сборки до этого поля (или первый запуск).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1064,6 +1068,21 @@ pub fn set_update_seq(seq: u64) -> Result<Settings, String> {
     })
 }
 
+/// Отсрочка уведомления об обновлении ещё действует?
+pub fn update_snoozed(s: &Settings, now: u64) -> bool {
+    s.update_snooze_until.is_some_and(|t| t > now)
+}
+
+/// «Напомнить завтра»: молчим `secs` секунд и забываем, о какой версии уже
+/// говорили, - после срока уведомление всплывёт снова, а не пропадёт насовсем.
+pub fn snooze_update(now: u64, secs: u64) -> Result<Settings, String> {
+    with_settings_strict(|s| {
+        s.update_snooze_until = Some(now + secs);
+        s.update_notified = None;
+        Ok(())
+    })
+}
+
 pub fn set_update_notified(version: &str) -> Result<Settings, String> {
     with_settings_strict(|s| {
         s.update_notified = Some(version.to_string());
@@ -1143,6 +1162,20 @@ pub fn set_route_mode(mode: String) -> Result<Settings, String> {
 mod tests {
     use super::*;
     use crate::apps::LaunchKind;
+
+    #[test]
+    fn update_snooze_expires() {
+        let mut s = Settings::default();
+        assert!(!update_snoozed(&s, 1000), "без отсрочки - не молчим");
+        s.update_snooze_until = Some(2000);
+        assert!(update_snoozed(&s, 1999));
+        assert!(!update_snoozed(&s, 2000), "срок вышел - показываем снова");
+        assert!(!update_snoozed(&s, 5000));
+        // Старые настройки без поля читаются, поле в файл не попадает пустым.
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.update_snooze_until, None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("update_snooze_until"));
+    }
 
     #[test]
     fn broken_settings_are_backed_up_for_user_writes() {
