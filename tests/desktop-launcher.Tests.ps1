@@ -51,6 +51,13 @@ try {
     Assert-Equal $importOutput $null 'Dot-source produces no output'
     Assert-Equal ([Console]::OutputEncoding.CodePage) $beforeOutputEncoding 'Dot-source preserves console encoding'
     Assert-Equal $script:RequestedPackages.Count 0 'Dot-source does not inspect or launch apps'
+    # The registry package repository is a fixture too (defined after dot-source,
+    # which brings the real reader).
+    $script:RepoPackages = @{}
+    function Get-ClaudeRepositoryPackage {
+        param([string]$Name)
+        if ($script:RepoPackages.ContainsKey($Name)) { return $script:RepoPackages[$Name] }
+    }
 
     $modernRoot = Join-Path $fixtureRoot 'AnthropicPBC.Claude_2.1_x64__test'
     $modernExe = Join-Path $modernRoot 'bin\Claude.exe'
@@ -80,6 +87,20 @@ try {
     $result = Resolve-ClaudeDesktopInstallation
     Assert-Equal $result.exe_path $legacyExe 'Known package exe fallback handles missing manifest'
     Assert-Equal $result.app_id $null 'Missing manifest never invents an app ID'
+
+    # Get-AppxPackage finds nothing (module failed to load), but the package is
+    # registered: the launcher finds it where Clod Helper does, in the registry.
+    $script:Packages.Clear()
+    $repoRoot = Join-Path $fixtureRoot 'AnthropicPBC.Claude_5.1.0.0_x64__fnn82j28hfe8t'
+    $repoExe = Join-Path $repoRoot 'app\Claude.exe'
+    New-FixtureFile $repoExe
+    [IO.File]::WriteAllText((Join-Path $repoRoot 'AppxManifest.xml'), '<Package><Applications><Application Id="Claude" Executable="app\Claude.exe"/></Applications></Package>')
+    $script:RepoPackages['AnthropicPBC.Claude'] = @([pscustomobject]@{ full_name = 'AnthropicPBC.Claude_5.1.0.0_x64__fnn82j28hfe8t'; root = $repoRoot })
+    $result = Resolve-ClaudeDesktopInstallation
+    Assert-Equal $result.exe_path $repoExe 'Registry package repository is used when Get-AppxPackage finds nothing'
+    Assert-Equal $result.app_id 'AnthropicPBC.Claude_fnn82j28hfe8t!Claude' 'Registry package keeps the manifest app ID'
+    Assert-Equal $result.kind 'msix' 'Registry package uses msix kind'
+    $script:RepoPackages.Clear()
 
     $script:Packages.Clear()
     $cliDirectory = Join-Path $fixtureRoot 'cli-only'
