@@ -742,12 +742,12 @@ pub fn start() -> Result<(), String> {
     let script = format!(
         "Start-ScheduledTask -TaskName '{TASK_NAME}'; Write-Output 'TASK_STARTED'"
     );
-    let out = run_ps(&script)
+    let out = run_ps_full(&script)
         .ok_or_else(|| "powershell.exe не выполнил запуск задачи".to_string())?;
-    if out.contains("TASK_STARTED") {
+    if out.stdout.contains("TASK_STARTED") {
         Ok(())
     } else {
-        Err(format!("Не удалось запустить задачу: {out}"))
+        Err(format!("Не удалось запустить задачу: {}", xml::ps_reason(&out)))
     }
 }
 
@@ -795,6 +795,20 @@ pub fn migrate_from_startup_vbs() {
 
 #[cfg(target_os = "windows")]
 fn run_ps(script: &str) -> Option<String> {
+    run_ps_full(script).map(|o| o.stdout)
+}
+
+/// Итог PowerShell: успех, stdout и stderr (там текст ошибки командлета).
+#[cfg(target_os = "windows")]
+pub(crate) struct PsOutput {
+    pub ok: bool,
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn run_ps_full(script: &str) -> Option<PsOutput> {
     use std::process::Command;
     // UTF-8-прелюдия обязательна: PowerShell 5.1 пишет в пайп OEM-кодировкой
     // (cp866 на русской Windows), и from_utf8_lossy превращает кириллицу
@@ -819,11 +833,16 @@ fn run_ps(script: &str) -> Option<String> {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     let out = cmd.output().ok()?;
-    Some(String::from_utf8_lossy(&out.stdout).to_string())
+    Some(PsOutput {
+        ok: out.status.success(),
+        code: out.status.code(),
+        stdout: String::from_utf8_lossy(&out.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+    })
 }
 
 #[cfg(not(target_os = "windows"))]
-pub use launchd::{is_registered, migrate_from_startup_vbs, register, start, status, stop_ignore_errors, unregister};
+pub use launchd::{exit_hint, is_registered, migrate_from_startup_vbs, register, start, status, stop_ignore_errors, unregister};
 
 /// Прокси не осталось: мост без них не запускается, и автозапуск крутил бы
 /// его по кругу. Снимаем задачу и затираем файл пула (там были логины и
@@ -968,6 +987,12 @@ mod launchd {
         macos::bootstrap(LABEL, &plist)
     }
 
+    /// Почему мост не поднялся: код выхода из `launchctl print` агента.
+    pub fn exit_hint() -> Option<String> {
+        let (_, out) = macos::launchctl(&["print", &format!("{}/{LABEL}", macos::gui_domain())]);
+        super::launchd_exit_hint(&out)
+    }
+
     /// Выгрузить агент - иначе KeepAlive поднял бы убитый мост через 5 секунд.
     pub fn stop_ignore_errors() {
         macos::bootout(LABEL);
@@ -984,6 +1009,39 @@ mod launchd {
 
     /// На macOS легаси-автозапуска (.vbs) не было - мигрировать нечего.
     pub fn migrate_from_startup_vbs() {}
+}
+
+/// Подсказка из вывода `launchctl print`: «last exit code = 78: …» - с чем
+/// вышел процесс моста (без неё отчёт «процесс моста не появился» ничего не
+/// говорит о причине). 0 и «(never exited)» - не причина.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+pub(crate) fn launchd_exit_hint(print: &str) -> Option<String> {
+    let line = print.lines().map(str::trim).find(|l| l.starts_with("last exit code"))?;
+    let value = line.split_once('=')?.1.trim();
+    if value.is_empty() || value == "0" || value.starts_with("(never") {
+        return None;
+    }
+    Some(format!("launchd: код выхода {}", value.chars().take(80).collect::<String>()))
+}
+
+/// Windows: код последнего запуска задачи здесь не разбираем.
+#[cfg(target_os = "windows")]
+pub fn exit_hint() -> Option<String> {
+    None
+}
+
+#[cfg(test)]
+mod exit_hint_tests {
+    use super::launchd_exit_hint;
+
+    #[test]
+    fn launchd_exit_code_becomes_hint() {
+        let out = "gui/501/ru.iimperium.clodbridge = {\n\tstate = not running\n\tlast exit code = 78: EX_CONFIG\n}";
+        assert_eq!(launchd_exit_hint(out).as_deref(), Some("launchd: код выхода 78: EX_CONFIG"));
+        assert_eq!(launchd_exit_hint("\tlast exit code = (never exited)\n"), None);
+        assert_eq!(launchd_exit_hint("\tlast exit code = 0\n"), None);
+        assert_eq!(launchd_exit_hint("Could not find service"), None);
+    }
 }
 
 #[cfg(test)]
