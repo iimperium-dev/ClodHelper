@@ -28,12 +28,39 @@ use tauri_plugin_notification::NotificationExt;
 use crate::conn_log::{self, Kind};
 use crate::shim::{self, LISTEN_PORT};
 
+/// Windows: серая «C» для тёмной панели задач и тёмная для светлой.
+/// Светлые генерирует scripts/gen-tray-icons-win.mjs.
 #[cfg(not(target_os = "macos"))]
-const TRAY_OK: &[u8] = include_bytes!("../icons/tray-ok.png");
-#[cfg(not(target_os = "macos"))]
-const TRAY_WARN: &[u8] = include_bytes!("../icons/tray-warn.png");
-#[cfg(not(target_os = "macos"))]
-const TRAY_DOWN: &[u8] = include_bytes!("../icons/tray-down.png");
+const TRAY_WIN: [(&str, &[u8]); 6] = [
+    ("tray-ok.png", include_bytes!("../icons/tray-ok.png")),
+    ("tray-warn.png", include_bytes!("../icons/tray-warn.png")),
+    ("tray-down.png", include_bytes!("../icons/tray-down.png")),
+    ("tray-ok-light.png", include_bytes!("../icons/tray-ok-light.png")),
+    ("tray-warn-light.png", include_bytes!("../icons/tray-warn-light.png")),
+    ("tray-down-light.png", include_bytes!("../icons/tray-down-light.png")),
+];
+
+/// Имя файла значка трея Windows: состояние x светлая ли панель задач.
+#[allow(dead_code)]
+fn win_tray_file(state: BridgeState, light_taskbar: bool) -> &'static str {
+    match (state, light_taskbar) {
+        (BridgeState::Ok, false) => "tray-ok.png",
+        (BridgeState::Warn, false) => "tray-warn.png",
+        (BridgeState::Down, false) => "tray-down.png",
+        (BridgeState::Ok, true) => "tray-ok-light.png",
+        (BridgeState::Warn, true) => "tray-warn-light.png",
+        (BridgeState::Down, true) => "tray-down-light.png",
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn taskbar_light() -> bool {
+    crate::win::taskbar_is_light()
+}
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+fn taskbar_light() -> bool {
+    false
+}
 
 /// macOS: «C» в цвет строки меню + цветная точка состояния (зелёная /
 /// жёлтая / красная). Template-картинку с цветной точкой сделать нельзя:
@@ -81,10 +108,11 @@ fn tray_icon_for(state: BridgeState) -> (&'static [u8], bool, u8) {
         }
     }
     #[cfg(not(target_os = "macos"))]
-    match state {
-        BridgeState::Ok => (TRAY_OK, false, 0),
-        BridgeState::Warn => (TRAY_WARN, false, 1),
-        BridgeState::Down => (TRAY_DOWN, false, 3),
+    {
+        // Тема панели может смениться на ходу: читаем на каждом тике, это дёшево.
+        let name = win_tray_file(state, taskbar_light());
+        let i = TRAY_WIN.iter().position(|(n, _)| *n == name).unwrap_or(0);
+        (TRAY_WIN[i].1, false, i as u8)
     }
 }
 
@@ -736,7 +764,17 @@ fn measure_connect_ms(addr: &str) -> Option<u128> {
 
 #[cfg(test)]
 mod tests {
-    use super::{extra_poll_due, merge_listener, proxy_toast_text, vpn_toast_due, vpn_toast_text, BypassHealth, HIDDEN_EXTRA_EVERY_TICKS};
+    use super::{win_tray_file, BridgeState, extra_poll_due, merge_listener, proxy_toast_text, vpn_toast_due, vpn_toast_text, BypassHealth, HIDDEN_EXTRA_EVERY_TICKS};
+
+    #[test]
+    fn win_tray_file_picks_by_state_and_taskbar() {
+        assert_eq!(win_tray_file(BridgeState::Ok, false), "tray-ok.png");
+        assert_eq!(win_tray_file(BridgeState::Warn, false), "tray-warn.png");
+        assert_eq!(win_tray_file(BridgeState::Down, false), "tray-down.png");
+        assert_eq!(win_tray_file(BridgeState::Ok, true), "tray-ok-light.png");
+        assert_eq!(win_tray_file(BridgeState::Warn, true), "tray-warn-light.png");
+        assert_eq!(win_tray_file(BridgeState::Down, true), "tray-down-light.png");
+    }
 
     #[test]
     fn proxy_toast_texts_are_short_and_plain() {
