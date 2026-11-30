@@ -486,6 +486,9 @@ export function StatusProvider({ children }: { children: ReactNode }) {
           globalProxyEnv().then((v) => fresh() && setEnv(v)).catch(() => {}),
           bridgeExeLegacy().then((v) => fresh() && setExeLegacy(v)).catch(() => {}),
           bridgeVersions().then((v) => fresh() && setVersions(v)).catch(() => {}),
+          // Сразу, не дожидаясь моста: при показе скрытого окна (трей-попап)
+          // «работает / остановлен» иначе висел бы прежним, пока идёт опрос.
+          shimStatus().then((v) => fresh() && setStatus(v)).catch(() => {}),
         ]
       : [];
     // Монитор трея присылает /healthz событием каждые 5 с - сами опрашиваем
@@ -511,7 +514,7 @@ export function StatusProvider({ children }: { children: ReactNode }) {
         return false;
       });
     // Мост не ответил - нужен честный статус процесса прямо сейчас.
-    if (full || !healthOk || t % PROCESS_SCAN_EVERY_TICKS === 0) {
+    if (!full && (!healthOk || t % PROCESS_SCAN_EVERY_TICKS === 0)) {
       slow.push(shimStatus().then((v) => fresh() && setStatus(v)).catch(() => {}));
     }
     // Автонастройку сайтов может молча сбросить другая программа (VPN,
