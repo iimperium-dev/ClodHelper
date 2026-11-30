@@ -88,3 +88,47 @@ test("медленный запуск: знак программы и «Пров
   await expect(page.getByRole("status").getByText("Проверяю…")).toHaveCount(0);
   expect(errors).toEqual([]);
 });
+
+test("скрытое окно не теряет проверку пула: круг пропущен - проверка сразу при показе", async ({ page }) => {
+  await page.clock.install();
+  await page.addInitScript(() => {
+    const w = window as unknown as Win & { __pings: number };
+    w.__hidden = false;
+    w.__pings = 0;
+    Object.defineProperty(document, "hidden", { get: () => w.__hidden });
+    Object.defineProperty(document, "visibilityState", { get: () => (w.__hidden ? "hidden" : "visible") });
+    document.hasFocus = () => !w.__hidden;
+    // Считаем вызовы proxies_ping, обернув invoke стенда.
+    let internals: { invoke: (c: string, a?: unknown) => Promise<unknown> } | undefined;
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      configurable: true,
+      get: () => internals,
+      set: (v) => {
+        const inner = v.invoke;
+        v.invoke = (c: string, a?: unknown) => {
+          if (c === "proxies_ping") w.__pings++;
+          return inner(c, a);
+        };
+        internals = v;
+      },
+    });
+  });
+  const errors = await open(page);
+  const pings = () => page.evaluate(() => (window as unknown as { __pings: number }).__pings);
+  await expect.poll(pings).toBeGreaterThan(0);
+  const before = await pings();
+  await page.evaluate(() => {
+    (window as unknown as Win).__hidden = true;
+  });
+  // Окно скрыто дольше круга проверки (5 минут): сама проверка не идёт.
+  await page.clock.fastForward(6 * 60_000);
+  await page.waitForTimeout(300);
+  expect(await pings()).toBe(before);
+  // Показали - пропущенная проверка сразу.
+  await page.evaluate(() => {
+    (window as unknown as Win).__hidden = false;
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect.poll(pings).toBe(before + 1);
+  expect(errors).toEqual([]);
+});

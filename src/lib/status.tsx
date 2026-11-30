@@ -341,7 +341,10 @@ export function StatusProvider({ children }: { children: ReactNode }) {
       if (recheck.current !== null) window.clearTimeout(recheck.current);
       recheck.current = list.some((p) => p.ms === null)
         ? window.setTimeout(() => {
+            // Окно скрыто - повторный замер при показе, а не никогда: иначе
+            // мигнувший прокси висел бы «не отвечает» до следующего круга.
             if (!document.hidden) void refreshPoolPingRef.current();
+            else pingWanted.current = true;
           }, POOL_RECHECK_MS)
         : null;
     } catch {
@@ -543,8 +546,11 @@ export function StatusProvider({ children }: { children: ReactNode }) {
     const id = window.setInterval(() => {
       if (!document.hidden) void refresh(false);
     }, POLL_INTERVAL_MS);
+    // Скрытое окно круг пропускает, но запоминает: покажут - проверит сразу.
+    // Трей-попап открывают на секунды, и без этого его пул не обновлялся бы.
     const pingId = window.setInterval(() => {
       if (!document.hidden) void refreshPoolPing();
+      else pingWanted.current = true;
     }, POOL_PING_INTERVAL_MS);
     const onShown = () => {
       if (windowHidden()) return;
