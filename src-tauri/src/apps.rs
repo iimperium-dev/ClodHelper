@@ -922,31 +922,103 @@ fn launch_exe(p: &AppProfile, extra: &[&str]) -> Result<(), String> {
     }
 
     if p.id == TELEGRAM_ID {
-        // Прокси Telegram - в его настройках (SOCKS моста), флагов он не знает.
-        let mut cmd = Command::new(&exe);
-        apply_no_window(&mut cmd);
-        cmd.spawn().map_err(|e| format!("Не удалось запустить Telegram: {e}"))?;
-        return Ok(());
+        // Прокси Telegram - в его настройках (SOCKS моста), флагов он не знает:
+        // Telegram из Store можно открыть и простой активацией пакета.
+        return spawn_app(
+            Path::new(&exe),
+            |prog| {
+                let mut cmd = Command::new(prog);
+                apply_no_window(&mut cmd);
+                cmd
+            },
+            "Telegram",
+            true,
+        );
     }
-    let mut cmd = Command::new(&exe);
-    cmd.arg(format!("--proxy-server={proxy}"));
-    cmd.args(WEBRTC_FLAGS);
-    cmd.args(extra);
-    // env для дочерних процессов (терминал → Claude Code → bash/node/git).
-    cmd.env("HTTP_PROXY", &proxy);
-    cmd.env("HTTPS_PROXY", &proxy);
-    cmd.env("http_proxy", &proxy);
-    cmd.env("https_proxy", &proxy);
-    // NO_PROXY: локалхост и служебные - не гонять через мост.
-    cmd.env("NO_PROXY", "localhost,127.0.0.1,::1");
-    // macOS: программа не из бандла (CLI и т.п.) - с полным PATH шелла,
-    // чтобы её дочерние node/git находились.
-    #[cfg(not(target_os = "windows"))]
-    cmd.env("PATH", crate::macos::user_path());
-    apply_no_window(&mut cmd);
-    cmd.spawn()
-        .map_err(|e| format!("Не удалось запустить {}: {e}", p.name))?;
-    Ok(())
+    spawn_app(
+        Path::new(&exe),
+        |prog| {
+            let mut cmd = Command::new(prog);
+            cmd.arg(format!("--proxy-server={proxy}"));
+            cmd.args(WEBRTC_FLAGS);
+            cmd.args(extra);
+            // env для дочерних процессов (терминал → Claude Code → bash/node/git).
+            cmd.env("HTTP_PROXY", &proxy);
+            cmd.env("HTTPS_PROXY", &proxy);
+            cmd.env("http_proxy", &proxy);
+            cmd.env("https_proxy", &proxy);
+            // NO_PROXY: локалхост и служебные - не гонять через мост.
+            cmd.env("NO_PROXY", "localhost,127.0.0.1,::1");
+            // macOS: программа не из бандла (CLI и т.п.) - с полным PATH шелла,
+            // чтобы её дочерние node/git находились.
+            #[cfg(not(target_os = "windows"))]
+            cmd.env("PATH", crate::macos::user_path());
+            apply_no_window(&mut cmd);
+            cmd
+        },
+        &p.name,
+        // Своя программа без флага прокси пошла бы мимо моста - не открываем.
+        false,
+    )
+}
+
+/// Отказ Windows открыть файл: «Отказано в доступе» (os error 5).
+fn is_access_denied(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(5)
+}
+
+/// Запустить программу командой `build(путь)`.
+///
+/// Windows: exe из пакета Store (папка WindowsApps) открывается напрямую не
+/// у всех - у папки пакета бывает только право запуска «для самого пакета»,
+/// и CreateProcess отвечает «Отказано в доступе» (os error 5). Тогда та же
+/// команда идёт через псевдоним запуска пакета (%LOCALAPPDATA%\Microsoft\
+/// WindowsApps\имя.exe): он запускает тот же exe и передаёт ему аргументы и
+/// переменные - прокси сохраняется (проверено на Codex: все соединения через
+/// мост). Псевдонима нет, а флаги программе не нужны (`plain_ok`) -
+/// активация пакета через shell:AppsFolder.
+#[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+fn spawn_app(exe: &Path, build: impl Fn(&Path) -> Command, name: &str, plain_ok: bool) -> Result<(), String> {
+    let err = match build(exe).spawn() {
+        Ok(_) => return Ok(()),
+        Err(e) => e,
+    };
+    #[cfg(target_os = "windows")]
+    if is_access_denied(&err) {
+        if let Some(store) = crate::win::store_launch_for(exe) {
+            tracing::info!("{name}: прямой запуск из пакета Store запрещён ({err}), запускаю через пакет");
+            let mut via_alias = None;
+            if let Some(alias) = &store.alias {
+                match build(alias).spawn() {
+                    Ok(_) => return Ok(()),
+                    Err(e) => via_alias = Some(e),
+                }
+            }
+            if plain_ok {
+                let mut cmd = Command::new("explorer.exe");
+                cmd.arg(format!("shell:AppsFolder\\{}", store.aumid));
+                return cmd
+                    .spawn()
+                    .map(|_| ())
+                    .map_err(|e| format!("Не удалось запустить {name}: {e}"));
+            }
+            return Err(store_denied_text(name, via_alias.as_ref()));
+        }
+    }
+    Err(format!("Не удалось запустить {name}: {err}"))
+}
+
+/// Текст, когда пакет Store не дал запустить программу с прокси.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn store_denied_text(name: &str, alias_err: Option<&std::io::Error>) -> String {
+    match alias_err {
+        Some(e) => format!("Не удалось запустить {name} через Microsoft Store: {e}"),
+        None => format!(
+            "Windows не даёт открыть {name} из Microsoft Store напрямую. Включите для него псевдоним \
+             в «Параметры → Приложения → Дополнительные параметры → Псевдонимы выполнения приложений» \
+             и нажмите «Открыть» снова"
+        ),
+    }
 }
 
 /// Windows: открыть адрес в браузере с теми же флагами, что и «Открыть».
@@ -1016,20 +1088,29 @@ fn launch_msix(p: &AppProfile) -> Result<(), String> {
     // Вход - как у остальных: выбранный прокси, «весь трафик» или умный.
     let proxy = launch_proxy_url(p);
 
+    // У части людей Windows не даёт открыть exe из WindowsApps напрямую
+    // (os error 5) - тогда spawn_app запускает его через псевдоним пакета
+    // с теми же флагами, а без псевдонима отвечает, что включить.
     if let Some(exe) = msix_main_exe(p) {
-        let mut cmd = Command::new(&exe);
-        cmd.arg(format!("--proxy-server={proxy}"));
-        cmd.args(WEBRTC_FLAGS);
-        // env - на случай если рантайм внутри (node/codex) читает их.
-        cmd.env("HTTP_PROXY", &proxy);
-        cmd.env("HTTPS_PROXY", &proxy);
-        cmd.env("http_proxy", &proxy);
-        cmd.env("https_proxy", &proxy);
-        cmd.env("NO_PROXY", "localhost,127.0.0.1,::1");
-        apply_no_window(&mut cmd);
-        cmd.spawn()
-            .map_err(|e| format!("Не удалось запустить {}: {e}", p.name))?;
-        return Ok(());
+        return spawn_app(
+            &exe,
+            |prog| {
+                let mut cmd = Command::new(prog);
+                cmd.arg(format!("--proxy-server={proxy}"));
+                cmd.args(WEBRTC_FLAGS);
+                // env - на случай если рантайм внутри (node/codex) читает их.
+                cmd.env("HTTP_PROXY", &proxy);
+                cmd.env("HTTPS_PROXY", &proxy);
+                cmd.env("http_proxy", &proxy);
+                cmd.env("https_proxy", &proxy);
+                cmd.env("NO_PROXY", "localhost,127.0.0.1,::1");
+                apply_no_window(&mut cmd);
+                cmd
+            },
+            &p.name,
+            // Без прокси Codex пошёл бы мимо моста: лучше понятный отказ.
+            false,
+        );
     }
 
     // Fallback: если не нашли exe в пакете - голая активация (без прокси, но
