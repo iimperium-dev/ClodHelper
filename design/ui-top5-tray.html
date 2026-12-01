@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Малые окна: пять новшеств</title>
+<style>
+  :root { --bg:#0b0d0c; --surface:#131715; --border:#252b28; --fg:#eef2ef; --dim:#9aa5a0; --faint:#6b7570; --em:#19d48f; --warn:#f0a43a; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.55 system-ui,"Segoe UI",sans-serif; }
+  main { max-width:1120px; margin:0 auto; padding:40px 16px 80px; }
+  h1 { font-size:28px; margin:0 0 8px; }
+  h2 { font-size:21px; margin:0 0 4px; }
+  h3 { font-size:15px; margin:24px 0 8px; color:var(--dim); font-weight:600; }
+  p { margin:0 0 10px; }
+  .lead { color:var(--dim); max-width:780px; }
+  section.f { margin-top:40px; padding:24px; background:var(--surface); border:1px solid var(--border); border-radius:14px; }
+  .meta { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:12px; margin:14px 0 18px; }
+  .meta div { padding:12px 14px; border:1px solid var(--border); border-radius:10px; }
+  .meta b { display:block; font-size:12px; color:var(--faint); font-weight:600; margin-bottom:2px; }
+  .shots { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:16px; align-items:start; }
+  figure { margin:0; }
+  figure img { width:100%; border:1px solid var(--border); border-radius:10px; background:#000; display:block; }
+  figcaption { font-size:13px; color:var(--dim); margin-top:6px; }
+  figcaption .tag { font-weight:600; color:var(--faint); }
+  figcaption .tag.after { color:var(--em); }
+  code { font:13px ui-monospace,Consolas,monospace; color:#cfe; background:#0f1312; padding:1px 5px; border-radius:5px; word-break:break-all; }
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  td,th { text-align:left; padding:8px 10px; border-top:1px solid var(--border); vertical-align:top; }
+  th { color:var(--faint); font-weight:600; font-size:12px; }
+  ul { margin:0; padding-left:20px; }
+  li { margin:4px 0; }
+  .num { color:var(--em); font-weight:700; margin-right:6px; }
+  .table-wrap { overflow-x:auto; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Малые окна: пять новшеств</h1>
+  <p class="lead">Трей, уведомления в углу, колокольчик, мастер первого запуска. Ветка <code>claude/ui-top5-tray-b4c1ad</code>. Сделано в два круга. В первом пять новшеств на стенде. Во втором: два аудита свежими глазами (новичок и дизайнер-редактор), контрольная ревизия кода и команды в Rust. Всё готово к выпуску, но вживую на Windows и Mac не проверялось.</p>
+  <p class="lead">Стенд: в папке worktree <code>npx vite --port 1447</code>, дальше ссылки под каждым новшеством.</p>
+
+  <section class="f">
+    <h2><span class="num">1</span>Трей объясняет сбой и чинит в один клик</h2>
+    <p>Когда прокси не отвечает, трей называет прокси и причину, говорит, сколько длится сбой, и даёт одну кнопку под причину. Полный обрыв красный, перебои жёлтые. Остановка моста теперь спрашивает подтверждение.</p>
+    <div class="meta">
+      <div><b>Польза</b>Человек видит причину и действие прямо у часов, не открывая программу.</div>
+      <div><b>Что осталось</b>Rust не нужен. Проверить вживую на Windows и Mac.</div>
+      <div><b>Стенд</b><code>mock.html?view=tray&amp;platform=win&amp;down=all</code>, <code>&amp;down=1&amp;cause=auth</code>, <code>&amp;cause=bridge</code>, <code>&amp;restartfail</code></div>
+    </div>
+    <div class="shots">
+      <figure><img src="ui-top5-tray/before-tray-down.png" alt=""><figcaption><span class="tag">Было.</span> Жёлтая точка, причины нет.</figcaption></figure>
+      <figure><img src="ui-top5-tray/after-tray-all.png" alt=""><figcaption><span class="tag after">Стало.</span> Полный обрыв, совет и проверка.</figcaption></figure>
+      <figure><img src="ui-top5-tray/after-tray-auth.png" alt=""><figcaption><span class="tag after">Стало.</span> Какой прокси и что с ним, кнопка под причину.</figcaption></figure>
+      <figure><img src="ui-top5-tray/after-tray-stop.png" alt=""><figcaption><span class="tag after">Стало.</span> Остановка моста с подтверждением.</figcaption></figure>
+    </div>
+  </section>
+
+  <section class="f">
+    <h2><span class="num">2</span>Быстрый запуск приложений из трея</h2>
+    <p>Ряд «Открыть через мост»: Claude, VS Code и ещё одно приложение одним нажатием, плитка «Все» открывает программу. Если Claude открыт без прокси, трей предлагает перезапустить и показывает итог.</p>
+    <div class="meta">
+      <div><b>Польза</b>Самое частое действие, открыть Claude через мост, теперь в один клик.</div>
+      <div><b>Что осталось</b>Rust готов. Окно трея стало выше, 460 px: проверить на экране 1366x768 и при масштабе 150%.</div>
+      <div><b>Стенд</b><code>mock.html?view=tray&amp;platform=win</code>, <code>&amp;longnames</code>, <code>&amp;claudedirect</code>, <code>&amp;relaunchslow</code></div>
+    </div>
+    <div class="shots">
+      <figure><img src="ui-top5-tray/before-tray.png" alt=""><figcaption><span class="tag">Было.</span> Только состояние и цифры.</figcaption></figure>
+      <figure><img src="ui-top5-tray/after-tray-launch.png" alt=""><figcaption><span class="tag after">Стало.</span> Ряд запуска.</figcaption></figure>
+    </div>
+  </section>
+
+  <section class="f">
+    <h2><span class="num">3</span>Уведомления в углу с кнопками</h2>
+    <p>Обновление: «Обновить» и «Напомнить завтра». Новое уведомление «Прокси не отвечает» с проверкой прямо в карточке. Если связь не вернулась, совет написать продавцу. Когда связь вернулась, короткое «Прокси снова работает».</p>
+    <div class="meta">
+      <div><b>Польза</b>Решение принимается там, где человек увидел новость.</div>
+      <div><b>Что осталось</b>Rust готов: <code>update_snooze</code>, наши уведомления <code>proxy-down</code> / <code>proxy-back</code> вместо системных, с учётом «Не беспокоить». Проверить вживую показ, звук и клики. На Mac проверить, что окно-панель только прячется и программа не падает.</div>
+      <div><b>Стенд</b><code>mock.html?view=toast&amp;n=update-0.9.5</code>, <code>?view=toast&amp;n=proxy-down&amp;t=Прокси не отвечает&amp;s=Финляндия</code>, <code>&amp;testok</code>, <code>&amp;snoozefail</code></div>
+    </div>
+    <div class="shots">
+      <figure><img src="ui-top5-tray/before-toast-update.png" alt=""><figcaption><span class="tag">Было.</span> Только клик по карточке.</figcaption></figure>
+      <figure><img src="ui-top5-tray/after-toast-update.png" alt=""><figcaption><span class="tag after">Стало.</span> Две кнопки.</figcaption></figure>
+      <figure><img src="ui-top5-tray/after-toast-down.png" alt=""><figcaption><span class="tag after">Стало.</span> Прокси не отвечает, проверка на месте.</figcaption></figure>
+      <figure><img src="ui-top5-tray/after-toast-down-fail.png" alt=""><figcaption><span class="tag after">Стало.</span> Не помогло: совет, кнопки на местах.</figcaption></figure>
+    </div>
+  </section>
+
+  <section class="f">
+    <h2><span class="num">4</span>Колокольчик: история связи</h2>
+    <p>Вкладка «Связь»: итог дня и лента за неделю. Пока сбой идёт, точка на самом колокольчике и панель открывается сразу на «Связи».</p>
+    <div class="meta">
+      <div><b>Польза</b>Ответ на «это ночью отваливалось или показалось?» без логов и поддержки.</div>
+      <div><b>Что осталось</b>Rust готов: журнал <code>connection-events.jsonl</code> (7 дней, до 500 записей, без паролей), команда <code>connection_events</code>, событие <code>connection:changed</code>. Сбой, открытый до перезапуска программы, закрывается на первом здоровом тике. Проверить вживую, что после обрыва на 30 с в журнале есть пара записей.</div>
+      <div><b>Стенд</b><code>mock.html?still&amp;platform=win</code>, колокольчик; <code>&amp;events=ongoing|empty|fail|midnight|restart</code></div>
+    </div>
+    <div class="shots">
+      <figure><img src="ui-top5-tray/before-bell.png" alt=""><figcaption><span class="tag">Было.</span> Только рассылки.</figcaption></figure>
+      <figure><img src="ui-top5-tray/after-bell-conn.png" alt=""><figcaption><span class="tag after">Стало.</span> Итог дня и лента.</figcaption></figure>
+      <figure><img src="ui-top5-tray/after-bell-ongoing.png" alt=""><figcaption><span class="tag after">Стало.</span> Сбой идёт сейчас: точка на колокольчике.</figcaption></figure>
+    </div>
+  </section>
+
+  <section class="f">
+    <h2><span class="num">5</span>Мастер: где теперь живёт программа</h2>
+    <p>На последнем шаге настоящие значки трея и что значит их цвет, рисунок угла панели задач (на Mac строки меню) и кнопка «Закрепить значок». Если Claude Desktop не подключился, мастер честно говорит «Почти готово» и даёт кнопку «Подключить».</p>
+    <div class="meta">
+      <div><b>Польза</b>Новичок закрыл окно и знает, где искать программу.</div>
+      <div><b>Что осталось</b>Rust готов: <code>tray_pin</code> (Windows 11, реестр <code>NotifyIconSettings</code>, IsPromoted=1; на Windows 10 понятный отказ). Проверить, что Проводник подхватывает без перезапуска.</div>
+      <div><b>Стенд</b><code>mock.html?fresh&amp;platform=win</code> до «Готово» (без <code>platform=win</code> вид Mac); <code>&amp;pinfail</code>, <code>&amp;pinfail=human</code>, <code>&amp;pinmissing</code>, <code>&amp;claudeerr</code></div>
+    </div>
+    <div class="shots">
+      <figure><img src="ui-top5-tray/before-wiz-4.png" alt=""><figcaption><span class="tag">Было.</span> Про трей ни слова.</figcaption></figure>
+      <figure><img src="ui-top5-tray/after-wizard-win.png" alt=""><figcaption><span class="tag after">Стало.</span> Windows: значки и «Закрепить значок».</figcaption></figure>
+      <figure><img src="ui-top5-tray/after-wizard-mac.png" alt=""><figcaption><span class="tag after">Стало.</span> Mac: строка меню, всё влезает в 700x580.</figcaption></figure>
+      <figure><img src="ui-top5-tray/after-wizard-claudeerr.png" alt=""><figcaption><span class="tag after">Стало.</span> Claude не подключился: «Почти готово».</figcaption></figure>
+    </div>
+  </section>
+
+  <section class="f">
+    <h2>Попутно: значок трея на светлой панели Windows</h2>
+    <p>Аудит нашёл, что на светлой панели задач серая буква почти пропадает и видна одна точка. Теперь при светлом режиме Windows значок с тёмной буквой, смена темы подхватывается на ходу.</p>
+    <div class="shots">
+      <figure><img src="ui-top5-tray/after-tray-icons.png" alt=""><figcaption>Сверху тёмная панель, снизу светлая. Третья строка - старый значок на светлой панели, четвёртая - новый.</figcaption></figure>
+    </div>
+  </section>
+
+  <section class="f">
+    <h2>Круг 2: что нашли и починили</h2>
+    <ul>
+      <li>Новичок: сбой не было видно на колокольчике; трей одинаково жёлтый при перебоях и полном обрыве; мост останавливался одним кликом; мастер писал «Всё работает», когда Claude не подключён; ошибка установки обрезалась.</li>
+      <li>Дизайнер: трей при многих карточках сжимался, а не прокручивался; тень уведомления обрезалась на светлом столе; мастер на Mac не влезал в 700x580; длинные тексты рассылок вылезали за край; анимации длинные и с отскоком; свечения и пульсы.</li>
+      <li>Ревизия кода: после перезапуска программы сбой в журнале не закрывался; при ошибке перезапуска трей писал «перезапущен»; гонки при скрытии окна трея и двойном клике; ошибка закрепления значка терялась.</li>
+      <li>Не трогали, это решения владельца: подписи цифр в трее, английская страна на первом шаге мастера, счётчик шагов мастера, переключатели статистики по умолчанию.</li>
+    </ul>
+    <h3>Коммиты</h3>
+    <div class="table-wrap">
+    <table>
+      <tr><th>Коммит</th><th>Что</th></tr>
+      <tr><td><code>87e44ef</code></td><td>Трей: причина сбоя</td></tr>
+      <tr><td><code>b22805f</code></td><td>Трей: быстрый запуск (нужен 87e44ef)</td></tr>
+      <tr><td><code>2e89232</code></td><td>Уведомления в углу</td></tr>
+      <tr><td><code>450e0b4</code></td><td>Колокольчик: история связи</td></tr>
+      <tr><td><code>b1914f2</code></td><td>Мастер: значок у часов</td></tr>
+      <tr><td><code>4dc7c26</code></td><td>Rust: команды для всех пяти</td></tr>
+      <tr><td><code>6e929c1</code></td><td>Значок трея на светлой панели Windows</td></tr>
+      <tr><td><code>e70b61d</code></td><td>Журнал связи после перезапуска</td></tr>
+      <tr><td><code>f23eff9</code> .. <code>b8289e8</code></td><td>Круг 2: стенд, трей, уведомления, колокольчик, мастер, общие тесты</td></tr>
+    </table>
+    </div>
+    <h3>Кандидаты, которые не вошли в пятёрку</h3>
+    <ul>
+      <li>Переключение прокси прямо из трея.</li>
+      <li>Пауза моста на 15 мин или час.</li>
+      <li>Страна выхода и IP в трее, копирование IP одним нажатием.</li>
+      <li>Мастер сам замечает прокси в буфере обмена; несколько прокси сразу.</li>
+      <li>«Обновить при выходе», размер и время обновления.</li>
+      <li>Группировка уведомлений, фильтры в колокольчике, горячая клавиша для трея.</li>
+    </ul>
+  </section>
+</main>
+</body>
+</html>
