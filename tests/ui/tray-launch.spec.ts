@@ -18,7 +18,7 @@ const w = (page: Page) =>
     return { __launched: x.__launched, __relaunched: x.__relaunched };
   });
 
-test("трей: ряд запуска - Claude первым, три значка и «Ещё 2»", async ({ page }) => {
+test("трей: ряд запуска - Claude первым, три значка и «+2»", async ({ page }) => {
   const errors = await open(page);
   const row = page.getByTestId("tray-launch");
   await expect(row).toBeVisible();
@@ -28,7 +28,7 @@ test("трей: ряд запуска - Claude первым, три значка
     "Открыть Claude Desktop через мост",
     "Открыть VS Code через мост",
     "Открыть ChatGPT Codex через мост",
-    "Ещё 2 - открыть Clod Helper",
+    "Все приложения - открыть Clod Helper",
   ]);
   // Слово «Терминал» в трее не нужно (app.spec).
   await expect(page.getByText("Терминал")).toHaveCount(0);
@@ -73,6 +73,7 @@ test("трей: перезапуск не вышел - причина видна
 test("трей: мост остановлен - значки неактивны, причина вместо подписи", async ({ page }) => {
   const errors = await open(page);
   await page.getByRole("button", { name: "Остановить мост" }).click();
+  await page.getByRole("button", { name: "Остановить", exact: true }).click();
   const row = page.getByTestId("tray-launch");
   await expect(row.getByText("Сначала запустите мост")).toBeVisible();
   const claude = page.getByRole("button", { name: "Открыть Claude Desktop через мост" });
@@ -109,18 +110,18 @@ test("трей: ни один прокси не работает - ряда за
   expect(e2).toEqual([]);
 });
 
-test("трей: длинные имена не из таблицы - последнее слово", async ({ page }) => {
+test("трей: длинные имена не из таблицы - первое слово", async ({ page }) => {
   const errors = await open(page, "longnames");
   const row = page.getByTestId("tray-launch");
-  await expect(row.getByText("Desktop", { exact: true })).toBeVisible();
-  await expect(row.getByText("Browser", { exact: true })).toBeVisible();
+  await expect(row.getByText("Telegram", { exact: true })).toBeVisible();
+  await expect(row.getByText("Yandex", { exact: true })).toBeVisible();
   expect(errors).toEqual([]);
 });
 
 test("трей: список приложений обновляется при показе окна", async ({ page }) => {
   const errors = await open(page);
   const row = page.getByTestId("tray-launch");
-  await expect(row.getByRole("button", { name: "Ещё 2 - открыть Clod Helper" })).toBeVisible();
+  await expect(row.getByRole("button", { name: "Все приложения - открыть Clod Helper" })).toBeVisible();
   await page.evaluate(() => {
     const w = window as unknown as { __mockApps: { id: string; installed: boolean }[] };
     w.__mockApps.find((a) => a.id === "telegram")!.installed = false;
@@ -128,7 +129,7 @@ test("трей: список приложений обновляется при 
     (window as unknown as { __emit: (e: string, p: unknown) => void }).__emit("tauri://focus", null);
   });
   // Приложений стало три: «Ещё» больше нет.
-  await expect(row.getByRole("button", { name: /^Ещё/ })).toHaveCount(0);
+  await expect(row.getByRole("button", { name: /^Все приложения/ })).toHaveCount(0);
   expect(errors).toEqual([]);
 });
 
@@ -151,4 +152,43 @@ test("трей: короткие имена под значками", async ({ p
   const row = page.getByTestId("tray-launch");
   await expect(row.getByText("Codex", { exact: true })).toBeVisible();
   await expect(row.getByText("Claude", { exact: true })).toBeVisible();
+});
+
+test("трей: после «Перезапустить» на плитке Claude - «Открыт»", async ({ page }) => {
+  const errors = await open(page, "claudedirect");
+  await page.getByRole("button", { name: "Открыть Claude Desktop через мост" }).click();
+  await page.getByRole("button", { name: "Перезапустить", exact: true }).click();
+  await expect(page.getByTestId("tray-launch").getByText("Открыт", { exact: true })).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test("трей: ошибка перезапуска не теряется, если окно спрятали и показали снова", async ({ page }) => {
+  const errors = await open(page, "claudedirect&relaunchfail&relaunchslow");
+  await page.getByRole("button", { name: "Открыть Claude Desktop через мост" }).click();
+  await page.getByRole("button", { name: "Перезапустить", exact: true }).click();
+  const emit = (e: string) => page.evaluate((n) => (window as unknown as { __emit: (e: string, p: unknown) => void }).__emit(n, null), e);
+  await emit("tauri://blur");
+  await page.waitForTimeout(1300);
+  await emit("tauri://focus");
+  await expect(page.getByText(/не закрылся - закройте его/)).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test("трей: короткие имена - общий хвост отбрасываем, иначе берём последнее слово", async ({ page }) => {
+  const errors = await open(page);
+  await page.evaluate(() => {
+    const w = window as unknown as { __mockApps: Record<string, unknown>[]; __emit: (e: string, p: unknown) => void };
+    const base = w.__mockApps[3];
+    w.__mockApps.forEach((a) => ((a as { installed: boolean }).installed = false));
+    for (const [id, name] of [["a1", "Telegram Desktop"], ["a2", "Yandex Browser"], ["a3", "Mozilla Firefox"], ["a4", "Microsoft Teams"]]) {
+      w.__mockApps.push({ ...base, id, name, installed: true });
+    }
+    w.__emit("tauri://focus", null);
+  });
+  const row = page.getByTestId("tray-launch");
+  await expect(row.getByText("Telegram", { exact: true })).toBeVisible();
+  await expect(row.getByText("Yandex", { exact: true })).toBeVisible();
+  await expect(row.getByText("Firefox", { exact: true })).toBeVisible();
+  await expect(row.getByText("Teams", { exact: true })).toBeVisible();
+  expect(errors).toEqual([]);
 });

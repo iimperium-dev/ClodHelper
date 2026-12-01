@@ -26,11 +26,18 @@ const SHORT: Record<string, string> = {
   "Visual Studio Code": "VS Code",
 };
 
-/** Короткое имя под значком: таблица известных, иначе длинное многословное - последнее слово. */
+/** Общие хвосты имён: «Telegram Desktop», «Yandex Browser» - смысл в первом слове. */
+const TAILS = new Set(["desktop", "browser", "app", "client", "messenger"]);
+
+/** Короткое имя под значком: таблица известных; длинное многословное - первое слово, если последнее общее
+    («Telegram Desktop» - «Telegram»), иначе последнее («Mozilla Firefox» - «Firefox»). */
 export function shortName(name: string): string {
   if (SHORT[name]) return SHORT[name];
   const words = name.trim().split(/\s+/);
-  if (words.length > 1 && name.length > 9) return words[words.length - 1];
+  if (words.length > 1 && name.length > 9) {
+    const last = words[words.length - 1];
+    return TAILS.has(last.toLowerCase()) ? words[0] : last;
+  }
   return name;
 }
 
@@ -93,21 +100,8 @@ const without = (s: Cell, id: string): Cell => {
   (вопрос с кнопкой «Перезапустить»; не вышло - текст ошибки), но в столбик:
   в окне трея 280 px, строка с кнопкой там не помещается.
 */
-function TrayNote({ text, restart, onRestart, onClose }: { text: string; restart: boolean; onRestart: () => Promise<unknown>; onClose: () => void }) {
-  const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState<string | null>(null);
-  const offer = restart && !failed;
-  const run = async () => {
-    setBusy(true);
-    try {
-      await onRestart();
-      onClose();
-    } catch (e) {
-      setFailed(String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
+function TrayNote({ text, restart, busy, onRestart, onClose }: { text: string; restart: boolean; busy: boolean; onRestart: () => void; onClose: () => void }) {
+  const offer = restart;
   return (
     <div
       role={offer ? "status" : "alert"}
@@ -118,7 +112,7 @@ function TrayNote({ text, restart, onRestart, onClose }: { text: string; restart
     >
       <div className="flex items-start gap-2">
         <AlertTriangle className={cn("mt-0.5 h-3.5 w-3.5 shrink-0", offer ? "text-vb-warn" : "text-vb-loss")} aria-hidden />
-        <span className="min-w-0 flex-1 break-words">{failed ?? text}</span>
+        <span className="min-w-0 flex-1 break-words">{text}</span>
         {!busy && (
           <button
             type="button"
@@ -133,7 +127,7 @@ function TrayNote({ text, restart, onRestart, onClose }: { text: string; restart
       {offer && (
         <button
           type="button"
-          onClick={() => void run()}
+          onClick={onRestart}
           disabled={busy}
           className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-vb-border bg-vb-surface-2 px-3 py-1.5 text-[12px] font-medium text-vb-fg transition-colors hover:border-vb-border-strong active:scale-[0.97] disabled:opacity-60"
         >
@@ -156,6 +150,9 @@ export function TrayLaunch({ apps, icons, running, hidden, onOpenMain }: Props) 
   // Таймер «Открыт» - по одному на плитку; новый запуск отменяет старый, при уходе чистим все.
   const timers = useRef<Record<string, number>>({});
   const busy = useRef<Set<string>>(new Set());
+  // Перезапуск идёт для плитки (не теряется, если окно спрятали и показали снова).
+  const [relaunching, setRelaunching] = useState<string | null>(null);
+  const relaunchBusy = useRef(false);
   useEffect(
     () => () => {
       Object.values(timers.current).forEach((t) => window.clearTimeout(t));
@@ -181,6 +178,34 @@ export function TrayLaunch({ apps, icons, running, hidden, onOpenMain }: Props) 
   const cells = apps ? (more ? apps.slice(0, MAX_CELLS - 1) : apps) : [];
   const enabled = running === true;
 
+  /** Плитка показывает «Открыт» две секунды. */
+  const markDone = (id: string) => {
+    const old = timers.current[id];
+    if (old !== undefined) window.clearTimeout(old);
+    setState((s) => ({ ...s, [id]: "done" }));
+    timers.current[id] = window.setTimeout(() => {
+      delete timers.current[id];
+      setState((s) => without(s, id));
+    }, 2000);
+  };
+
+  /** Перезапуск приложения с мостом. Итог держим здесь: если окно спрятали, он не теряется. */
+  const relaunch = async (id: string) => {
+    if (relaunchBusy.current) return;
+    relaunchBusy.current = true;
+    setRelaunching(id);
+    try {
+      await appsRelaunch(id);
+      markDone(id);
+      setNote(null);
+    } catch (e) {
+      setNote({ id, text: String(e), restart: false });
+    } finally {
+      relaunchBusy.current = false;
+      setRelaunching(null);
+    }
+  };
+
   const launch = async (app: AppProfileStatus) => {
     // Пока плитка запускается, повторный клик игнорируем.
     if (busy.current.has(app.id)) return;
@@ -194,11 +219,7 @@ export function TrayLaunch({ apps, icons, running, hidden, onOpenMain }: Props) 
     setState((s) => ({ ...s, [app.id]: "busy" }));
     try {
       await appsLaunch(app.id);
-      setState((s) => ({ ...s, [app.id]: "done" }));
-      timers.current[app.id] = window.setTimeout(() => {
-        delete timers.current[app.id];
-        setState((s) => without(s, app.id));
-      }, 2000);
+      markDone(app.id);
     } catch (e) {
       setState((s) => without(s, app.id));
       setNote({ id: app.id, text: String(e), restart: isRestartOffer(e) });
@@ -282,13 +303,14 @@ export function TrayLaunch({ apps, icons, running, hidden, onOpenMain }: Props) 
                 <button
                   type="button"
                   onClick={onOpenMain}
-                  aria-label={`Ещё ${more} - открыть Clod Helper`}
+                  aria-label="Все приложения - открыть Clod Helper"
+                  title="Все приложения - открыть Clod Helper"
                   className="flex min-w-0 flex-col items-center gap-1 rounded-lg px-1 pb-1.5 pt-2 transition-[transform,background-color] duration-150 hover:bg-vb-surface-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-vb-emerald/50 active:scale-[0.97]"
                 >
-                  <span className="grid h-9 w-9 place-items-center rounded-[22%] border border-vb-border bg-vb-surface text-vb-silver-dim">
+                  <span className={cn("grid h-9 w-9 place-items-center rounded-[22%] border border-vb-border bg-vb-surface", enabled ? "text-vb-silver-dim" : "text-vb-silver-faint opacity-60")}>
                     <span className="tnum text-[13px] font-semibold leading-none">+{more}</span>
                   </span>
-                  <span className="w-full truncate text-center text-[11px] leading-tight text-vb-silver-dim">Ещё</span>
+                  <span className={cn("w-full truncate text-center text-[11px] leading-tight", enabled ? "text-vb-silver" : "text-vb-silver-faint")}>Все</span>
                 </button>
               )}
             </div>
@@ -306,7 +328,8 @@ export function TrayLaunch({ apps, icons, running, hidden, onOpenMain }: Props) 
                     key={`${note.id}:${note.text}`}
                     text={note.text}
                     restart={note.restart}
-                    onRestart={() => appsRelaunch(note.id)}
+                    busy={relaunching === note.id}
+                    onRestart={() => void relaunch(note.id)}
                     onClose={() => setNote(null)}
                   />
                 </motion.div>
