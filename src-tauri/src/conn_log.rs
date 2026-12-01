@@ -15,11 +15,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter};
 
 /// Сколько хранить события.
 pub const KEEP_SECS: u64 = 7 * 86_400;
 /// Сколько записей хранить самое большее.
 pub const MAX_EVENTS: usize = 500;
+/// Сколько суток читать журнал при старте (весь, что хранится).
+pub const KEEP_SECS_DAYS: u32 = 7;
 const FILE: &str = "connection-events.jsonl";
 /// Метка прокси в журнале - не длиннее.
 const NAME_MAX: usize = 60;
@@ -52,6 +55,14 @@ pub struct ConnectionEvent {
     pub ms: Option<u32>,
 }
 
+/// Логин из адреса (без пароля): «http://user:pass@h:1» -> «user».
+fn login(url: &str) -> Option<&str> {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let (cred, _) = rest.rsplit_once('@')?;
+    let user = cred.split(':').next().unwrap_or("");
+    Some(user).filter(|u| !u.is_empty())
+}
+
 /// «http://user:pass@1.2.3.4:8000/» -> «1.2.3.4:8000».
 fn host_port(url: &str) -> String {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
@@ -72,10 +83,18 @@ pub fn clean_proxy(raw: &str) -> String {
 /// адресам - сопоставляем по host:port.
 pub fn display_name(labels: &HashMap<String, String>, url: &str) -> String {
     let key = host_port(url);
-    let label = labels
+    let mut same: Vec<(&String, &String)> = labels
         .iter()
-        .find(|(u, l)| !l.trim().is_empty() && host_port(u) == key)
-        .map(|(_, l)| l.as_str());
+        .filter(|(u, l)| !l.trim().is_empty() && host_port(u) == key)
+        .collect();
+    // Один шлюз с несколькими логинами: сперва по логину (мост свой адрес
+    // маскирует - тогда логина нет), иначе имя неоднозначно.
+    if same.len() > 1 {
+        if let Some(me) = login(url) {
+            same.retain(|(u, _)| login(u) == Some(me));
+        }
+    }
+    let label = if same.len() == 1 { Some(same[0].1.as_str()) } else { None };
     clean_proxy(label.unwrap_or(&key))
 }
 
@@ -140,14 +159,62 @@ fn log_path() -> Option<PathBuf> {
 /// Одна запись за раз: монитор пишет из своего потока, но мало ли.
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
+/// Окно для события «connection:changed» (его задаёт монитор при старте).
+static APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
+
+pub fn set_app(app: AppHandle) {
+    let _ = APP.set(app);
+}
+
+/// Что в журнале осталось «открытым» к концу: сбой без парного возвращения
+/// и последнее состояние VPN. Нужно монитору после перезапуска программы.
+#[derive(Debug, Default, PartialEq)]
+pub struct OpenState {
+    pub net_down: bool,
+    pub bridge_down: bool,
+    /// Имена прокси (как в журнале) с незакрытым proxy_down.
+    pub proxies_down: std::collections::HashSet<String>,
+    pub vpn_on: bool,
+}
+
+/// Свернуть события (по возрастанию времени) в OpenState.
+pub fn open_state(events: &[ConnectionEvent]) -> OpenState {
+    let mut st = OpenState::default();
+    for e in events {
+        let name = e.proxy.clone().unwrap_or_default();
+        match e.kind {
+            Kind::NetDown => st.net_down = true,
+            Kind::NetUp => st.net_down = false,
+            Kind::BridgeDown => st.bridge_down = true,
+            Kind::BridgeUp => st.bridge_down = false,
+            Kind::ProxyDown => {
+                st.proxies_down.insert(name);
+            }
+            Kind::ProxyUp => {
+                st.proxies_down.remove(&name);
+            }
+            Kind::VpnOn => st.vpn_on = true,
+            Kind::VpnOff => st.vpn_on = false,
+            Kind::ProxySlow | Kind::BridgeRestart => {}
+        }
+    }
+    st
+}
+
 /// Записать событие. Не падает: нет папки или диск полон - событие теряется.
 pub fn record(kind: Kind, proxy: Option<&str>, ms: Option<u32>) {
     let Some(path) = log_path() else { return };
     let now = crate::auto_update::now_secs();
     let ev = ConnectionEvent { t: now, kind, proxy: proxy.map(clean_proxy).filter(|p| !p.is_empty()), ms };
     let _g = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if let Err(e) = record_at(&path, ev, now) {
-        tracing::info!("журнал связи: {e}");
+    match record_at(&path, ev, now) {
+        // Колокольчик перечитывает журнал.
+        Ok(()) => {
+            if let Some(app) = APP.get() {
+                let _ = app.emit("connection:changed", ());
+            }
+        }
+        Err(e) => tracing::info!("журнал связи: {e}"),
     }
 }
 
@@ -236,6 +303,40 @@ mod tests {
         let line = std::fs::read_to_string(&path).unwrap().lines().last().unwrap().to_string();
         assert_eq!(line, format!("{{\"t\":{NOW},\"kind\":\"net_up\"}}"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn open_state_finds_unclosed_failures() {
+        let p = |t, kind, name: &str| ConnectionEvent { t, kind, proxy: Some(name.into()), ms: None };
+        let evs = vec![
+            ev(1, Kind::NetDown),
+            ev(2, Kind::NetUp),
+            ev(3, Kind::NetDown),
+            ev(4, Kind::BridgeDown),
+            ev(5, Kind::BridgeUp),
+            p(6, Kind::ProxyDown, "A"),
+            p(7, Kind::ProxyDown, "B"),
+            p(8, Kind::ProxyUp, "A"),
+            ev(9, Kind::VpnOn),
+            ev(10, Kind::ProxySlow),
+        ];
+        let st = open_state(&evs);
+        assert!(st.net_down && !st.bridge_down && st.vpn_on);
+        assert_eq!(st.proxies_down, ["B".to_string()].into_iter().collect());
+        assert_eq!(open_state(&[]), OpenState::default());
+        assert!(!open_state(&[ev(1, Kind::VpnOn), ev(2, Kind::VpnOff)]).vpn_on);
+    }
+
+    #[test]
+    fn same_gateway_different_logins() {
+        let mut labels = HashMap::new();
+        labels.insert("http://a:1@gw.example:80".to_string(), "Первый".to_string());
+        labels.insert("http://b:2@gw.example:80".to_string(), "Второй".to_string());
+        assert_eq!(display_name(&labels, "http://b@gw.example:80"), "Второй");
+        assert_eq!(display_name(&labels, "http://a:***@gw.example:80"), "Первый");
+        // Логина в адресе нет (мост его маскирует) - неоднозначно, берём host:port.
+        assert_eq!(display_name(&labels, "http://***@gw.example:80"), "gw.example:80");
+        assert_eq!(display_name(&labels, "http://c@gw.example:80"), "gw.example:80");
     }
 
     #[test]
