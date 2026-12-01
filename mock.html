@@ -47,6 +47,10 @@
   Трей (?view=tray): ?down=all - трей пишет «Прокси не отвечает», ?cause=auth|silent|... и ?down=1 - перебои
   с карточкой причины; ?pingslow - проверка 0,6 с; window.__heal=true - проверка найдёт всё рабочим;
   window.__emitted - события для главного окна (tray:proxy-intent), window.__mainShown - вызовы show_main_window.
+  ?down=all - тест соединения (shim_test) в окнах, кроме уведомления, падает: «Ни один прокси не ответил».
+  ?relaunchslow - apps_relaunch идёт 1 с; ?wizfail=bridge - установка падает на мосте (не на проверке прокси); window.__stops - вызовы shim_stop;
+  ?restartfail - shim_restart падает (трей: «Мост перезапущен» не пишется), window.__restarts - вызовы shim_restart;
+  window.__connOverride = [...] - connection_events отвечает этим списком; window.__emit("connection:changed") - журнал изменился.
   Трей, причина: ?rupin - Claude закреплён за вторым прокси (не за первым), и он в России: карточка «в России» должна быть.
   Трей, быстрый запуск: ряд значков берётся из apps_list (по умолчанию 5 приложений, в ряду 3 + «Ещё 2»);
   клик - apps_launch (window.__launched), ?claudedirect - вопрос «Перезапустить». Окно трея 332x460.
@@ -60,10 +64,10 @@
   позавчера (по часам от текущего дня; будущие отбрасываются); ?events=empty - журнал пуст, ?events=fail - команда
   падает, ?events=slow - ответ через 1,5 с, ?events=ongoing - связи нет уже 12 минут (net_down без пары, сбой идёт сейчас).
   ?events=missing - команды connection_events нет (вкладки «Связь» нет); ?events=proxyonly - открыт только сбой одного прокси;
-  ?events=midnight - сбой 23:50-00:20 через полночь; ?events=overlap - два сбоя внахлёст; ?events=stale - сбой без пары трёхдневной давности.
+  ?events=midnight - сбой 23:50-00:20 через полночь; ?events=overlap - два сбоя внахлёст; ?events=restart - мост перезапустился за 40 с (одна строка); ?events=stale - сбой без пары трёхдневной давности.
   События: net_down/net_up (ни один прокси не работает), bridge_down/bridge_up (мост), proxy_down/proxy_up (один прокси, только лента). window.__connCalls - вызовов команды. window.__emit("notices:open", "proxy-down") открывает вкладку «Связь».
   Мастер, «Готово»: блок «Программа остаётся у часов» (Windows - с кнопкой «Закрепить значок»; на Mac без ?platform=win - про строку меню).
-  tray_pin отвечает через 0,4 с, пишет window.__trayPinned = true; ?pinfail - tray_pin падает, ?pinmissing - команды нет (как в сборке без неё).
+  tray_pin отвечает через 0,4 с, пишет window.__trayPinned = true; ?pinfail - tray_pin падает (?pinfail=human - с понятным текстом из Rust), ?pinmissing - команды нет (как в сборке без неё).
   Используется тестами tests/ui (Playwright).
 -->
 <script>
@@ -370,7 +374,7 @@
     convertFileSrc: (p) => p,
     invoke: async (cmd, args) => {
       // Остановка и запуск моста: остановка идёт заметное время (кнопка со спиннером).
-      if (cmd === "shim_stop") { await wait(700); R.shim_status = { ...R.shim_status, running: false }; return 0; }
+      if (cmd === "shim_stop") { window.__stops = (window.__stops || 0) + 1; await wait(700); R.shim_status = { ...R.shim_status, running: false }; return 0; }
       if (cmd === "shim_start") { await wait(300); R.shim_status = { ...R.shim_status, running: true }; return 1; }
       // ?notask - задача автозапуска моста пропала; ?taskfail - «Исправить» не вышло.
       if (cmd === "bridge_task_register") {
@@ -439,7 +443,9 @@
       if (cmd === "tray_pin") {
         await wait(400);
         if (params.has("pinmissing")) throw "Command tray_pin not found"; // строкой, как отклоняет настоящий Tauri
-        if (params.has("pinfail")) throw "не удалось записать настройку значка";
+        // ?pinfail - техническая ошибка (в окне «Не вышло»); ?pinfail=human - понятный текст из Rust (показывается как есть).
+        if (params.get("pinfail") === "human") throw "Windows ещё не запомнила значок программы в трее. Запустите Clod Helper обычным способом, подождите минуту и нажмите ещё раз. На Windows 10 так закрепить нельзя.";
+        if (params.has("pinfail")) throw "Error: os error 5: Access is denied";
         window.__trayPinned = true;
         return null;
       }
@@ -587,7 +593,7 @@
         return null;
       }
       if (cmd === "apps_relaunch") {
-        await new Promise((r) => setTimeout(r, params.has("still") ? 60 : 700));
+        await new Promise((r) => setTimeout(r, params.has("relaunchslow") ? 1000 : params.has("still") ? 60 : 700));
         (window.__relaunched ||= []).push(args.id);
         if (params.has("relaunchfail")) throw "Claude Desktop не закрылся - закройте его и нажмите «Открыть»";
         if (args.id === "claude-desktop") window.__claudeRelaunched = true;
@@ -607,6 +613,7 @@
       if (cmd === "connection_events") {
         const ev = params.get("events");
         window.__connCalls = (window.__connCalls || 0) + 1;
+        if (window.__connOverride) return structuredClone(window.__connOverride);
         if (ev === "missing") throw "Command connection_events not found";
         if (ev === "slow") await wait(1500);
         if (ev === "fail") throw "Не удалось прочитать журнал связи";
@@ -629,6 +636,11 @@
           { t: at(0, 11, 5), kind: "proxy_down", proxy: FI }, { t: at(0, 11, 5) + 20, kind: "proxy_down", proxy: DE },
           { t: at(0, 11, 5) + 25, kind: "net_down" }, { t: at(0, 11, 9), kind: "net_up" },
           { t: at(0, 11, 9), kind: "proxy_up", proxy: FI }, { t: at(0, 11, 9) + 10, kind: "proxy_up", proxy: DE },
+        ];
+        // ?events=restart - мост остановился, перезапустился и поднялся за 40 с (одна строка «Мост перезапустился»).
+        if (ev === "restart") return [
+          { t: at(0, 9, 0), kind: "bridge_down" }, { t: at(0, 9, 0) + 15, kind: "bridge_restart" }, { t: at(0, 9, 0) + 40, kind: "bridge_up" },
+          { t: at(0, 8, 30), kind: "vpn_on" },
         ];
         // ?events=stale -сбой без пары трёхдневной давности (программу закрыли): не «идёт сейчас».
         if (ev === "stale") return [{ t: at(3, 10, 0), kind: "net_down" }];
@@ -671,6 +683,18 @@
       // window.__heal = true - следующая проверка находит все прокси рабочими.
       if (cmd === "plugin:event|emit") { (window.__emitted ||= []).push({ event: args.event, payload: args.payload }); return null; }
       if (cmd === "show_main_window") { window.__mainShown = (window.__mainShown || 0) + 1; return null; }
+      // ?restartfail - shim_restart падает; window.__restarts - сколько раз его вызвали.
+      if (cmd === "shim_restart") {
+        window.__restarts = (window.__restarts || 0) + 1;
+        await wait(200);
+        if (params.has("restartfail")) throw "Не удалось перезапустить мост: файл занят другой программой";
+        return null;
+      }
+      // ?down=all - ни один прокси не работает: тест соединения тоже не проходит.
+      if (cmd === "shim_test" && params.get("down") === "all" && params.get("view") !== "toast") {
+        await wait(300);
+        return { ok: false, latency_ms: null, external_ip: null, error: "Ни один прокси не ответил" };
+      }
       // Уведомление «Прокси не отвечает»: настоящий запрос через мост (shim_test) идёт 0,8 с; прошёл только при &testok.
       if (cmd === "shim_test" && params.get("view") === "toast") {
         await wait(800);
@@ -790,6 +814,10 @@
           }
           window.__emit("wizard:step", ph + ":start");
           await wait(step);
+          if (ph === "bridge" && params.get("wizfail") === "bridge") {
+            window.__emit("wizard:step", "bridge:err");
+            throw "Не удалось установить мост: файл занят другой программой";
+          }
           if (ph === "test" && params.has("wizfail")) {
             window.__emit("wizard:step", "test:err");
             throw "Прокси не ответил за 10 секунд (185.68.187.138:8000)";
