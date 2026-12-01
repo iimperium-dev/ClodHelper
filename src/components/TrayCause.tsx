@@ -21,9 +21,11 @@ export interface TrayProblem {
   title: string;
   /** Подпись под заголовком: что именно или с какого момента. */
   subtitle: string;
-  /** Подпись по частям: имя обрезается многоточием, хвост («не отвечает») - всегда виден. */
+  /** Подпись по частям: имя обрезается многоточием, хвост («: неверный пароль») - всегда виден. */
   subName?: string;
   subTail?: string;
+  /** Сколько ещё прокси с проблемой (кроме названного). */
+  subMore?: number;
   cause: ProxyCause;
   /** Самый важный проблемный прокси (для «Заменить пароль»). */
   url: string;
@@ -39,6 +41,28 @@ function sinceText(since: number | null, now: number): string {
   if (min < 1) return "началось только что";
   if (min < 60) return `уже ${min} мин`;
   return `с ${hhmm(since)}`;
+}
+
+/** Страна по-русски из кэша гео («FI» - «Финляндия»), иначе как записана. */
+function countryOf(g?: { country_code?: string; country_name?: string }): string | null {
+  const code = g?.country_code?.trim().toUpperCase();
+  if (code && /^[A-Z]{2}$/.test(code)) {
+    try {
+      const n = new Intl.DisplayNames(["ru"], { type: "region" }).of(code);
+      if (n && n !== code) return n;
+    } catch {
+      /* без названия */
+    }
+  }
+  return g?.country_name?.trim() || null;
+}
+
+/** Что с прокси, двумя-тремя словами для подписи под заголовком. */
+function whatOf(p: ProxyState, ru: boolean): string {
+  if (ru) return "Claude не откроется";
+  if (isAuthReason(p.reason)) return "неверный пароль";
+  if (/Мост не может/.test(p.reason ?? "")) return "мост не подключается";
+  return p.state === "down" ? "не отвечает" : "сбоит";
 }
 
 /** Главная проблема пула, если она есть. Самая важная - одна. */
@@ -102,7 +126,8 @@ export function useTrayProblem(): TrayProblem | null {
     // Важнее: не работает, потом «Claude из России не откроется», потом сбои.
     const rank = (x: (typeof items)[number]) => (x.p.state === "down" ? 0 : x.ru ? 1 : 2);
     const top = [...items].sort((a, b) => rank(a) - rank(b) || a.i - b.i)[0];
-    const name = labels[top.p.url] || top.p.host;
+    // Как назвать прокси: своё имя, иначе страна по-русски, иначе адрес.
+    const name = labels[top.p.url] || countryOf(geo[hostPort(top.p.url)]) || top.p.host;
     let cause = causeOf(top.p, { inRussia: top.ru, canAddSpare: pool.length < 5 });
     // Общая причина без подробностей: говорим, что это значит и что делать.
     if (all && cause.text === "Прокси не отвечает.") {
@@ -120,12 +145,15 @@ export function useTrayProblem(): TrayProblem | null {
         url: top.p.url,
       };
     }
-    const what = top.ru ? "в России" : isAuthReason(top.p.reason) ? "ошибка пароля" : top.p.state === "down" ? "не отвечает" : "сбоит";
+    const what = whatOf(top.p, top.ru);
+    const more = items.length - 1;
     return {
       level: "partial" as const,
       title: "Работает с перебоями",
-      subtitle: items.length > 1 ? `${name} и ещё ${items.length - 1}` : `${name} ${what}`,
-      ...(items.length > 1 ? { subName: name, subTail: ` и ещё ${items.length - 1}` } : { subName: name, subTail: ` ${what}` }),
+      subtitle: `${name}: ${what}${more > 0 ? ` и ещё ${more}` : ""}`,
+      subName: name,
+      subTail: `: ${what}`,
+      ...(more > 0 ? { subMore: more } : {}),
       cause,
       url: top.p.url,
     };
@@ -133,7 +161,18 @@ export function useTrayProblem(): TrayProblem | null {
   }, [running, key, all, labels, assign, poolDownSince, now, pool.length]);
 }
 
-type Done = { kind: "ok" } | { kind: "still"; better: boolean } | null;
+/** Итог: после перезапуска (by) и проверки. "checking" - мост перезапущен, ждём ответ. */
+type Done =
+  | { kind: "ok" }
+  | { kind: "checking" }
+  | { kind: "still"; better: boolean; by: CauseAction; sig: string }
+  | null;
+
+/** Подпись проблемы: пока она та же, итог проверки остаётся на экране. */
+const sigOf = (p: TrayProblem | null) => (p ? `${p.level}|${p.url}|${p.cause.text}` : "");
+
+/** В трее кнопка при неверном пароле называется по тому, что нужно человеку. */
+const trayLabel = (a: CauseAction) => (a === "replace" ? "Вставить новые данные" : ACTION_LABEL[a]);
 
 /** Карточка причины: одна фраза, одна кнопка, итог проверки. */
 export function TrayCause({
@@ -145,7 +184,8 @@ export function TrayCause({
   problem: TrayProblem | null;
   /** Мост перезапускается (кнопка в заголовке или здесь). */
   restarting: boolean;
-  onRestart: () => Promise<void>;
+  /** false - перезапуск не вышел (ошибка уже показана в окне): «проверяю» не пишем. */
+  onRestart: () => Promise<boolean | void>;
   /** Открыть главное окно и спрятать трей. */
   onOpenMain: () => Promise<void>;
 }) {
@@ -157,6 +197,12 @@ export function TrayCause({
   const latest = useRef(problem);
   latest.current = problem;
   const timer = useRef<number | null>(null);
+  const sig = sigOf(problem);
+  /** Поколение запуска: скрытие окна увеличивает его, и старый запуск больше ничего не показывает. */
+  const gen = useRef(0);
+  /** Запуск идёт (держим на ref, не на итоге): второй клик в это время ничего не делает. */
+  const inflight = useRef(false);
+  const [locked, setLocked] = useState(false);
   useEffect(
     () => () => {
       if (timer.current !== null) window.clearTimeout(timer.current);
@@ -169,6 +215,7 @@ export function TrayCause({
     try {
       un = getCurrentWindow().onFocusChanged(({ payload }) => {
         if (payload) return;
+        gen.current++;
         if (timer.current !== null) window.clearTimeout(timer.current);
         setError(null);
         setDone(null);
@@ -183,17 +230,33 @@ export function TrayCause({
   const last = useRef<TrayProblem | null>(problem);
   if (problem) last.current = problem;
   const view = problem ?? last.current;
-  const open = !!problem || done?.kind === "ok";
+  const open = !!problem || done?.kind === "ok" || done?.kind === "checking";
 
-  const settle = async (before?: TrayProblem["level"]) => {
+  // Состояние поменялось (другой прокси, другая причина) - старый итог уже не про то.
+  useEffect(() => {
+    setDone((d) => (d?.kind === "still" && d.sig !== sig ? null : d));
+  }, [sig]);
+
+  const settle = async (by: CauseAction, before: TrayProblem["level"] | undefined, g: number) => {
     // Состояние пула доезжает до окна чуть позже ответа проверки.
     await new Promise((r) => window.setTimeout(r, 120));
-    setDone(latest.current ? { kind: "still", better: before === "all" && latest.current.level === "partial" } : { kind: "ok" });
+    if (g !== gen.current) return;
+    const cur = latest.current;
     if (timer.current !== null) window.clearTimeout(timer.current);
-    timer.current = window.setTimeout(() => setDone(null), 4000);
+    if (cur) {
+      // Итог держится, пока не сменится состояние или не спрячут окно.
+      setDone({ kind: "still", better: before === "all" && cur.level === "partial", by, sig: sigOf(cur) });
+    } else {
+      setDone({ kind: "ok" });
+      timer.current = window.setTimeout(() => setDone(null), 4000);
+    }
   };
 
   const run = async (action: CauseAction, url: string) => {
+    if (inflight.current) return;
+    inflight.current = true;
+    setLocked(true);
+    const g = gen.current;
     setError(null);
     setDone(null);
     if (action === "replace" || action === "addSpare") {
@@ -205,22 +268,40 @@ export function TrayCause({
         setError(String(e));
       } finally {
         setBusy(null);
+        inflight.current = false;
+        setLocked(false);
       }
       return;
     }
     setBusy(action);
     const before = latest.current?.level;
     try {
-      if (action === "restart") await onRestart();
+      if (action === "restart") {
+        // Не вышло перезапустить - причина уже в окне, «мост перезапущен» не пишем.
+        if ((await onRestart()) === false) return;
+        if (g !== gen.current) return;
+        // Мосту нужно время подняться: сначала говорим, что перезапустили, потом проверяем.
+        setBusy(null);
+        setDone({ kind: "checking" });
+        await Promise.all([refreshPoolPing(), refresh()]);
+        await new Promise((r) => window.setTimeout(r, 1500));
+        if (g !== gen.current) return;
+      }
       await Promise.all([refreshPoolPing(), refresh()]);
-      await settle(before);
+      await settle(action, before, g);
     } catch (e) {
-      setError(String(e));
+      if (g === gen.current) {
+        setDone(null);
+        setError(String(e));
+      }
     } finally {
       setBusy(null);
+      inflight.current = false;
+      setLocked(false);
     }
   };
 
+  const checking = done?.kind === "checking";
   const working = busy === "recheck" || busy === "restart" || restarting;
 
   return (
@@ -255,14 +336,14 @@ export function TrayCause({
                   <button
                     type="button"
                     onClick={() => void run(view.cause.action, view.url)}
-                    disabled={busy !== null || restarting}
+                    disabled={busy !== null || restarting || checking || locked}
                     aria-busy={working || undefined}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-vb-border bg-vb-surface px-3 py-1.5 text-[12px] font-medium text-vb-fg transition-colors hover:border-vb-border-strong hover:bg-vb-surface-2 active:scale-[0.97] disabled:opacity-60"
                   >
                     {/* Две подписи друг над другом: кнопка не меняет ширину, пока идёт проверка. */}
                     <span className="grid">
                       <span className={cn("col-start-1 row-start-1", working && "invisible")}>
-                        {ACTION_LABEL[view.cause.action]}
+                        {trayLabel(view.cause.action)}
                       </span>
                       {(view.cause.action === "recheck" || view.cause.action === "restart") && (
                         <span
@@ -275,9 +356,21 @@ export function TrayCause({
                       )}
                     </span>
                   </button>
+                  {checking && !working && (
+                    <span role="status" className="inline-flex items-center gap-1.5 text-[11px] text-vb-silver-faint">
+                      <Loader2 className="h-3 w-3 animate-spin" aria-hidden />
+                      Мост перезапущен, проверяю…
+                    </span>
+                  )}
                   {done?.kind === "still" && !working && (
                     <span role="status" className="text-[11px] text-vb-silver-faint">
-                      {done.better ? "Проверил: стало лучше, сбои ещё видны" : "Проверил: пока не работает"}
+                      {done.by === "restart"
+                        ? done.better
+                          ? "Мост перезапущен: стало лучше, сбои ещё видны"
+                          : "Мост перезапущен: пока не работает"
+                        : done.better
+                          ? "Проверил: стало лучше, сбои ещё видны"
+                          : "Проверил: пока не работает"}
                     </span>
                   )}
                 </div>
