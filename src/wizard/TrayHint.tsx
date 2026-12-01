@@ -28,8 +28,15 @@ import { cn } from "../lib/cn";
 /** missing - команды tray_pin в программе нет (Tauri отвечает строкой «not found»). */
 export type PinState = "idle" | "busy" | "done" | "err" | "missing";
 
+/** Текст ошибки из программы, если он написан для человека: не короткий и без технических слов. */
+export function humanPinError(e: unknown): string | null {
+  const t = String(e).replace(/^Error:s*/i, "").trim();
+  return t.length > 10 && !/error|command|exception|panic/i.test(t) ? t : null;
+}
+
 export function useTrayPin() {
   const [pin, setPin] = useState<PinState>("idle");
+  const [msg, setMsg] = useState<string | null>(null);
   const run = async () => {
     // Нажатие во время закрепления или после него ничего не делает.
     if (pin !== "idle") return;
@@ -39,14 +46,16 @@ export function useTrayPin() {
       setPin("done");
     } catch (e) {
       // Команды нет - спокойно даём ручной способ; настоящая ошибка - «Не вышло».
-      setPin(/not found|unknown command|не найден/i.test(String(e)) ? "missing" : "err");
+      const missing = /not found|unknown command|не найден/i.test(String(e));
+      setMsg(missing ? null : humanPinError(e));
+      setPin(missing ? "missing" : "err");
     }
   };
-  return { pin, run };
+  return { pin, run, msg };
 }
 
 /** Подвал шага, слева (только Windows): кнопка и короткая подсказка. */
-export function TrayPinControl({ pin, run, onGone }: { pin: PinState; run: () => Promise<void>; onGone?: () => void }) {
+export function TrayPinControl({ pin, run, msg, onGone }: { pin: PinState; run: () => Promise<void>; msg?: string | null; onGone?: () => void }) {
   const reduce = useReducedMotion();
   // Кнопка исчезла (ошибка или команды нет): фокус клавиатуры не должен улететь на body.
   const gone = useRef(onGone);
@@ -81,8 +90,10 @@ export function TrayPinControl({ pin, run, onGone }: { pin: PinState; run: () =>
           className={cn(
             "shrink-0",
             pin === "busy" && "cursor-default opacity-60 active:scale-100",
-            pin === "done" && "cursor-default text-vb-emerald active:scale-100",
+            pin === "done" && "cursor-default active:scale-100",
           )}
+          // Цвет «Закреплено» - строкой: cn без tailwind-merge, класс text-vb-emerald проигрывал text-vb-silver кнопки.
+          style={pin === "done" ? { color: "var(--color-vb-emerald)" } : undefined}
         >
           {pin === "busy" ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
@@ -94,10 +105,18 @@ export function TrayPinControl({ pin, run, onGone }: { pin: PinState; run: () =>
           {pin === "busy" ? "Закрепляю…" : pin === "done" ? "Закреплено" : "Закрепить значок"}
         </Button>
       )}
-      <div className="min-w-0 max-w-[15rem]" aria-live="polite">
+      <div className={cn("min-w-0", pin === "err" && msg ? "max-w-[26rem]" : "max-w-[15rem]")} aria-live="polite">
         <AnimatePresence mode="wait" initial={false}>
           {pin === "err"
-            ? note("err", "Не вышло. Перетащите значок из-под стрелки на панель задач.", "text-vb-loss")
+            ? note(
+                "err",
+                <>
+                  {msg ?? "Не вышло."} {msg ? "Или перетащите" : "Перетащите"} значок из-под{" "}
+                  <ChevronUp className="-mt-0.5 inline h-3 w-3" aria-hidden />
+                  <span className="sr-only">стрелки</span> на панель задач.
+                </>,
+                "text-vb-loss",
+              )
             : pin === "missing"
               ? note(
                 "missing",
@@ -130,7 +149,7 @@ export function TrayPinControl({ pin, run, onGone }: { pin: PinState; run: () =>
 export function TrayLegend() {
   return (
     <span className="mt-0.5 flex flex-wrap items-center gap-x-3 text-[12px] leading-snug text-vb-silver-dim">
-      <span>{isMac ? "Программа остаётся в строке меню:" : "Программа остаётся у часов:"}</span>
+      <span>{isMac ? "В строке меню:" : "Программа остаётся у часов:"}</span>
       <span role="list" className="flex flex-wrap gap-x-3" aria-label="Цвет значка">
         <Legend src={isMac ? trayMacOk : trayOk}>работает</Legend>
         <Legend src={isMac ? trayMacWarn : trayWarn}>перебои</Legend>

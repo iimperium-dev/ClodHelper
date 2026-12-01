@@ -49,6 +49,16 @@ export function StepInstall({ proxyUrl, onBack, onDone }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
   const started = useRef(false);
+  const plate = useRef<HTMLDivElement | null>(null);
+  // Плашка ошибки появляется внизу, под подвалом: прокручиваем к ней, чтобы её было видно целиком.
+  useEffect(() => {
+    if (!error) return;
+    const id = requestAnimationFrame(() => {
+      const main = plate.current?.closest("main");
+      main?.scrollTo({ top: main.scrollHeight });
+    });
+    return () => cancelAnimationFrame(id);
+  }, [error]);
   const reduce = useReducedMotion();
 
   const run = useCallback(async () => {
@@ -192,14 +202,19 @@ export function StepInstall({ proxyUrl, onBack, onDone }: Props) {
       <AnimatePresence initial={false}>
         {error && (
           <motion.div
+            ref={plate}
             initial={{ opacity: 0, y: 4 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0 }}
             transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
             role="alert"
-            className="mt-4 rounded-xl border border-vb-loss/35 bg-vb-loss/[0.06] px-4 py-3 text-[12px] leading-relaxed text-vb-loss"
+            className="mb-3 mt-4 rounded-xl border border-vb-loss/35 bg-vb-loss/[0.06] px-4 py-3 text-[12px] leading-relaxed text-vb-loss"
           >
-            {error}
+            <p>{error}</p>
+            {/* Совет про оплату и продавца - только когда не прошла проверка соединения через прокси. */}
+            {states.test === "err" && (
+              <p className="mt-1 text-vb-silver-dim">Проверьте, что прокси оплачен, или напишите продавцу.</p>
+            )}
           </motion.div>
         )}
       </AnimatePresence>

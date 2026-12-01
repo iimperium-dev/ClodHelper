@@ -61,7 +61,7 @@ test("Windows: ?pinfail - «Не вышло» и ручной способ, фо
   const errors = collectErrors(page);
   await toDone(page, "&platform=win&pinfail");
   await page.getByRole("button", { name: "Закрепить значок" }).click();
-  await expect(page.getByText("Не вышло. Перетащите значок из-под стрелки на панель задач.")).toBeVisible();
+  await expect(page.getByText("Не вышло. Перетащите значок из-под")).toBeVisible();
   await expect(page.getByRole("button", { name: "Закрепить значок" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Открыть Clod Helper" })).toBeFocused();
   expect(await pinned(page)).toBe(false);
@@ -84,11 +84,115 @@ test("Windows: ?pinmissing - команды нет, без «Не вышло», 
 test("macOS: без кнопки, текст про строку меню, значки для тёмной строки", async ({ page }) => {
   const errors = collectErrors(page);
   await toDone(page, "");
-  await expect(page.getByText("Программа остаётся в строке меню:")).toBeVisible();
+  await expect(page.getByText("В строке меню:")).toBeVisible();
   await expect(page.getByText("может спрятаться")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Закрепить значок" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Открыть Clod Helper" })).toBeVisible();
   await imagesLoaded(page, '[role="list"][aria-label="Цвет значка"] img', 3);
   await page.screenshot({ path: "test-results/wizard-tray-mac.png" });
   expect(errors).toEqual([]);
+});
+
+/** Без прокрутки на окне 700x580 и с воздухом над подвалом (последний переключатель не вплотную). */
+async function noScroll(page: Page) {
+  const m = await page.evaluate(() => {
+    const main = document.querySelector("main")!;
+    const footer = document.querySelector("main .sticky")!.getBoundingClientRect();
+    const sw = [...document.querySelectorAll('main [role="switch"]')].at(-1)!.closest("li")!.getBoundingClientRect();
+    return { sh: main.scrollHeight, ch: main.clientHeight, gap: footer.top - sw.bottom };
+  });
+  expect(m.sh).toBeLessThanOrEqual(m.ch);
+  expect(m.gap).toBeGreaterThanOrEqual(6);
+}
+
+for (const [name, q] of [["macOS", ""], ["Windows", "&platform=win"]] as const) {
+  test(`${name}: «Готово» помещается в 700x580 без прокрутки, легенда в одну строку`, async ({ page }) => {
+    const errors = collectErrors(page);
+    await page.setViewportSize({ width: 700, height: 580 });
+    await toDone(page, q);
+    await noScroll(page);
+    const legend = page.getByRole("list", { name: "Цвет значка" });
+    const rows = await legend.locator("..").evaluate((el) => {
+      const kids = [...el.children].map((c) => Math.round(c.getBoundingClientRect().top));
+      return new Set(kids).size;
+    });
+    expect(rows).toBe(1);
+    expect(errors).toEqual([]);
+  });
+}
+
+test("Windows: «Закреплено» изумрудного цвета", async ({ page }) => {
+  await toDone(page, "&platform=win");
+  await page.getByRole("button", { name: "Закрепить значок" }).click();
+  const done = page.getByRole("button", { name: "Закреплено" });
+  await expect(done).toBeVisible();
+  const c = await done.evaluate((el) => getComputedStyle(el).color);
+  const emerald = await page.evaluate(() => {
+    const s = document.createElement("span");
+    s.style.color = "var(--color-vb-emerald)";
+    document.body.append(s);
+    const v = getComputedStyle(s).color;
+    s.remove();
+    return v;
+  });
+  expect(c).toBe(emerald);
+});
+
+test("?pinfail и ?pinmissing: в обоих подсказках значок стрелки", async ({ page }) => {
+  for (const q of ["&platform=win&pinfail", "&platform=win&pinmissing"]) {
+    await toDone(page, q);
+    await page.getByRole("button", { name: "Закрепить значок" }).click();
+    const note = page.getByText(/из-под/);
+    await expect(note).toBeVisible();
+    await expect(note.locator("svg")).toHaveCount(1);
+  }
+});
+
+test("мастер: Claude не подключился - «Почти готово» и кнопка «Подключить» ведёт в «Приложения»", async ({ page }) => {
+  const errors = collectErrors(page);
+  await page.goto("/mock.html?still&fresh&platform=win&claudeerr");
+  const input = page.getByLabel("Строка прокси");
+  await input.fill("185.68.187.138:8000:user:pass");
+  await input.press("Enter");
+  await expect(page.getByRole("heading", { name: "Почти готово" })).toBeVisible({ timeout: 15_000 });
+  await page.getByRole("button", { name: "Подключить" }).click();
+  await expect(page.getByRole("heading", { name: "Приложения" })).toBeVisible({ timeout: 10_000 });
+  expect(errors).toEqual([]);
+});
+
+test("мастер: ошибка установки видна целиком над подвалом и с советом", async ({ page }) => {
+  const errors = collectErrors(page);
+  await page.setViewportSize({ width: 700, height: 580 });
+  await page.goto("/mock.html?still&fresh&platform=win&wizfail");
+  const input = page.getByLabel("Строка прокси");
+  await input.fill("185.68.187.138:8000:user:pass");
+  await input.press("Enter");
+  const plate = page.getByRole("alert").filter({ hasText: "Прокси не ответил" });
+  await expect(plate).toBeVisible({ timeout: 15_000 });
+  await expect(plate.getByText("Проверьте, что прокси оплачен, или напишите продавцу")).toBeVisible();
+  await page.waitForTimeout(300);
+  const ok = await page.evaluate(() => {
+    const p = document.querySelector('[role="alert"]')!.getBoundingClientRect();
+    const f = document.querySelector("main .sticky")!.getBoundingClientRect();
+    return p.bottom <= f.top + 0.5;
+  });
+  expect(ok).toBe(true);
+  expect(errors).toEqual([]);
+});
+
+test("?pinfail=human: понятный текст из программы показывается вместо «Не вышло»", async ({ page }) => {
+  await toDone(page, "&platform=win&pinfail=human");
+  await page.getByRole("button", { name: "Закрепить значок" }).click();
+  await expect(page.getByText("Windows ещё не запомнила значок программы в трее")).toBeVisible();
+  await expect(page.getByText("Не вышло")).toHaveCount(0);
+  await expect(page.getByText("Или перетащите значок из-под")).toBeVisible();
+});
+
+test("мастер: совет «напишите продавцу» только при ошибке проверки прокси", async ({ page }) => {
+  await page.goto("/mock.html?still&fresh&platform=win&wizfail=bridge");
+  const input = page.getByLabel("Строка прокси");
+  await input.fill("185.68.187.138:8000:user:pass");
+  await input.press("Enter");
+  await expect(page.getByRole("alert").filter({ hasText: "Не удалось установить мост" })).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText("напишите продавцу")).toHaveCount(0);
 });

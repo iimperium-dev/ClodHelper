@@ -482,11 +482,11 @@ function App() {
                       setWizPrivacy((p) => ({ ...p, [key]: on }));
                       void privacySet(key, on).catch(() => {});
                     }}
-                    onFinish={() => {
+                    onFinish={(to) => {
                       markWizard();
                       setNoProxy(false);
                       setOfferAuto(false);
-                      showView("overview");
+                      showView(to ?? "overview");
                     }}
                   />
                 )}
