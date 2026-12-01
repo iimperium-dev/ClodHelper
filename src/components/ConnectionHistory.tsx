@@ -78,11 +78,11 @@ export function ConnectionHistory({ state, onRetry }: { state: State; onRetry: (
             {g.rows.map((r) => (
               <li key={r.key} className="flex items-start gap-3 px-4 py-1.5">
                 <span className="tnum w-9 shrink-0 pt-px text-[11px] leading-[18px] text-vb-silver-faint">{r.time}</span>
-                {/* Нейтральным событиям точка не нужна: цвет только у сбоя и восстановления. */}
-                <span className={cn("mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full", r.tone === "neutral" ? "" : DOT[r.tone])} aria-hidden />
+                {/* Нейтральные события (VPN, перезапуск) - серая точка: ряд не выглядит «без цвета по ошибке». */}
+                <span className={cn("mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full", DOT[r.tone])} aria-hidden />
                 <div className="min-w-0 flex-1 text-[13px] leading-[18px] text-vb-fg [overflow-wrap:anywhere]">
                   {r.text}
-                  {r.after && <span className="text-vb-silver-faint"> · {r.after}</span>}
+                  {r.after && <span className="text-vb-silver-faint"> · {r.after.replace(/(\d) (ч|мин)/g, "$1 $2")}</span>}
                 </div>
               </li>
             ))}

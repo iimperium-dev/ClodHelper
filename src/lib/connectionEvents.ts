@@ -71,7 +71,7 @@ export interface HistoryRow {
   time: string;
   text: string;
   tone: Tone;
-  /** У восстановления: «через 4 мин». */
+  /** У восстановления: «не было 4 мин» (сколько длился сбой). */
   after?: string;
 }
 
@@ -80,6 +80,13 @@ export interface HistoryGroup {
   label: string;
   rows: HistoryRow[];
 }
+
+/** Что сказать о времени сбоя у восстановления: «Связь вернулась · не было 4 мин». */
+const LOST: Partial<Record<ConnectionEventKind, string>> = {
+  net_up: "не было",
+  proxy_up: "не отвечал",
+  bridge_up: "не работал",
+};
 
 type Family = "net" | "bridge" | "proxy";
 
@@ -159,7 +166,7 @@ export function ongoingSeconds(events: ConnectionEvent[], nowMs = Date.now()): n
   return Math.max(0, nowSec - Math.min(...open.map((o) => o.down.t)));
 }
 
-/** Итог дня: «Сегодня без сбоев» или «Сегодня 2 сбоя, без связи 9 мин».
+/** Итог дня: «Сегодня связь не пропадала» или «Сегодня 2 сбоя, без связи 9 мин».
     Считаем только сбои всей связи, пересекающиеся интервалы объединяем, берём часть, попавшую в сегодня. */
 export function todaySummary(events: ConnectionEvent[], nowMs = Date.now()): string {
   const ongoing = ongoingSeconds(events, nowMs);
@@ -176,7 +183,7 @@ export function todaySummary(events: ConnectionEvent[], nowMs = Date.now()): str
     if (last && s <= last[1]) last[1] = Math.max(last[1], e);
     else merged.push([s, e]);
   }
-  if (merged.length === 0) return "Сегодня без сбоев";
+  if (merged.length === 0) return "Сегодня связь не пропадала";
   const lost = merged.reduce((sum, [s, e]) => sum + (e - s), 0);
   const head = `Сегодня ${merged.length} ${ruPlural(merged.length, "сбой", "сбоя", "сбоев")}`;
   return lost >= 30 ? `${head}, без связи ${formatDuration(lost)}` : head;
@@ -191,7 +198,7 @@ export function groupEvents(events: ConnectionEvent[], nowMs = Date.now()): Hist
   const shortUp = new Set<ConnectionEvent>();
   for (const o of pairOutages(asc, nowSec)) {
     if (o.up && o.up.kind === "proxy_up" && o.up.proxy && dayStart(o.up.t * 1000) === dayStart(o.down.t * 1000)) shortUp.add(o.up);
-    if (o.up) afterByUp.set(o.up, o.up.t - o.down.t < 30 ? "меньше чем через минуту" : `через ${formatDuration(o.up.t - o.down.t)}`);
+    if (o.up) afterByUp.set(o.up, `${LOST[o.up.kind] ?? "не было"} ${formatDuration(o.up.t - o.down.t)}`);
   }
   // Сбой всей связи и сбой прокси, случившиеся почти вместе (до 90 с), - одна строка уровня связи
   // с именем прокси, если он один. Итог дня от этого не меняется.
@@ -205,6 +212,16 @@ export function groupEvents(events: ConnectionEvent[], nowMs = Date.now()): Hist
     const names = [...new Set(near.map((p) => p.proxy).filter((n): n is string => !!n))];
     if (e.kind === "net_down") netText.set(e, names.length === 1 ? `Связи нет: прокси ${names[0]} не отвечает` : "Связи нет: прокси не отвечают");
   }
+  // Мост остановился и снова поднялся за пару минут (с перезапуском между) - это одна строка.
+  const merged = new Map<ConnectionEvent, string>();
+  for (const o of pairOutages(asc, nowSec)) {
+    if (!o.up || o.down.kind !== "bridge_down" || o.up.t - o.down.t > 120) continue;
+    absorbed.add(o.down);
+    asc.filter((r) => r.kind === "bridge_restart" && r.t >= o.down.t && r.t <= (o.up as ConnectionEvent).t).forEach((r) => absorbed.add(r));
+    merged.set(o.up, "Мост перезапустился");
+    const d = o.up.t - o.down.t;
+    afterByUp.set(o.up, d > 0 ? `не работал ${formatDuration(d)}` : "");
+  }
   const groups: HistoryGroup[] = [];
   for (const e of [...asc].reverse()) {
     if (absorbed.has(e)) continue;
@@ -217,9 +234,9 @@ export function groupEvents(events: ConnectionEvent[], nowMs = Date.now()): Hist
     g.rows.push({
       key: `${e.t}-${e.kind}-${g.rows.length}`,
       time: fmtTime(e.t),
-      text: netText.get(e) ?? (shortUp.has(e) ? "Снова отвечает" : eventText(e)),
-      tone: TONE[e.kind] ?? "neutral",
-      after: afterByUp.get(e),
+      text: merged.get(e) ?? netText.get(e) ?? (shortUp.has(e) ? "Снова отвечает" : eventText(e)),
+      tone: merged.has(e) ? "ok" : (TONE[e.kind] ?? "neutral"),
+      after: afterByUp.get(e) || undefined,
     });
   }
   return groups;
