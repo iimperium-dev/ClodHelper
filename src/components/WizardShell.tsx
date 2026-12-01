@@ -111,7 +111,7 @@ export function WizardShell({ step, steps = ["proxy", "install", "done"], childr
 /** Заголовок шага: получает фокус при смене шага. */
 export function WizardTitle({ children, sub, tight }: { children: ReactNode; sub?: ReactNode; tight?: boolean }) {
   return (
-    <div className={tight ? "pt-4" : "pt-6"}>
+    <div className={tight ? "pt-3" : "pt-6"}>
       <h2
         data-wizard-title
         tabIndex={-1}

@@ -7,7 +7,7 @@ import { Button } from "../components/Button";
 import { PrivacySwitches } from "../components/PrivacySwitches";
 import { WizardFooter, WizardTitle } from "../components/WizardShell";
 import { TrayLegend, TrayPicture, TrayPinControl, useTrayPin } from "./TrayHint";
-import type { PrivacyKey, WizardClaude, WizardInstallResult } from "../lib/types";
+import type { AppView, PrivacyKey, WizardClaude, WizardInstallResult } from "../lib/types";
 import { cn } from "../lib/cn";
 import { isMac, osName } from "../lib/platform";
 
@@ -16,7 +16,8 @@ interface Props {
   /** Автообновление, отчёты и статистика: по умолчанию включены, человек может снять. */
   privacy: Record<PrivacyKey, boolean>;
   onPrivacy: (key: PrivacyKey, on: boolean) => void;
-  onFinish: () => void;
+  /** Закончить мастер; to - на какую страницу открыть программу (по умолчанию «Обзор»). */
+  onFinish: (to?: AppView) => void;
 }
 
 /*
@@ -27,6 +28,8 @@ interface Props {
 */
 export function StepDone({ result, privacy, onPrivacy, onFinish }: Props) {
   const ok = result.test.ok;
+  // Мост работает, но Claude Desktop не подключился: «всё работает» было бы неправдой.
+  const claudeErr = ok && result.claude === "err";
   const reduce = useReducedMotion();
   const tray = useTrayPin();
   const finishRef = useRef<HTMLButtonElement | null>(null);
@@ -41,11 +44,11 @@ export function StepDone({ result, privacy, onPrivacy, onFinish }: Props) {
             : `${result.test.error ?? "Запрос через мост не прошёл."} Чаще всего прокси не отвечает. Его можно сменить в разделе «Прокси».`
         }
       >
-        {ok ? "Всё работает" : "Мост установлен, но проверка не прошла"}
+        {!ok ? "Мост установлен, но проверка не прошла" : claudeErr ? "Почти готово" : "Всё работает"}
       </WizardTitle>
 
       {/* Маршрут: этот компьютер → мост → выход в интернет. */}
-      <div className="mt-3 flex items-center gap-2 rounded-xl border border-vb-border bg-vb-surface px-4 py-2.5">
+      <div className="mt-2.5 flex items-center gap-2 rounded-xl border border-vb-border bg-vb-surface px-4 py-2">
         <RouteNode icon={<Monitor className="h-3.5 w-3.5" aria-hidden />} label="Этот компьютер" />
         <RouteLine ok reduce={!!reduce} delay={0.1} />
         <RouteNode icon={<Power className="h-3.5 w-3.5" aria-hidden />} label="Мост" />
@@ -80,15 +83,15 @@ export function StepDone({ result, privacy, onPrivacy, onFinish }: Props) {
             Терминал пока идёт напрямую. Включить его можно в «Приложениях», в настройках Claude Desktop (шестерёнка)
           </Row>
         )}
-        <ClaudeRow claude={result.claude} running={result.claude_running} />
+        <ClaudeRow claude={result.claude} running={result.claude_running} onConnect={() => onFinish("apps")} />
       </ul>
 
-      <div className="mt-2 border-t border-vb-border/60 pt-2.5">
+      <div className="mt-1.5 border-t border-vb-border/60 pt-2">
         <PrivacySwitches dense idPrefix="wizard" values={privacy} onChange={onPrivacy} />
       </div>
 
-      <WizardFooter left={<TrayPinControl pin={tray.pin} run={tray.run} onGone={() => finishRef.current?.focus()} />}>
-        <Button ref={finishRef} onClick={onFinish} autoFocus>
+      <WizardFooter left={<TrayPinControl pin={tray.pin} run={tray.run} msg={tray.msg} onGone={() => finishRef.current?.focus()} />}>
+        <Button ref={finishRef} onClick={() => onFinish()} autoFocus>
           Открыть Clod Helper
           <ArrowRight className="h-4 w-4" aria-hidden />
         </Button>
@@ -145,7 +148,7 @@ const CLAUDE_ID = "claude-desktop";
   кнопка «Перезапустить Claude». Не был открыт - «Открыть Claude», он сразу
   пойдёт через мост.
 */
-function ClaudeRow({ claude, running: wasRunning }: { claude: WizardClaude; running: boolean }) {
+function ClaudeRow({ claude, running: wasRunning, onConnect }: { claude: WizardClaude; running: boolean; onConnect: () => void }) {
   // Открыли его уже после подключения, мимо моста: «Открыть» ответит
   // предложением перезапуска - кнопка становится «Перезапустить Claude».
   const [running, setRunning] = useState(wasRunning);
@@ -161,7 +164,15 @@ function ClaudeRow({ claude, running: wasRunning }: { claude: WizardClaude; runn
   }
   if (claude === "err") {
     return (
-      <Row icon={<AppWindow className="h-4 w-4 text-vb-warn" aria-hidden />}>
+      <Row
+        icon={<AppWindow className="h-4 w-4 text-vb-warn" aria-hidden />}
+        action={
+          // Ведёт туда же, где Claude Desktop подключают сами: в «Приложения».
+          <Button size="sm" variant="secondary" onClick={onConnect}>
+            Подключить
+          </Button>
+        }
+      >
         Claude Desktop пока идёт напрямую. Подключите его в «Приложениях»
       </Row>
     );
