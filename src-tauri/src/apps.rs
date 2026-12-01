@@ -963,6 +963,7 @@ fn launch_exe(p: &AppProfile, extra: &[&str]) -> Result<(), String> {
 }
 
 /// Отказ Windows открыть файл: «Отказано в доступе» (os error 5).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn is_access_denied(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(5)
 }

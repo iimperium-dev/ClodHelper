@@ -283,11 +283,17 @@ pub async fn apps_relaunch(id: String) -> Result<(), String> {
 /// работу без прямых соединений. Сразу после смены прокси или VPN мост
 /// несколько секунд перезапускается, и лаунчер отказывал «Мост Claude ... не
 /// подтвердил работу без DIRECT», хотя через миг всё было бы готово. Ждём
-/// его до 6 секунд; не дождались - лаунчер сам объяснит причину.
+/// его до 6 секунд; не дождались - лаунчер сам объяснит причину. Claude уже
+/// открыт - лаунчер не нужен (окно выводится вперёд или предлагается
+/// перезапуск), ждать нечего.
 async fn wait_claude_bridge(id: &str) {
-    if id == crate::claude_desktop::PROFILE_ID && crate::claude_proxy::check_bridge().await.is_err() {
-        let _ = crate::claude_proxy::wait_for_bridge().await;
+    if id != crate::claude_desktop::PROFILE_ID || crate::claude_proxy::check_bridge().await.is_ok() {
+        return;
     }
+    if tokio::task::spawn_blocking(crate::claude_desktop::running).await.unwrap_or(true) {
+        return;
+    }
+    let _ = crate::claude_proxy::wait_for_bridge().await;
 }
 
 /// Настоящий сбой запуска или перезапуска - в отчёты об ошибках (только

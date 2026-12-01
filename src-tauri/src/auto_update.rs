@@ -432,7 +432,8 @@ pub fn report_worthy(err: &str) -> bool {
 /// и отчёт.
 pub fn expected_update_error(err: &str) -> bool {
     err.contains("нет связи с GitHub")
-        || err.starts_with("Загрузка:")
+        // Но не «сервер ответил 404»: файла выпуска нет - поломка выпуска.
+        || (err.starts_with("Загрузка:") && !err.contains("сервер ответил"))
         || err.contains("Обновление на сервере изменилось")
         || err.contains("устаревший манифест")
         || err.contains(crate::updater::NOT_FROM_APPLICATIONS)
@@ -1045,6 +1046,7 @@ mod tests {
         assert!(expected_update_error("Загрузка: напрямую: обрыв"));
         assert!(expected_update_error(&format!("{}: Clod Helper открыт не из папки «Программы»", crate::updater::NOT_FROM_APPLICATIONS)));
         // Поломки программы и отказ системы запустить установщик - уходят.
+        assert!(!expected_update_error("Загрузка: сервер ответил 404"), "файла выпуска нет - это поломка");
         assert!(!expected_update_error("Не удалось распаковать обновление: No space left on device"));
         assert!(!expected_update_error("Не удалось запустить установщик: Windows заблокировала его политикой безопасности"));
         assert!(!expected_update_error("Файл обновления повреждён (контрольная сумма не совпала) - не ставлю"));

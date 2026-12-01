@@ -1122,18 +1122,6 @@ const NSIS_SILENT_ARGS: [&str; 2] = ["/S", "/UPDATE"];
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const SILENT_BAT: &str = "@echo off\r\nrem Clod Helper: silent update. %1 = installer, %2 = app exe\r\nstart \"\" /wait \"%~1\" /S /UPDATE\r\n>\"%~dp0exit.txt\" echo %ERRORLEVEL%\r\nstart \"\" \"%~2\" --tray\r\n";
 
-/// Батник ручного обновления: те же ключи, что NSIS_UPDATE_ARGS (/R - новую
-/// версию запускает сам установщик), плюс код выхода в exit.txt для отчёта
-/// о неудаче. Только ASCII, путь установщика - аргументом %1.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-const MANUAL_BAT: &str = "@echo off\r\nrem Clod Helper: update. %1 = installer\r\nstart \"\" /wait \"%~1\" /S /UPDATE /R\r\n>\"%~dp0exit.txt\" echo %ERRORLEVEL%\r\n";
-
-/// Командная строка ручного батника для `cmd.exe /d /s /c`.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn manual_cmdline(bat: &Path, setup: &Path) -> String {
-    format!("/d /s /c \"\"{}\" \"{}\"\"", bat.display(), setup.display())
-}
-
 /// Полный путь к cmd.exe из %SystemRoot%\System32 (не по PATH: туда мог
 /// попасть чужой cmd.exe). Нет переменной - обычное имя.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -1173,25 +1161,10 @@ fn platform_install(run: &Path, setup: &Path, info: &UpdateInfo, silent: bool, h
             .spawn()
     } else {
         crate::auto_update::mark_attempt(&info.version, how, Some(run));
-        // Через батник, как тихая установка: он запишет код выхода
-        // установщика в exit.txt. Без него неудачная ручная установка
-        // приходила в отчёт как «вручную, кода нет» - без причины. Батник
-        // живёт ровно столько, сколько установщик, - заставка ждёт его.
-        // Не записался батник - установщик напрямую, как раньше.
-        let bat = run.join("update-manual.cmd");
-        match std::fs::write(&bat, MANUAL_BAT) {
-            Ok(()) => std::process::Command::new(system_cmd(std::env::var_os("SystemRoot")))
-                .raw_arg(manual_cmdline(&bat, setup))
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn(),
-            Err(e) => {
-                tracing::warn!("батник ручного обновления не записан ({e}), запускаю установщик напрямую");
-                std::process::Command::new(setup).args(NSIS_UPDATE_ARGS).spawn()
-            }
-        }
+        // Напрямую, не через батник: отказ системы запустить установщик
+        // (политика, os error 4551) должен вернуться сюда, пока программа
+        // открыта, - через cmd.exe он потерялся бы, а программа закрылась.
+        std::process::Command::new(setup).args(NSIS_UPDATE_ARGS).spawn()
     };
     let child = match spawned {
         Ok(c) => c,
@@ -1478,21 +1451,6 @@ mod tests {
         assert_eq!(
             line,
             "/d /s /c \"\"C:\\Users\\Пётр\\run-1\\update.cmd\" \"C:\\a b\\setup.exe\" \"C:\\Clod Helper\\clod-helper.exe\"\""
-        );
-    }
-
-    #[test]
-    fn manual_update_bat_keeps_installer_args_and_records_exit_code() {
-        // Те же ключи, что у прямого запуска (/R - установщик сам запустит
-        // новую версию), и код выхода в exit.txt - как у тихого батника.
-        let args = NSIS_UPDATE_ARGS.join(" ");
-        assert!(MANUAL_BAT.contains(&format!("start \"\" /wait \"%~1\" {args}\r\n")), "{MANUAL_BAT}");
-        assert!(MANUAL_BAT.contains(">\"%~dp0exit.txt\" echo %ERRORLEVEL%\r\n"));
-        assert!(!MANUAL_BAT.contains("%~2"), "программу не запускает - это делает /R");
-        assert!(MANUAL_BAT.is_ascii());
-        assert_eq!(
-            manual_cmdline(Path::new(r"C:\Users\Пётр\run-1\update-manual.cmd"), Path::new(r"C:\a b\setup.exe")),
-            "/d /s /c \"\"C:\\Users\\Пётр\\run-1\\update-manual.cmd\" \"C:\\a b\\setup.exe\"\""
         );
     }
 
