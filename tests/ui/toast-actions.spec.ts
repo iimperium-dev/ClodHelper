@@ -24,10 +24,13 @@ test("обновление: две кнопки, «Напомнить завтр
   expect(errors).toEqual([]);
 });
 
-test("обновление: «Напомнить завтра» закрывает, даже если команды нет", async ({ page }) => {
+test("обновление: «Напомнить завтра» не вышло - окно остаётся, причина видна", async ({ page }) => {
   await open(page, "n=update-0.9.5&snoozefail");
   await page.getByRole("button", { name: "Напомнить завтра" }).click();
-  await expect(page.getByRole("button", { name: "Напомнить завтра" })).toHaveCount(0);
+  await expect(page.getByRole("status")).toHaveText(/Не получилось отложить/);
+  await expect(page.getByText("Не получилось отложить")).toHaveCount(2);
+  await expect(page.getByRole("button", { name: "Напомнить завтра" })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "Обновить" })).toBeVisible();
 });
 
 test("обновление: «Обновить» открывает окно обновления", async ({ page }) => {
@@ -95,4 +98,47 @@ test("прокси работает снова: без кнопок, Esc зак�
   await page.keyboard.press("Escape");
   await expect(page.getByText("Сбой длился 4 мин")).toHaveCount(0);
   expect(errors).toEqual([]);
+});
+
+test("прокси не отвечает: кнопки не двигаются, совет после неудачи, высота карточки стабильна", async ({ page }) => {
+  await open(page, `n=proxy-down&t=${T}&s=${S}`);
+  const check = page.getByRole("button", { name: "Проверить" });
+  const openBtn = page.getByRole("button", { name: "Открыть Clod Helper" });
+  await expect(check).toBeVisible({ timeout: 20_000 });
+  await page.waitForTimeout(500);
+  const card = page.getByRole("group").first();
+  const h0 = (await card.boundingBox())!.height;
+  const c0 = await check.boundingBox();
+  const o0 = await openBtn.boundingBox();
+  await check.click();
+  await expect(page.getByRole("button", { name: "Проверяю…" })).toBeDisabled();
+  expect(Math.abs((await openBtn.boundingBox())!.x - o0!.x)).toBeLessThan(1);
+  await expect(page.getByText("Пока не отвечает").last()).toBeVisible();
+  await expect(page.getByText("напишите продавцу прокси")).toBeVisible();
+  const c1 = await page.getByRole("button", { name: "Ещё раз" }).boundingBox();
+  expect(Math.abs(c1!.x - c0!.x)).toBeLessThan(1);
+  expect(Math.abs(c1!.width - c0!.width)).toBeLessThan(1);
+  expect(Math.abs((await openBtn.boundingBox())!.x - o0!.x)).toBeLessThan(1);
+  expect(Math.abs((await card.boundingBox())!.height - h0)).toBeLessThan(1);
+  // Карточка с отступом помещается в окно 372x180.
+  expect(h0 + 32).toBeLessThanOrEqual(180);
+});
+
+test("прокси ожил: на месте кнопок строка «Снова работает», ряд держит высоту", async ({ page }) => {
+  await open(page, `n=proxy-down&t=${T}&s=${S}&testok`);
+  const check = page.getByRole("button", { name: "Проверить" });
+  await expect(check).toBeVisible({ timeout: 20_000 });
+  const card = page.getByRole("group").first();
+  // Расстояние от ряда до низа карточки не меняется (подпись над ним может стать короче).
+  const gap = async (el: ReturnType<Page["locator"]>) => {
+    const b = (await el.boundingBox())!;
+    const c = (await card.boundingBox())!;
+    return c.y + c.height - (b.y + b.height);
+  };
+  const g0 = await gap(check);
+  await check.click();
+  const done = page.locator("p", { hasText: "Снова работает" });
+  await expect(done).toBeVisible();
+  await page.waitForTimeout(400);
+  expect(Math.abs((await gap(done)) - g0)).toBeLessThan(8);
 });

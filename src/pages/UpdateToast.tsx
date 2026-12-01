@@ -2,9 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import { Check, TriangleAlert, X } from "lucide-react";
 import { LogoTile } from "../components/LogoTile";
-import { ProxyDownActions, UpdateActions } from "../components/ToastActions";
+import { ProxyDownActions, UpdateActions, type ToastNote } from "../components/ToastActions";
 import { noticeEvent, noticesList, updateLatest, updateToastClose, updateToastOpen } from "../lib/api";
 import { isMac } from "../lib/platform";
+import { cn } from "../lib/cn";
 
 /** Сколько уведомление висит само; наведение мыши или фокус ставят отсчёт на паузу. */
 const LIFETIME_MS = 12_000;
@@ -12,6 +13,7 @@ const LIFETIME_MS = 12_000;
 const BACK_LIFETIME_MS = 6_000;
 /** После удачной проверки в самом уведомлении. */
 const RECOVERED_MS = 3_000;
+const EASE = [0.22, 1, 0.36, 1] as const;
 
 /*
   Уведомление в углу экрана - как у Telegram: карточка с логотипом, въезжает
@@ -37,6 +39,8 @@ export function UpdateToast() {
   const [focus, setFocus] = useState(false);
   const [busy, setBusy] = useState(false);
   const [recovered, setRecovered] = useState(false);
+  /** Совет или ошибка кнопок: вместо обычной подписи, высота карточки та же. */
+  const [note, setNote] = useState<ToastNote>(null);
   const life = useRef(isBack ? BACK_LIFETIME_MS : LIFETIME_MS);
   const left = useRef(life.current);
   const action = useRef<"open" | "close">("close");
@@ -114,6 +118,7 @@ export function UpdateToast() {
     setRecovered(true);
     // Кнопка «Проверить» исчезла вместе с фокусом - браузер blur не пришлёт.
     setFocus(false);
+    setNote(null);
     setTitle("Прокси снова работает");
     setSub("Можно продолжать работу");
   };
@@ -136,23 +141,42 @@ export function UpdateToast() {
             onMouseLeave={() => setHover(false)}
             onFocus={() => setFocus(true)}
             onBlur={(e) => !e.currentTarget.contains(e.relatedTarget as Node | null) && setFocus(false)}
-            initial={reduced ? { opacity: 0 } : { opacity: 0, x: 60, scale: 0.96 }}
-            animate={{ opacity: 1, x: 0, scale: 1 }}
-            exit={reduced ? { opacity: 0 } : { opacity: 0, x: action.current === "open" ? 0 : 40, scale: action.current === "open" ? 0.97 : 1 }}
-            transition={reduced ? { duration: 0.15 } : { type: "spring", bounce: 0.22, duration: 0.5 }}
-            className="group relative w-[340px] cursor-pointer select-none overflow-hidden rounded-2xl border border-vb-border bg-vb-surface/95 px-4 py-4 shadow-[0_12px_32px_rgba(0,0,0,0.55)] backdrop-blur-md transition-colors hover:border-vb-border-strong"
+            initial={reduced ? { opacity: 0 } : { opacity: 0, x: 48, scale: 0.97 }}
+            animate={{ opacity: 1, x: 0, scale: 1, transition: { duration: 0.21, ease: EASE } }}
+            exit={
+              reduced
+                ? { opacity: 0, transition: { duration: 0.15 } }
+                : {
+                    opacity: 0,
+                    x: action.current === "open" ? 0 : 32,
+                    scale: action.current === "open" ? 0.98 : 1,
+                    transition: { duration: 0.16, ease: EASE },
+                  }
+            }
+            // Тень не больше отступа окна (16 px): иначе её режет край прозрачного окна.
+            className="group relative w-[340px] cursor-pointer select-none overflow-hidden rounded-2xl border border-vb-border bg-vb-surface/95 px-4 py-4 shadow-[0_4px_12px_rgba(0,0,0,0.35)] backdrop-blur-md transition-colors hover:border-vb-border-strong"
           >
             <div className="flex items-center gap-3">
-              <ToastIcon down={isDown && !recovered} check={isBack || recovered} reduced={reduced} />
-              <div className="min-w-0 flex-1">
+              <ToastIcon down={isDown && !recovered} check={isBack || recovered} />
+              <div className="min-w-0 flex-1 pr-6">
                 <div className="text-[11px] font-medium text-vb-silver-faint">Clod Helper</div>
                 <div className="truncate text-[14px] font-semibold text-vb-fg">{title}</div>
-                <div className="line-clamp-2 text-[12px] leading-[1.35] text-vb-silver-dim">{sub}</div>
+                <div
+                  className={cn("line-clamp-2 text-[12px] leading-[1.35]", note?.tone === "error" ? "text-vb-loss" : "text-vb-silver-dim")}
+                >
+                  {note?.text ?? sub}
+                </div>
+                {/* Ошибка кнопок: область для чтения с экрана есть всегда, меняется только текст. */}
+                {isUpdate && (
+                  <span role="status" className="sr-only">
+                    {note?.tone === "error" ? note.text : ""}
+                  </span>
+                )}
               </div>
             </div>
-            {isUpdate && <UpdateActions onOpen={() => dismiss("open")} onLater={() => dismiss("close")} />}
+            {isUpdate && <UpdateActions onOpen={() => dismiss("open")} onLater={() => dismiss("close")} onNote={setNote} onBusy={onBusy} />}
             {isDown && (
-              <ProxyDownActions onOpen={() => dismiss("open")} onBusy={onBusy} onRecovered={onRecovered} />
+              <ProxyDownActions onOpen={() => dismiss("open")} onBusy={onBusy} onRecovered={onRecovered} onNote={setNote} />
             )}
             <button
               type="button"
@@ -181,18 +205,9 @@ export function UpdateToast() {
 }
 
 /** Значок слева: логотип; при сбое - знак проблемы цвета предупреждения; check - изумрудная галочка. */
-function ToastIcon({ down, check, reduced }: { down: boolean; check: boolean; reduced: boolean }) {
+function ToastIcon({ down, check }: { down: boolean; check: boolean }) {
   return (
     <div className="relative shrink-0">
-      {!reduced && (
-      <motion.span
-        aria-hidden
-        className={`absolute inset-0 rounded-[12px] border ${down ? "border-vb-warn/50" : "border-vb-emerald/50"}`}
-        initial={{ opacity: 0.7, scale: 1 }}
-        animate={{ opacity: 0, scale: 1.5 }}
-        transition={{ duration: 1.8, repeat: 2, ease: "easeOut", delay: 0.3 }}
-      />
-      )}
       {down ? (
         <div key="down" className="grid h-11 w-11 place-items-center rounded-[12px] border border-vb-warn/40 bg-vb-warn/10 text-vb-warn">
           <TriangleAlert className="h-5 w-5" aria-hidden />
