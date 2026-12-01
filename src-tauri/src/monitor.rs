@@ -216,6 +216,7 @@ pub fn spawn(app: AppHandle, handles: TrayHandles) {
 }
 
 fn run(app: AppHandle, h: TrayHandles) {
+    conn_log::set_app(app.clone());
     let mut prev_state: Option<BridgeState> = None;
     let mut prev_upstream_ok = true;
     let mut healthz_fail_streak: u32 = 0;
@@ -248,13 +249,17 @@ fn run(app: AppHandle, h: TrayHandles) {
     let mut vpn_told: Option<(String, bool)> = None;
     let mut nf_vpn = Debounce::new(Duration::from_secs(600));
     // Журнал связи (conn_log): что уже записали, чтобы писать только переходы.
-    let mut vpn_present = false;
+    // Начальные значения - из журнала: перезапуск посреди сбоя не должен
+    // оставить его «открытым» навсегда (парный up допишется на здоровом тике).
+    let open = conn_log::open_state(&conn_log::read(conn_log::KEEP_SECS_DAYS));
+    let mut vpn_present = open.vpn_on;
     let mut all_down_ticks: u32 = 0;
-    let mut net_logged_down = false;
-    let mut bridge_logged_down = false;
+    let mut net_logged_down = open.net_down;
+    let mut bridge_logged_down = open.bridge_down;
     // Сколько тиков подряд не отвечает каждый прокси (ключ - адрес из healthz).
     let mut proxy_bad_ticks: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
-    let mut proxy_logged_down: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Имена (как в журнале) прокси, о сбое которых уже записали.
+    let mut proxy_logged_down: std::collections::HashSet<String> = open.proxies_down;
     let mut bridge_restarted = false;
 
     loop {
@@ -408,12 +413,13 @@ fn run(app: AppHandle, h: TrayHandles) {
                     }
                 }
             }
-            (Some(BridgeState::Down), BridgeState::Ok | BridgeState::Warn) => {
+            // None - первый тик после запуска программы (сбой мог остаться с прошлого раза).
+            (None | Some(BridgeState::Down), BridgeState::Ok | BridgeState::Warn) => {
                 if bridge_logged_down {
                     conn_log::record(Kind::BridgeUp, None, None);
                     bridge_logged_down = false;
                 }
-                if nf_up.ready() {
+                if prev_state.is_some() && nf_up.ready() {
                     notify(&app, "Мост снова работает");
                 }
             }
@@ -425,14 +431,14 @@ fn run(app: AppHandle, h: TrayHandles) {
             conn_log::record(Kind::BridgeRestart, None, None);
         }
         bridge_restarted = false;
-        if state == BridgeState::Down {
-            // Мост лежит - его прокси мы не видим, счётчики по ним не ведём.
-            proxy_bad_ticks.clear();
-        }
         // Журнал: «ни один прокси не отвечает» и отдельные прокси пула. Пишем,
         // когда сбой держится UPSTREAM_ALERT_TICKS тиков (как и тревога) и
         // интернет есть; возвращение - сразу, как только ответ пошёл.
-        all_down_ticks = if all_down { all_down_ticks + 1 } else { 0 };
+        // Нет ответа healthz (мост перезапускается, запрос не удался) - счётчики
+        // и записанные сбои не трогаем.
+        if health.is_some() {
+            all_down_ticks = if all_down { all_down_ticks + 1 } else { 0 };
+        }
         let mut inet: Option<bool> = None;
         let mut internet = || *inet.get_or_insert_with(internet_ok);
         let pool_names: Vec<(String, bool)> = health
@@ -452,15 +458,17 @@ fn run(app: AppHandle, h: TrayHandles) {
             for (url, healthy) in &pool_names {
                 let n = proxy_bad_ticks.entry(url.clone()).or_insert(0);
                 *n = if *healthy { 0 } else { *n + 1 };
+                let name = health_proxy_name(Some(url)).unwrap_or_default();
                 if *n == UPSTREAM_ALERT_TICKS && internet() {
-                    conn_log::record(Kind::ProxyDown, health_proxy_name(Some(url)).as_deref(), None);
-                    proxy_logged_down.insert(url.clone());
+                    conn_log::record(Kind::ProxyDown, Some(&name), None);
+                    proxy_logged_down.insert(name.clone());
                 }
-                if *healthy && proxy_logged_down.remove(url) {
-                    conn_log::record(Kind::ProxyUp, health_proxy_name(Some(url)).as_deref(), None);
+                if *healthy && proxy_logged_down.remove(&name) {
+                    conn_log::record(Kind::ProxyUp, Some(&name), None);
                 }
             }
-        } else {
+        } else if health.is_some() {
+            // Пул реально стал из одного прокси (или пуст).
             proxy_bad_ticks.clear();
             proxy_logged_down.clear();
         }
