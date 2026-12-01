@@ -34,7 +34,7 @@ export function TabSwitch({ value, onChange, connAlert }: { value: BellTab; onCh
         aria-hidden
         initial={false}
         animate={{ x: value === "conn" ? "100%" : "0%" }}
-        transition={reduced ? { duration: 0 } : { type: "spring", bounce: 0.2, duration: 0.35 }}
+        transition={reduced ? { duration: 0 } : { duration: 0.19, ease: [0.22, 1, 0.36, 1] }}
         className="pointer-events-none absolute bottom-0.5 left-0.5 top-0.5 w-[calc(50%-2px)] rounded-md bg-vb-surface-2"
       />
       {TABS.map(({ id, label }) => (
