@@ -1,6 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
-  AppProfile,
   AppProfileStatus,
   AppSettings,
   BridgeFileIssue,
@@ -24,18 +23,12 @@ import type {
   AutostartState,
   BridgeTaskStatus,
   ClaudeProxyStatus,
-  CursorInfo,
-  CursorSetupResult,
   GlobalProxyEnv,
-  KillswitchStatus,
-  NodeInfo,
   ProxyCheckResult,
-  ProxyConfig,
   ProxyPing,
   VpnStatus,
   ProxyUsage,
   ProxySpeed,
-  PythonInfo,
   ShimStatus,
   ShimTestResult,
   ShortcutTarget,
@@ -53,42 +46,8 @@ import type {
   SitesScope,
 } from "./types";
 
-export async function detectNode(): Promise<NodeInfo> {
-  return invoke<NodeInfo>("detect_node");
-}
-
-export async function detectPython(): Promise<PythonInfo> {
-  return invoke<PythonInfo>("detect_python");
-}
-
-// ─── Cursor IDE ──────────────────────────────────────────────────
-
-export async function detectCursor(): Promise<CursorInfo> {
-  return invoke<CursorInfo>("detect_cursor");
-}
-
-export async function setupCursor(): Promise<CursorSetupResult> {
-  return invoke<CursorSetupResult>("setup_cursor");
-}
-
-export async function launchCursor(): Promise<void> {
-  return invoke<void>("launch_cursor");
-}
-
-export async function parseProxy(url: string): Promise<ProxyConfig> {
-  return invoke<ProxyConfig>("parse_proxy", { url });
-}
-
 export async function checkProxy(url: string): Promise<ProxyCheckResult> {
   return invoke<ProxyCheckResult>("check_proxy", { url });
-}
-
-export async function runInstall(params: {
-  mode: "code" | "desktop" | "both" | null;
-  cursor: boolean;
-  proxyUrl: string;
-}): Promise<void> {
-  return invoke<void>("run_install", params);
 }
 
 /** Установка нового мастера одним вызовом (прогресс - событие "wizard:step"). */
@@ -141,10 +100,6 @@ export async function shimScriptPath(): Promise<string | null> {
 
 export async function settingsGet(): Promise<AppSettings> {
   return invoke<AppSettings>("settings_get");
-}
-
-export async function settingsSetProxy(url: string): Promise<AppSettings> {
-  return invoke<AppSettings>("settings_set_proxy", { url });
 }
 
 // ─── App profiles ────────────────────────────────────────────────
@@ -217,12 +172,6 @@ export function claudeProxyDisable(): Promise<ClaudeProxyStatus> {
   return invoke<ClaudeProxyStatus>("claude_proxy_disable");
 }
 
-export async function appsSet(
-  profiles: AppProfile[],
-): Promise<AppProfileStatus[]> {
-  return invoke<AppProfileStatus[]>("apps_set", { profiles });
-}
-
 export async function appsAddCustom(
   name: string,
   exePath: string,
@@ -243,20 +192,6 @@ export async function appsCreateShortcut(
   target: ShortcutTarget,
 ): Promise<string> {
   return invoke<string>("apps_create_shortcut", { id, target });
-}
-
-// ─── Killswitch ──────────────────────────────────────────────────
-
-export async function killswitchStatus(): Promise<KillswitchStatus> {
-  return invoke<KillswitchStatus>("killswitch_status");
-}
-
-export async function killswitchEnable(): Promise<KillswitchStatus> {
-  return invoke<KillswitchStatus>("killswitch_enable");
-}
-
-export async function killswitchDisable(): Promise<KillswitchStatus> {
-  return invoke<KillswitchStatus>("killswitch_disable");
 }
 
 // ─── Global proxy env (главный выключатель) ──────────────────────
@@ -676,11 +611,6 @@ export function telemetryReport(text: string, contact: string | null, nonce: str
 
 export function playChime(): Promise<void> {
   return invoke<void>("play_chime");
-}
-
-/** «Отчёт для поддержки» - текст без паролей. */
-export function diagnosticsReport(): Promise<string> {
-  return invoke<string>("diagnostics_report");
 }
 
 export function leakGuardStatus(): Promise<LeakGuardStatus> {

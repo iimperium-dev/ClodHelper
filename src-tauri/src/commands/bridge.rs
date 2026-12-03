@@ -15,7 +15,6 @@ use crate::firewall::{self, KillswitchStatus};
 use crate::proxy::{self, ProxyCheckResult, ProxyConfig};
 use crate::settings::{self, Settings};
 use crate::shim::{self, ShimStatus, ShimTestResult};
-use crate::system::{self, CursorInfo, NodeInfo, PythonInfo};
 
 use super::*;
 
@@ -413,14 +412,6 @@ pub async fn telemetry_report(text: String, contact: Option<String>, nonce: Opti
 #[tauri::command]
 pub fn play_chime() {
     crate::sound::chime();
-}
-
-/// «Отчёт для поддержки»: состояние программы текстом, без паролей.
-#[tauri::command]
-pub async fn diagnostics_report() -> Result<String, String> {
-    tokio::task::spawn_blocking(crate::diagnostics::report)
-        .await
-        .map_err(|e| format!("Внутренняя ошибка: {e}"))
 }
 
 /// Проблема с файлом моста (удалён антивирусом и т.п.); None - всё в порядке.

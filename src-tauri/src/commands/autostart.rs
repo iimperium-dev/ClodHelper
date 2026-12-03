@@ -15,7 +15,6 @@ use crate::firewall::{self, KillswitchStatus};
 use crate::proxy::{self, ProxyCheckResult, ProxyConfig};
 use crate::settings::{self, Settings};
 use crate::shim::{self, ShimStatus, ShimTestResult};
-use crate::system::{self, CursorInfo, NodeInfo, PythonInfo};
 
 use super::*;
 

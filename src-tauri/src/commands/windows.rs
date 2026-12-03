@@ -15,7 +15,6 @@ use crate::firewall::{self, KillswitchStatus};
 use crate::proxy::{self, ProxyCheckResult, ProxyConfig};
 use crate::settings::{self, Settings};
 use crate::shim::{self, ShimStatus, ShimTestResult};
-use crate::system::{self, CursorInfo, NodeInfo, PythonInfo};
 
 use super::*;
 
@@ -31,27 +30,4 @@ pub fn show_main_window(app: AppHandle) {
 #[tauri::command]
 pub fn quit_app(app: AppHandle) {
     app.exit(0);
-}
-
-#[tauri::command]
-pub async fn settings_set_proxy(url: String) -> Result<Settings, String> {
-    // 1) Validate proxy first - fail fast.
-    proxy::parse(&url)?;
-
-    // 2) Persist to settings.json.
-    let saved = settings::set_proxy_url(url.clone())?;
-
-    // 3) Перерегистрировать задачу автозапуска: runner-vbs получит новый
-    //    upstream-URL (заодно мигрирует легаси-установку со Startup .vbs).
-    let url_for_task = url.clone();
-    tokio::task::spawn_blocking(move || crate::tasks::register(&url_for_task))
-        .await
-        .map_err(|e| format!("Внутренняя ошибка: {e}"))??;
-
-    // 4) Restart shim so new URL applies immediately.
-    tokio::task::spawn_blocking(shim::restart)
-        .await
-        .map_err(|e| format!("Внутренняя ошибка: {e}"))??;
-
-    Ok(saved)
 }
