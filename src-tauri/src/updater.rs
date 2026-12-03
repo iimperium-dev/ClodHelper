@@ -856,6 +856,59 @@ pub const ALREADY: &str = "Обновление уже устанавливае�
 /// компьютеру или открыл окно. Это не сбой: неудача не записывается.
 pub const POSTPONED: &str = "Установка отложена";
 
+/// Начало текста, когда новую версию некуда положить (macOS): программа
+/// открыта из временной копии или из папки, куда нельзя писать. Это
+/// состояние у человека, а не сбой: в отчёты не идёт.
+pub const NOT_FROM_APPLICATIONS: &str = "Обновить на месте не получится";
+
+/// Почему новую версию не положить рядом с текущей (macOS). `bundle` - путь
+/// к Clod Helper.app, `writable` - можно ли писать в его папку.
+///
+/// Раньше в таких случаях ditto молча падал и человек видел «Не удалось
+/// распаковать обновление» без причины (5 отчётов с Mac за ноябрь 2026).
+/// Частая причина - программу открыли прямо из «Загрузок» или из образа:
+/// macOS запускает такую копию из временной папки только для чтения
+/// (App Translocation).
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+pub(crate) fn mac_update_place_problem(bundle: &str, writable: bool) -> Option<String> {
+    let moved = "перетащите Clod Helper в папку «Программы», откройте его оттуда и обновите снова";
+    if bundle.contains("/AppTranslocation/") || bundle.starts_with("/Volumes/") {
+        return Some(format!("{NOT_FROM_APPLICATIONS}: Clod Helper открыт не из папки «Программы» - {moved}"));
+    }
+    if !writable {
+        return Some(format!(
+            "{NOT_FROM_APPLICATIONS}: нет прав на запись в папку с Clod Helper - {moved} или обновите вручную установщиком"
+        ));
+    }
+    None
+}
+
+/// Последняя содержательная строка вывода программы (для текста ошибки).
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn last_line(bytes: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty())
+        .map(|l| l.chars().take(200).collect())
+}
+
+/// Windows отказалась запустить установщик. Код 4551 (ERROR_..._BLOCKED_BY
+/// политикой Application Control / Smart App Control): система не доверяет
+/// файлу. Это настройка компьютера, программа её не обойдёт - объясняем,
+/// что делать. Остальное - как есть.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn installer_spawn_error(e: &std::io::Error) -> String {
+    match e.raw_os_error() {
+        Some(4551) | Some(4550) | Some(1260) => format!(
+            "Не удалось запустить установщик: Windows заблокировала его политикой безопасности \
+             (Smart App Control или правила организации). Скачайте установщик со страницы релиза \
+             и запустите вручную, а если Windows не даст - разрешите его в «Безопасность Windows» ({e})"
+        ),
+        _ => format!("Не удалось запустить установщик: {e}"),
+    }
+}
+
 pub fn is_installing() -> bool {
     INSTALLING.load(Ordering::SeqCst)
 }
@@ -965,29 +1018,52 @@ fn platform_install(run: &Path, dmg: &Path, info: &UpdateInfo, silent: bool, how
         .map(PathBuf::from)
         .ok_or("Обновление работает только для установленного приложения (.app)")?;
 
+    // Новая версия кладётся рядом с текущей, потом скрипт меняет их местами:
+    // папка должна быть доступна на запись и не быть временной копией.
+    let writable = bundle.parent().is_some_and(|dir| {
+        let probe = dir.join(format!(".clod-update-probe-{}", std::process::id()));
+        let ok = std::fs::File::create(&probe).is_ok();
+        let _ = std::fs::remove_file(&probe);
+        ok
+    });
+    if let Some(problem) = mac_update_place_problem(&bundle.to_string_lossy(), writable) {
+        return Err(problem);
+    }
+
     // Смонтировать, скопировать новую версию рядом, отмонтировать.
     let mount = run.join("mnt");
-    let ok = std::process::Command::new("/usr/bin/hdiutil")
+    let attach = std::process::Command::new("/usr/bin/hdiutil")
         .args(["attach", "-nobrowse", "-readonly", "-mountpoint"])
         .arg(&mount)
         .arg(dmg)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !ok {
-        return Err("Не удалось открыть образ обновления".into());
+        .output();
+    match attach {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => {
+            return Err(match last_line(&o.stderr) {
+                Some(why) => format!("Не удалось открыть образ обновления: {why}"),
+                None => "Не удалось открыть образ обновления".into(),
+            })
+        }
+        Err(e) => return Err(format!("Не удалось открыть образ обновления: {e}")),
     }
     let staged = bundle.with_extension("app.new");
     let _ = std::fs::remove_dir_all(&staged);
     let copied = std::process::Command::new("/usr/bin/ditto")
         .arg(mount.join("Clod Helper.app"))
         .arg(&staged)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
+        .output();
     let _ = std::process::Command::new("/usr/bin/hdiutil").args(["detach", "-quiet"]).arg(&mount).status();
-    if !copied {
-        return Err("Не удалось распаковать обновление".into());
+    // Причина от ditto (нет места, нет прав) - в текст: без неё отчёт
+    // «Не удалось распаковать обновление» ничего не объяснял.
+    let why = match &copied {
+        Ok(o) if o.status.success() => None,
+        Ok(o) => Some(last_line(&o.stderr).unwrap_or_else(|| format!("ditto: код {}", o.status.code().unwrap_or(-1)))),
+        Err(e) => Some(format!("ditto: {e}")),
+    };
+    if let Some(why) = why {
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(format!("Не удалось распаковать обновление: {why}"));
     }
 
     // Замена после выхода: старую - в резервную копию (одну последнюю),
@@ -1085,13 +1161,16 @@ fn platform_install(run: &Path, setup: &Path, info: &UpdateInfo, silent: bool, h
             .spawn()
     } else {
         crate::auto_update::mark_attempt(&info.version, how, Some(run));
+        // Напрямую, не через батник: отказ системы запустить установщик
+        // (политика, os error 4551) должен вернуться сюда, пока программа
+        // открыта, - через cmd.exe он потерялся бы, а программа закрылась.
         std::process::Command::new(setup).args(NSIS_UPDATE_ARGS).spawn()
     };
     let child = match spawned {
         Ok(c) => c,
         Err(e) => {
             crate::auto_update::clear_attempt();
-            return Err(format!("Не удалось запустить установщик: {e}"));
+            return Err(installer_spawn_error(&e));
         }
     };
     if !silent {
@@ -1127,6 +1206,28 @@ mod tests {
 
     fn signed(sk: &SigningKey, body: &[u8]) -> Vec<u8> {
         base64::engine::general_purpose::STANDARD.encode(sk.sign(body).to_bytes()).into_bytes()
+    }
+
+    #[test]
+    fn mac_update_place_problem_explains_translocation_and_rights() {
+        let translocated = "/private/var/folders/x/T/AppTranslocation/ABC/d/Clod Helper.app";
+        let t = mac_update_place_problem(translocated, false).unwrap();
+        assert!(t.starts_with(NOT_FROM_APPLICATIONS) && t.contains("«Программы»"), "{t}");
+        assert!(mac_update_place_problem("/Volumes/Clod Helper/Clod Helper.app", true).is_some());
+        let ro = mac_update_place_problem("/Applications/Clod Helper.app", false).unwrap();
+        assert!(ro.contains("нет прав на запись"), "{ro}");
+        assert_eq!(mac_update_place_problem("/Applications/Clod Helper.app", true), None);
+    }
+
+    #[test]
+    fn blocked_installer_gets_human_text() {
+        let blocked = installer_spawn_error(&std::io::Error::from_raw_os_error(4551));
+        assert!(blocked.starts_with("Не удалось запустить установщик: Windows заблокировала"), "{blocked}");
+        assert!(blocked.contains("вручную"));
+        let other = installer_spawn_error(&std::io::Error::from_raw_os_error(2));
+        assert!(other.starts_with("Не удалось запустить установщик: ") && !other.contains("заблокировала"));
+        assert_eq!(last_line(b"\nhdiutil: attach failed\n  \n"), Some("hdiutil: attach failed".into()));
+        assert_eq!(last_line(b" \n"), None);
     }
 
     #[test]

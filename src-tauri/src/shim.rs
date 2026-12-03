@@ -290,6 +290,15 @@ pub fn start() -> Result<(), String> {
 /// Без этого флага watchdog на каждом круге пересоздавал задачу заново.
 static SELF_HEAL_REGISTERED: AtomicBool = AtomicBool::new(false);
 
+/// Текст «процесс моста не появился» с причиной от системы, если она есть
+/// (macOS: код выхода моста из launchd).
+fn with_exit_hint(text: &str) -> String {
+    match crate::tasks::exit_hint() {
+        Some(h) => format!("{text}; {h}"),
+        None => text.to_string(),
+    }
+}
+
 fn start_inner() -> Result<(), String> {
     // Уже запущенный вручную мост тоже считается успехом. Настройку задачи
     // отдельно выполняет кнопка «Исправить» и фоновая миграция.
@@ -305,7 +314,7 @@ fn start_inner() -> Result<(), String> {
             Ok(()) if wait_for_bridge_process() => return Ok(()),
             Ok(()) => {
                 task_error = Some(
-                    "задача запущена, но процесс моста не появился (возможно, задача ссылается на удалённый файл)".to_string(),
+                    with_exit_hint("задача запущена, но процесс моста не появился (возможно, задача ссылается на удалённый файл)"),
                 );
             }
             Err(e) => task_error = Some(e),
@@ -327,7 +336,7 @@ fn start_inner() -> Result<(), String> {
                     Ok(()) if wait_for_bridge_process() => return Ok(()),
                     Ok(()) => {
                         task_error = Some(
-                            "новая задача запущена, но процесс моста не появился".to_string(),
+                            with_exit_hint("новая задача запущена, но процесс моста не появился"),
                         );
                     }
                     Err(e) => task_error = Some(e),

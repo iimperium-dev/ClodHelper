@@ -424,6 +424,21 @@ pub fn report_worthy(err: &str) -> bool {
     err.contains("контрольная сумма") || err.contains("Не удалось запустить установщик") || err.contains("Не удалось записать скрипт обновления")
 }
 
+/// Ошибка ручной установки, которая говорит о сети или о свежем выпуске, а
+/// не о поломке программы: GitHub недоступен (провайдер, VPN), загрузка
+/// оборвалась, манифест на сервере сменился между проверкой и установкой
+/// («проверьте ещё раз»). Человек видит текст в окне, в отчёты не шлём.
+/// Отказ системы запустить установщик - не сюда: там решают app_control_text
+/// и отчёт.
+pub fn expected_update_error(err: &str) -> bool {
+    err.contains("нет связи с GitHub")
+        // Но не «сервер ответил 404»: файла выпуска нет - поломка выпуска.
+        || (err.starts_with("Загрузка:") && !err.contains("сервер ответил"))
+        || err.contains("Обновление на сервере изменилось")
+        || err.contains("устаревший манифест")
+        || err.contains(crate::updater::NOT_FROM_APPLICATIONS)
+}
+
 static REPORTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Первый ли это отчёт об этой версии (не чаще одного раза на версию).
@@ -1021,6 +1036,20 @@ mod tests {
         assert!(!patience_over(Some(&seen), "0.9.0", 1000 + PATIENCE_SECS - 1));
         assert!(patience_over(Some(&seen), "0.9.0", 1000 + PATIENCE_SECS));
         assert!(!patience_over(Some(&seen), "0.9.1", 1000 + PATIENCE_SECS * 3), "другая версия - счёт заново");
+    }
+
+    #[test]
+    fn manual_install_network_and_stale_states_are_not_reported() {
+        // Тексты групп из админки (ноябрь 2026).
+        assert!(expected_update_error("Не удалось проверить обновления: напрямую: нет связи с GitHub (error sending request for url (https://github.com/x/latest.json)); через мост: нет связи с GitHub (error)"));
+        assert!(expected_update_error("Обновление на сервере изменилось - проверьте ещё раз"));
+        assert!(expected_update_error("Загрузка: напрямую: обрыв"));
+        assert!(expected_update_error(&format!("{}: Clod Helper открыт не из папки «Программы»", crate::updater::NOT_FROM_APPLICATIONS)));
+        // Поломки программы и отказ системы запустить установщик - уходят.
+        assert!(!expected_update_error("Загрузка: сервер ответил 404"), "файла выпуска нет - это поломка");
+        assert!(!expected_update_error("Не удалось распаковать обновление: No space left on device"));
+        assert!(!expected_update_error("Не удалось запустить установщик: Windows заблокировала его политикой безопасности"));
+        assert!(!expected_update_error("Файл обновления повреждён (контрольная сумма не совпала) - не ставлю"));
     }
 
     #[test]
