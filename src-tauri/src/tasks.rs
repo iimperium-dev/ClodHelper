@@ -144,6 +144,12 @@ pub const SERVICE_GROUPS: &[(&str, &[&str])] = &[
             "o1158394.ingest.us.sentry.io",
             "http-intake.logs.us5.datadoghq.com",
             "cdn.growthbook.io",
+            // Из таблицы адресов Claude Code (code.claude.com, network-config):
+            // отчёты об ошибках CLI (Datadog; пока включена блокировка телеметрии,
+            // мост его не выпускает) и мост Claude в Chrome / файлы артефактов.
+            // Остальные адреса покрыты anthropic.com, claude.ai и claude.com (api, downloads, platform, sso, mcp-proxy).
+            "browser-intake-us5-datadoghq.com",
+            "claudeusercontent.com",
             // Антифрод Sift на claude.ai и в Claude Desktop. Сейчас он ходит
             // через s-cdn.anthropic.com (это имя ведёт на сервер Sift
             // hexagon-cdn.com) и уже покрыт anthropic.com. Свои домены Sift -
@@ -252,12 +258,31 @@ pub fn write_rules_file() -> Result<PathBuf, String> {
 /// новой версии (новые домены сервисов) применяются перезапуском моста.
 pub fn write_rules_file_if_changed() -> Result<(PathBuf, bool), String> {
     let s = crate::settings::load();
-    let mode = s
-        .route_mode
-        .clone()
-        .filter(|m| m == "smart")
-        .unwrap_or_else(|| "all".into());
-    let pool_len = crate::settings::effective_proxies(&s).len();
+    let json = rules_json(&s);
+    let path = shim::install_dir()
+        .map(|d| d.join(RULES_FILE))
+        .ok_or_else(|| "Не нашёл папку ClaudeDesktopProxy".to_string())?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+    }
+    let text = serde_json::to_string_pretty(&json).map_err(|e| format!("serialize rules: {e}"))?;
+    if std::fs::read_to_string(&path).is_ok_and(|old| old == text) {
+        return Ok((path, false));
+    }
+    // Атомарно (tmp + rename): мост читает этот файл при старте, а супервизор
+    // может перезапустить его в любой момент - полузаписанный JSON для моста
+    // 1.2.0 означает отказ запуска (fail-fast), для старых - потерю правил.
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("replace {}: {e}", path.display()))?;
+    Ok((path, true))
+}
+
+/// Содержимое rules-файла моста по настройкам.
+fn rules_json(s: &crate::settings::Settings) -> serde_json::Value {
+    let mode = crate::settings::route_mode(s);
+    let pool_len = crate::settings::effective_proxies(s).len();
 
     // Назначения: группа → индекс прокси; разворачиваем в домен → индекс.
     let mut assignments = serde_json::Map::new();
@@ -277,35 +302,17 @@ pub fn write_rules_file_if_changed() -> Result<(PathBuf, bool), String> {
     let mut proxy_domains: Vec<&str> = SERVICE_GROUPS.iter().flat_map(|(_, d)| d.iter().copied()).collect();
     proxy_domains.sort_unstable();
     proxy_domains.dedup();
-    let fallbacks = crate::settings::bridge_fallbacks(&s);
+    let fallbacks = crate::settings::bridge_fallbacks(s);
     // Мост ≥1.13 перечитывает block_domains на лету; старый поле игнорирует.
     // Мост ≥1.14 ещё и ведёт их в себя через PAC «Сайтов».
-    let block = block_domains(&s);
-    let json = serde_json::json!({
+    let block = block_domains(s);
+    serde_json::json!({
         "mode": mode,
         "proxy_domains": proxy_domains,
         "assignments": assignments,
         "fallbacks": fallbacks,
         "block_domains": block,
-    });
-    let path = shim::install_dir()
-        .map(|d| d.join(RULES_FILE))
-        .ok_or_else(|| "Не нашёл папку ClaudeDesktopProxy".to_string())?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
-    }
-    let text = serde_json::to_string_pretty(&json).map_err(|e| format!("serialize rules: {e}"))?;
-    if std::fs::read_to_string(&path).is_ok_and(|old| old == text) {
-        return Ok((path, false));
-    }
-    // Атомарно (tmp + rename): мост читает этот файл при старте, а супервизор
-    // может перезапустить его в любой момент - полузаписанный JSON для моста
-    // 1.2.0 означает отказ запуска (fail-fast), для старых - потерю правил.
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).map_err(|e| format!("replace {}: {e}", path.display()))?;
-    Ok((path, true))
+    })
 }
 
 /// Зарегистрирована ли задача (быстрая проверка для ветвления start/stop).
@@ -1030,6 +1037,80 @@ mod block_tests {
             assert!(claude.contains(&d), "{d}");
             // ...но не блокируем: без антифрода вход в Claude выглядит подозрительно.
             assert!(!block_domains(&s).contains(&d), "{d}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod route_mode_tests {
+    use super::*;
+
+    #[test]
+    fn empty_mode_means_only_services() {
+        let mut s = crate::settings::Settings::default();
+        // Человек не выбирал: игры и прочие программы по переменным идут напрямую.
+        assert_eq!(rules_json(&s)["mode"], "smart");
+        s.route_mode = Some("smart".into());
+        assert_eq!(rules_json(&s)["mode"], "smart");
+        // Явный выбор «Через прокси всё» уважаем.
+        s.route_mode = Some("all".into());
+        assert_eq!(rules_json(&s)["mode"], "all");
+        s.route_mode = Some("что-то странное".into());
+        assert_eq!(rules_json(&s)["mode"], "smart");
+    }
+}
+
+#[cfg(test)]
+mod claude_code_hosts_tests {
+    use super::*;
+
+    /// Адреса Claude Code по его документации (network-config). В умном
+    /// режиме общий вход пускает через прокси только домены из rules -
+    /// все они должны там найтись, иначе часть Claude Code пойдёт напрямую.
+    const CLAUDE_CODE_HOSTS: &[&str] = &[
+        "api.anthropic.com",
+        "mcp-proxy.anthropic.com",
+        "claude.ai",
+        "downloads.claude.ai",
+        "claude.com",
+        "platform.claude.com",
+        "sso.claude.com",
+        "code.claude.com",
+        "http-intake.logs.us5.datadoghq.com",
+        "browser-intake-us5-datadoghq.com",
+        "bridge.claudeusercontent.com",
+        "abc.frame.claudeusercontent.com",
+        "o1158394.ingest.us.sentry.io",
+        "cdn.growthbook.io",
+    ];
+
+    fn covered(domains: &[serde_json::Value], host: &str) -> bool {
+        domains.iter().filter_map(|d| d.as_str()).any(|d| host == d || host.ends_with(&format!(".{d}")))
+    }
+
+    #[test]
+    fn smart_mode_keeps_all_claude_code_hosts() {
+        let s = crate::settings::Settings::default();
+        let rules = rules_json(&s);
+        assert_eq!(rules["mode"], "smart");
+        let domains = rules["proxy_domains"].as_array().unwrap();
+        for h in CLAUDE_CODE_HOSTS {
+            assert!(covered(domains, h), "{h} не попадёт в прокси в умном режиме");
+        }
+        // Телеметрия Claude по умолчанию заблокирована целиком (тумблер в
+        // настройках); через прокси она идёт, только когда блокировку сняли.
+        let blocked = rules["block_domains"].as_array().unwrap();
+        for h in ["http-intake.logs.us5.datadoghq.com", "browser-intake-us5-datadoghq.com", "o1158394.ingest.us.sentry.io"] {
+            assert!(covered(blocked, h), "{h} должен блокироваться по умолчанию");
+        }
+        let mut open = crate::settings::Settings::default();
+        open.block_claude_telemetry = Some(false);
+        let rules = rules_json(&open);
+        assert!(rules["block_domains"].as_array().unwrap().iter().all(|d| !covered(&[d.clone()], "browser-intake-us5-datadoghq.com")));
+        assert!(covered(rules["proxy_domains"].as_array().unwrap(), "browser-intake-us5-datadoghq.com"));
+        // Игры и прочее - напрямую.
+        for h in ["epicgames.com", "fortnite.com", "unrealengine.com", "steampowered.com"] {
+            assert!(!covered(domains, h), "{h}");
         }
     }
 }

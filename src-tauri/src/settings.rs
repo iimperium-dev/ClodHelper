@@ -79,7 +79,8 @@ pub struct Settings {
     pub apps_layout: Option<serde_json::Value>,
     /// Режим маршрутизации моста: "all" (всё через upstream, как раньше) |
     /// "smart" (через upstream только AI-домены, остальное напрямую).
-    /// None = "all" - консервативный дефолт для старых установок.
+    /// None = "smart" (см. `route_mode`): игры и прочие программы, читающие
+    /// HTTP(S)_PROXY, не должны уходить в прокси, если человек не просил.
     #[serde(default)]
     pub route_mode: Option<String>,
     /// Прокси-пул (до 5). [0] - основной; proxy_url держится с ним в синхроне
@@ -1130,6 +1131,17 @@ pub fn set_killswitch(enabled: bool) -> Result<Settings, String> {
         s.killswitch_enabled = enabled;
         Ok(())
     })
+}
+
+/// Действующий режим общего входа моста. «Всё через прокси» - только по
+/// явному выбору: без него переменные HTTP(S)_PROXY уводили в прокси и игры
+/// (Unreal Engine читает их), а сервисам хватает умного режима.
+pub fn route_mode(s: &Settings) -> &'static str {
+    if s.route_mode.as_deref() == Some("all") {
+        "all"
+    } else {
+        "smart"
+    }
 }
 
 pub fn set_route_mode(mode: String) -> Result<Settings, String> {

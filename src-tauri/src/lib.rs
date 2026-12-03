@@ -48,6 +48,7 @@ mod update_splash;
 mod updater;
 mod vscode_config;
 mod vpn;
+mod usage;
 #[cfg(target_os = "windows")]
 mod win;
 
@@ -280,6 +281,7 @@ pub fn run() {
             commands::proxies_ping,
             commands::proxy_replace,
             commands::vpn_status,
+            commands::proxy_usage,
             commands::vpn_happ_add,
             commands::proxy_speedtest,
             // Окна (трей-попап)

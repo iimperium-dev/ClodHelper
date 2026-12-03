@@ -33,6 +33,7 @@ import type {
   ProxyConfig,
   ProxyPing,
   VpnStatus,
+  ProxyUsage,
   ProxySpeed,
   PythonInfo,
   ShimStatus,
@@ -428,6 +429,11 @@ export async function proxiesPing(): Promise<ProxyPing[]> {
 /** Заменить прокси на новый (новый логин или пароль) на том же месте. */
 export async function proxyReplace(old: string, next: string): Promise<string[]> {
   return invoke<string[]>("proxy_replace", { old, new: next });
+}
+
+/** Что идёт через мост: Claude Desktop, приложения, браузеры, сайты, переменные. */
+export async function proxyUsage(): Promise<ProxyUsage> {
+  return invoke<ProxyUsage>("proxy_usage");
 }
 
 /** Включён ли VPN рядом с мостом. */
