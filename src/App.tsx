@@ -543,7 +543,7 @@ function App() {
                 <PageBoundary>
                   <Suspense fallback={<LoadingScreen label="Загружаю…" />}>
                     {view === "overview" ? (
-                      <Overview onOpenProxies={() => navigate("proxies")} />
+                      <Overview onOpenProxies={() => navigate("proxies")} onNavigate={navigate} />
                     ) : view === "proxies" ? (
                       <Proxies />
                     ) : view === "apps" ? (

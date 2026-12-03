@@ -25,6 +25,8 @@
   ?statsoff - ответ уже был; ?privacyfail - privacy_get падает, пока window.__privacyFailOff не true.
   ?reportlimit (429) и ?reportbusy (503) - ошибка отправки; ?reportslow - отправка 9 секунд; __reportNonces.
   ?reportfail - отправка отчёта падает; window.__privacy(), __reports, __uiErrors - для тестов.
+  ?idle - через мост ничего не включено (строка «Через прокси сейчас ничего не идёт» на Обзоре);
+  ?idle&noclaude - то же, и Claude Desktop не установлен; «Включить Claude Desktop» убирает строку.
   ?claudedirect - Claude Desktop открыт без прокси («Открыть» предлагает перезапуск); ?relaunchfail - перезапуск не вышел.
   ?deeplink - программа открыта ссылкой clodhelper://add?key=... (купленный прокси, новый адрес);
   ?deeplink=update - тот же адрес уже в пуле, ?deeplink=fail - магазин не ответил.
@@ -442,7 +444,14 @@
         leak = { enabled: true, services: services.join(","), auto_restore: true, verified: services.includes("claude") ? true : null };
         return { ...structuredClone(R.telegram_status), via_bridge: 3, guarded: true };
       }
+      if (cmd === "proxy_usage") {
+        // ?idle - ничего не включено (Claude Desktop есть, с ?noclaude - нет); после claude_proxy_enable он включён.
+        if (!params.has("idle"))
+          return { claude_desktop: true, claude_desktop_installed: true, apps: ["ChatGPT Codex"], browsers: [], all_browsers: true, sites: 2, env: true, nothing: false };
+        return { claude_desktop: !!window.__idleClaude, claude_desktop_installed: !params.has("noclaude"), apps: [], browsers: [], all_browsers: false, sites: 0, env: false, nothing: !window.__idleClaude };
+      }
       if (cmd === "claude_proxy_enable") {
+        window.__idleClaude = true;
         // Как бэкенд: политика и защита от утечек для Claude - одним окном прав.
         R.claude_proxy_status.policy = { ...R.claude_proxy_status.policy, configured: true, managed: true, proxy_url: "http://127.0.0.1:8890" };
         const services = leak.enabled && leak.services.includes("telegram") ? "claude,telegram" : "claude";

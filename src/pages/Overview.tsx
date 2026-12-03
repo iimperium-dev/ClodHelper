@@ -18,6 +18,7 @@ import { Sparkline } from "../components/Sparkline";
 import { UpdateBanner } from "../components/UpdateBanner";
 import { PromoBanner } from "../components/PromoBanner";
 import { BridgeFileNotice } from "../components/BridgeFileNotice";
+import { IdleNotice } from "../components/IdleNotice";
 import { VpnNotice } from "../components/VpnNotice";
 import { hostPort, loadGeoCache } from "../lib/proxyGeo";
 import { ACTION_LABEL, causeOf, isAuthReason, setProxyIntent, type CauseAction } from "../lib/proxyCause";
@@ -44,6 +45,8 @@ import { cn } from "../lib/cn";
 interface Props {
   /** Переход в раздел «Прокси» (клик по строке пула). */
   onOpenProxies: () => void;
+  /** Переход в «Приложения» или «Сайты» (строка «ничего не идёт»). */
+  onNavigate: (view: "apps" | "sites") => void;
 }
 
 /** Названия сервисов назначений - как в «Прокси». */
@@ -158,7 +161,7 @@ function errorGroups(
   поверхностью с hairline-разделителями (вместо трёх отдельных карточек).
   Описания «для чайника» живут в «?»-подсказках, не в инлайн-тексте.
 */
-export function Overview({ onOpenProxies }: Props) {
+export function Overview({ onOpenProxies, onNavigate }: Props) {
   const {
     status,
     health,
@@ -461,6 +464,9 @@ export function Overview({ onOpenProxies }: Props) {
           hosts={[...new Set(proxies.map((p) => p.host).filter(Boolean))]}
         />
       )}
+
+      {/* Мост работает, но ничего не включено: объясняем и даём кнопки */}
+      {running && <IdleNotice onNavigate={onNavigate} />}
 
       {/* ── Выход в интернет: единственное место с IP ── */}
       {running && (

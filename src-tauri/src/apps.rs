@@ -537,7 +537,7 @@ pub const SHORTCUT_EXT: &str = "lnk";
 #[cfg(not(target_os = "windows"))]
 pub const SHORTCUT_EXT: &str = "app";
 
-fn desktop_shortcut_path(name: &str) -> Option<PathBuf> {
+pub(crate) fn desktop_shortcut_path(name: &str) -> Option<PathBuf> {
     Some(desktop_dir()?.join(format!("{name} (proxy).{SHORTCUT_EXT}")))
 }
 
