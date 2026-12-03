@@ -127,7 +127,7 @@ export function Proxies() {
     let entry: SpeedEntry;
     try {
       const r = await proxySpeedtest(url);
-      entry = { mbps: r.mbps, at: Date.now() };
+      entry = { mbps: r.mbps, conns: r.conns, slow: r.slow, dropped: r.dropped, at: Date.now() };
     } catch (e) {
       entry = { error: String(e), at: Date.now() };
     }

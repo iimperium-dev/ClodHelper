@@ -11,7 +11,7 @@ import type { ProxyState } from "../lib/status";
 
 /* ───────────────────────── Модель строки ───────────────────────── */
 
-export type SpeedEntry = { mbps: number; at: number } | { error: string; at: number };
+export type SpeedEntry = { mbps: number; conns?: number; slow?: number; dropped?: number; at: number } | { error: string; at: number };
 
 /** Всё, что нужно нарисовать один прокси пула. Считает экран «Прокси». */
 export interface PoolRow {
@@ -224,6 +224,16 @@ export function ago(at: number): string {
   const h = Math.round(m / 60);
   if (h < 24) return `${h} ч назад`;
   return `${Math.round(h / 24)} дн назад`;
+}
+
+/** Часть соединений хуже остальных: коротко в строку и подробно в подсказку. */
+export function speedIssue(e?: SpeedEntry): { text: string; tip: string } | null {
+  if (!e || !("mbps" in e)) return null;
+  const { conns = 0, slow = 0, dropped = 0 } = e;
+  if (!slow && !dropped) return null;
+  const word = !dropped ? "медленно" : !slow ? "обрыв" : "сбоят";
+  const parts = [slow && `медленных ${slow}`, dropped && `не открылись или оборвались: ${dropped}`].filter(Boolean);
+  return { text: `${slow + dropped} из ${conns} ${word}`, tip: `Соединений в замере ${conns}: ${parts.join(", ")}. Прокси работает неровно.` };
 }
 
 const SPEED_STEPS = [1, 5, 15, 40, 100];
@@ -483,7 +493,14 @@ function RowA({ row, a }: { row: PoolRow; a: PoolActions }) {
                 {row.live === "unstable" ? (
                   <span className="text-vb-warn">сбоит</span>
                 ) : row.speed || row.speedBusy ? (
-                  <SpeedMeter entry={row.speed} busy={row.speedBusy} />
+                  <>
+                    <SpeedMeter entry={row.speed} busy={row.speedBusy} />
+                    {!row.speedBusy && speedIssue(row.speed) && (
+                      <span className="whitespace-nowrap text-vb-warn" title={speedIssue(row.speed)?.tip}>
+                        {speedIssue(row.speed)?.text}
+                      </span>
+                    )}
+                  </>
                 ) : (
                   <span className="text-vb-silver-faint">скорость -</span>
                 )}
