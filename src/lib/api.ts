@@ -351,7 +351,7 @@ export function systemPacSet(enable: boolean): Promise<SystemPacStatus> {
   return invoke<SystemPacStatus>("system_pac_set", { enable });
 }
 
-/** Замер скорости одного прокси (качает до 25 МБ, до 8 с). */
+/** Замер скорости одного прокси (4 загрузки разом, вместе до 25 МБ, до 8 с). */
 export function proxySpeedtest(url: string): Promise<ProxySpeed> {
   return invoke<ProxySpeed>("proxy_speedtest", { url });
 }

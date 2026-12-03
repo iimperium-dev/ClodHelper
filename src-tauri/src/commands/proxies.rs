@@ -131,83 +131,181 @@ async fn probe_with(client: reqwest::Client) -> Result<(), String> {
 /// Замер скорости скачивания через прокси.
 #[derive(Debug, Serialize)]
 pub struct ProxySpeed {
-    /// Мегабит в секунду.
+    /// Мегабит в секунду, все соединения вместе.
     pub mbps: f64,
     /// Сколько скачали за замер, байт.
     pub bytes: u64,
     /// Сколько длился замер, с (от первого ответа до конца).
     pub secs: f64,
+    /// Сколько соединений сравнили.
+    pub conns: usize,
+    /// Из них намного медленнее остальных.
+    pub slow: usize,
+    /// Из них не открылись или оборвались.
+    pub dropped: usize,
 }
 
 /// Потолок замера: не больше стольких байт и секунд - прокси бывают с
 /// оплатой за трафик, а для оценки скорости этого хватает.
 const SPEED_MAX_BYTES: u64 = 25_000_000;
 const SPEED_MAX_SECS: f64 = 8.0;
+/// Сколько загрузок разом. Бывает, что часть соединений через прокси быстрая,
+/// а часть почти стоит: одна загрузка показала бы то одно, то другое.
+const SPEED_CONNS: usize = 4;
 
 /// Откуда качать при замере: большие файлы на быстрых серверах; второй -
 /// если первый недоступен через этот прокси.
 const SPEED_TARGETS: &[&str] = &[
-    "https://speed.cloudflare.com/__down?bytes=25000000",
+    "https://speed.cloudflare.com/__down?bytes=6250000",
     "https://proof.ovh.net/files/100Mb.dat",
 ];
 
-/// Скачать через прокси до потолка и посчитать скорость. Время считаем от
-/// ответа сервера: подключение и рукопожатие - это пинг, не скорость.
+/// Чем кончилась одна загрузка замера.
+enum Download {
+    /// Сколько байт, за сколько секунд, оборвалась ли.
+    Done { bytes: u64, secs: f64, cut: bool },
+    /// Соединение через прокси не открылось.
+    Failed(String),
+    /// Прокси не принял логин или пароль.
+    BadAuth,
+    /// Отказал сервер замера: прокси ни при чём.
+    Server(u16),
+}
+
+/// Общий счётчик загрузок: скорость считаем, пока работают все.
+#[derive(Default)]
+struct SpeedMeter {
+    bytes: u64,
+    start: Option<std::time::Instant>,
+    /// Первая загрузка кончилась: байты и секунды на этот миг.
+    mark: Option<(u64, f64)>,
+}
+
+impl SpeedMeter {
+    fn mark(&mut self) {
+        if let (None, Some(start)) = (self.mark, self.start) {
+            self.mark = Some((self.bytes, start.elapsed().as_secs_f64()));
+        }
+    }
+}
+
+/// Прокси потребовал другой логин на CONNECT: кода ответа тут нет, только текст.
+fn is_bad_auth(e: &reqwest::Error) -> bool {
+    let t = format!("{e:?}").to_lowercase();
+    t.contains("authorization required") || t.contains("proxyauthrequired")
+}
+
+async fn download(client: reqwest::Client, target: String, meter: Arc<Mutex<SpeedMeter>>) -> Download {
+    use std::time::{Duration, Instant};
+    let mut resp = match tokio::time::timeout(Duration::from_secs(10), client.get(target).send()).await {
+        Err(_) => return Download::Failed("Прокси не отвечает на запрос".into()),
+        // Отказ на CONNECT reqwest тоже считает ошибкой подключения.
+        Ok(Err(e)) if is_bad_auth(&e) => return Download::BadAuth,
+        Ok(Err(e)) if e.is_connect() => return Download::Failed("Не удалось подключиться к прокси".into()),
+        Ok(Err(e)) => return Download::Failed(format!("Ошибка: {e}")),
+        Ok(Ok(r)) => r,
+    };
+    match resp.status() {
+        s if s.as_u16() == 407 => return Download::BadAuth,
+        s if !s.is_success() => return Download::Server(s.as_u16()),
+        _ => {}
+    }
+    let start = Instant::now();
+    meter.lock().unwrap().start.get_or_insert(start);
+    let cap = SPEED_MAX_BYTES / SPEED_CONNS as u64;
+    let (mut bytes, mut cut) = (0u64, false);
+    while bytes < cap {
+        let left = SPEED_MAX_SECS - start.elapsed().as_secs_f64();
+        if left <= 0.0 {
+            break;
+        }
+        match tokio::time::timeout(Duration::from_secs_f64(left), resp.chunk()).await {
+            Ok(Ok(Some(c))) => {
+                bytes += c.len() as u64;
+                meter.lock().unwrap().bytes += c.len() as u64;
+            }
+            // Файл кончился или вышло время.
+            Ok(Ok(None)) | Err(_) => break,
+            Ok(Err(_)) => {
+                cut = true;
+                break;
+            }
+        }
+    }
+    // Обрыв скорости не меряет: остальные ещё качают.
+    if !cut {
+        meter.lock().unwrap().mark();
+    }
+    Download::Done { bytes, secs: start.elapsed().as_secs_f64(), cut }
+}
+
+/// Сколько соединений намного медленнее лучшего. Короче секунды не судим:
+/// соединение ещё не разогналось.
+fn slow_count(conns: &[(u64, f64)]) -> usize {
+    let rate = |&(b, s): &(u64, f64)| b as f64 * 8.0 / s.max(0.001) / 1_000_000.0;
+    let best = conns.iter().map(rate).fold(0.0, f64::max);
+    conns.iter().filter(|c| c.1 >= 1.0 && rate(c) < 2.0 && rate(c) * 6.0 < best).count()
+}
+
+/// Скачать через прокси до потолка несколькими соединениями и посчитать
+/// скорость. Время считаем от ответа сервера: подключение - это пинг.
 async fn speed_through(url: &str, targets: &[&str]) -> Result<ProxySpeed, String> {
     let url = match url.strip_prefix("socks5://") {
         Some(rest) => format!("socks5h://{rest}"),
         None => url.to_string(),
     };
-    let proxy = reqwest::Proxy::all(&url).map_err(|e| format!("Неверный адрес прокси: {e}"))?;
-    let b = reqwest::Client::builder().proxy(proxy).connect_timeout(std::time::Duration::from_secs(6));
-    // Мимо VPN, если пинг не выяснил, что он туда не пускает.
-    let (b, _) = crate::net_bypass::apply(b, &proxy_host(&url));
-    let client = b.build().map_err(|e| format!("Внутренняя ошибка: {e}"))?;
+    // Клиент на каждую загрузку свой: общий свёл бы их в одно соединение.
+    let client = || -> Result<reqwest::Client, String> {
+        let proxy = reqwest::Proxy::all(&url).map_err(|e| format!("Неверный адрес прокси: {e}"))?;
+        let b = reqwest::Client::builder().proxy(proxy).connect_timeout(std::time::Duration::from_secs(6));
+        // Мимо VPN, если пинг не выяснил, что он туда не пускает.
+        let (b, _) = crate::net_bypass::apply(b, &proxy_host(&url));
+        b.build().map_err(|e| format!("Внутренняя ошибка: {e}"))
+    };
     let mut last = "Не удалось начать замер".to_string();
     for target in targets {
-        let resp = match tokio::time::timeout(std::time::Duration::from_secs(10), client.get(*target).send()).await {
-            Err(_) => {
-                last = "Прокси не отвечает на запрос".into();
-                continue;
-            }
-            Ok(Err(e)) if e.is_connect() => {
-                last = "Не удалось подключиться к прокси".into();
-                continue;
-            }
-            Ok(Err(e)) => {
-                last = format!("Ошибка: {e}");
-                continue;
-            }
-            Ok(Ok(r)) => r,
-        };
-        if resp.status().as_u16() == 407 {
-            return Err("Прокси не принял логин или пароль".into());
+        let meter = Arc::new(Mutex::new(SpeedMeter::default()));
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..SPEED_CONNS {
+            set.spawn(download(client()?, target.to_string(), meter.clone()));
         }
-        if !resp.status().is_success() {
-            last = format!("Сервер замера ответил ошибкой {}", resp.status().as_u16());
-            continue;
-        }
-        let mut resp = resp;
-        let start = std::time::Instant::now();
-        let mut bytes: u64 = 0;
-        loop {
-            let left = SPEED_MAX_SECS - start.elapsed().as_secs_f64();
-            if left <= 0.0 || bytes >= SPEED_MAX_BYTES {
-                break;
-            }
-            match tokio::time::timeout(std::time::Duration::from_secs_f64(left), resp.chunk()).await {
-                Ok(Ok(Some(c))) => bytes += c.len() as u64,
-                // Файл кончился, время вышло или связь оборвалась - считаем, что успели.
-                _ => break,
+        let (mut done, mut dropped, mut bytes) = (Vec::new(), 0, 0);
+        while let Some(r) = set.join_next().await {
+            match r.map_err(|e| format!("Внутренняя ошибка: {e}"))? {
+                Download::Done { bytes: b, secs, cut } => {
+                    bytes += b;
+                    if cut {
+                        dropped += 1;
+                    } else {
+                        done.push((b, secs));
+                    }
+                }
+                Download::Failed(e) => {
+                    dropped += 1;
+                    last = e;
+                }
+                Download::BadAuth => return Err("Прокси не принял логин или пароль".into()),
+                Download::Server(code) => last = format!("Сервер замера ответил ошибкой {code}"),
             }
         }
-        let secs = start.elapsed().as_secs_f64();
         if bytes == 0 {
-            last = "Через прокси не пришло ни одного байта".into();
+            if !done.is_empty() {
+                last = "Через прокси не пришло ни одного байта".into();
+            }
             continue;
         }
-        let mbps = bytes as f64 * 8.0 / secs.max(0.001) / 1_000_000.0;
-        return Ok(ProxySpeed { mbps, bytes, secs });
+        let Some((total, secs)) = meter.lock().unwrap().mark else {
+            last = "Связь через прокси обрывается".into();
+            continue;
+        };
+        return Ok(ProxySpeed {
+            mbps: total as f64 * 8.0 / secs.max(0.001) / 1_000_000.0,
+            bytes,
+            secs,
+            conns: done.len() + dropped,
+            slow: slow_count(&done),
+            dropped,
+        });
     }
     Err(last)
 }
@@ -240,8 +338,60 @@ mod tests {
             }
         });
         let r = speed_through(&format!("http://127.0.0.1:{port}"), &["http://example.test/file"]).await.unwrap();
-        assert_eq!(r.bytes, N as u64);
+        assert_eq!(r.bytes, (N * SPEED_CONNS) as u64);
+        assert_eq!((r.conns, r.slow, r.dropped), (SPEED_CONNS, 0, 0));
         assert!(r.mbps > 0.0);
+    }
+
+    /// Два соединения из четырёх: одно еле идёт, другое рвётся. Замер видит
+    /// оба, и скорость считает по рабочим.
+    #[tokio::test]
+    async fn speedtest_sees_slow_and_dropped() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for (i, s) in l.incoming().flatten().enumerate() {
+                std::thread::spawn(move || {
+                    let mut s = s;
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf);
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6000000\r\n\r\n");
+                    match i {
+                        // Обрыв посреди файла.
+                        0 => drop(s.write_all(&[0u8; 1000])),
+                        // 1 КБ в секунду.
+                        1 => {
+                            for _ in 0..12 {
+                                let _ = s.write_all(&[0u8; 1000]);
+                                std::thread::sleep(std::time::Duration::from_millis(1000));
+                            }
+                        }
+                        _ => drop(s.write_all(&vec![0u8; 6_000_000])),
+                    }
+                });
+            }
+        });
+        let r = speed_through(&format!("http://127.0.0.1:{port}"), &["http://example.test/file"]).await.unwrap();
+        assert_eq!((r.conns, r.slow, r.dropped), (4, 1, 1), "{r:?}");
+        assert!(r.mbps > 20.0, "{r:?}");
+    }
+
+    /// Живой замер: адрес прокси - в CLOD_SPEED_URL.
+    #[tokio::test]
+    #[ignore]
+    async fn live_speedtest() {
+        let url = std::env::var("CLOD_SPEED_URL").expect("CLOD_SPEED_URL");
+        println!("{:?}", speed_through(&url, SPEED_TARGETS).await);
+    }
+
+    /// Ровные и просто разные соединения медленными не считаем.
+    #[test]
+    fn slow_needs_a_big_gap() {
+        assert_eq!(slow_count(&[(6_000_000, 2.0), (80_000, 1.0), (6_000_000, 2.0)]), 1);
+        assert_eq!(slow_count(&[(6_000_000, 2.0), (2_000_000, 2.0)]), 0);
+        assert_eq!(slow_count(&[(700_000, 8.0), (800_000, 8.0)]), 0, "медленно всё - это скорость прокси");
+        assert_eq!(slow_count(&[(6_000_000, 0.2), (1_000, 0.2)]), 0, "не разогналось");
     }
 
     /// Прокси с неверным паролем - понятная ошибка, а не «0 Мбит/с».
@@ -258,6 +408,9 @@ mod tests {
             }
         });
         let err = speed_through(&format!("http://127.0.0.1:{port}"), &["http://example.test/file"]).await.unwrap_err();
+        assert!(err.contains("логин"), "{err}");
+        // То же на CONNECT: настоящий замер идёт по https.
+        let err = speed_through(&format!("http://127.0.0.1:{port}"), &["https://example.test/file"]).await.unwrap_err();
         assert!(err.contains("логин"), "{err}");
     }
 
