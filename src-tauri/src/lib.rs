@@ -32,7 +32,6 @@ mod regval;
 mod settings;
 mod shim;
 mod shop;
-mod system;
 mod tasks;
 mod telegram;
 mod traffic;
@@ -137,16 +136,10 @@ pub fn run() {
 
     builder
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .invoke_handler(tauri::generate_handler![
-            commands::detect_node,
-            commands::detect_python,
-            commands::parse_proxy,
             commands::check_proxy,
-            commands::run_install,
-            commands::launch_claude_desktop,
             commands::claude_proxy_status,
             commands::telegram_status,
             commands::apps_traffic,
@@ -172,7 +165,6 @@ pub fn run() {
             commands::notices_banner_dismiss,
             commands::banner_media,
             commands::play_chime,
-            commands::diagnostics_report,
             commands::notices_list,
             commands::notices_refresh,
             commands::notices_mark_read,
@@ -193,10 +185,6 @@ pub fn run() {
             commands::telegram_setup,
             commands::claude_proxy_enable,
             commands::claude_proxy_disable,
-            commands::launch_claude_code,
-            commands::detect_cursor,
-            commands::setup_cursor,
-            commands::launch_cursor,
             // Shim control
             commands::shim_status,
             commands::shim_start,
@@ -206,10 +194,8 @@ pub fn run() {
             commands::shim_script_path,
             // Settings
             commands::settings_get,
-            commands::settings_set_proxy,
             // App profiles
             commands::apps_list,
-            commands::apps_set,
             commands::apps_add_custom,
             commands::apps_remove,
             commands::apps_launch,

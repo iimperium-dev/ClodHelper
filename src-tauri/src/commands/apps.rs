@@ -15,7 +15,6 @@ use crate::firewall::{self, KillswitchStatus};
 use crate::proxy::{self, ProxyCheckResult, ProxyConfig};
 use crate::settings::{self, Settings};
 use crate::shim::{self, ShimStatus, ShimTestResult};
-use crate::system::{self, CursorInfo, NodeInfo, PythonInfo};
 
 use super::*;
 
@@ -129,17 +128,6 @@ pub async fn apps_traffic() -> Result<Vec<crate::traffic::AppTraffic>, String> {
     })
     .await
     .map_err(|e| format!("Внутренняя ошибка: {e}"))
-}
-
-/// Сохранить новое состояние профилей (enabled-галочки, добавленные свои).
-/// Если killswitch активен - правила файрвола НЕ пересобираются автоматически
-/// здесь (это делает отдельный killswitch_enable), чтобы не плодить UAC-промпты
-/// на каждый чих. UI подскажет «переприменить killswitch» если нужно.
-/// settings.json VS Code больше не трогаем - терминал покрывает глобальный env.
-#[tauri::command]
-pub async fn apps_set(profiles: Vec<AppProfile>) -> Result<Vec<AppProfileStatus>, String> {
-    let saved = settings::set_profiles(profiles)?;
-    Ok(apps::statuses(&saved.app_profiles))
 }
 
 /// Добавить кастомный профиль (пользователь указал exe).

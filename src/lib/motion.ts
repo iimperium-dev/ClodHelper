@@ -17,13 +17,6 @@ export const springBase: Transition = {
   duration: 0.4,
 };
 
-/** Спринг снаппи - для мелких быстрых реакций (toggle, chip). */
-export const springSnappy: Transition = {
-  type: "spring",
-  bounce: 0,
-  duration: 0.28,
-};
-
 /** Твиновый переход для fade/цвета (ease-out-quint). */
 export const easeQuint: Transition = {
   duration: 0.22,
@@ -51,23 +44,10 @@ export const fadeInUp: Variants = {
   },
 };
 
-/** Появление без сдвига (для оверлеев/результатов). */
-export const fadeIn: Variants = {
-  hidden: { opacity: 0 },
-  show: { opacity: 1, transition: easeQuint },
-  exit: { opacity: 0, transition: easeExit },
-};
-
 /** Контейнер со stagger детей (30-80ms между элементами). */
 export const staggerContainer: Variants = {
   hidden: {},
   show: {
     transition: { staggerChildren: 0.05, delayChildren: 0.04 },
   },
-};
-
-/** Press-feedback пресет для интерактивных элементов (scale 0.97). */
-export const pressable = {
-  whileTap: { scale: 0.97 },
-  transition: { duration: 0.12, ease: [0.22, 1, 0.36, 1] as const },
 };

@@ -277,11 +277,6 @@ fn vpn_section(r: &mut String, vpn: &crate::vpn::VpnStatus, bypass: Option<&serd
     }
 }
 
-/// Целиком, как его видит человек в программе.
-pub fn report() -> String {
-    build(false)
-}
-
 /// Версия для отправки разработчику: без списка сайтов, меток прокси,
 /// корпоративных прокси и чужих доменов из ошибок моста. Видимый в программе
 /// отчёт не меняется.
@@ -705,6 +700,6 @@ mod tests {
     #[test]
     #[ignore]
     fn live_report() {
-        println!("{}", report());
+        println!("{}", build(false));
     }
 }

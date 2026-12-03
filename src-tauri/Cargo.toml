@@ -22,7 +22,6 @@ sha2 = "0.10"
 # берёт свежий минорный выпуск крейта, и сборка ломается.
 tauri = { version = "~2.12", features = ["tray-icon", "image-png", "macos-private-api", "protocol-asset"] }
 tauri-plugin-opener = "~2.7.2"
-tauri-plugin-shell = "~2.5"
 tauri-plugin-autostart = "2"
 # Системные тосты (мост упал/ожил, высокий пинг)
 tauri-plugin-notification = "2"

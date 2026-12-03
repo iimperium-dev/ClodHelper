@@ -1,7 +1,6 @@
 import { useId, type ReactNode } from "react";
 import { siClaude, siCursor, siGithubcopilot, siGooglegemini, siTelegram } from "simple-icons";
 import { cn } from "../lib/cn";
-import type { ServiceGroup } from "../lib/types";
 
 /*
   Бренд-логотипы сервисов и приложений: точные глифы из simple-icons на
@@ -109,26 +108,6 @@ export function CursorMark({ className }: { className?: string }) {
     <svg viewBox="0 0 24 24" className={className ?? "h-4 w-4"}>
       <path d={siCursor.path} fill="#E8EAE9" />
     </svg>
-  );
-}
-
-/** Логотип сервиса для «Назначений» (раздел Прокси). */
-export function ServiceLogo({ id }: { id: ServiceGroup }) {
-  const glow: Record<ServiceGroup, string> = {
-    anthropic: "oklch(70% 0.15 45 / 0.24)",
-    openai: "oklch(75% 0.11 180 / 0.2)",
-    google: "oklch(70% 0.15 285 / 0.24)",
-    other_ai: "oklch(82% 0.02 160 / 0.14)",
-    telegram: "oklch(72% 0.13 230 / 0.26)",
-  };
-  return (
-    <BrandTile glow={glow[id]}>
-      {id === "anthropic" && <ClaudeMark />}
-      {id === "openai" && <OpenAiKnot />}
-      {id === "google" && <GeminiMark />}
-      {id === "other_ai" && <CopilotMark />}
-      {id === "telegram" && <TelegramMark />}
-    </BrandTile>
   );
 }
 
