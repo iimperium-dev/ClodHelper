@@ -302,6 +302,65 @@ pub(crate) fn manifest_app_in(xml: &str, exe_name: &str) -> Option<(String, Stri
     })
 }
 
+/// Как запустить программу из пакета Store, когда Windows не даёт открыть
+/// её exe напрямую («Отказано в доступе», os error 5: у папки пакета в
+/// WindowsApps нет общего права на запуск, только для самого пакета).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreLaunch {
+    /// Псевдоним запуска (%LOCALAPPDATA%\Microsoft\WindowsApps\имя.exe):
+    /// запускает программу пакета и передаёт ей аргументы и переменные.
+    pub alias: Option<PathBuf>,
+    /// AppUserModelID (Семейство!Id) для активации через shell:AppsFolder -
+    /// без аргументов.
+    pub aumid: String,
+}
+
+/// Пакет Store, в котором лежит `exe`, и как запустить его программу.
+pub fn store_launch_for(exe: &Path) -> Option<StoreLaunch> {
+    // Корень пакета - ближайшая папка с AppxManifest.xml (exe бывает в app\).
+    let root = exe.ancestors().skip(1).take(6).find(|d| d.join("AppxManifest.xml").is_file())?;
+    let rel = exe.strip_prefix(root).ok()?.to_string_lossy().to_string();
+    let xml = std::fs::read_to_string(root.join("AppxManifest.xml")).ok()?;
+    let (id, alias) = manifest_app_by_path(&xml, &rel)?;
+    let package = StorePackage { full_name: root.file_name()?.to_string_lossy().to_string(), root: root.to_path_buf() };
+    let alias = alias
+        .and_then(|a| dirs::data_local_dir().map(|d| d.join("Microsoft").join("WindowsApps").join(a)))
+        // Псевдоним - точка повторной обработки, exists() её не открывает.
+        .filter(|p| std::fs::symlink_metadata(p).is_ok());
+    Some(StoreLaunch { alias, aumid: format!("{}!{id}", package.family()) })
+}
+
+/// Приложение манифеста, чей Executable - этот путь внутри пакета: (Id,
+/// псевдоним запуска, если объявлен). Слэши и регистр не важны.
+pub(crate) fn manifest_app_by_path(xml: &str, rel: &str) -> Option<(String, Option<String>)> {
+    let norm = |s: &str| s.replace('/', "\\").trim_start_matches('\\').to_lowercase();
+    let want = norm(rel);
+    let attr = |tag: &str, name: &str| -> Option<String> {
+        let start = tag.find(&format!(" {name}=\""))? + name.len() + 3;
+        Some(tag[start..].split('"').next()?.to_string())
+    };
+    xml.split("<Application ").skip(1).find_map(|rest| {
+        let tag = format!(" {}", rest.split('>').next()?);
+        let exe = attr(&tag, "Executable")?;
+        if norm(&exe) != want {
+            return None;
+        }
+        let id = attr(&tag, "Id")?;
+        let body = rest.split("</Application>").next().unwrap_or(rest);
+        // Расширение псевдонима без своего Executable относится к самому
+        // приложению; с чужим Executable - не к нему.
+        let alias = body.split("windows.appExecutionAlias").skip(1).find_map(|ext| {
+            let ext_tag = format!(" {}", ext.split('>').next().unwrap_or(""));
+            if attr(&ext_tag, "Executable").is_some_and(|e| norm(&e) != want) {
+                return None;
+            }
+            let after = ext.split("ExecutionAlias ").nth(1)?;
+            attr(&format!(" {}", after.split('>').next()?), "Alias")
+        });
+        Some((id, alias))
+    })
+}
+
 /// Описание файла из ресурса версии (FileDescription): у Telegram и его
 /// копий под другим именем (второй аккаунт) - «Telegram Desktop».
 pub fn file_description(path: &Path) -> Option<String> {
@@ -549,6 +608,60 @@ mod tests {
     fn ports_are_network_order() {
         // Порт 8890 (0x22BA) лежит в памяти сетевым порядком: байты 0x22, 0xBA.
         assert_eq!(port(u32::from(u16::from_ne_bytes([0x22, 0xBA]))), 8890);
+    }
+
+    #[test]
+    fn manifest_app_by_path_finds_id_and_own_alias() {
+        // Сокращённый манифест ChatGPT Codex из Store (26.1117).
+        let xml = r#"<Applications>
+  <Application Id="App" Executable="app/ChatGPT.exe" EntryPoint="Windows.FullTrustApplication">
+    <Extensions>
+      <uap3:Extension Category="windows.appExecutionAlias">
+        <uap3:AppExecutionAlias>
+          <desktop:ExecutionAlias Alias="chatgpt-desktop.exe" />
+        </uap3:AppExecutionAlias>
+      </uap3:Extension>
+    </Extensions>
+  </Application>
+  <Application Id="CodexCoreCommandRunner" Executable="app/resources/codex-command-runner.exe" EntryPoint="Windows.FullTrustApplication">
+    <Extensions>
+      <uap3:Extension Category="windows.appExecutionAlias" Executable="app/resources/codex-command-runner.exe" EntryPoint="Windows.FullTrustApplication">
+        <uap3:AppExecutionAlias><desktop:ExecutionAlias Alias="codex-core-command-runner.exe" /></uap3:AppExecutionAlias>
+      </uap3:Extension>
+    </Extensions>
+  </Application>
+  <Application Id="Tg" Executable="Telegram.exe" EntryPoint="Windows.FullTrustApplication"></Application>
+</Applications>"#;
+        assert_eq!(
+            manifest_app_by_path(xml, "app\\ChatGPT.exe"),
+            Some(("App".into(), Some("chatgpt-desktop.exe".into())))
+        );
+        assert_eq!(
+            manifest_app_by_path(xml, "APP\\resources\\codex-command-runner.exe"),
+            Some(("CodexCoreCommandRunner".into(), Some("codex-core-command-runner.exe".into())))
+        );
+        // Без псевдонима - только Id (запуск активацией пакета).
+        assert_eq!(manifest_app_by_path(xml, "Telegram.exe"), Some(("Tg".into(), None)));
+        assert_eq!(manifest_app_by_path(xml, "app\\other.exe"), None);
+    }
+
+    #[test]
+    fn store_launch_for_reads_real_package_folder() {
+        let dir = std::env::temp_dir().join(format!("clod-store-launch-{}", std::process::id()));
+        let root = dir.join("OpenAI.Codex_26.1117.4957.0_x64__2p2nqsd0c76g0");
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        std::fs::write(
+            root.join("AppxManifest.xml"),
+            r#"<Application Id="App" Executable="app\ChatGPT.exe"></Application>"#,
+        )
+        .unwrap();
+        let exe = root.join("app").join("ChatGPT.exe");
+        let got = store_launch_for(&exe).unwrap();
+        assert_eq!(got.aumid, "OpenAI.Codex_2p2nqsd0c76g0!App");
+        assert_eq!(got.alias, None);
+        // Не из пакета - нечего предложить.
+        assert_eq!(store_launch_for(&dir.join("x.exe")), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
