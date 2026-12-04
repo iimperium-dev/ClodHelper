@@ -288,7 +288,7 @@ async fn wait_claude_bridge(id: &str) {
 /// встроенные приложения: имя своего приложения - уже личное). Предложение
 /// перезапустить Claude Desktop и ожидаемые состояния (is_expected_launch_error)
 /// - не сбой, их не отправляем: человек видит текст и знает, что сделать.
-fn report_launch_failure(r: &Result<(), String>, builtin: bool, place: &str) {
+pub(crate) fn report_launch_failure(r: &Result<(), String>, builtin: bool, place: &str) {
     if let Err(e) = r {
         if builtin && e != crate::claude_desktop::RESTART_OFFER && !is_expected_launch_error(e) {
             crate::telemetry::report_app(e, place);
