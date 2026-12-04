@@ -95,6 +95,8 @@ const HIDDEN_EXTRA_EVERY_TICKS: u32 = 6;
 /// Пинг до upstream: раз в 12 тиков (~60с); «высоким» считаем > 1500 мс.
 const LATENCY_EVERY_TICKS: u32 = 12;
 const LATENCY_WARN_MS: u128 = 1500;
+/// Проверка «подключённое приложение идёт мимо моста»: раз в 6 тиков (~30с).
+const BYPASS_EVERY_TICKS: u32 = 6;
 /// Высокий пинг должен повториться столько замеров подряд (~2 мин).
 const PING_ALERT_STREAK: u32 = 2;
 /// Прокси нездоров столько тиков подряд (~30с), прежде чем тревожить.
@@ -218,6 +220,7 @@ fn run(app: AppHandle, h: TrayHandles) {
     // О каком туннеле и итоге обхода VPN уже сказали (vpn_toast_due).
     let mut vpn_told: Option<(String, bool)> = None;
     let mut nf_vpn = Debounce::new(Duration::from_secs(600));
+    let mut bypass = crate::bypass_watch::Watch::default();
 
     loop {
         let listening = port_listening();
@@ -305,6 +308,14 @@ fn run(app: AppHandle, h: TrayHandles) {
         // Telegram мимо моста → один раз сами открываем его окно прокси.
         if tick % LATENCY_EVERY_TICKS == 6 && listening {
             crate::telegram::auto_prompt_once();
+        }
+
+        // Подключённое приложение открылось мимо прокси (например, система
+        // сама открыла его после перезагрузки) - уведомление с перезапуском.
+        // Первая проверка через ~20 с после старта, дальше раз в ~30 с; только
+        // при живом мосте: перезапускать через неготовый мост бессмысленно.
+        if tick % BYPASS_EVERY_TICKS == 4 && health.is_some() {
+            crate::bypass_watch::check(&app, &mut bypass);
         }
 
         let upstream_ok = health

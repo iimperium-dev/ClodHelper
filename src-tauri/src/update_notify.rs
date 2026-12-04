@@ -250,8 +250,14 @@ fn show_toast_with(app: &AppHandle, id: &str, extra: &[(&str, &str)]) {
 
 /// Статистика рассылок: уведомление всплыло. Обновления и свои уведомления
 /// программы («vpn-…») - не рассылки, их не считаем.
+/// Свои уведомления программы (не рассылки и не обновления): текст приходит
+/// в адресе, в статистику рассылок не идут.
+fn is_own(id: &str) -> bool {
+    id.starts_with("vpn-") || id.starts_with(crate::bypass_watch::TOAST_PREFIX)
+}
+
 fn report_shown(id: &str) {
-    if !id.starts_with("vpn-") {
+    if !is_own(id) {
         crate::telemetry::report_notice_event(id, "shown");
     }
 }
@@ -284,6 +290,11 @@ pub fn close_toast(app: &AppHandle) {
 /// «update-…») или колокольчик с этой рассылкой. Кликнутое - прочитано.
 pub fn open_from_toast(app: &AppHandle, id: &str) {
     close_toast(app);
+    // Приложение открыто мимо прокси: перезапуск через мост, окно не нужно.
+    if id.starts_with(crate::bypass_watch::TOAST_PREFIX) {
+        crate::bypass_watch::relaunch_from_toast(app, id);
+        return;
+    }
     crate::show_main_window(app);
     // Свои уведомления программы: VPN не пускает мимо себя - окно с тем,
     // как добавить исключение; обошли - просто главное окно.

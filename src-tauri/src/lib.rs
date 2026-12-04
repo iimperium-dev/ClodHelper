@@ -37,6 +37,7 @@ mod telegram;
 mod traffic;
 mod browser_ext;
 mod browser_policy;
+mod bypass_watch;
 mod leak_guard;
 mod privacy;
 mod sound;
