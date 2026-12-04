@@ -19,8 +19,8 @@ export function UpdateToast() {
   const q = new URLSearchParams(window.location.search);
   const id = q.get("n") ?? "";
   const isUpdate = id === "" || id.startsWith("update-");
-  // Свои уведомления программы («vpn-…»): текст приходит в адресе.
-  const isOwn = id.startsWith("vpn-");
+  // Свои уведомления программы («vpn-…», «bypass-…»): текст приходит в адресе.
+  const isOwn = id.startsWith("vpn-") || id.startsWith("bypass-");
   const [title, setTitle] = useState(isUpdate ? "Доступно обновление" : isOwn ? (q.get("t") ?? "") : "");
   const [sub, setSub] = useState(isUpdate ? "Нажмите, чтобы посмотреть, что нового" : isOwn ? (q.get("s") ?? "") : "");
   const [shown, setShown] = useState(true);
