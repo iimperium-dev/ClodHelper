@@ -1,39 +1,3 @@
-export type InstallMode = "code" | "desktop" | "both";
-
-export interface ProxyConfig {
-  url: string;
-  host: string;
-  port: number;
-  username: string;
-  password: string;
-  label: string;
-}
-
-export interface NodeInfo {
-  installed: boolean;
-  version?: string;
-  npm_prefix?: string;
-  prefix_in_program_files: boolean;
-}
-
-export interface PythonInfo {
-  installed: boolean;
-  version?: string;
-  command?: string;
-}
-
-export interface CursorInfo {
-  installed: boolean;
-  exe_path?: string;
-  shortcut_exists: boolean;
-}
-
-export interface CursorSetupResult {
-  ok: boolean;
-  found: boolean;
-  message: string;
-}
-
 export interface ProxyCheckResult {
   reachable: boolean;
   latency_ms?: number;
@@ -246,12 +210,6 @@ export interface ClaudeProxyStatus {
 }
 
 // ─── Killswitch ──────────────────────────────────────────────────
-
-export interface KillswitchStatus {
-  active: boolean;
-  rule_count: number;
-  blocked_processes: string[];
-}
 
 // ─── Global proxy env (главный выключатель) ──────────────────────
 
