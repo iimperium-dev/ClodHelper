@@ -386,18 +386,27 @@ pub fn status() -> BridgeTaskStatus {
 /// (файл задачи пользователя читается без прав администратора).
 #[cfg(target_os = "windows")]
 fn task_disabled() -> bool {
-    let path = std::env::var_os("SystemRoot")
+    task_xml().is_some_and(|xml| {
+        xml.split("<Settings>")
+            .nth(1)
+            .is_some_and(|settings| settings.contains("<Enabled>false</Enabled>"))
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn system_root() -> PathBuf {
+    std::env::var_os("SystemRoot")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("C:\\Windows"))
-        .join("System32")
-        .join("Tasks")
-        .join(TASK_NAME);
-    let Ok(bytes) = std::fs::read(path) else { return false };
+}
+
+/// XML задачи из `%SystemRoot%\System32\Tasks` (UTF-16 LE).
+#[cfg(target_os = "windows")]
+fn task_xml() -> Option<String> {
+    let path = system_root().join("System32").join("Tasks").join(TASK_NAME);
+    let bytes = std::fs::read(path).ok()?;
     let words: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-    String::from_utf16_lossy(&words)
-        .split("<Settings>")
-        .nth(1)
-        .is_some_and(|settings| settings.contains("<Enabled>false</Enabled>"))
+    Some(String::from_utf16_lossy(&words).trim_start_matches('\u{feff}').to_string())
 }
 
 #[cfg(target_os = "windows")]
@@ -1031,10 +1040,302 @@ pub(crate) fn launchd_exit_hint(print: &str) -> Option<String> {
     Some(format!("launchd: код выхода {}", value.chars().take(80).collect::<String>()))
 }
 
-/// Windows: код последнего запуска задачи здесь не разбираем.
+/// Windows: почему задача запустилась, а процесса моста нет. Итог последнего
+/// запуска из Планировщика, на месте ли файл из действия задачи и запускается
+/// ли exe моста вообще. Без путей и лишних чисел: текст уходит в отчёт о сбое.
 #[cfg(target_os = "windows")]
 pub fn exit_hint() -> Option<String> {
+    let mut parts = Vec::new();
+    let result = schtasks_last_result();
+    if let Some(code) = result {
+        parts.push(task_result_hint(code));
+    }
+    let action = task_xml().as_deref().and_then(task_action);
+    if let Some((command, arguments)) = action.as_ref() {
+        let exe = shim::bridge_exe_path();
+        let vbscript = system_root().join("System32").join("vbscript.dll");
+        if let Some(h) = action_hint(command, arguments, exe.as_deref(), &vbscript, |p| p.exists()) {
+            parts.push(h.to_string());
+        }
+        // Задача на exe вышла с кодом 0 сразу: так мост уходит, когда файл
+        // блокировки супервизора держит кто-то другой. Открываем его только
+        // здесь, после неудачи: открытый файл помешал бы запуску супервизора.
+        if result == Some(0) && action_is_exe(command) && supervisor_lock_busy() {
+            parts.push("файл блокировки супервизора занят".into());
+        }
+    }
+    if let Some(h) = exe_launch_hint() {
+        parts.push(h);
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+/// «Last Result» задачи из `schtasks /Query /V /FO CSV /NH`. Порядок колонок
+/// не зависит от языка Windows, числа тоже; подписи - зависят, их не читаем.
+#[cfg(target_os = "windows")]
+fn schtasks_last_result() -> Option<u32> {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new("schtasks")
+        .args(["/Query", "/TN", TASK_NAME, "/V", "/FO", "CSV", "/NH"])
+        .creation_flags(0x0800_0000)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    parse_last_result(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Кто-то держит `clod-bridge.supervisor.lock` (мост открывает его без
+/// совместного доступа).
+#[cfg(target_os = "windows")]
+fn supervisor_lock_busy() -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    let Some(lock) = shim::bridge_exe_path().map(|e| e.with_extension("supervisor.lock")) else {
+        return false;
+    };
+    match std::fs::OpenOptions::new().read(true).share_mode(7).open(&lock) {
+        Ok(_) => false,
+        // ERROR_SHARING_VIOLATION
+        Err(e) => e.raw_os_error() == Some(32),
+    }
+}
+
+/// Запускается ли exe моста сам по себе (`--version`). Антивирус или
+/// политика запуска программ ломают его ещё до первой строки кода моста.
+#[cfg(target_os = "windows")]
+fn exe_launch_hint() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    let exe = shim::bridge_exe_path()?;
+    if !exe.exists() {
+        return Some("файла моста нет".into());
+    }
+    match std::process::Command::new(&exe)
+        .arg("--version")
+        .creation_flags(0x0800_0000)
+        .output()
+    {
+        Ok(o) if o.status.success() => None,
+        Ok(o) => Some(match o.status.code() {
+            Some(c) => format!("мост не отвечает на --version: {}", task_result_hint(c as u32)),
+            None => "мост не отвечает на --version".into(),
+        }),
+        Err(e) => Some(match e.raw_os_error() {
+            Some(c) => format!("мост не запускается: {}", task_result_hint(win32_to_hresult(c as u32))),
+            None => "мост не запускается".into(),
+        }),
+    }
+}
+
+/// Код ошибки Win32 в виде HRESULT, как его пишет Планировщик (0x8007xxxx).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn win32_to_hresult(code: u32) -> u32 {
+    if code == 0 || code > 0xFFFF {
+        code
+    } else {
+        0x8007_0000 | code
+    }
+}
+
+/// Седьмая колонка первой строки CSV - «Last Result» (десятичное, бывает и
+/// со знаком: -2147024894).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_last_result(csv: &str) -> Option<u32> {
+    let line = csv.lines().map(str::trim).find(|l| l.starts_with('"'))?;
+    let field = line.trim_start_matches('"').split("\",\"").nth(6)?.trim();
+    let n: i64 = field.parse().ok()?;
+    if (i32::MIN as i64..=u32::MAX as i64).contains(&n) {
+        Some(n as u32)
+    } else {
+        None
+    }
+}
+
+/// Код итога задачи - коротко и по-русски. Малые числа - код выхода самого
+/// процесса задачи (моста или wscript).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn task_result_hint(code: u32) -> String {
+    let meaning = match code {
+        0x0004_1300 => Some("задача готова, но не выполнялась"),
+        0x0004_1301 => Some("задача числится запущенной"),
+        0x0004_1303 => Some("задача ещё ни разу не запускалась"),
+        0x0004_1306 => Some("задача остановлена"),
+        0x0004_1325 => Some("запуск задачи в очереди"),
+        0x8004_130F => Some("у задачи нет учётных данных"),
+        0x8004_131F => Some("уже идёт другой экземпляр задачи"),
+        0x8004_1326 => Some("задача отключена"),
+        0x8007_0002 => Some("файл не найден"),
+        0x8007_0003 => Some("путь не найден"),
+        0x8007_0005 => Some("нет доступа"),
+        0x8007_0020 => Some("файл занят другим процессом"),
+        0x8007_00C1 => Some("файл повреждён или не программа"),
+        0x8007_00E1 => Some("файл заблокирован антивирусом"),
+        0x8007_010B => Some("неверная папка запуска"),
+        0x8007_04C7 => Some("запуск отменён"),
+        0x8007_04DD => Some("пользователь не вошёл в систему"),
+        0x8007_04EC => Some("запуск запрещён политикой"),
+        0x8007_10E0 => Some("запуск отклонён системой (условия задачи или политика)"),
+        0xC000_0005 => Some("процесс упал"),
+        0xC000_0135 => Some("не найдена системная библиотека"),
+        0xC000_0142 => Some("процесс не смог запуститься"),
+        0xC000_013A => Some("процесс прерван"),
+        0xC000_0409 => Some("процесс упал"),
+        _ => None,
+    };
+    match meaning {
+        Some(m) => format!("итог задачи 0x{code:08X} - {m}"),
+        None if code < 0x1_0000 => format!("процесс задачи вышел с кодом {code}"),
+        None => format!("итог задачи 0x{code:08X}"),
+    }
+}
+
+/// Команда и аргументы из `<Exec>` XML задачи (с раскрытыми сущностями).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn task_action(xml: &str) -> Option<(String, String)> {
+    fn tag<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+        let open = format!("<{name}>");
+        let start = xml.find(&open)? + open.len();
+        let end = xml[start..].find(&format!("</{name}>"))?;
+        Some(&xml[start..start + end])
+    }
+    fn unescape(s: &str) -> String {
+        s.replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&")
+            .trim()
+            .to_string()
+    }
+    let exec = tag(xml, "Exec")?;
+    let command = unescape(tag(exec, "Command")?).trim_matches('"').to_string();
+    let arguments = tag(exec, "Arguments").map(unescape).unwrap_or_default();
+    (!command.is_empty()).then_some((command, arguments))
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn action_is_exe(command: &str) -> bool {
+    !command.to_ascii_lowercase().ends_with("wscript.exe")
+}
+
+/// Что не так с действием задачи: нет файла, на который она ссылается, или
+/// она смотрит не на установленный мост. None - всё на месте.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn action_hint(
+    command: &str,
+    arguments: &str,
+    bridge_exe: Option<&std::path::Path>,
+    vbscript_dll: &std::path::Path,
+    exists: impl Fn(&std::path::Path) -> bool,
+) -> Option<&'static str> {
+    if !action_is_exe(command) {
+        // Легаси: wscript + runner-vbs. В Windows 11 VBScript можно удалить.
+        if !exists(vbscript_dll) {
+            return Some("VBScript в Windows отключён");
+        }
+        let vbs = arguments.trim().trim_matches('"');
+        if !vbs.is_empty() && !exists(std::path::Path::new(vbs)) {
+            return Some("runner-vbs из задачи не найден");
+        }
+        return None;
+    }
+    let path = std::path::Path::new(command);
+    if !exists(path) {
+        return Some("файла из задачи нет");
+    }
+    let same = bridge_exe.is_some_and(|b| {
+        b.to_string_lossy().to_lowercase() == path.to_string_lossy().to_lowercase()
+    });
+    if bridge_exe.is_some() && !same {
+        return Some("задача указывает не на установленный мост");
+    }
     None
+}
+
+#[cfg(test)]
+mod windows_hint_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn last_result_from_schtasks_csv() {
+        let csv = "\r\n\"PC\",\"\\ClodBridge\",\"N/A\",\"Готово\",\"Только интерактивный\",\"02.12.2026 20:03:45\",\"267009\",\"Н/Д\",\"C:\\a b\\clod-bridge.exe --rules \"C:\\x\",\"Н/Д\"\r\n";
+        assert_eq!(parse_last_result(csv), Some(0x41301));
+        let neg = "\"PC\",\"\\ClodBridge\",\"N/A\",\"s\",\"m\",\"t\",\"-2147024894\",\"a\"";
+        assert_eq!(parse_last_result(neg), Some(0x8007_0002));
+        let unsigned = "\"PC\",\"\\ClodBridge\",\"N/A\",\"s\",\"m\",\"t\",\"2147942402\",\"a\"";
+        assert_eq!(parse_last_result(unsigned), Some(0x8007_0002));
+        assert_eq!(parse_last_result("\"PC\",\"\\ClodBridge\",\"N/A\""), None);
+        assert_eq!(parse_last_result("ОШИБКА: задача не найдена"), None);
+        assert_eq!(parse_last_result(""), None);
+    }
+
+    #[test]
+    fn result_codes_become_short_hints() {
+        assert_eq!(task_result_hint(0x8007_0002), "итог задачи 0x80070002 - файл не найден");
+        assert_eq!(task_result_hint(0x8007_010B), "итог задачи 0x8007010B - неверная папка запуска");
+        assert_eq!(
+            task_result_hint(0x8007_10E0),
+            "итог задачи 0x800710E0 - запуск отклонён системой (условия задачи или политика)"
+        );
+        assert_eq!(task_result_hint(0x41303), "итог задачи 0x00041303 - задача ещё ни разу не запускалась");
+        assert_eq!(task_result_hint(1), "процесс задачи вышел с кодом 1");
+        assert_eq!(task_result_hint(0), "процесс задачи вышел с кодом 0");
+        assert_eq!(task_result_hint(0x8000_FFFF), "итог задачи 0x8000FFFF");
+        // Ошибки запуска процесса (Win32) - в том же виде, что у Планировщика.
+        assert_eq!(task_result_hint(win32_to_hresult(1260)), "итог задачи 0x800704EC - запуск запрещён политикой");
+        assert_eq!(task_result_hint(win32_to_hresult(225)), "итог задачи 0x800700E1 - файл заблокирован антивирусом");
+        for code in [0u32, 1, 2, 0x41301, 0x8007_0002, 0x8007_10E0, 0xC000_0142] {
+            let h = task_result_hint(code);
+            assert!(!h.contains('—') && !h.contains('–'), "{h}");
+        }
+    }
+
+    #[test]
+    fn hints_do_not_split_crash_groups_by_number() {
+        // Сервер группирует по нормализованному тексту: неизвестные коды и
+        // коды выхода сливаются в одну группу, подписи кодов - различаются.
+        let a = format!("Не удалось запустить мост: x; {}", task_result_hint(0x8000_1234));
+        let b = format!("Не удалось запустить мост: x; {}", task_result_hint(0x8000_5678));
+        assert_eq!(crate::telemetry_scrub::normalize_msg(&a), crate::telemetry_scrub::normalize_msg(&b));
+        let c = crate::telemetry_scrub::normalize_msg(&task_result_hint(3));
+        let d = crate::telemetry_scrub::normalize_msg(&task_result_hint(42));
+        assert_eq!(c, d);
+    }
+
+    #[test]
+    fn action_is_read_from_task_xml() {
+        let xml = "<Task><Actions Context=\"Author\"><Exec>\r\n<Command>C:\\Users\\Мария &amp; Co\\clod-bridge.exe</Command>\r\n<Arguments>--rules &quot;C:\\a.json&quot;</Arguments>\r\n</Exec></Actions></Task>";
+        let (cmd, args) = task_action(xml).unwrap();
+        assert_eq!(cmd, "C:\\Users\\Мария & Co\\clod-bridge.exe");
+        assert_eq!(args, "--rules \"C:\\a.json\"");
+        let vbs = "<Exec><Command>wscript.exe</Command><Arguments>\"C:\\p\\clod-bridge-runner.vbs\"</Arguments></Exec>";
+        assert_eq!(task_action(vbs).unwrap().0, "wscript.exe");
+        assert_eq!(task_action("<Task></Task>"), None);
+    }
+
+    #[test]
+    fn action_hint_checks_files() {
+        let exe = Path::new("C:\\p\\clod-bridge.exe");
+        let dll = Path::new("C:\\W\\System32\\vbscript.dll");
+        let all = |_: &Path| true;
+        let none = |_: &Path| false;
+        assert_eq!(action_hint("C:\\p\\clod-bridge.exe", "", Some(exe), dll, all), None);
+        assert_eq!(action_hint("c:\\P\\Clod-Bridge.exe", "", Some(exe), dll, all), None);
+        assert_eq!(action_hint("C:\\p\\clod-bridge.exe", "", Some(exe), dll, none), Some("файла из задачи нет"));
+        assert_eq!(
+            action_hint("C:\\old\\clod-bridge.exe", "", Some(exe), dll, all),
+            Some("задача указывает не на установленный мост")
+        );
+        let vbs_args = "\"C:\\p\\runner.vbs\"";
+        assert_eq!(action_hint("wscript.exe", vbs_args, Some(exe), dll, all), None);
+        assert_eq!(
+            action_hint("wscript.exe", vbs_args, Some(exe), dll, |p: &Path| p != dll),
+            Some("VBScript в Windows отключён")
+        );
+        assert_eq!(
+            action_hint("wscript.exe", vbs_args, Some(exe), dll, |p: &Path| p == dll),
+            Some("runner-vbs из задачи не найден")
+        );
+    }
 }
 
 #[cfg(test)]
