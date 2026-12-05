@@ -1,5 +1,8 @@
-//! Claude Desktop discovery and launch share one script with the setup wizard
-//! and desktop shortcuts. Store paths are resolved again on every launch.
+//! Claude Desktop discovery and launch. Store paths are resolved again on
+//! every launch.
+//!   - Windows: всё делает сама программа (без PowerShell); ярлык «Claude
+//!     Desktop (proxy)» запускает Clod Helper с флагом LAUNCH_FLAG;
+//!   - macOS: sh-лаунчер, общий с ярлыком.
 
 use std::{
     path::PathBuf,
@@ -14,8 +17,6 @@ use crate::apps::{AppProfile, LaunchKind};
 
 pub const PROFILE_ID: &str = "claude-desktop";
 pub const PROXY_PORT: u16 = 8890;
-#[cfg(target_os = "windows")]
-const LAUNCHER: &str = include_str!("../resources/claude-desktop-launch.ps1");
 /// macOS: exe_path - путь к бандлу `Claude.app`.
 #[cfg(not(target_os = "windows"))]
 const LAUNCHER: &str = include_str!("../resources/claude-desktop-launch.sh");
@@ -31,10 +32,6 @@ pub struct Installation {
 #[cfg(not(target_os = "windows"))]
 const DETECT_ARGS: &str = "--detect-only";
 
-#[cfg(target_os = "windows")]
-fn launch_args() -> String {
-    format!("-Port {PROXY_PORT}")
-}
 /// Порт зашит в sh-лаунчер (8890), как и в его проверке /healthz.
 #[cfg(not(target_os = "windows"))]
 fn launch_args() -> String {
@@ -72,42 +69,6 @@ fn run_script(arguments: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-#[cfg(target_os = "windows")]
-fn run_script(arguments: &str) -> Result<String, String> {
-    let mut cmd = Command::new("powershell.exe");
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-    ])
-    .arg(format!(
-        "& {{\n{}\n}} {arguments}",
-        LAUNCHER.trim_start_matches('\u{feff}')
-    ));
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    let output = cmd
-        .output()
-        .map_err(|e| format!("Не удалось запустить Claude Desktop: {e}"))?;
-    if !output.status.success() {
-        let error = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if error.is_empty() {
-            "Не удалось запустить Claude Desktop через прокси".into()
-        } else {
-            error
-        });
-    }
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .trim_start_matches('\u{feff}')
-        .to_string())
-}
-
 #[cfg(not(target_os = "windows"))]
 pub fn detect_fresh() -> Result<Option<Installation>, String> {
     let json = run_script(DETECT_ARGS)?;
@@ -115,7 +76,7 @@ pub fn detect_fresh() -> Result<Option<Installation>, String> {
         .map_err(|e| format!("Не удалось определить установку Claude Desktop: {e}"))
 }
 
-/// Windows: та же логика, что Resolve-ClaudeDesktopInstallation в
+/// Windows: та же логика, что Resolve-ClaudeDesktopInstallation прежнего
 /// claude-desktop-launch.ps1, но без PowerShell (Get-AppxPackage - секунды
 /// на каждый опрос): пакет Store из реестра пакетов пользователя (новые
 /// версии первыми), иначе известные папки установщика.
@@ -221,10 +182,175 @@ pub fn preset() -> AppProfile {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 pub fn launch() -> Result<(), String> {
     // The launcher checks the bridge and rejects existing Desktop processes:
     // Electron's single-instance handoff would otherwise ignore the proxy flag.
     run_script(&launch_args()).map(|_| ())
+}
+
+/// Флаг командной строки: ярлык «Claude Desktop (proxy)» запускает Clod
+/// Helper без окна, он проверяет мост и политику и открывает Claude Desktop.
+#[cfg(target_os = "windows")]
+pub const LAUNCH_FLAG: &str = "--launch-claude-desktop";
+
+/// Windows: запуск Claude Desktop через мост - перенос
+/// Invoke-ClaudeDesktopProxy прежнего claude-desktop-launch.ps1 с теми же
+/// проверками и текстами. Уже открытый Claude Desktop не перезапускается:
+/// Electron отдал бы запуск открытому окну без прокси.
+#[cfg(target_os = "windows")]
+pub fn launch() -> Result<(), String> {
+    let installation = detect_fresh()?.ok_or_else(|| {
+        "Claude Desktop не найден. Установите приложение из Microsoft Store или с claude.ai/download.".to_string()
+    })?;
+    let msix = matches!(installation.kind, LaunchKind::Msix);
+    if !crate::apps::pids_where("claude.exe", |path| same_install(&installation.exe_path, msix, path)).is_empty() {
+        return Err("Claude Desktop уже запущен. Полностью закройте его через значок в трее Windows (Quit / Выход), затем снова запустите через Clod Helper или ярлык Claude Desktop (proxy). Это нужно, чтобы приложение применило прокси.".into());
+    }
+    if !bridge_ready(PROXY_PORT, Duration::from_millis(4000)) {
+        return Err(format!(
+            "Мост Claude на 127.0.0.1:{PROXY_PORT} не подтвердил работу без DIRECT. Откройте Clod Helper → Приложения → Claude Desktop → «Подключить»."
+        ));
+    }
+    if !policy_ready() {
+        return Err("Штатный прокси Claude ещё не настроен или изменён другой программой. Откройте Clod Helper → Приложения → Claude Desktop → «Подключить».".into());
+    }
+    let proxy = format!("http://127.0.0.1:{PROXY_PORT}");
+    let exe = PathBuf::from(&installation.exe_path);
+    let mut cmd = Command::new(&exe);
+    cmd.arg(format!("--proxy-server={proxy}"))
+        .env("HTTP_PROXY", &proxy)
+        .env("HTTPS_PROXY", &proxy)
+        .env("ALL_PROXY", &proxy)
+        .env("NO_PROXY", "localhost,127.0.0.1,::1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Some(dir) = exe.parent() {
+        cmd.current_dir(dir);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            // Store-версия: на части систем Windows запрещает запускать exe из
+            // WindowsApps напрямую («Access is denied»). Прокси уже задан
+            // политикой (проверена выше) - запускаем штатно, как из меню «Пуск».
+            let Some(app_id) = &installation.app_id else {
+                return Err(format!("Не удалось запустить Claude Desktop: {e}"));
+            };
+            return Command::new("explorer.exe")
+                .arg(format!("shell:AppsFolder\\{app_id}"))
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("Не удалось запустить Claude Desktop: {e}"));
+        }
+    };
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(750) {
+        match child.try_wait() {
+            Ok(Some(status)) if !status.success() => {
+                return Err(format!(
+                    "Claude Desktop завершился при запуске (код {}). Полностью закройте Claude через трей и повторите запуск.",
+                    status.code().unwrap_or(-1)
+                ));
+            }
+            Ok(Some(_)) | Err(_) => break,
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    Ok(())
+}
+
+/// Мост Claude отвечает и подтверждает режим без DIRECT - как
+/// Test-ClaudeDesktopBridge: попытки до `timeout`, каждая не дольше 700 мс.
+#[cfg(target_os = "windows")]
+fn bridge_ready(port: u16, timeout: Duration) -> bool {
+    let started = Instant::now();
+    loop {
+        let left = timeout.saturating_sub(started.elapsed()).max(Duration::from_millis(1));
+        // Мост ещё запускается (нет ответа, не 2xx, не JSON) - повторяем.
+        let health = healthz(port, left.min(Duration::from_millis(700)))
+            .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).ok());
+        if let Some(health) = health {
+            return crate::claude_proxy::validate_health(&health).is_ok();
+        }
+        if started.elapsed() >= timeout {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+/// Ответ /healthz моста (тело при коде 2xx); None - мост не ответил.
+#[cfg(target_os = "windows")]
+fn healthz(port: u16, timeout: Duration) -> Option<String> {
+    use std::io::{Read, Write};
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, timeout).ok()?;
+    stream.set_read_timeout(Some(timeout)).ok()?;
+    stream.set_write_timeout(Some(timeout)).ok()?;
+    let request = format!("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut raw = Vec::new();
+    let _ = stream.take(1 << 20).read_to_end(&mut raw);
+    http_body(&raw)
+}
+
+/// Тело HTTP-ответа с кодом 2xx (Content-Length или chunked).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn http_body(raw: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(raw);
+    let (head, body) = text.split_once("\r\n\r\n")?;
+    let mut lines = head.lines();
+    let code: u16 = lines.next()?.split_whitespace().nth(1)?.parse().ok()?;
+    if !(200..300).contains(&code) {
+        return None;
+    }
+    let chunked = lines.any(|l| {
+        let l = l.to_ascii_lowercase();
+        l.starts_with("transfer-encoding:") && l.contains("chunked")
+    });
+    if !chunked {
+        return Some(body.to_string());
+    }
+    let mut out = String::new();
+    let mut rest = body;
+    loop {
+        let (size, tail) = rest.split_once("\r\n")?;
+        let size = usize::from_str_radix(size.split(';').next()?.trim(), 16).ok()?;
+        if size == 0 {
+            return Some(out);
+        }
+        out.push_str(tail.get(..size)?);
+        rest = tail.get(size..)?.strip_prefix("\r\n")?;
+    }
+}
+
+/// Политика Claude указывает на мост - как Test-ClaudeDesktopProxyPolicy:
+/// любая PAC-политика (даже пустая) требует «Подключить» заново.
+#[cfg(target_os = "windows")]
+fn policy_ready() -> bool {
+    use crate::win::{hklm, value};
+    let key = r"SOFTWARE\Policies\Claude";
+    !value(&hklm(), key, "egressProxyPacUrl").exists()
+        && value(&hklm(), key, "egressProxyUrl").is_str(&format!("http://127.0.0.1:{PROXY_PORT}"))
+}
+
+/// Режим ярлыка: `args` - аргументы после имени программы. None - обычный
+/// запуск. Ошибка - в окне сообщения (у ярлыка нет другого способа сказать).
+#[cfg(target_os = "windows")]
+pub fn launch_cli(args: &[String]) -> Option<i32> {
+    if args.first().map(String::as_str) != Some(LAUNCH_FLAG) {
+        return None;
+    }
+    crate::win::allow_foreground();
+    Some(match launch() {
+        Ok(()) => 0,
+        Err(message) => {
+            crate::win::message_box("Claude Desktop - прокси", &message);
+            1
+        }
+    })
 }
 
 /// Claude Desktop открыт мимо прокси: не ошибка, а предложение. Интерфейс
@@ -318,24 +444,17 @@ pub fn focus() -> Result<(), String> {
         .map_err(|e| format!("Не удалось открыть Claude Desktop: {e}"))
 }
 
-/// Install a stable launcher outside WindowsApps. A .lnk never pins a Store
-/// package version; the script also works when the execution alias is disabled.
+/// macOS: install a stable launcher script for the .app shortcut wrapper.
+/// Windows такого файла больше не нужно: ярлык запускает сам Clod Helper.
+#[cfg(not(target_os = "windows"))]
 pub fn install_launcher() -> Result<PathBuf, String> {
     let dir = dirs::data_local_dir()
         .ok_or_else(|| "Не найдена папка LOCALAPPDATA".to_string())?
         .join("ClaudeDesktopProxy");
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("Не удалось создать папку запуска Claude: {e}"))?;
-    #[cfg(target_os = "windows")]
-    let (path, text) = (
-        dir.join("claude-desktop-launch.ps1"),
-        // Windows PowerShell 5.1 needs a BOM to read Russian messages correctly.
-        format!("\u{feff}{}", LAUNCHER.trim_start_matches('\u{feff}')),
-    );
-    #[cfg(not(target_os = "windows"))]
-    let (path, text) = (dir.join("claude-desktop-launch.sh"), LAUNCHER.to_string());
-    std::fs::write(&path, text).map_err(|e| format!("Не удалось сохранить запуск Claude: {e}"))?;
-    #[cfg(not(target_os = "windows"))]
+    let path = dir.join("claude-desktop-launch.sh");
+    std::fs::write(&path, LAUNCHER).map_err(|e| format!("Не удалось сохранить запуск Claude: {e}"))?;
     crate::macos::set_mode(&path, 0o755);
     Ok(path)
 }
@@ -370,6 +489,27 @@ mod tests {
         assert!(serde_json::from_str::<Option<Installation>>("null")
             .unwrap()
             .is_none());
+    }
+
+    /// Ответ моста: только 2xx, обычное тело и chunked.
+    #[test]
+    fn health_response_body() {
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+        assert_eq!(http_body(ok).as_deref(), Some("{}"));
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\n{\"a\r\n4\r\n\":1}\r\n0\r\n\r\n";
+        assert_eq!(http_body(chunked).as_deref(), Some("{\"a\":1}"));
+        assert_eq!(http_body(b"HTTP/1.1 503 Busy\r\n\r\n{}"), None);
+        assert_eq!(http_body(b"garbage"), None);
+    }
+
+    /// Мост не отвечает - запуск не идёт дальше проверки (порт закрыт).
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn silent_port_is_not_a_bridge() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        assert!(!bridge_ready(port, Duration::from_millis(300)));
     }
 
     #[test]

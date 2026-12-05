@@ -17,12 +17,13 @@
 //! Правила по ИМЕНИ процесса, не по пути: MSIX-приложения (Codex) живут по
 //! версионированному пути WindowsApps, который меняется при апдейте Store.
 //!
-//! Все изменения требуют прав администратора → выполняем через elevated
-//! PowerShell (ShellExecute verb=runas → один UAC-промпт на операцию).
-
-use std::process::Command;
+//! Все изменения требуют прав администратора: программа запускает сама себя
+//! через окно UAC (elevate.rs, один запрос на операцию) и ставит правила
+//! через COM брандмауэра, без PowerShell.
 
 use serde::Serialize;
+
+use crate::fwrule::{FwRule, NewRule};
 
 /// Префикс DisplayName всех наших правил - по нему находим и удаляем свои.
 const RULE_PREFIX: &str = "ClodHelper Killswitch";
@@ -41,205 +42,150 @@ pub struct KillswitchStatus {
 }
 
 /// Прочитать фактическое состояние killswitch из Windows Firewall.
-/// Read-only (Get-NetFirewallRule) - прав администратора НЕ требует.
+/// Прав администратора НЕ требует: хранилище правил в реестре, а если оно
+/// закрыто - сам брандмауэр через COM.
 pub fn status() -> KillswitchStatus {
-    let script = format!(
-        "$r = Get-NetFirewallRule -Group '{group}' -ErrorAction SilentlyContinue | \
-           Where-Object {{ $_.Enabled -eq 'True' -and $_.Direction -eq 'Outbound' -and $_.Action -eq 'Block' }}; \
-         if (-not $r) {{ Write-Output 'COUNT:0'; return }}; \
-         Write-Output ('COUNT:' + @($r).Count); \
-         foreach ($rule in $r) {{ \
-           $app = ($rule | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue).Program; \
-           if ($app) {{ Write-Output ('PROC:' + (Split-Path $app -Leaf)) }} \
-         }}",
-        group = RULE_GROUP,
-    );
-    let out = run_ps_capture(&script).unwrap_or_default();
+    let rules = match crate::win::firewall_rules() {
+        Ok(all) => all
+            .iter()
+            .filter(|(_, data)| data.contains(&format!("|EmbedCtxt={RULE_GROUP}|")))
+            .map(|(id, data)| store_rule(id, data))
+            .collect(),
+        Err(_) => crate::wincom::group_rules(RULE_GROUP).unwrap_or_default(),
+    };
+    summarize(&rules)
+}
 
-    let mut rule_count = 0usize;
+/// Запись хранилища («v2.33|Action=Block|Active=TRUE|Dir=Out|App=…|EmbedCtxt=…|»).
+fn store_rule(id: &str, data: &str) -> FwRule {
+    let fields: Vec<&str> = data.split('|').collect();
+    let field = |key: &str| fields.iter().find_map(|f| f.strip_prefix(key)).map(str::to_string);
+    FwRule {
+        id: id.to_string(),
+        name: field("Name=").unwrap_or_default(),
+        group: field("EmbedCtxt=").unwrap_or_default(),
+        active_block: ["Action=Block", "Active=TRUE", "Dir=Out"].iter().all(|f| fields.contains(f)),
+        app: field("App="),
+    }
+}
+
+/// Действующие правила группы и имена их exe (как Get-NetFirewallRule
+/// -Group … | Where Enabled/Outbound/Block у прежней версии).
+fn summarize(rules: &[FwRule]) -> KillswitchStatus {
+    let active: Vec<&FwRule> = rules.iter().filter(|r| r.group == RULE_GROUP && r.active_block).collect();
     let mut blocked = Vec::new();
-    for line in out.lines() {
-        if let Some(n) = line.strip_prefix("COUNT:") {
-            rule_count = n.trim().parse().unwrap_or(0);
-        } else if let Some(p) = line.strip_prefix("PROC:") {
-            let p = p.trim().to_string();
-            if !p.is_empty() && !blocked.contains(&p) {
-                blocked.push(p);
+    for rule in &active {
+        let leaf = rule
+            .app
+            .as_deref()
+            .and_then(|a| a.rsplit(['\\', '/']).next())
+            .filter(|l| !l.is_empty())
+            .map(str::to_string);
+        if let Some(leaf) = leaf {
+            if !blocked.contains(&leaf) {
+                blocked.push(leaf);
             }
         }
     }
-
-    KillswitchStatus {
-        active: rule_count > 0,
-        rule_count,
-        blocked_processes: blocked,
-    }
+    KillswitchStatus { active: !active.is_empty(), rule_count: active.len(), blocked_processes: blocked }
 }
 
 /// Включить killswitch: создать outbound-block правила для указанных программ.
 ///
 /// `program_paths` - уже РАЗРЕШЁННЫЕ полные пути к exe (Windows Firewall
-/// требует путь в `-Program`, имя процесса не принимает). Резолв имён процессов
+/// требует путь программы, имя процесса не принимает). Резолв имён процессов
 /// в пути делает `apps::resolve_process_paths` до вызова этой функции - включая
 /// версионированный путь MSIX (Codex в WindowsApps), который пересобирается при
 /// каждом включении, поэтому апдейт Store не ломает killswitch.
 ///
-/// Граница по MSIX: правила по `-Program` надёжно матчат exe с обычным путём -
-/// это ВСЕ сетевые дети агента Codex (node.exe, codex*.exe в WindowsApps), т.е.
-/// именно тот трафик, что реально ходит наружу. Главный Electron-процесс MSIX
-/// (ChatGPT.exe) под пакетной идентичностью в редких случаях требует правила по
-/// `-Package` SID - но егресс-риск несёт агентный рантайм, а он покрыт путём.
-///
-/// Требует прав администратора → выполняется через elevated PowerShell (UAC).
+/// Требует прав администратора (одно окно UAC).
 pub fn enable(program_paths: &[String]) -> Result<(), String> {
     if program_paths.is_empty() {
         return Err("Нет процессов для блокировки - включите хотя бы одно приложение".into());
     }
-
-    // Собираем один PS-скрипт: сначала чистим свои старые правила (идемпотентность),
-    // потом создаём блок на каждый путь. Всё под одним UAC-промптом.
-    let mut script = String::new();
-    script.push_str(&format!(
-        "Remove-NetFirewallRule -Group '{group}' -ErrorAction SilentlyContinue; ",
-        group = RULE_GROUP,
-    ));
-    for (i, path) in program_paths.iter().enumerate() {
-        let esc = path.replace('\'', "''");
-        let leaf = std::path::Path::new(path)
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| format!("proc{i}"));
-        let leaf_esc = leaf.replace('\'', "''");
-        script.push_str(&format!(
-            "New-NetFirewallRule -DisplayName '{prefix}: {leaf}' -Group '{group}' \
-               -Direction Outbound -Action Block -Program '{path}' \
-               -Profile Any -Enabled True -ErrorAction SilentlyContinue | Out-Null; ",
-            prefix = RULE_PREFIX,
-            leaf = leaf_esc,
-            group = RULE_GROUP,
-            path = esc,
-        ));
-    }
-    script.push_str("Write-Output 'CLODHELPER_FW_DONE'");
-
-    run_ps_elevated(&script)
+    elevated(program_paths)
 }
 
 /// Выключить killswitch: удалить все наши правила. Требует админ-прав (UAC).
 pub fn disable() -> Result<(), String> {
-    let script = format!(
-        "Remove-NetFirewallRule -Group '{group}' -ErrorAction SilentlyContinue; \
-         Write-Output 'CLODHELPER_FW_DONE'",
-        group = RULE_GROUP,
-    );
-    run_ps_elevated(&script)
+    elevated(&[])
 }
 
-// ─── PowerShell execution ────────────────────────────────────────
-
-/// Выполнить PS-скрипт БЕЗ elevation (read-only статус). Возвращает stdout.
-fn run_ps_capture(script: &str) -> Option<String> {
-    // UTF-8-прелюдия: PS 5.1 пишет в пайп OEM-866 - кириллические пути exe
-    // в правилах превращались бы в кашу (см. tasks::run_ps).
-    let script = format!(
-        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; \
-         $OutputEncoding=[System.Text.Encoding]::UTF8; {script}"
-    );
-    let mut cmd = Command::new("powershell.exe");
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        script.as_str(),
-    ]);
-    apply_no_window(&mut cmd);
-    let out = cmd.output().ok()?;
-    Some(String::from_utf8_lossy(&out.stdout).to_string())
-}
-
-/// Выполнить PS-скрипт С elevation через ShellExecute verb=runas (один UAC).
-///
-/// Пишем скрипт во временный .ps1 и запускаем elevated `powershell -File`.
-/// Дожидаемся завершения elevated-процесса и проверяем маркер успеха. Прямой
-/// вызов `Start-Process -Verb RunAs -Wait` из НЕ-elevated процесса корректно
-/// поднимает UAC и ждёт; exit-код elevated-дочки читаем через $LASTEXITCODE
-/// обёртки. Маркер CLODHELPER_FW_DONE пишем в файл-результат, т.к. stdout
-/// elevated-процесса нам напрямую недоступен.
-fn run_ps_elevated(inner_script: &str) -> Result<(), String> {
-    // Скрипт кладём в СВОЮ папку настроек, не в общий %TEMP%: «скрытый
-    // elevated powershell -File из темпа» - хрестоматийная AV-эвристика,
-    // плюс чужие tmp-клинеры могут удалить файл между записью и запуском.
-    let tmp = dirs::config_dir()
-        .map(|d| d.join("Clod Helper"))
-        .unwrap_or_else(std::env::temp_dir);
-    let _ = std::fs::create_dir_all(&tmp);
-    let script_path = tmp.join("clodhelper-fw.ps1");
-    let result_path = tmp.join("clodhelper-fw-result.txt");
-
-    // Внутренний скрипт пишет свой результат в файл, чтобы мы могли проверить
-    // успех после закрытия elevated-окна.
-    let _ = std::fs::remove_file(&result_path);
-    let full_inner = format!(
-        "$ErrorActionPreference='Continue'; \
-         try {{ {inner} }} catch {{ Set-Content -LiteralPath '{res}' -Value ('ERR:' + $_.Exception.Message); exit 1 }}; \
-         Set-Content -LiteralPath '{res}' -Value 'OK'; exit 0",
-        inner = inner_script,
-        res = result_path.to_string_lossy().replace('\'', "''"),
-    );
-    std::fs::write(&script_path, &full_inner)
-        .map_err(|e| format!("Не удалось записать временный скрипт: {e}"))?;
-
-    // Обёртка: Start-Process elevated powershell -File <script>, -Wait.
-    let wrapper = format!(
-        "$p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden \
-           -ArgumentList '-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File','{script}'; \
-         exit $p.ExitCode",
-        script = script_path.to_string_lossy().replace('\'', "''"),
-    );
-
-    let mut cmd = Command::new("powershell.exe");
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        &wrapper,
-    ]);
-    apply_no_window(&mut cmd);
-
-    let status = cmd
-        .status()
-        .map_err(|e| format!("Не удалось запустить UAC-запрос: {e}"))?;
-
-    // Читаем файл-результат.
-    let result = std::fs::read_to_string(&result_path).unwrap_or_default();
-    let _ = std::fs::remove_file(&script_path);
-    let _ = std::fs::remove_file(&result_path);
-
-    if result.trim() == "OK" {
-        Ok(())
-    } else if let Some(err) = result.trim().strip_prefix("ERR:") {
-        Err(format!("Файрвол: {err}"))
-    } else if !status.success() {
-        // Пользователь мог нажать «Нет» в UAC → ShellExecute вернёт ошибку.
-        Err("Запрос прав администратора отклонён или не выполнен".into())
-    } else {
-        Err("Не удалось подтвердить применение правил файрвола".into())
+fn elevated(programs: &[String]) -> Result<(), String> {
+    let request = crate::elevate::Request::Killswitch { programs: programs.to_vec() };
+    let outcome = crate::elevate::run("killswitch", &request)?;
+    if outcome.cancelled {
+        return Err("Запрос прав администратора отклонён или не выполнен".into());
+    }
+    let result: Option<serde_json::Value> = outcome.result.as_deref().and_then(|r| serde_json::from_str(r).ok());
+    match result {
+        Some(r) if r["ok"] == true && outcome.success => Ok(()),
+        Some(r) if r["error"].is_string() => Err(format!("Файрвол: {}", r["error"].as_str().unwrap_or_default())),
+        _ if !outcome.success => Err("Запрос прав администратора отклонён или не выполнен".into()),
+        _ => Err("Не удалось подтвердить применение правил файрвола".into()),
     }
 }
 
-fn apply_no_window(cmd: &mut Command) {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+/// Правила killswitch для путей (одно на exe).
+fn rules_for(programs: &[String]) -> Vec<NewRule> {
+    programs
+        .iter()
+        .enumerate()
+        .map(|(i, path)| {
+            let leaf = std::path::Path::new(path)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| format!("proc{i}"));
+            NewRule {
+                name: format!("{RULE_PREFIX}: {leaf}"),
+                description: String::new(),
+                group: RULE_GROUP.into(),
+                remote: None,
+                udp: false,
+                app: Some(path.clone()),
+            }
+        })
+        .collect()
+}
+
+/// В elevated-процессе: снять свои старые правила (идемпотентность), затем
+/// поставить блок на каждый путь. Сбой отдельного правила не прерывает
+/// остальные (как -ErrorAction SilentlyContinue у прежней версии).
+pub(crate) fn apply_elevated(programs: &[String]) -> Result<(), String> {
+    let _ = crate::wincom::remove_group(RULE_GROUP);
+    for rule in rules_for(programs) {
+        if let Err(e) = crate::wincom::add_rule(&rule) {
+            tracing::warn!("killswitch: {e}");
+        }
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = cmd;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_counts_only_active_rules_of_the_group() {
+        let rules = [
+            store_rule("{A}", "v2.33|Action=Block|Active=TRUE|Dir=Out|App=C:\\Пётр\\node.exe|Name=ClodHelper Killswitch: node.exe|EmbedCtxt=ClodHelper|"),
+            store_rule("{B}", "v2.33|Action=Block|Active=TRUE|Dir=Out|App=D:\\x\\node.exe|Name=ClodHelper Killswitch: node.exe|EmbedCtxt=ClodHelper|"),
+            store_rule("{C}", "v2.33|Action=Block|Active=FALSE|Dir=Out|App=C:\\git.exe|EmbedCtxt=ClodHelper|"),
+            store_rule("{D}", "v2.33|Action=Block|Active=TRUE|Dir=Out|App=C:\\Claude.exe|EmbedCtxt=ClodHelper LeakGuard|"),
+        ];
+        let st = summarize(&rules);
+        assert!(st.active);
+        assert_eq!(st.rule_count, 2);
+        assert_eq!(st.blocked_processes, ["node.exe"]);
+        assert!(!summarize(&[]).active);
+    }
+
+    #[test]
+    fn rules_name_each_program() {
+        let rules = rules_for(&["C:\\Program Files\\Git\\cmd\\git.exe".into()]);
+        assert_eq!(rules[0].name, "ClodHelper Killswitch: git.exe");
+        assert_eq!(rules[0].group, "ClodHelper");
+        assert_eq!(rules[0].app.as_deref(), Some("C:\\Program Files\\Git\\cmd\\git.exe"));
+        assert!(!rules[0].udp && rules[0].remote.is_none());
     }
 }
