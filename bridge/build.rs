@@ -5,6 +5,7 @@
 //! метаданные издателя и asInvoker-манифест заметно снижают скоринг.
 
 fn main() {
+    static_vcruntime();
     // Целевая ОС, а не ОС сборки: #[cfg] в build.rs смотрит на хост.
     // Для macOS ресурсы не нужны (метаданные несёт Info.plist бандла).
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
@@ -39,5 +40,33 @@ fn main() {
         );
         res.compile()
             .expect("winresource: не удалось вкомпилировать ресурсы");
+    }
+}
+
+/// Windows: среда выполнения Visual C++ (vcruntime) - внутрь exe, как у самой
+/// программы (tauri-build делает то же). Иначе мост требует VCRUNTIME140.dll,
+/// а её нет на чистой Windows без пакета Visual C++: мост не запускается вовсе
+/// («система не обнаружила VCRUNTIME140.dll»). UCRT остаётся системной - она
+/// есть в каждой Windows 10 и 11.
+fn static_vcruntime() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
+        || std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
+    {
+        return;
+    }
+    for lib in [
+        "libvcruntimed.lib",
+        "vcruntime.lib",
+        "vcruntimed.lib",
+        "libcmtd.lib",
+        "msvcrt.lib",
+        "msvcrtd.lib",
+        "libucrt.lib",
+        "libucrtd.lib",
+    ] {
+        println!("cargo:rustc-link-arg=/NODEFAULTLIB:{lib}");
+    }
+    for lib in ["libcmt.lib", "libvcruntime.lib", "ucrt.lib"] {
+        println!("cargo:rustc-link-arg=/DEFAULTLIB:{lib}");
     }
 }
