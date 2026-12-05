@@ -23,7 +23,8 @@ const START_GRACE: Duration = Duration::from_secs(20);
 /// Предел жизни заставки в любом случае.
 const MAX_LIFETIME: Duration = Duration::from_secs(180);
 
-/// Запустить заставку рядом с установщиком `setup_pid`.
+/// Запустить заставку рядом с установщиком: `setup_pid` - процесс, который
+/// живёт, пока идёт установка (сам установщик, запущенный по кнопке).
 pub fn spawn(work: &Path, setup_pid: u32, version: &str) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let copy = work.join("clod-helper-updating.exe");
@@ -68,6 +69,8 @@ pub fn run(args: &[String], mut context: tauri::Context<tauri::Wry>) {
             b.build()?;
             let handle = app.handle().clone();
             std::thread::spawn(move || watch(handle, setup_pid));
+            #[cfg(target_os = "windows")]
+            std::thread::spawn(move || record_exit(setup_pid));
             Ok(())
         })
         .run(context)
@@ -114,6 +117,48 @@ fn watch(app: tauri::AppHandle, setup_pid: u32) {
         if started.elapsed() > MAX_LIFETIME {
             app.exit(0);
             return;
+        }
+    }
+}
+
+/// Обновление по кнопке: дождаться установщика и записать его код выхода
+/// в exit.txt рядом с заставкой (папка запуска обновления). Программа к этому
+/// времени уже закрыта; отчёт о неудачной установке прочтёт код при следующем
+/// старте (auto_update::installer_exit). До этого там «run» (updater.rs).
+/// Открыть установщик не вышло (уже закончил) - файл убираем: код не известен,
+/// а «run» значил бы «не закончил».
+#[cfg(target_os = "windows")]
+fn record_exit(setup_pid: u32) {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE,
+    };
+    let Some(file) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("exit.txt"))) else {
+        return;
+    };
+    if setup_pid == 0 {
+        return;
+    }
+    // SAFETY: обычные вызовы Win32 с проверкой результата; описатель закрываем.
+    let code = unsafe {
+        let h = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, setup_pid);
+        if h.is_null() {
+            None
+        } else {
+            let mut code = 0u32;
+            let ok = WaitForSingleObject(h, INFINITE) == WAIT_OBJECT_0 && GetExitCodeProcess(h, &mut code) != 0;
+            CloseHandle(h);
+            ok.then_some(code)
+        }
+    };
+    match code {
+        // Код как у %ERRORLEVEL% в батнике тихой установки: со знаком.
+        Some(c) => {
+            let _ = std::fs::write(&file, format!("{}\r\n", c as i32));
+        }
+        None => {
+            let _ = std::fs::remove_file(&file);
         }
     }
 }

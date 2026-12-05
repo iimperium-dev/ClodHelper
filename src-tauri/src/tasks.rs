@@ -275,10 +275,8 @@ pub fn write_rules_file_if_changed() -> Result<(PathBuf, bool), String> {
 /// Содержимое rules-файла моста по настройкам.
 fn rules_json(s: &crate::settings::Settings) -> serde_json::Value {
     let mode = crate::settings::route_mode(s);
-    let pool_len = crate::settings::effective_proxies(s).len();
-
     // Назначения: группа → индекс прокси; разворачиваем в домен → индекс.
-    let assignments = crate::site_rule::assignment_domains(&s);
+    let assignments = crate::site_rule::assignment_domains(s);
 
     // Все домены сервисов - через прокси и в умном режиме: у моста свой
     // встроенный список AI-доменов, а сюда попадают и новые (телеметрия).
