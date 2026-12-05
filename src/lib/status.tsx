@@ -341,7 +341,10 @@ export function StatusProvider({ children }: { children: ReactNode }) {
       if (recheck.current !== null) window.clearTimeout(recheck.current);
       recheck.current = list.some((p) => p.ms === null)
         ? window.setTimeout(() => {
+            // Окно скрыто - повторный замер при показе, а не никогда: иначе
+            // мигнувший прокси висел бы «не отвечает» до следующего круга.
             if (!document.hidden) void refreshPoolPingRef.current();
+            else pingWanted.current = true;
           }, POOL_RECHECK_MS)
         : null;
     } catch {
@@ -483,6 +486,9 @@ export function StatusProvider({ children }: { children: ReactNode }) {
           globalProxyEnv().then((v) => fresh() && setEnv(v)).catch(() => {}),
           bridgeExeLegacy().then((v) => fresh() && setExeLegacy(v)).catch(() => {}),
           bridgeVersions().then((v) => fresh() && setVersions(v)).catch(() => {}),
+          // Сразу, не дожидаясь моста: при показе скрытого окна (трей-попап)
+          // «работает / остановлен» иначе висел бы прежним, пока идёт опрос.
+          shimStatus().then((v) => fresh() && setStatus(v)).catch(() => {}),
         ]
       : [];
     // Монитор трея присылает /healthz событием каждые 5 с - сами опрашиваем
@@ -508,7 +514,7 @@ export function StatusProvider({ children }: { children: ReactNode }) {
         return false;
       });
     // Мост не ответил - нужен честный статус процесса прямо сейчас.
-    if (full || !healthOk || t % PROCESS_SCAN_EVERY_TICKS === 0) {
+    if (!full && (!healthOk || t % PROCESS_SCAN_EVERY_TICKS === 0)) {
       slow.push(shimStatus().then((v) => fresh() && setStatus(v)).catch(() => {}));
     }
     // Автонастройку сайтов может молча сбросить другая программа (VPN,
@@ -543,8 +549,11 @@ export function StatusProvider({ children }: { children: ReactNode }) {
     const id = window.setInterval(() => {
       if (!document.hidden) void refresh(false);
     }, POLL_INTERVAL_MS);
+    // Скрытое окно круг пропускает, но запоминает: покажут - проверит сразу.
+    // Трей-попап открывают на секунды, и без этого его пул не обновлялся бы.
     const pingId = window.setInterval(() => {
       if (!document.hidden) void refreshPoolPing();
+      else pingWanted.current = true;
     }, POOL_PING_INTERVAL_MS);
     const onShown = () => {
       if (windowHidden()) return;

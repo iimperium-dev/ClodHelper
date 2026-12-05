@@ -461,6 +461,13 @@ export async function showMainWindow(): Promise<void> {
   return invoke<void>("show_main_window");
 }
 
+/** Спрятать своё окно вместе со страницей (трей-попап). Обычный
+    `getCurrentWindow().hide()` на Windows прятал только рамку, и страница
+    продолжала рисовать кадры. */
+export async function hideSelf(): Promise<void> {
+  return invoke<void>("window_hide_self");
+}
+
 /** Полный выход из приложения (мост продолжает работать - он отдельный процесс). */
 export async function quitApp(): Promise<void> {
   return invoke<void>("quit_app");

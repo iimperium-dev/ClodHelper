@@ -88,3 +88,97 @@ test("медленный запуск: знак программы и «Пров
   await expect(page.getByRole("status").getByText("Проверяю…")).toHaveCount(0);
   expect(errors).toEqual([]);
 });
+
+test("скрытое окно не теряет проверку пула: круг пропущен - проверка сразу при показе", async ({ page }) => {
+  await page.clock.install();
+  await page.addInitScript(() => {
+    const w = window as unknown as Win & { __pings: number };
+    w.__hidden = false;
+    w.__pings = 0;
+    Object.defineProperty(document, "hidden", { get: () => w.__hidden });
+    Object.defineProperty(document, "visibilityState", { get: () => (w.__hidden ? "hidden" : "visible") });
+    document.hasFocus = () => !w.__hidden;
+    // Считаем вызовы proxies_ping, обернув invoke стенда.
+    let internals: { invoke: (c: string, a?: unknown) => Promise<unknown> } | undefined;
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      configurable: true,
+      get: () => internals,
+      set: (v) => {
+        const inner = v.invoke;
+        v.invoke = (c: string, a?: unknown) => {
+          if (c === "proxies_ping") w.__pings++;
+          return inner(c, a);
+        };
+        internals = v;
+      },
+    });
+  });
+  const errors = await open(page);
+  const pings = () => page.evaluate(() => (window as unknown as { __pings: number }).__pings);
+  await expect.poll(pings).toBeGreaterThan(0);
+  const before = await pings();
+  await page.evaluate(() => {
+    (window as unknown as Win).__hidden = true;
+  });
+  // Окно скрыто дольше круга проверки (5 минут): сама проверка не идёт.
+  await page.clock.fastForward(6 * 60_000);
+  await page.waitForTimeout(300);
+  expect(await pings()).toBe(before);
+  // Показали - пропущенная проверка сразу.
+  await page.evaluate(() => {
+    (window as unknown as Win).__hidden = false;
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect.poll(pings).toBe(before + 1);
+  expect(errors).toEqual([]);
+});
+
+test("при показе окна статус моста спрашивается сразу, не дожидаясь ответа моста", async ({ page }) => {
+  await page.addInitScript(() => {
+    const w = window as unknown as Win & { __calls: string[]; __hold: boolean; __release: () => void };
+    w.__hidden = false;
+    w.__calls = [];
+    w.__hold = false;
+    Object.defineProperty(document, "hidden", { get: () => w.__hidden });
+    Object.defineProperty(document, "visibilityState", { get: () => (w.__hidden ? "hidden" : "visible") });
+    document.hasFocus = () => !w.__hidden;
+    let gate: Promise<void> = Promise.resolve();
+    let internals: { invoke: (c: string, a?: unknown) => Promise<unknown> } | undefined;
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      configurable: true,
+      get: () => internals,
+      set: (v) => {
+        const inner = v.invoke;
+        v.invoke = async (c: string, a?: unknown) => {
+          w.__calls.push(c);
+          // Мост «думает»: ответ на bridge_health задержан, пока тест не отпустит.
+          if (c === "bridge_health" && w.__hold) await gate;
+          return inner(c, a);
+        };
+        internals = v;
+      },
+    });
+    w.__release = () => {};
+    Object.defineProperty(w, "__holdOn", {
+      value: () => {
+        w.__hold = true;
+        gate = new Promise((r) => (w.__release = r));
+      },
+    });
+  });
+  const errors = await open(page);
+  await page.evaluate(() => {
+    const w = window as unknown as Win & { __calls: string[]; __holdOn: () => void };
+    w.__hidden = true;
+    w.__holdOn();
+    w.__calls = [];
+    w.__hidden = false;
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  const calls = () => page.evaluate(() => (window as unknown as { __calls: string[] }).__calls);
+  // Мост ещё не ответил, а статус процесса уже спрошен.
+  await expect.poll(calls).toContain("shim_status");
+  expect(await calls()).toContain("bridge_health");
+  await page.evaluate(() => (window as unknown as { __release: () => void }).__release());
+  expect(errors).toEqual([]);
+});

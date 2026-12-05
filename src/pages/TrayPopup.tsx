@@ -15,6 +15,7 @@ import { StatusOrb } from "../components/StatusOrb";
 import { NumberTicker } from "../components/NumberTicker";
 import { listen } from "@tauri-apps/api/event";
 import {
+  hideSelf,
   noticesList,
   noticesRefresh,
   quitApp,
@@ -97,7 +98,7 @@ export function TrayPopup() {
 
   const openApp = async () => {
     await showMainWindow();
-    await getCurrentWindow().hide();
+    await hideSelf();
   };
 
   // Обновление и непрочитанные уведомления - индикатор прямо в попапе.
@@ -121,7 +122,7 @@ export function TrayPopup() {
   const openUpdate = async () => {
     if (!update) return;
     await updateToastOpen(update.id);
-    await getCurrentWindow().hide();
+    await hideSelf();
   };
 
   // macOS: значок сверху - панель висит от верха окна, а окно ровно по её
@@ -158,7 +159,7 @@ export function TrayPopup() {
         isMac ? "justify-start px-2.5 pb-2.5 pt-[3px]" : "justify-end p-2.5",
       )}
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) void getCurrentWindow().hide();
+        if (e.target === e.currentTarget) void hideSelf();
       }}
     >
       <div
