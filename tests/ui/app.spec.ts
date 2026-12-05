@@ -159,6 +159,24 @@ test("прокси: замер скорости по кнопке", async ({ pag
   expect(errors).toEqual([]);
 });
 
+test("прокси: замер говорит, что часть соединений медленная или рвётся", async ({ page }) => {
+  for (const [q, text] of [["speedslow", "2 из 4 медленно"], ["speeddrop", "1 из 4 обрыв"], ["speedslow&speeddrop", "3 из 4 сбоят"]]) {
+    await page.goto(`/mock.html?${q}`);
+    await go(page, "Прокси");
+    await page.getByText("Claude main").first().hover();
+    await page.getByRole("button", { name: "Замерить скорость", exact: true }).first().click();
+    await expect(page.getByText("46 Мбит/с", { exact: true })).toBeVisible({ timeout: 5000 });
+    const note = page.getByText(text, { exact: true });
+    await expect(note).toBeVisible();
+    await page.mouse.move(2, 2);
+    const box = await note.boundingBox();
+    const w = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+    expect(box!.width).toBeLessThan(132);
+    expect(w).toBeLessThanOrEqual(0);
+    await page.screenshot({ path: `test-results/speed-${q.replace("&", "-")}.png` });
+  }
+});
+
 test("прокси: основной отдельно, звёздочка «сделать основным», замер без кнопок", async ({ page }) => {
   const errors = await open(page);
   await go(page, "Прокси");
