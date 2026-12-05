@@ -378,6 +378,10 @@ export interface ProxySpeed {
   mbps: number;
   bytes: number;
   secs: number;
+  /** Сколько соединений сравнили; из них медленных; не открылись или оборвались. */
+  conns: number;
+  slow: number;
+  dropped: number;
 }
 
 /** Группы сервисов для назначений (mirror tasks::SERVICE_GROUPS). */
