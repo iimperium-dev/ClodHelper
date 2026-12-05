@@ -23,7 +23,8 @@ const START_GRACE: Duration = Duration::from_secs(20);
 /// Предел жизни заставки в любом случае.
 const MAX_LIFETIME: Duration = Duration::from_secs(180);
 
-/// Запустить заставку рядом с установщиком `setup_pid`.
+/// Запустить заставку рядом с установщиком: `setup_pid` - процесс, который
+/// живёт, пока идёт установка (батник update.cmd, ждущий установщика).
 pub fn spawn(work: &Path, setup_pid: u32, version: &str) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let copy = work.join("clod-helper-updating.exe");
