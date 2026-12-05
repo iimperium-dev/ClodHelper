@@ -11,6 +11,8 @@ interface Props {
   onClose: () => void;
   /** Куда вернуть фокус после закрытия (кнопка, открывшая окно). */
   returnFocusTo?: React.RefObject<HTMLElement | null>;
+  /** Готовый текст в поле (например, итог «Проверки по шагам»). */
+  initialText?: string;
 }
 
 type Phase = "edit" | "sending" | "done" | "error";
@@ -40,7 +42,7 @@ const FIELD =
   состояние программы (адреса и пароли прокси вырезает бэкенд). Ошибка не
   стирает введённое - можно нажать «Повторить».
 */
-export function ReportDialog({ open, onClose, returnFocusTo }: Props) {
+export function ReportDialog({ open, onClose, returnFocusTo, initialText }: Props) {
   const reduce = useReducedMotion();
   const uid = useId();
   const [text, setText] = useState("");
@@ -62,7 +64,7 @@ export function ReportDialog({ open, onClose, returnFocusTo }: Props) {
   useEffect(() => {
     if (open) {
       wasOpen.current = true;
-      setText("");
+      setText(initialText ?? "");
       setContact("");
       setPhase("edit");
       setError("");
@@ -77,6 +79,7 @@ export function ReportDialog({ open, onClose, returnFocusTo }: Props) {
       wasOpen.current = false;
       returnFocusTo?.current?.focus();
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, returnFocusTo]);
 
   useEffect(() => {

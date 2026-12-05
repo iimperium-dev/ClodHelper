@@ -2,6 +2,7 @@ mod apps;
 mod auto_update;
 mod autostart;
 mod bridge_file;
+mod bridge_pause;
 mod claude_desktop;
 mod claude_policy;
 mod claude_proxy;
@@ -29,9 +30,12 @@ mod lnk;
 mod monitor;
 mod net_bypass;
 mod proxy;
+mod reach;
 mod regval;
 mod settings;
+mod settings_transfer;
 mod shim;
+mod site_rule;
 mod shop;
 mod tasks;
 mod telegram;
@@ -196,6 +200,8 @@ pub fn run() {
             commands::shim_status,
             commands::shim_start,
             commands::shim_stop,
+            commands::bridge_pause,
+            commands::bridge_pause_get,
             commands::shim_restart,
             commands::shim_test,
             commands::shim_script_path,
@@ -245,11 +251,15 @@ pub fn run() {
             commands::claude_chats_export,
             commands::claude_chats_export_progress,
             commands::reveal_in_folder,
+            commands::settings_export,
+            commands::settings_import_preview,
+            commands::settings_import,
             commands::proxy_backups_set,
             commands::proxy_assignments_set,
             commands::sites_get,
             commands::sites_set,
             commands::sites_normalize,
+            commands::site_route,
             commands::sites_status,
             commands::sites_hosts,
             commands::sites_peek,
@@ -275,6 +285,8 @@ pub fn run() {
             commands::proxy_replace,
             commands::vpn_status,
             commands::proxy_usage,
+            commands::internet_check,
+            commands::claude_reach,
             commands::vpn_happ_add,
             commands::proxy_speedtest,
             // Окна (трей-попап)
@@ -315,6 +327,9 @@ pub fn run() {
                 app.handle(),
                 commands::resolve_resource(app.handle(), shim::BRIDGE_EXE).ok(),
             );
+            // Пауза моста с прошлого запуска - до watchdog и автообновления
+            // моста: они не должны поднять мост на паузе.
+            bridge_pause::init(app.handle());
             shim::spawn_watchdog();
 
             // Миграция старых установок: .vbs в Startup → задача Планировщика

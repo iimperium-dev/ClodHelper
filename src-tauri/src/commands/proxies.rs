@@ -515,6 +515,18 @@ pub async fn proxy_replace(old: String, new: String) -> Result<Vec<String>, Stri
     Ok(settings::effective_proxies(&settings::load()))
 }
 
+/// «Проверка по шагам»: есть ли интернет напрямую, мимо моста и прокси.
+#[tauri::command]
+pub async fn internet_check() -> crate::reach::ReachResult {
+    crate::reach::internet_check().await
+}
+
+/// «Проверка по шагам»: открывается ли сайт Claude через мост.
+#[tauri::command]
+pub async fn claude_reach() -> crate::reach::ReachResult {
+    crate::reach::claude_reach().await
+}
+
 /// Включён ли VPN рядом с мостом (и запущен ли SOTA VPN).
 #[tauri::command]
 pub async fn vpn_status() -> crate::vpn::VpnStatus {

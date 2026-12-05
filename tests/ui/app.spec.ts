@@ -49,7 +49,7 @@ test("приложения: папки, статусы, перехват рас�
   for (const folder of ["AI", "Браузеры", "Мессенджеры", "Разработка"]) {
     await expect(page.getByText(folder, { exact: true })).toBeVisible();
   }
-  await expect(page.getByText("Прокси перехватывает FoxyProxy")).toBeVisible();
+  await expect(page.getByText("Расширение FoxyProxy в браузере забирает прокси себе")).toBeVisible();
   await expect(page.getByRole("button", { name: "Отключить", exact: true })).toBeVisible();
   await page.screenshot({ path: "test-results/apps-list.png", fullPage: true });
   expect(errors).toEqual([]);
@@ -242,7 +242,7 @@ test("windows: статусы по соединениям, Telegram и вид п
   await go(page, "Приложения");
   await expect(page.getByText("Telegram").first()).toBeVisible();
   await expect(page.getByText("Через мост · 4").first()).toBeVisible();
-  await expect(page.getByText("Прокси перехватывает FoxyProxy").first()).toBeVisible();
+  await expect(page.getByText("Расширение FoxyProxy в браузере забирает прокси себе").first()).toBeVisible();
   await expect(page.getByRole("radiogroup", { name: "Вид" })).toBeVisible();
   await page.screenshot({ path: "test-results/apps-windows.png" });
   expect(errors).toEqual([]);
@@ -480,7 +480,7 @@ test("браузер: расширение снимает защиту WebRTC - 
   const errors = await open(page);
   await go(page, "Приложения");
   await expect(page.getByText("Tuxler выдаёт ваш IP через WebRTC")).toBeVisible();
-  await expect(page.getByText("Прокси перехватывает Tuxler")).toHaveCount(0);
+  await expect(page.getByText("Расширение Tuxler в браузере забирает прокси себе")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Отключить", exact: true })).toBeVisible();
   expect(errors).toEqual([]);
 });

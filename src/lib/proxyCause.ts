@@ -12,6 +12,8 @@ export interface ProxyCause {
   /** Что случилось и что делать - одной-двумя короткими фразами. */
   text: string;
   action: CauseAction;
+  /** Причина неизвестна: общая фраза, а не разбор по тексту ошибки. */
+  generic?: boolean;
 }
 
 export const ACTION_LABEL: Record<CauseAction, string> = {
@@ -73,7 +75,7 @@ export function causeOf(p: ProxyState, ctx: CauseContext): ProxyCause {
   if (/Мост не может/.test(r)) {
     return { text: "Мост не может подключиться через этот прокси. Обычно помогает перезапуск моста.", action: "restart" };
   }
-  return { text: r ? `${r.replace(/\.$/, "")}.` : "Прокси не отвечает.", action: "recheck" };
+  return { text: r ? `${r.replace(/\.$/, "")}.` : "Прокси не отвечает.", action: "recheck", generic: !r };
 }
 
 /* ── Переход в «Прокси» с готовым действием ── */

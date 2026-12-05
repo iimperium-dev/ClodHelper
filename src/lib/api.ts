@@ -2,6 +2,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { emit } from "@tauri-apps/api/event";
 import type { ProxyIntent } from "./proxyCause";
 import type {
+  SettingsExportResult,
+  SettingsImportMode,
+  SettingsImportPreview,
+  SettingsImportResult,
   AppProfileStatus,
   AppSettings,
   BridgeFileIssue,
@@ -28,6 +32,7 @@ import type {
   GlobalProxyEnv,
   ProxyCheckResult,
   ProxyPing,
+  ReachResult,
   VpnStatus,
   ProxyUsage,
   ProxySpeed,
@@ -39,6 +44,7 @@ import type {
   WizardAppId,
   SiteEntry,
   SitesStatus,
+  SiteRoute,
   SeenHosts,
   SystemPacStatus,
   BrowserProxyExtensions,
@@ -85,6 +91,18 @@ export async function shimStart(): Promise<void> {
 
 export async function shimStop(): Promise<number> {
   return invoke<number>("shim_stop");
+}
+
+/** Остановить мост на время: minutes - через сколько включить сам, null - без таймера.
+ *  Таймер живёт в программе (работает и при закрытом окне). Повторный вызов при уже
+ *  идущей паузе просто переставляет таймер (так делается «+15 мин»). */
+export async function bridgePauseFor(minutes: number | null): Promise<{ resume_at: number | null }> {
+  return invoke<{ resume_at: number | null }>("bridge_pause", { minutes });
+}
+
+/** Текущая пауза (resume_at - мс эпохи, null - без таймера) или null, если паузы нет. */
+export async function bridgePauseGet(): Promise<{ resume_at: number | null } | null> {
+  return invoke<{ resume_at: number | null } | null>("bridge_pause_get");
 }
 
 export async function shimRestart(): Promise<void> {
@@ -295,6 +313,11 @@ export function sitesNormalize(input: string): Promise<string | null> {
   return invoke<string | null>("sites_normalize", { input });
 }
 
+/** Куда пойдёт адрес или ссылка: решает мост по тому же правилу, что применяет к трафику. */
+export function siteRoute(input: string): Promise<SiteRoute> {
+  return invoke<SiteRoute>("site_route", { input });
+}
+
 export function sitesStatus(): Promise<SitesStatus> {
   return invoke<SitesStatus>("sites_status");
 }
@@ -382,6 +405,16 @@ export async function vpnStatus(): Promise<VpnStatus> {
 /** Открыть Happ ссылкой с правилом «к этим прокси - напрямую». */
 export async function vpnHappAdd(hosts: string[]): Promise<void> {
   return invoke("vpn_happ_add", { hosts });
+}
+
+/** «Проверка по шагам»: есть ли выход в интернет напрямую, мимо моста и прокси. */
+export function internetCheck(): Promise<ReachResult> {
+  return invoke<ReachResult>("internet_check");
+}
+
+/** «Проверка по шагам»: открывается ли сайт Claude через мост (через прокси Claude). */
+export function claudeReach(): Promise<ReachResult> {
+  return invoke<ReachResult>("claude_reach");
 }
 
 /** Блокируется ли телеметрия Claude (Sentry, Datadog). */
@@ -682,6 +715,23 @@ export async function claudeChatsExportProgress(): Promise<ChatsExportProgress> 
 /** Показать файл в Проводнике / Finder. */
 export async function revealInFolder(path: string): Promise<void> {
   return invoke<void>("reveal_in_folder", { path });
+}
+
+// ─── Перенос настроек на другой компьютер ─────────────────────────
+
+/** Сохранить прокси, сайты и приложения в файл. withSecrets=false - без логинов и паролей прокси. */
+export async function settingsExport(path: string, withSecrets: boolean): Promise<SettingsExportResult> {
+  return invoke<SettingsExportResult>("settings_export", { path, withSecrets });
+}
+
+/** Прочитать файл и показать, что в нём; ничего не меняет. Не тот файл - ошибка "bad_file". */
+export async function settingsImportPreview(path: string): Promise<SettingsImportPreview> {
+  return invoke<SettingsImportPreview>("settings_import_preview", { path });
+}
+
+/** Загрузить файл: «merge» добавляет новое, «replace» заменяет текущие. */
+export async function settingsImport(path: string, mode: SettingsImportMode): Promise<SettingsImportResult> {
+  return invoke<SettingsImportResult>("settings_import", { path, mode });
 }
 
 // ─── Купленный прокси по ссылке clodhelper://add?key=... ─────────

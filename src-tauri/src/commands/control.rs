@@ -46,10 +46,29 @@ pub async fn shim_stop() -> Result<usize, String> {
     tokio::task::spawn_blocking(|| {
         let n = shim::stop()?;
         env_proxy::pause_for_stop();
+        // «Остановить» во время паузы - остановка без срока: таймер паузы
+        // не должен потом поднять мост.
+        crate::bridge_pause::clear();
         Ok(n)
     })
     .await
     .map_err(|e| format!("Внутренняя ошибка: {e}"))?
+}
+
+/// Остановить мост на время: `minutes` - через сколько включить самому,
+/// None - без таймера (до запуска кнопкой). Повторный вызов переставляет
+/// таймер. Событие `bridge-pause` - всем окнам.
+#[tauri::command]
+pub async fn bridge_pause(minutes: Option<u32>) -> Result<crate::bridge_pause::PauseInfo, String> {
+    tokio::task::spawn_blocking(move || crate::bridge_pause::pause(minutes))
+        .await
+        .map_err(|e| format!("Внутренняя ошибка: {e}"))?
+}
+
+/// Текущая пауза; None - паузы нет.
+#[tauri::command]
+pub fn bridge_pause_get() -> Option<crate::bridge_pause::PauseInfo> {
+    crate::bridge_pause::get()
 }
 
 #[tauri::command]

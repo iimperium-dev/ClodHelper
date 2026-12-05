@@ -68,6 +68,23 @@ export interface SiteEntry {
   enabled: boolean;
 }
 
+/** Куда пойдёт адрес (mirror commands::sites::SiteRoute). Решение принимает мост. */
+export interface SiteRoute {
+  /** Хост после разбора ссылки; пустой, если это не адрес сайта. */
+  host: string;
+  /** proxy - через прокси; direct - напрямую; off - сайты сейчас не работают. */
+  route: "proxy" | "direct" | "off";
+  /** listed - сайт из списка; ai - встроенный AI-сервис; all - режим «весь трафик»;
+      not_listed - нет в списке; disabled - в списке, но выключен;
+      invalid - не адрес; sites_off - сайты не работают (нет подключённого браузера). */
+  reason: "listed" | "ai" | "all" | "not_listed" | "disabled" | "invalid" | "sites_off" | "local";
+  /** Сайт списка, под который попал адрес (listed, disabled). */
+  site_id?: string | null;
+  site_name?: string | null;
+  /** Прокси, которым пойдёт адрес (его url из пула; «Авто» уже раскрыто мостом). */
+  proxy?: string | null;
+}
+
 export interface SitesBrowser {
   id: string;
   name: string;
@@ -605,4 +622,56 @@ export interface WipeResult {
   closed_desktop: boolean;
   /** Архив чатов, сохранённый перед их удалением. */
   archive: ChatsArchive | null;
+}
+
+/** «Проверка по шагам»: ответ на «есть ли выход в интернет» или «открывается ли сайт Claude». */
+export interface ReachResult {
+  ok: boolean;
+  /** Время ответа, мс; null - не ответил. */
+  ms: number | null;
+  /** Понятная причина по-русски, если не вышло. */
+  error: string | null;
+}
+
+// ─── Перенос настроек на другой компьютер ─────────────────────────
+
+/** Сколько чего в файле переноса (или сколько добавлено при загрузке). */
+export interface TransferCounts {
+  proxies: number;
+  sites: number;
+  apps: number;
+}
+
+/** Файл сохранён: куда и что в нём. */
+export interface SettingsExportResult {
+  path: string;
+  counts: TransferCounts;
+  /** false - логины и пароли прокси в файл не попали. */
+  with_secrets: boolean;
+}
+
+/** Что внутри файла, до загрузки (ничего не меняет). */
+export interface SettingsImportPreview {
+  /** Версия формата файла. */
+  version: number;
+  /** Когда сохранён, ISO 8601. */
+  saved_at: string;
+  /** Имя компьютера, на котором сохранили. */
+  computer: string;
+  counts: TransferCounts;
+  /** Файл сохранён более новой версией программы: загружать нельзя. */
+  newer: boolean;
+  /** В файле есть логины и пароли прокси. */
+  has_secrets: boolean;
+}
+
+export type SettingsImportMode = "merge" | "replace";
+
+/** Итог загрузки. При «replace» added - сколько стало загружено. */
+export interface SettingsImportResult {
+  added: TransferCounts;
+  /** Имена приложений из файла, которых нет на этом компьютере. */
+  skipped_apps: string[];
+  /** Копия прежних настроек, сделанная перед «Заменить всё»; null - копии нет. */
+  backup_path?: string | null;
 }
