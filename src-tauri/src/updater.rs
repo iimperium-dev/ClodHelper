@@ -1119,8 +1119,10 @@ const NSIS_SILENT_ARGS: [&str; 2] = ["/S", "/UPDATE"];
 /// Установщик NSIS закрывает процессы только по имени clod-helper.exe, cmd.exe
 /// он не трогает. Если установщик не справился, запускается прежняя версия.
 /// Код выхода установщика - в exit.txt рядом: его прочтёт отчёт о неудаче.
+/// До запуска там «run»: установщик стартовал, но ещё не закончил.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-const SILENT_BAT: &str = "@echo off\r\nrem Clod Helper: silent update. %1 = installer, %2 = app exe\r\nstart \"\" /wait \"%~1\" /S /UPDATE\r\n>\"%~dp0exit.txt\" echo %ERRORLEVEL%\r\nstart \"\" \"%~2\" --tray\r\n";
+const SILENT_BAT: &str = "@echo off\r\nrem Clod Helper: silent update. %1 = installer, %2 = app exe\r\n>\"%~dp0exit.txt\" echo run\r\nstart \"\" /wait \"%~1\" /S /UPDATE\r\n>\"%~dp0exit.txt\" echo %ERRORLEVEL%\r\nstart \"\" \"%~2\" --tray\r\n";
+
 
 /// Полный путь к cmd.exe из %SystemRoot%\System32 (не по PATH: туда мог
 /// попасть чужой cmd.exe). Нет переменной - обычное имя.
@@ -1134,8 +1136,13 @@ fn system_cmd(root: Option<std::ffi::OsString>) -> PathBuf {
 
 /// Командная строка для `cmd.exe /d /s /c`: внешние кавычки снимает /s.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn silent_cmdline(bat: &Path, setup: &Path, exe: &Path) -> String {
-    format!("/d /s /c \"\"{}\" \"{}\" \"{}\"\"", bat.display(), setup.display(), exe.display())
+fn bat_cmdline(bat: &Path, args: &[&Path]) -> String {
+    let mut s = format!("/d /s /c \"\"{}\"", bat.display());
+    for a in args {
+        s.push_str(&format!(" \"{}\"", a.display()));
+    }
+    s.push('"');
+    s
 }
 
 /// Windows: установка в профиль пользователя (currentUser) - без UAC.
@@ -1153,7 +1160,7 @@ fn platform_install(run: &Path, setup: &Path, info: &UpdateInfo, silent: bool, h
         std::fs::write(&bat, SILENT_BAT).map_err(|e| format!("Не удалось записать скрипт обновления: {e}"))?;
         crate::auto_update::mark_attempt(&info.version, how, Some(run));
         std::process::Command::new(system_cmd(std::env::var_os("SystemRoot")))
-            .raw_arg(silent_cmdline(&bat, setup, &exe))
+            .raw_arg(bat_cmdline(&bat, &[setup, &exe]))
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -1161,6 +1168,9 @@ fn platform_install(run: &Path, setup: &Path, info: &UpdateInfo, silent: bool, h
             .spawn()
     } else {
         crate::auto_update::mark_attempt(&info.version, how, Some(run));
+        // «run» до запуска: установщик стартовал, но ещё не закончил. Код
+        // выхода впишет заставка (update_splash), она ждёт установщик до конца.
+        let _ = std::fs::write(run.join("exit.txt"), "run\r\n");
         // Напрямую, не через батник: отказ системы запустить установщик
         // (политика, os error 4551) должен вернуться сюда, пока программа
         // открыта, - через cmd.exe он потерялся бы, а программа закрылась.
@@ -1174,7 +1184,8 @@ fn platform_install(run: &Path, setup: &Path, info: &UpdateInfo, silent: bool, h
         }
     };
     if !silent {
-        // Заставка - украшение: не запустилась, обновление всё равно идёт.
+        // Заставка - украшение: не запустилась, обновление всё равно идёт
+        // (тогда в exit.txt останется «run», а не код).
         if let Err(e) = crate::update_splash::spawn(run, child.id(), &info.version) {
             tracing::warn!("{e}");
         }
@@ -1443,14 +1454,24 @@ mod tests {
         assert_eq!(NSIS_UPDATE_ARGS, ["/S", "/UPDATE", "/R"]);
         // Тихая установка: без /R - окно не открывается.
         assert_eq!(NSIS_SILENT_ARGS, ["/S", "/UPDATE"]);
-        assert!(SILENT_BAT.contains("/wait \"%~1\" /S /UPDATE\r\n>\"%~dp0exit.txt\" echo %ERRORLEVEL%\r\n"));
+        let run_then_code = |args: &str| format!(">\"%~dp0exit.txt\" echo run\r\nstart \"\" /wait \"%~1\" {args}\r\n>\"%~dp0exit.txt\" echo %ERRORLEVEL%\r\n");
+        assert!(SILENT_BAT.contains(&run_then_code(&NSIS_SILENT_ARGS.join(" "))));
         assert!(!SILENT_BAT.contains("/R"));
         assert!(SILENT_BAT.contains("start \"\" \"%~2\" --tray"), "новая версия стартует в трее");
-        assert!(SILENT_BAT.is_ascii(), "батник без кириллицы: пути идут аргументами");
-        let line = silent_cmdline(Path::new(r"C:\Users\Пётр\run-1\update.cmd"), Path::new(r"C:\a b\setup.exe"), Path::new(r"C:\Clod Helper\clod-helper.exe"));
+        for bat in [SILENT_BAT] {
+            assert!(bat.is_ascii(), "батник без кириллицы: пути идут аргументами");
+            assert!(bat.starts_with("@echo off\r\n"));
+            assert!(!bat.replace("\r\n", "").contains('\n'), "только CRLF");
+        }
+        let bat = Path::new(r"C:\Users\Пётр\run-1\update.cmd");
+        let line = bat_cmdline(bat, &[Path::new(r"C:\a b\setup.exe"), Path::new(r"C:\Clod Helper\clod-helper.exe")]);
         assert_eq!(
             line,
             "/d /s /c \"\"C:\\Users\\Пётр\\run-1\\update.cmd\" \"C:\\a b\\setup.exe\" \"C:\\Clod Helper\\clod-helper.exe\"\""
+        );
+        assert_eq!(
+            bat_cmdline(bat, &[Path::new(r"C:\a b\setup.exe")]),
+            "/d /s /c \"\"C:\\Users\\Пётр\\run-1\\update.cmd\" \"C:\\a b\\setup.exe\"\""
         );
     }
 
