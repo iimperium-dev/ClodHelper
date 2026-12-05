@@ -597,8 +597,7 @@ async fn settle_once(app: &AppHandle) -> Settled {
             let _ = app.emit("notices:changed", crate::notices::unread());
         }
         Settled::Failed { version, how, count, dir } => {
-            let code = installer_exit_code(dir.as_deref());
-            let detail = failure_detail(how, code.as_deref());
+            let detail = failure_detail(how, &installer_exit(dir.as_deref()));
             tracing::warn!("установка {version} не завершилась ({detail}), неудач подряд: {count}");
             crate::telemetry::set_pending_how(None);
             if first_report(version) {
@@ -610,25 +609,72 @@ async fn settle_once(app: &AppHandle) -> Settled {
     out
 }
 
-/// Код выхода тихого установщика из exit.txt в папке запуска (только цифры).
-fn installer_exit_code(dir: Option<&str>) -> Option<String> {
-    let s = std::fs::read_to_string(std::path::Path::new(dir?).join("exit.txt")).ok()?;
+/// Что батник обновления оставил в exit.txt (updater.rs: SILENT_BAT, MANUAL_BAT).
+#[derive(Debug, PartialEq, Eq)]
+enum InstallerExit {
+    /// Файла нет или в нём мусор: батник не запускался (или версия до 0.9.5,
+    /// где установка по кнопке шла без батника).
+    Unknown,
+    /// «run»: установщик запущен, но не закончил - завис или его закрыли.
+    Running,
+    /// Код выхода установщика (только цифры, может быть со знаком).
+    Code(String),
+}
+
+/// Прочитать exit.txt в папке запуска.
+fn installer_exit(dir: Option<&str>) -> InstallerExit {
+    let Some(dir) = dir else { return InstallerExit::Unknown };
+    match std::fs::read_to_string(std::path::Path::new(dir).join("exit.txt")) {
+        Ok(s) => parse_exit(&s),
+        Err(_) => InstallerExit::Unknown,
+    }
+}
+
+fn parse_exit(s: &str) -> InstallerExit {
     let s = s.trim();
-    (s.len() <= 12 && s.trim_start_matches('-').bytes().all(|b| b.is_ascii_digit()) && s.bytes().any(|b| b.is_ascii_digit())).then(|| s.to_string())
+    if s == "run" {
+        return InstallerExit::Running;
+    }
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if s.len() <= 12 && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        InstallerExit::Code(s.to_string())
+    } else {
+        InstallerExit::Unknown
+    }
+}
+
+/// Короткое пояснение к известным кодам выхода. NSIS: 1 - отмена, 2 - прервано
+/// скриптом установщика (например, не закрылась запущенная программа).
+/// Windows: 5, 740, 1223 (как в elevate.rs). Отрицательные - NTSTATUS процесса.
+fn exit_hint(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "1" => "отменено",
+        "2" => "прервано установщиком",
+        "5" => "отказано в доступе",
+        "740" => "нужны права администратора",
+        "1223" => "отменено в окне UAC",
+        // 0xC000013A STATUS_CONTROL_C_EXIT: закрыли вместе с сеансом или задачей.
+        "-1073741510" => "процесс закрыт",
+        _ => return None,
+    })
 }
 
 /// Подробность для отчёта: способ установки и код выхода установщика.
-/// NSIS: 1 - отменено или не удалось, 2 - прервано скриптом. Нет файла - либо
-/// установщик ещё не закончил, либо его закрыли, либо установка была с окном.
-fn failure_detail(how: &str, code: Option<&str>) -> String {
+/// Код 0 при «не завершилась» - установщик отработал, а новая версия не
+/// поднялась (или поднялась и сразу упала).
+fn failure_detail(how: &str, exit: &InstallerExit) -> String {
     let how = match how {
         "auto" => "тихо",
         "manual" => "вручную",
         _ => "иначе",
     };
-    match code {
-        Some(c) => format!("{how}, код установщика {c}"),
-        None => format!("{how}, кода нет"),
+    match exit {
+        InstallerExit::Code(c) => match exit_hint(c) {
+            Some(h) => format!("{how}, код установщика {c}: {h}"),
+            None => format!("{how}, код установщика {c}"),
+        },
+        InstallerExit::Running => format!("{how}, установщик не закончил"),
+        InstallerExit::Unknown => format!("{how}, кода нет"),
     }
 }
 
@@ -1055,17 +1101,47 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("clod-exit-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let d = dir.to_string_lossy().into_owned();
-        assert_eq!(installer_exit_code(Some(&d)), None, "файла нет");
+        assert_eq!(installer_exit(Some(&d)), InstallerExit::Unknown, "файла нет");
+        std::fs::write(dir.join("exit.txt"), "run \r\n").unwrap();
+        assert_eq!(installer_exit(Some(&d)), InstallerExit::Running, "батник запустил установщик");
         std::fs::write(dir.join("exit.txt"), "2 \r\n").unwrap();
-        assert_eq!(installer_exit_code(Some(&d)).as_deref(), Some("2"));
+        assert_eq!(installer_exit(Some(&d)), InstallerExit::Code("2".into()));
         std::fs::write(dir.join("exit.txt"), "-1073741510\r\n").unwrap();
-        assert_eq!(installer_exit_code(Some(&d)).as_deref(), Some("-1073741510"));
+        assert_eq!(installer_exit(Some(&d)), InstallerExit::Code("-1073741510".into()));
         std::fs::write(dir.join("exit.txt"), "ECHO is off.\r\n").unwrap();
-        assert_eq!(installer_exit_code(Some(&d)), None, "мусор не отправляем");
-        assert_eq!(installer_exit_code(None), None);
-        assert_eq!(failure_detail("auto", Some("2")), "тихо, код установщика 2");
-        assert_eq!(failure_detail("manual", None), "вручную, кода нет");
+        assert_eq!(installer_exit(Some(&d)), InstallerExit::Unknown, "мусор не отправляем");
+        assert_eq!(installer_exit(None), InstallerExit::Unknown);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_file_parsing_is_strict() {
+        for bad in ["", "-", "--1", "1-", "12a", "0x2", "1234567890123", "running", "run run"] {
+            assert_eq!(parse_exit(bad), InstallerExit::Unknown, "{bad:?}");
+        }
+        assert_eq!(parse_exit("0"), InstallerExit::Code("0".into()));
+        assert_eq!(parse_exit("\u{feff}2"), InstallerExit::Unknown, "BOM - не код");
+        assert_eq!(parse_exit("  740\r\n"), InstallerExit::Code("740".into()));
+    }
+
+    #[test]
+    fn failure_detail_names_how_code_and_hint() {
+        let code = |c: &str| InstallerExit::Code(c.into());
+        assert_eq!(failure_detail("auto", &code("2")), "тихо, код установщика 2: прервано установщиком");
+        assert_eq!(failure_detail("manual", &code("1")), "вручную, код установщика 1: отменено");
+        assert_eq!(failure_detail("manual", &code("740")), "вручную, код установщика 740: нужны права администратора");
+        assert_eq!(failure_detail("manual", &code("5")), "вручную, код установщика 5: отказано в доступе");
+        assert_eq!(failure_detail("manual", &code("1223")), "вручную, код установщика 1223: отменено в окне UAC");
+        assert_eq!(failure_detail("auto", &code("-1073741510")), "тихо, код установщика -1073741510: процесс закрыт");
+        assert_eq!(failure_detail("manual", &code("0")), "вручную, код установщика 0");
+        assert_eq!(failure_detail("manual", &code("3")), "вручную, код установщика 3");
+        assert_eq!(failure_detail("manual", &InstallerExit::Running), "вручную, установщик не закончил");
+        assert_eq!(failure_detail("manual", &InstallerExit::Unknown), "вручную, кода нет");
+        assert_eq!(failure_detail("x", &InstallerExit::Unknown), "иначе, кода нет");
+        for c in ["1", "2", "5", "740", "1223", "-1073741510"] {
+            let h = exit_hint(c).unwrap();
+            assert!(!h.contains('—') && !h.contains('–'), "{h}");
+        }
     }
 
     #[test]
