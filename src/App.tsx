@@ -26,6 +26,7 @@ import { WhatsNewModal } from "./components/WhatsNewModal";
 import { AutoUpdateOffer } from "./components/AutoUpdateOffer";
 import { ShopClaimDialog, type ShopClaimState } from "./components/ShopClaimDialog";
 import { SHOP_KEY_EVENT } from "./lib/shopClaim";
+import { useTrayProxyIntent } from "./lib/trayIntent";
 import { listen } from "@tauri-apps/api/event";
 import { openPrivacyNext } from "./components/PrivacyCard";
 import { StatusProvider } from "./lib/status";
@@ -178,6 +179,20 @@ function App() {
       if (navToken.current === t) setView(next);
     });
   }, []);
+
+  // Просьба из трея («Заменить пароль», «Добавить запасной прокси»): «Прокси»
+  // читает её при открытии, поэтому уже открытый раздел собираем заново.
+  const [proxiesKey, setProxiesKey] = useState(0);
+  const viewNow = useRef<AppView | null>(null);
+  viewNow.current = view;
+  useTrayProxyIntent(
+    () => {
+      if (viewNow.current === "proxies") setProxiesKey((k) => k + 1);
+      else navigate("proxies");
+    },
+    // Пока открыт мастер (или раздел не выбран) - просьбу из трея не берём вовсе.
+    () => viewNow.current !== null && viewNow.current !== "wizard",
+  );
 
   const navigate = (next: AppView) => {
     const nextIdx = NAV_ORDER.indexOf(next);
@@ -467,11 +482,11 @@ function App() {
                       setWizPrivacy((p) => ({ ...p, [key]: on }));
                       void privacySet(key, on).catch(() => {});
                     }}
-                    onFinish={() => {
+                    onFinish={(to) => {
                       markWizard();
                       setNoProxy(false);
                       setOfferAuto(false);
-                      showView("overview");
+                      showView(to ?? "overview");
                     }}
                   />
                 )}
@@ -545,7 +560,7 @@ function App() {
                     {view === "overview" ? (
                       <Overview onOpenProxies={() => navigate("proxies")} onNavigate={navigate} />
                     ) : view === "proxies" ? (
-                      <Proxies />
+                      <Proxies key={proxiesKey} />
                     ) : view === "apps" ? (
                       <Apps />
                     ) : view === "sites" ? (

@@ -32,7 +32,7 @@
         "title": "Clod Helper",
         "url": "index.html?view=tray",
         "width": 332,
-        "height": 404,
+        "height": 460,
         "resizable": false,
         "decorations": false,
         "transparent": true,

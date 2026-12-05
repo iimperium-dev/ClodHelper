@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { isMac } from "../lib/platform";
-import { StatusOrb } from "../components/StatusOrb";
+import { StatusOrb, type OrbState } from "../components/StatusOrb";
 import { NumberTicker } from "../components/NumberTicker";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -29,6 +29,8 @@ import {
 import { formatUptime, useStatus } from "../lib/status";
 import type { NoticeItem, ShimTestResult } from "../lib/types";
 import { cn } from "../lib/cn";
+import { TrayCause, useTrayProblem } from "../components/TrayCause";
+import { TrayLaunch, useTrayApps } from "../components/TrayLaunch";
 
 /*
   Трей-попап: компактная живая панель у иконки трея (левый клик) - паттерн
@@ -37,7 +39,7 @@ import { cn } from "../lib/cn";
 */
 export function TrayPopup() {
   // orb - единое состояние из StatusProvider (учитывает и «нестабилен»).
-  const { status, health, refresh, orb, orbPulse } = useStatus();
+  const { status, health, refresh, orb } = useStatus();
 
   const [busy, setBusy] = useState<"start" | "stop" | "restart" | "test" | null>(null);
   const [testResult, setTestResult] = useState<ShimTestResult | null>(null);
@@ -55,6 +57,8 @@ export function TrayPopup() {
 
   const loading = status === null;
   const running = status?.running ?? false;
+  const problem = useTrayProblem();
+  const trayApps = useTrayApps();
   // Мост запустили или остановили (тут же, в окне, сам) - старая ошибка
   // уже не про то, что сейчас.
   useEffect(() => {
@@ -62,10 +66,15 @@ export function TrayPopup() {
     setTestResult((r) => (r && !r.ok ? null : r));
   }, [running]);
 
+  /** Команда моста уже идёт: двойной клик не запускает вторую. */
+  const acting = useRef(false);
+  /** Возвращает false, если команда не вышла (ошибка показана в окне). */
   const act = async (
     kind: "start" | "stop" | "restart",
     fn: () => Promise<unknown>,
-  ) => {
+  ): Promise<boolean> => {
+    if (acting.current) return false;
+    acting.current = true;
     setBusy(kind);
     setActionError(null);
     clearOkTimer();
@@ -73,9 +82,12 @@ export function TrayPopup() {
     try {
       await fn();
       await refresh();
+      return true;
     } catch (e) {
       setActionError(String(e));
+      return false;
     } finally {
+      acting.current = false;
       setBusy(null);
     }
   };
@@ -150,6 +162,49 @@ export function TrayPopup() {
     };
   }, []);
 
+  // Орб трея читается с первого взгляда и не мигает: сбой всех прокси - красный,
+  // частичный - ровный жёлтый, иначе общий (зелёный, остановлен, загрузка).
+  // Заголовок берётся из той же проблемы, так что цвет и слова не расходятся.
+  const trayOrb: OrbState = running && problem ? (problem.level === "all" ? "down" : "warn") : orb;
+  const allDown = running && problem?.level === "all";
+
+  // Остановка моста - с вопросом прямо в трее: один случайный клик не должен
+  // оставлять Claude без прокси. Отмена: Esc, уход из окна или 6 секунд.
+  const [confirmStop, setConfirmStop] = useState(false);
+  const stopBtn = useRef<HTMLButtonElement | null>(null);
+  const stopBox = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!confirmStop) return;
+    const t = window.setTimeout(() => {
+      // Фокус был в вопросе - возвращаем на кнопку остановки, а не на body.
+      if (stopBox.current?.contains(document.activeElement)) stopBtn.current?.focus();
+      setConfirmStop(false);
+    }, 6000);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.stopPropagation();
+      setConfirmStop(false);
+      stopBtn.current?.focus();
+    };
+    window.addEventListener("keydown", onKey);
+    let un: Promise<() => void> | null = null;
+    try {
+      un = getCurrentWindow().onFocusChanged(({ payload }) => !payload && setConfirmStop(false));
+    } catch {
+      un = null;
+    }
+    return () => {
+      window.clearTimeout(t);
+      window.removeEventListener("keydown", onKey);
+      void un?.then((f) => f()).catch(() => {});
+    };
+  }, [confirmStop]);
+  useEffect(() => {
+    if (!running) setConfirmStop(false);
+  }, [running]);
+
+  const crowded = !!problem && running && (!!update || !!testResult || !!actionError);
+
   return (
     // Windows: трей внизу - панель прижата к низу окна и растёт ВВЕРХ.
     // Клик по прозрачной зоне - закрыть (как клик мимо).
@@ -166,41 +221,62 @@ export function TrayPopup() {
         ref={panelRef}
         // shrink-0: высота панели - по содержимому, а не по окну. Иначе окно
         // подгонялось под панель, панель под окно - и футер обрезался.
-        className="flex shrink-0 flex-col overflow-hidden rounded-xl border border-vb-border bg-vb-bg shadow-[0_8px_28px_rgba(0,0,0,0.5)]"
+        className={cn(
+          // [&>*]:shrink-0: блоки не сжимаются под высоту окна - при нехватке места
+          // панель прокручивается, а не налезает сама на себя.
+          "flex shrink-0 flex-col rounded-xl border [&>*]:shrink-0 border-vb-border bg-vb-bg shadow-[0_8px_28px_rgba(0,0,0,0.5)]",
+          // Windows: окно фиксированной высоты. Если всё сразу не помещается
+          // (причина, обновление, запуск с вопросом, тест), панель прокручивается,
+          // а не уходит за верх окна. На macOS окно подгоняется под панель.
+          isMac ? "overflow-hidden" : "max-h-full overflow-y-auto",
+        )}
       >
         {/* Статус */}
         <div className="flex items-center gap-3 px-4 pb-3 pt-4">
-          <StatusOrb state={orb} pulse={orbPulse} size={11} />
+          <StatusOrb state={trayOrb} size={11} />
           <div className="min-w-0 flex-1">
-            <div className="text-[14px] font-semibold leading-tight text-vb-fg">
-              {loading ? "Проверяю…" : running ? "Мост активен" : "Мост остановлен"}
+            <div className="truncate text-[14px] font-semibold leading-tight text-vb-fg">
+              {loading ? "Проверяю…" : running ? (problem?.title ?? "Мост активен") : "Мост остановлен"}
             </div>
-            <div className="tnum text-[11px] text-vb-silver-faint">
+            <div className="tnum truncate text-[11px] text-vb-silver-faint">
               {busy === "stop"
                 ? "Останавливаю…"
                 : running
-                  ? `работает ${formatUptime(health?.uptime_sec ?? status?.uptime_sec)}`
-                  : "приложения идут напрямую"}
+                  ? (problem?.subName !== undefined ? (
+                      // Адрес и страна не обрезаются; обрезается только длинная метка. «+N» не показываем:
+                      // важнее, какой прокси и что с ним.
+                      <span className="flex min-w-0 flex-nowrap" title={problem.subtitle}>
+                        <span className={cn("whitespace-nowrap", problem.subName.length <= 15 ? "shrink-0" : "min-w-0 truncate")}>{problem.subName}</span>
+                        <span className={cn("whitespace-nowrap", problem.subName.length <= 15 ? "min-w-0 truncate" : "shrink-0")}>{problem.subTail}</span>
+                      </span>
+                    ) : problem?.subtitle ?? `работает ${formatUptime(health?.uptime_sec ?? status?.uptime_sec)}`)
+                  : loading ? "" : "приложения без прокси"}
             </div>
           </div>
           {running ? (
             <div className="flex shrink-0 gap-1">
+              {problem?.cause.action !== "restart" && (
+                <button
+                  type="button"
+                  onClick={() => act("restart", shimRestart)}
+                  disabled={busy !== null}
+                  className="rounded-lg p-2 text-vb-silver-dim transition-colors hover:bg-vb-surface-2 hover:text-vb-silver focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-vb-emerald/50 active:scale-[0.95] disabled:opacity-35"
+                  title="Перезапустить мост"
+                  aria-label="Перезапустить мост"
+                >
+                  <RotateCw className={cn("h-4 w-4", busy === "restart" && "animate-spin")} />
+                </button>
+              )}
               <button
+                ref={stopBtn}
                 type="button"
-                onClick={() => act("restart", shimRestart)}
+                onClick={() => setConfirmStop((v) => !v)}
                 disabled={busy !== null}
-                className="rounded-lg p-2 text-vb-silver-dim transition-colors hover:bg-vb-surface-2 hover:text-vb-silver active:scale-[0.95] disabled:opacity-35"
-                title="Перезапустить мост"
-              >
-                <RotateCw className={cn("h-4 w-4", busy === "restart" && "animate-spin")} />
-              </button>
-              <button
-                type="button"
-                onClick={() => act("stop", shimStop)}
-                disabled={busy !== null}
+                aria-expanded={confirmStop}
                 className={cn(
-                  "rounded-lg p-2 text-vb-silver-dim transition-colors hover:bg-vb-surface-2 hover:text-vb-loss active:scale-[0.95] disabled:opacity-35",
+                  "rounded-lg p-2 text-vb-silver-dim transition-colors hover:bg-vb-surface-2 hover:text-vb-loss focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-vb-emerald/50 active:scale-[0.95] disabled:opacity-35",
                   busy === "stop" && "disabled:opacity-100",
+                  confirmStop && "bg-vb-surface-2 text-vb-loss",
                 )}
                 title="Остановить мост"
                 aria-label={busy === "stop" ? "Останавливаю мост" : "Остановить мост"}
@@ -213,7 +289,7 @@ export function TrayPopup() {
               type="button"
               onClick={() => act("start", shimStart)}
               disabled={busy !== null}
-              className="flex shrink-0 items-center gap-1.5 rounded-lg bg-vb-emerald px-3 py-1.5 text-[12px] font-semibold text-black transition-colors hover:bg-vb-emerald-bright active:scale-[0.97] disabled:opacity-50"
+              className="flex shrink-0 items-center gap-1 rounded-lg bg-vb-emerald px-2.5 py-1.5 text-[12px] font-semibold text-black transition-colors hover:bg-vb-emerald-bright focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-vb-emerald/50 focus-visible:ring-offset-2 focus-visible:ring-offset-vb-bg active:scale-[0.97] disabled:opacity-50"
             >
               <Play className="h-3.5 w-3.5" />
               Запустить
@@ -221,21 +297,79 @@ export function TrayPopup() {
           )}
         </div>
 
-        {/* Вышло обновление - светящаяся строка */}
+        {/* Вопрос перед остановкой */}
+        <AnimatePresence initial={false}>
+          {confirmStop && running && busy === null && (
+            <motion.div
+              key="stopq"
+              initial={{ opacity: 0, height: 0 }}
+              animate={{ opacity: 1, height: "auto" }}
+              exit={{ opacity: 0, height: 0, pointerEvents: "none", transition: { duration: 0.14, ease: [0.22, 1, 0.36, 1] } }}
+              transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+              className="overflow-hidden"
+            >
+              <div ref={stopBox} role="group" aria-label="Остановить мост?" data-testid="tray-stop-confirm" className="mx-4 mb-3 rounded-lg border border-vb-border bg-vb-surface px-3 py-2.5">
+                <p className="text-[12px] leading-snug text-vb-silver">
+                  Остановить мост? Claude и другие приложения останутся без прокси.
+                </p>
+                <div className="mt-2 flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (acting.current) return;
+                      setConfirmStop(false);
+                      void act("stop", shimStop);
+                    }}
+                    className="rounded-lg border border-vb-loss/40 bg-vb-loss/10 px-3 py-1.5 text-[12px] font-medium text-vb-loss transition-colors hover:bg-vb-loss/[0.16] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-vb-loss/50 active:scale-[0.97]"
+                  >
+                    Остановить
+                  </button>
+                  <button
+                    type="button"
+                    autoFocus
+                    onClick={() => {
+                      setConfirmStop(false);
+                      stopBtn.current?.focus();
+                    }}
+                    className="rounded-lg border border-vb-border bg-vb-surface-2 px-3 py-1.5 text-[12px] font-medium text-vb-fg transition-colors hover:border-vb-border-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-vb-emerald/50 active:scale-[0.97]"
+                  >
+                    Отмена
+                  </button>
+                </div>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        {/* Что не так и что делать */}
+        <TrayCause
+          problem={running ? problem : null}
+          restarting={busy === "restart"}
+          onRestart={() => act("restart", shimRestart)}
+          onOpenMain={openApp}
+        />
+
+        {/* Вышло обновление */}
         {update && (
           <button
             type="button"
             onClick={() => void openUpdate()}
-            className="mx-4 mb-3 flex items-center gap-2.5 rounded-lg border border-vb-emerald/30 bg-vb-emerald/[0.07] px-3 py-2 text-left transition-colors hover:bg-vb-emerald/[0.12] active:scale-[0.98]"
+            className="mx-4 mb-3 flex items-center gap-2.5 rounded-lg border border-vb-emerald/30 bg-vb-emerald/[0.07] px-3 py-2 text-left transition-colors hover:bg-vb-emerald/[0.12] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-vb-emerald/50 active:scale-[0.98]"
           >
-            <span className="relative flex h-2 w-2 shrink-0">
-              <span className="absolute inset-0 animate-ping rounded-full bg-vb-emerald/70 [animation-duration:2s]" />
-              <span className="relative h-2 w-2 rounded-full bg-vb-emerald shadow-[0_0_8px_var(--color-vb-emerald-glow)]" />
-            </span>
+            <span className="h-2 w-2 shrink-0 rounded-full bg-vb-emerald" aria-hidden />
             <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-vb-fg">{update.title}</span>
             <span className="shrink-0 text-[11px] font-semibold text-vb-emerald">Обновить</span>
           </button>
         )}
+
+        {/* Быстрый запуск приложений через мост */}
+        <TrayLaunch
+          apps={trayApps.apps}
+          icons={trayApps.icons}
+          running={loading ? null : running}
+          hidden={allDown}
+          onOpenMain={openApp}
+        />
 
         {/* Ошибка последнего действия */}
         <AnimatePresence>
@@ -253,8 +387,18 @@ export function TrayPopup() {
           )}
         </AnimatePresence>
 
-        {/* Метрики */}
-        {health && (
+        {/* Метрики. Окно трея невысокое: когда карточке причины тесно (рядом
+            обновление или результат теста), цифры уходят - при сбое они не главное. */}
+        <AnimatePresence initial={false}>
+          {health && running && !allDown && !crowded && (
+            <motion.div
+              key="metrics"
+              initial={{ opacity: 0, height: 0 }}
+              animate={{ opacity: 1, height: "auto" }}
+              exit={{ opacity: 0, height: 0, transition: { duration: 0.14, ease: [0.22, 1, 0.36, 1] } }}
+              transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+              className="overflow-hidden"
+            >
           <div className="mx-4 flex items-center justify-between rounded-lg bg-vb-surface px-3 py-2">
             <div className="text-center">
               <div className="font-mono text-[15px] font-semibold leading-none text-vb-fg">
@@ -294,7 +438,9 @@ export function TrayPopup() {
               </div>
             </div>
           </div>
-        )}
+            </motion.div>
+          )}
+        </AnimatePresence>
 
         {/* Тест */}
         <div className="px-4 pt-3">
@@ -359,7 +505,7 @@ export function TrayPopup() {
             Открыть приложение
             {unreadNews > 0 && (
               <span
-                className="tnum grid h-4 min-w-4 place-items-center rounded-full bg-vb-emerald px-1 text-[9px] font-bold text-black"
+                className="tnum grid h-[17px] min-w-[17px] place-items-center rounded-full bg-vb-emerald px-1 text-[11px] font-bold leading-none text-black"
                 title={`Новых уведомлений: ${unreadNews}`}
               >
                 {unreadNews}
@@ -370,7 +516,7 @@ export function TrayPopup() {
             type="button"
             onClick={() => void quitApp()}
             className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] font-medium text-vb-silver-faint transition-colors hover:bg-vb-loss/10 hover:text-vb-loss active:scale-[0.97]"
-            title="Полностью выйти (мост продолжит работать)"
+            title="Закрыть программу. Прокси продолжит работать"
           >
             <LogOut className="h-3.5 w-3.5" />
             Выход

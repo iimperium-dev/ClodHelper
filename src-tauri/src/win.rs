@@ -693,3 +693,12 @@ mod tests {
         println!("icon: {:?} байт за {:?}", png.as_ref().map(Vec::len), t.elapsed());
     }
 }
+
+/// Светлая ли панель задач Windows (Параметры - Цвета - режим Windows).
+/// SystemUsesLightTheme = 1 - светлая. Нет значения - считаем тёмной.
+pub fn taskbar_is_light() -> bool {
+    open(&hkcu(), r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        .ok()
+        .and_then(|k| k.get_value::<u32, _>("SystemUsesLightTheme").ok())
+        .is_some_and(|v| v == 1)
+}

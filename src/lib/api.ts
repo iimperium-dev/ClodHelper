@@ -1,4 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
+import { emit } from "@tauri-apps/api/event";
+import type { ProxyIntent } from "./proxyCause";
 import type {
   AppProfileStatus,
   AppSettings,
@@ -41,6 +43,7 @@ import type {
   SystemPacStatus,
   BrowserProxyExtensions,
   BypassApp,
+  ConnectionEvent,
   NoticeItem,
   BannerView,
   SitesScope,
@@ -468,6 +471,14 @@ export async function hideSelf(): Promise<void> {
   return invoke<void>("window_hide_self");
 }
 
+/** Событие трея: открыть в главном окне «Прокси» с готовым действием. */
+export const TRAY_PROXY_INTENT = "tray:proxy-intent";
+
+/** Трей просит главное окно открыть «Прокси» (замена пароля, запасной прокси). */
+export async function emitProxyIntent(intent: ProxyIntent): Promise<void> {
+  await emit(TRAY_PROXY_INTENT, intent);
+}
+
 /** Полный выход из приложения (мост продолжает работать - он отдельный процесс). */
 export async function quitApp(): Promise<void> {
   return invoke<void>("quit_app");
@@ -528,6 +539,11 @@ export interface NoticesQuiet {
   forever: boolean;
 }
 
+/** История связи за последние дни (журнал монитора). null - команды ещё нет. */
+export function connectionEvents(days = 7): Promise<ConnectionEvent[] | null> {
+  return invoke<ConnectionEvent[] | null>("connection_events", { days });
+}
+
 export function noticesQuietGet(): Promise<NoticesQuiet> {
   return invoke<NoticesQuiet>("notices_quiet_get");
 }
@@ -566,6 +582,11 @@ export function noticesBannerDismiss(id: string): Promise<void> {
 
 export function noticeEvent(id: string, ev: "shown" | "clicked" | "dismissed"): Promise<void> {
   return invoke<void>("notice_event", { id, ev });
+}
+
+/** «Позже» в уведомлении об обновлении: не напоминать до завтра. Команды может не быть - тогда ошибка. */
+export function updateSnooze(): Promise<void> {
+  return invoke<void>("update_snooze");
 }
 
 export function updateToastClose(): Promise<void> {
@@ -704,4 +725,13 @@ export async function shopMetaGet(): Promise<Record<string, import("./shopClaim"
 /** «Продлить»: кабинет покупателя в браузере (ключ подставит Rust). */
 export async function shopRenew(url: string): Promise<void> {
   return invoke<void>("shop_renew", { url });
+}
+
+/**
+ * Windows: закрепить значок программы на панели задач (не прятать под «^»).
+ * Команды в Rust может не быть или система не даёт - тогда ошибка, а окно
+ * покажет ручной способ.
+ */
+export async function trayPin(): Promise<void> {
+  return invoke<void>("tray_pin");
 }

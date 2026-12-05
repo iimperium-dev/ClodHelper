@@ -188,9 +188,10 @@ test("трей: ошибка теста переносится и не гасн�
 test("трей: остановка моста со спиннером", async ({ page }) => {
   const errors = await open(page, "still&view=tray", { width: 332, height: 420 });
   await page.getByRole("button", { name: "Остановить мост" }).click();
+  await page.getByRole("button", { name: "Остановить", exact: true }).click();
   await expect(page.getByRole("button", { name: "Останавливаю мост" })).toBeVisible();
   await expect(page.getByText("Мост остановлен")).toBeVisible({ timeout: 5000 });
-  await expect(page.getByText("приложения идут напрямую")).toBeVisible();
+  await expect(page.getByText("приложения без прокси")).toBeVisible();
   expect(errors).toEqual([]);
 });
 

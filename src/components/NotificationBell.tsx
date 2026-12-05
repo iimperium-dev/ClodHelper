@@ -1,11 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { AnimatePresence, motion } from "framer-motion";
+import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import { Bell, BellOff, CheckCheck, Download, ExternalLink, Trash2 } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
-import { noticeEvent, noticesClearRead, noticesList, noticesMarkRead, noticesQuietGet, noticesQuietSet, type NoticesQuiet, noticesRefresh, updateLatest } from "../lib/api";
+import { ongoingSeconds } from "../lib/connectionEvents";
+import { connectionEvents, noticeEvent, noticesClearRead, noticesList, noticesMarkRead, noticesQuietGet, noticesQuietSet, type NoticesQuiet, noticesRefresh, updateLatest } from "../lib/api";
 import { openUpdateDialog } from "../lib/updateBus";
 import { cn } from "../lib/cn";
+import { AutoHeight } from "./AutoHeight";
+import { TabSwitch, type BellTab } from "./BellTabs";
+import { ConnectionHistory, type ConnState } from "./ConnectionHistory";
 import type { NoticeItem } from "../lib/types";
 
 /** «2026-10-22» → «22.10.2026». */
@@ -36,18 +40,25 @@ function quietText(q: NoticesQuiet): string {
 
 /*
   Колокольчик в заголовке окна: обновления и рассылки разработчика
-  (notices.json в репозитории). Непрочитанное - светящийся кружок с числом.
+  (notices.json в репозитории). Непрочитанное - кружок с числом, идущий сбой связи - жёлтая точка.
   Панель: «Прочитать все», клик по уведомлению - прочитано; у обновления -
   «Обновить», у рассылки со ссылкой - «Подробнее» (или своя подпись link_label).
 */
 export function NotificationBell() {
   const [items, setItems] = useState<NoticeItem[]>([]);
   const [open, setOpen] = useState(false);
+  // Вкладка помнится, пока живо окно.
+  const [tab, setTab] = useState<BellTab>("notices");
+  const [conn, setConn] = useState<ConnState>({ status: "loading" });
+  // Команды connection_events в программе нет - вкладки «Связь» нет вовсе.
+  const [connMissing, setConnMissing] = useState(false);
+  const reduced = !!useReducedMotion();
   const [focusId, setFocusId] = useState<string | null>(null);
   const [quiet, setQuiet] = useState<NoticesQuiet>({ until: null, forever: false });
   const [quietMenu, setQuietMenu] = useState(false);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const bellRef = useRef<HTMLButtonElement | null>(null);
+  const loadConnRef = useRef<() => void>(() => {});
 
   // Пустой ответ (null) - пустой список: колокольчик не должен ронять окно.
   const reload = useCallback(() => {
@@ -58,7 +69,10 @@ export function NotificationBell() {
 
   // Окно открыли - проверить рассылки сразу, не дожидаясь фоновой проверки.
   useEffect(() => {
-    const onFocus = () => void noticesRefresh().catch(() => {});
+    const onFocus = () => {
+      void noticesRefresh().catch(() => {});
+      loadConnRef.current();
+    };
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
   }, []);
@@ -68,9 +82,13 @@ export function NotificationBell() {
     const subs = [
       listen("notices:changed", reload),
       listen("update:available", reload),
+      // Монитор записал событие в журнал связи - перечитываем, не дожидаясь открытия панели.
+      listen("connection:changed", () => loadConnRef.current()),
       // Клик по уведомлению в углу экрана - открыть колокольчик на нём.
       listen<string>("notices:open", (e) => {
         setFocusId(e.payload);
+        // Свои уведомления о сбое прокси ведут во вкладку «Связь».
+        setTab(e.payload === "proxy-down" || e.payload === "proxy-back" ? "conn" : "notices");
         setOpen(true);
         reload();
       }),
@@ -93,6 +111,35 @@ export function NotificationBell() {
       window.removeEventListener("keydown", esc);
     };
   }, [open]);
+
+  // Журнал связи читаем здесь, один вызов на открытие панели: из него и точка у «Связи»,
+  // и сама вкладка. Одна проверка при запуске нужна, чтобы знать, есть ли команда вообще.
+  const connReq = useRef(0);
+  const loadConn = useCallback((fresh = false) => {
+    const id = ++connReq.current;
+    // Повтор после ошибки - снова скелет; обычное обновление держит прежние данные на экране.
+    setConn((c) => (fresh || c.status === "error" ? { status: "loading" } : c));
+    connectionEvents(7)
+      .then((l) => {
+        if (id !== connReq.current) return;
+        setConn({ status: "ok", events: Array.isArray(l) ? l : [] });
+      })
+      .catch((e) => {
+        if (id !== connReq.current) return;
+        // Команды в программе нет: вкладки «Связь» не будет совсем.
+        if (/not found|unknown command|не найден/i.test(String(e))) setConnMissing(true);
+        else setConn({ status: "error" });
+      });
+  }, []);
+  useEffect(() => {
+    loadConnRef.current = () => loadConn();
+  }, [loadConn]);
+  useEffect(() => loadConn(true), [loadConn]);
+  useEffect(() => {
+    if (open) loadConn();
+  }, [open, loadConn]);
+  const connOngoing = conn.status === "ok" && ongoingSeconds(conn.events) !== null;
+  const shownTab: BellTab = connMissing ? "notices" : tab;
 
   const unread = items.filter((i) => !i.read).length;
 
@@ -135,10 +182,12 @@ export function NotificationBell() {
       <button
         ref={bellRef}
         type="button"
-        aria-label={`${unread ? `Уведомления: ${unread} новых` : "Уведомления"}${quietOn ? ", не беспокоить" : ""}`}
+        aria-label={`${unread ? `Уведомления: ${unread} новых` : "Уведомления"}${connOngoing ? ", сейчас нет связи" : ""}${quietOn ? ", не беспокоить" : ""}`}
         aria-expanded={open}
         onClick={() => {
           setFocusId(null);
+          // Пока сбой идёт, панель открывается сразу на «Связи».
+          if (!open && connOngoing && !connMissing) setTab("conn");
           setOpen((v) => !v);
           reload();
         }}
@@ -159,18 +208,30 @@ export function NotificationBell() {
               initial={{ scale: 0 }}
               animate={{ scale: 1 }}
               exit={{ scale: 0 }}
-              transition={{ type: "spring", bounce: 0.45, duration: 0.35 }}
-              className="absolute right-1.5 top-1.5"
+              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+              className="absolute right-1 top-1"
             >
-              {/* Светящийся кружок: мягкая пульсация, чтобы новое заметили */}
-              {/* В «Не беспокоить» без пульсации: число есть, но не зовёт. */}
-              {!quietOn && (
-                <span className="absolute inset-0 animate-ping rounded-full bg-vb-emerald/60 [animation-duration:2s]" />
-              )}
-              <span className="tnum relative grid h-[15px] min-w-[15px] place-items-center rounded-full bg-vb-emerald px-1 text-[9px] font-bold leading-none text-black shadow-[0_0_8px_var(--color-vb-emerald-glow)]">
+              <span className="tnum relative grid h-[17px] min-w-[17px] place-items-center rounded-full bg-vb-emerald px-1 text-[11px] font-bold leading-none text-black">
                 {unread > 9 ? "9+" : unread}
               </span>
             </motion.span>
+          )}
+        </AnimatePresence>
+        {/* Связи нет прямо сейчас: ровная жёлтая точка (без числа, без мигания). */}
+        <AnimatePresence>
+          {connOngoing && (
+            <motion.span
+              data-testid="bell-conn-dot"
+              aria-hidden
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+              className={cn(
+                "absolute h-2 w-2 rounded-full border border-vb-bg bg-vb-warn",
+                unread > 0 ? "bottom-1.5 right-1.5" : "right-2 top-2",
+              )}
+            />
           )}
         </AnimatePresence>
       </button>
@@ -180,17 +241,37 @@ export function NotificationBell() {
           {open && (
             <motion.div
               ref={panelRef}
-              initial={{ opacity: 0, y: -6, scale: 0.98 }}
+              initial={reduced ? { opacity: 0 } : { opacity: 0, y: -6, scale: 0.98 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: -4, scale: 0.98 }}
+              exit={reduced ? { opacity: 0 } : { opacity: 0, y: -4, scale: 0.98 }}
               transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
               role="dialog"
               aria-label="Уведомления"
-              className="fixed right-3 top-10 z-[75] flex max-h-[min(460px,calc(100vh-56px))] w-[340px] origin-top-right flex-col overflow-hidden rounded-xl border border-vb-border bg-vb-surface shadow-[0_16px_48px_rgba(0,0,0,0.6)]"
+              className="fixed right-3 top-10 z-[75] flex max-h-[calc(min(460px,100vh-56px)+2px)] w-[340px] origin-top-right flex-col overflow-hidden rounded-xl border border-vb-border bg-vb-surface shadow-[0_16px_48px_rgba(0,0,0,0.6)]"
             >
-              <div className="flex shrink-0 items-center justify-between border-b border-vb-border/70 px-4 py-2.5">
-                <span className="text-[13px] font-semibold text-vb-fg">Уведомления</span>
-                <div className="flex items-center gap-3">
+              {!connMissing && (
+                <div className="shrink-0 border-b border-vb-border/70 px-3 py-2">
+                  <TabSwitch value={shownTab} onChange={setTab} connAlert={connOngoing} />
+                </div>
+              )}
+              <AutoHeight>
+                <AnimatePresence mode="wait" initial={false}>
+                  <motion.div
+                    key={shownTab}
+                    id={`bell-panel-${shownTab}`}
+                    role={connMissing ? undefined : "tabpanel"}
+                    aria-labelledby={connMissing ? undefined : `bell-tab-${shownTab}`}
+                    initial={{ opacity: 0 }}
+                    animate={{ opacity: 1, transition: { duration: 0.15, ease: [0.22, 1, 0.36, 1] } }}
+                    exit={{ opacity: 0, transition: { duration: 0.08 } }}
+                  >
+                    {shownTab === "conn" ? (
+                      <ConnectionHistory state={conn} onRetry={() => loadConn(true)} />
+                    ) : (
+                      <>
+              <div className="sticky top-0 z-10 bg-vb-surface">
+              <div className="flex h-[37px] items-center justify-between border-b border-vb-border/70 px-4">
+                <div className="flex w-full items-center gap-3">
                   {unread > 0 && (
                     <button
                       type="button"
@@ -219,7 +300,7 @@ export function NotificationBell() {
                     title="Не беспокоить"
                     onClick={() => setQuietMenu((v) => !v)}
                     className={cn(
-                      "-mr-1 grid h-6 w-6 place-items-center rounded-md transition-colors hover:bg-white/[0.06]",
+                      "-mr-1 ml-auto grid h-6 w-6 place-items-center rounded-md transition-colors hover:bg-white/[0.06]",
                       quietOn || quietMenu ? "text-vb-fg" : "text-vb-silver-dim hover:text-vb-fg",
                     )}
                   >
@@ -245,16 +326,16 @@ export function NotificationBell() {
                     <div className={quietOn ? "mt-2" : ""}>
                       {!quietOn && (
                         <p className="text-[12px] leading-snug text-vb-silver-dim">
-                          Не показывать уведомления в углу экрана. В колокольчике всё сохранится.
+                          Не показывать уведомления в углу экрана. В колокольчике всё сохранится.
                         </p>
                       )}
-                      <div className="mt-2 flex flex-wrap gap-1.5" role="group" aria-label="Не беспокоить на">
+                      <div className="mt-2 grid grid-cols-3 gap-1.5" role="group" aria-label="Не беспокоить на">
                         {QUIET_OPTIONS.map(([hours, label]) => (
                           <button
                             key={label}
                             type="button"
                             onClick={() => void setQuietFor(hours)}
-                            className="rounded-md border border-vb-border px-2 py-1 text-[11px] text-vb-silver transition-colors hover:border-vb-border-strong hover:text-vb-fg"
+                            className="rounded-md border border-vb-border px-2 py-1 text-center text-[11px] text-vb-silver transition-colors hover:border-vb-border-strong hover:text-vb-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-vb-emerald/50"
                           >
                             {label}
                           </button>
@@ -264,7 +345,8 @@ export function NotificationBell() {
                   )}
                 </div>
               )}
-              <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+              </div>
+              <div>
                 {items.length === 0 ? (
                   <div className="px-4 py-8 text-center text-[12px] text-vb-silver-faint">Пока ничего нового</div>
                 ) : (
@@ -282,17 +364,17 @@ export function NotificationBell() {
                       )}
                     >
                       <span className="mt-1.5 flex h-2 w-2 shrink-0">
-                        {!i.read && <span className="h-2 w-2 rounded-full bg-vb-emerald shadow-[0_0_6px_var(--color-vb-emerald-glow)]" />}
+                        {!i.read && <span className="h-2 w-2 rounded-full bg-vb-emerald" />}
                       </span>
                       <div className="min-w-0 flex-1">
                         <div className="flex items-baseline justify-between gap-2">
-                          <span className={cn("text-[13px] leading-snug", i.read ? "text-vb-silver" : "font-semibold text-vb-fg")}>
+                          <span className={cn("min-w-0 text-[13px] leading-snug [overflow-wrap:anywhere]", i.read ? "text-vb-silver" : "font-semibold text-vb-fg")}>
                             {i.title}
                           </span>
-                          {i.date && <span className="tnum shrink-0 text-[10px] text-vb-silver-faint">{formatDate(i.date)}</span>}
+                          {i.date && <span className="tnum shrink-0 text-[11px] text-vb-silver-faint">{formatDate(i.date)}</span>}
                         </div>
                         {i.body && (
-                          <p className="mt-0.5 whitespace-pre-line text-[12px] leading-snug text-vb-silver-dim">{i.body}</p>
+                          <p className="mt-0.5 whitespace-pre-line text-[12px] leading-snug text-vb-silver-dim [overflow-wrap:anywhere]">{i.body}</p>
                         )}
                         {(i.kind === "update" || i.link) && (
                           <div className="mt-2">
@@ -317,9 +399,9 @@ export function NotificationBell() {
                                   void noticeEvent(i.id, "clicked").catch(() => {});
                                   void import("@tauri-apps/plugin-opener").then((m) => m.openUrl(i.link!));
                                 }}
-                                className="inline-flex items-center gap-1.5 rounded-lg border border-vb-border px-2.5 py-1 text-[12px] text-vb-silver transition-colors hover:border-vb-border-strong"
+                                className="inline-flex max-w-full items-start gap-1.5 rounded-lg border border-vb-border px-2.5 py-1 text-left text-[12px] text-vb-silver transition-colors hover:border-vb-border-strong [overflow-wrap:anywhere]"
                               >
-                                <ExternalLink className="h-3.5 w-3.5" />
+                                <ExternalLink className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                                 {i.link_label || "Подробнее"}
                               </button>
                             )}
@@ -330,6 +412,11 @@ export function NotificationBell() {
                   ))
                 )}
               </div>
+                      </>
+                    )}
+                  </motion.div>
+                </AnimatePresence>
+              </AutoHeight>
             </motion.div>
           )}
         </AnimatePresence>,
