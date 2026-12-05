@@ -299,7 +299,8 @@ pub fn start() -> Result<(), String> {
 static SELF_HEAL_REGISTERED: AtomicBool = AtomicBool::new(false);
 
 /// Текст «процесс моста не появился» с причиной от системы, если она есть
-/// (macOS: код выхода моста из launchd).
+/// (macOS: код выхода моста из launchd; Windows: итог задачи в Планировщике,
+/// на месте ли её файл и запускается ли exe моста).
 fn with_exit_hint(text: &str) -> String {
     match crate::tasks::exit_hint() {
         Some(h) => format!("{text}; {h}"),
