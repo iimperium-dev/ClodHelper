@@ -5,6 +5,7 @@ import { WizardShell } from "./components/WizardShell";
 import { LoadingScreen, PageBoundary, useCalmLoading } from "./components/LoadingScreen";
 import { UpdateDialogHost } from "./components/UpdateDialogHost";
 import { VpnHelpHost } from "./components/VpnHelp";
+import { CheckStepsHost } from "./components/CheckSteps";
 import {
   Apps,
   Overview,
@@ -193,6 +194,12 @@ function App() {
     // Пока открыт мастер (или раздел не выбран) - просьбу из трея не берём вовсе.
     () => viewNow.current !== null && viewNow.current !== "wizard",
   );
+  // «Настроить» на «Обзоре»: открыть «Приложения» и показать строку этого приложения.
+  const [appsFocus, setAppsFocus] = useState<{ id: string; n: number } | null>(null);
+  const openApps = (id?: string) => {
+    if (id) setAppsFocus((old) => ({ id, n: (old?.n ?? 0) + 1 }));
+    navigate("apps");
+  };
 
   const navigate = (next: AppView) => {
     const nextIdx = NAV_ORDER.indexOf(next);
@@ -558,11 +565,11 @@ function App() {
                 <PageBoundary>
                   <Suspense fallback={<LoadingScreen label="Загружаю…" />}>
                     {view === "overview" ? (
-                      <Overview onOpenProxies={() => navigate("proxies")} onNavigate={navigate} />
+                      <Overview onOpenProxies={() => navigate("proxies")} onNavigate={navigate} onOpenApps={openApps} />
                     ) : view === "proxies" ? (
                       <Proxies key={proxiesKey} />
                     ) : view === "apps" ? (
-                      <Apps />
+                      <Apps focus={appsFocus} />
                     ) : view === "sites" ? (
                       <Sites onOpenApps={() => navigate("apps")} />
                     ) : view === "tools" ? (
@@ -609,6 +616,7 @@ function App() {
       {!isWizard && (
         <PageBoundary silent>
           <VpnHelpHost />
+          <CheckStepsHost onNavigate={navigate} />
         </PageBoundary>
       )}
     </StatusProvider>

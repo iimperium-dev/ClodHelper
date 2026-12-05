@@ -32,6 +32,12 @@ pub(crate) fn manually_stopped() -> bool {
     MANUALLY_STOPPED.load(Ordering::Relaxed)
 }
 
+/// Мост на паузе с прошлого запуска программы: держать остановленным, как
+/// после «Остановить» (watchdog его не поднимает).
+pub(crate) fn hold_stopped() {
+    MANUALLY_STOPPED.store(true, Ordering::Relaxed);
+}
+
 pub const LISTEN_PORT: u16 = 8889;
 /// Легаси python-мост (для миграции/детекта старых установок).
 const SHIM_FILENAME: &str = "local-proxy.py";
@@ -279,6 +285,8 @@ pub fn stop() -> Result<usize, String> {
 pub fn start() -> Result<(), String> {
     // Явный запуск снимает ручную остановку - watchdog снова сторожит.
     MANUALLY_STOPPED.store(false, Ordering::Relaxed);
+    // И паузу на время (кнопка, трей, перезапуск при смене настроек, таймер).
+    crate::bridge_pause::clear();
     // Человек сам запустил мост (или сменил настройки): у watchdog'а
     // сбрасывается пауза, а самовосстановление задачи снова разрешено.
     WATCHDOG_KICK.store(true, Ordering::Relaxed);
@@ -526,6 +534,11 @@ pub fn spawn_watchdog() {
             }
             // Уважаем ручную остановку: «Остановить» значит остановить,
             // а не «поживи 5 секунд».
+            // Мост на паузе ожил сам (задача при входе в систему после
+            // быстрого запуска Windows) - пауза снята, сторожим как обычно.
+            if MANUALLY_STOPPED.load(Ordering::Relaxed) && crate::bridge_pause::started_elsewhere(port_alive) {
+                MANUALLY_STOPPED.store(false, Ordering::Relaxed);
+            }
             if MANUALLY_STOPPED.load(Ordering::Relaxed) {
                 env_checked = false;
                 retry = Retry::default();

@@ -119,10 +119,11 @@ test("прокси: вопрос об удалении не исчезает с�
 
 test("обзор: «Остановить мост» со спиннером и подписью", async ({ page }) => {
   const errors = await open(page);
-  await page.getByRole("button", { name: "Остановить мост" }).click();
-  await expect(page.getByRole("button", { name: "Останавливаю мост" })).toBeVisible();
-  await expect(page.getByText("Останавливаю…")).toBeVisible();
-  await expect(page.getByText("Мост остановлен")).toBeVisible({ timeout: 5000 });
+  await page.getByRole("button", { name: "Поставить мост на паузу" }).click();
+  await page.getByRole("menuitem", { name: "Пока не включу" }).click();
+  await expect(page.getByRole("button", { name: "Ставлю мост на паузу" })).toBeVisible();
+  await expect(page.getByText("Ставлю на паузу…")).toBeVisible();
+  await expect(page.getByText("Мост на паузе")).toBeVisible({ timeout: 5000 });
   await expect(page.getByText("Приложения идут напрямую")).toBeVisible();
   expect(errors).toEqual([]);
 });

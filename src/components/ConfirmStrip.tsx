@@ -59,8 +59,9 @@ function Strip({ text, note, confirmLabel, busy, disabled, error, onConfirm, onC
     // Кадр спустя: меню, из которого пришли, успевает закрыться и вернуть фокус.
     const raf = requestAnimationFrame(() => {
       cancelRef.current?.focus({ preventScroll: true });
-      ref.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
     });
+    // Докручиваем, когда полоса выросла: в первом кадре высота ещё 0, и «ближайшее» место - не то.
+    const scrollT = window.setTimeout(() => ref.current?.scrollIntoView({ block: "nearest", behavior: "smooth" }), 260);
     const outside = (e: PointerEvent) => {
       if (latest.current.busy) return;
       if (ref.current && !ref.current.contains(e.target as Node)) latest.current.onCancel();
@@ -76,6 +77,7 @@ function Strip({ text, note, confirmLabel, busy, disabled, error, onConfirm, onC
     window.addEventListener("keydown", esc, true);
     return () => {
       cancelAnimationFrame(raf);
+      window.clearTimeout(scrollT);
       window.removeEventListener("pointerdown", outside, true);
       window.removeEventListener("keydown", esc, true);
       const active = document.activeElement;

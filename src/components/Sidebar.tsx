@@ -14,6 +14,7 @@ import {
 import { StatusOrb } from "./StatusOrb";
 import { BrandMark } from "./BrandMark";
 import { formatUptime, poolOnly, useStatus, type ProxyState } from "../lib/status";
+import { pauseResumePhrase } from "../lib/pause";
 import { cn } from "../lib/cn";
 import type { AppView } from "../lib/types";
 
@@ -99,7 +100,7 @@ function proxyProblemLabel(proxies: ProxyState[]): string | null {
 }
 
 export function Sidebar({ view, onNavigate }: Props) {
-  const { status, health, healthErr, exeLegacy, orb, orbPulse, proxies, bridgeFile, sitesBroken } = useStatus();
+  const { status, health, healthErr, exeLegacy, orb, orbPulse, proxies, bridgeFile, sitesBroken, pause } = useStatus();
   const [expanded, setExpanded] = useState(readExpanded);
   const [logoHover, setLogoHover] = useState(false);
 
@@ -116,11 +117,14 @@ export function Sidebar({ view, onNavigate }: Props) {
 
   const loading = status === null;
   const running = status?.running ?? false;
+  const { paused, at: pauseAt } = pause;
   const statusLabel = loading
     ? "Проверяю…"
     : bridgeFile && bridgeFile.kind !== "restored"
       ? "Антивирус удаляет мост"
-      : !running
+      : paused
+        ? "Мост на паузе"
+        : !running
       ? "Мост остановлен"
       : orb === "warn"
         ? proxyProblemLabel(proxies) ?? "Мост активен"
@@ -136,7 +140,11 @@ export function Sidebar({ view, onNavigate }: Props) {
         : exeLegacy || healthErr
           ? "легаси-мост"
           : formatUptime(status?.uptime_sec)
-      : null);
+      : paused && !loading
+        ? pauseAt !== null
+          ? pauseResumePhrase(pauseAt, pause.now, true)
+          : "приложения напрямую"
+        : null);
 
   return (
     <motion.aside
@@ -281,7 +289,7 @@ export function Sidebar({ view, onNavigate }: Props) {
         aria-label={`${statusLabel} - открыть Обзор`}
       >
         <span className="relative shrink-0">
-          <StatusOrb state={orb} pulse={orbPulse} size={8} />
+          <StatusOrb state={paused ? "paused" : orb} pulse={orbPulse} size={8} />
         </span>
         <Label show={expanded}>
           <span className="block truncate text-[12px] font-medium leading-tight text-vb-silver">

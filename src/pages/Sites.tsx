@@ -6,6 +6,7 @@ import { Button } from "../components/Button";
 import { Toggle } from "../components/Toggle";
 import { ProgramIcon, useProgramIcons } from "../components/ProgramIcon";
 import { ProxySelect } from "../components/ProxySelect";
+import { SiteRouteCheck } from "../components/SiteRoute";
 import {
   appsSettingsSet,
   bridgeUpdate,
@@ -119,6 +120,8 @@ export function Sites({ onOpenApps }: { onOpenApps: () => void }) {
   const { refresh, pac, setPac } = useStatus();
   const [sites, setSites] = useState<SiteEntry[] | null>(null);
   const [status, setStatus] = useState<SitesStatus | null>(null);
+  /** Статус сайтов уже спрашивали (ответил или нет). */
+  const [statusAsked, setStatusAsked] = useState(false);
   const [pool, setPool] = useState<string[]>([]);
   const [labels, setLabels] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<string | null>(null);
@@ -211,6 +214,7 @@ export function Sites({ onOpenApps }: { onOpenApps: () => void }) {
       sitesScopeGet().catch(() => null),
     ]);
     setStatus(st);
+    setStatusAsked(true);
     setPac(p);
     setExtensions(ext);
     if (sc) applyScopeState(sc);
@@ -297,6 +301,10 @@ export function Sites({ onOpenApps }: { onOpenApps: () => void }) {
       setAdding(false);
       setAddInput("");
       setOpen(site.id);
+      // Новый сайт в конце списка может уйти за край окна - покажем его.
+      window.setTimeout(() => {
+        document.querySelector(`[data-site-id="${site.id}"]`)?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      }, 120);
       // Сайт без подключённого браузера не работает - а человек, добавивший
       // сайт, ждёт, что он заработает (в 0.8.0 «ничего не происходило»).
       // Включаем «Во всех браузерах» сами, если ничто не мешает: чужой
@@ -380,6 +388,19 @@ export function Sites({ onOpenApps }: { onOpenApps: () => void }) {
     !(pac?.enabled && pac.active) &&
     sitesBrowsers.length === 0 &&
     scopePac.length === 0;
+  // Сайты не работают совсем: «Куда пойдёт адрес» не должен обещать прокси.
+  const offReason = !status
+    ? null
+    : !status.supported
+      ? "мост не готов работать с сайтами - перезапустите его"
+      : sitesBrowsers.length === 0 && !(pac?.enabled && pac.active) && scopePac.length === 0
+        ? pac?.enabled
+          ? `«Во всех браузерах» сбросила другая программа${pac.foreign ? ` (${pac.foreign})` : ""} - включите её снова`
+          : "ни один браузер не подключён - подключите его на этой странице"
+        : null;
+  const partialNote =
+    pacReset && !notWired ? "Другая программа сбросила «Во всех браузерах»: работает только в подключённых браузерах" : null;
+  const listKey = JSON.stringify(sites?.map((x) => [x.id, x.enabled, x.proxy, x.domains]) ?? null);
   const peekSite = sites?.find((s) => s.id === peek) ?? null;
 
   return (
@@ -618,6 +639,25 @@ export function Sites({ onOpenApps }: { onOpenApps: () => void }) {
         </AnimatePresence>,
         document.body,
       )}
+
+      {/* ── Куда пойдёт адрес: вставить ссылку и сразу увидеть ответ ── */}
+      <motion.section variants={fadeInUp} className="mt-4">
+        <SiteRouteCheck
+          pool={pool}
+          labels={labels}
+          listKey={listKey}
+          sites={sites ?? []}
+          pending={!statusAsked || sites === null}
+          offReason={offReason}
+          partialNote={partialNote}
+          busy={busy !== null || sites === null}
+          onAdd={(host) => {
+            const d = baseDomain(host);
+            void addSite(d, [d]);
+          }}
+          onEnable={(id) => update(id, { enabled: true }, "Включено")}
+        />
+      </motion.section>
 
       {/* ── Список сайтов ── */}
       <motion.section variants={fadeInUp} className="mt-4">
@@ -1181,7 +1221,7 @@ function SiteRow({
   };
 
   return (
-    <div className={cn(!site.enabled && "opacity-60")}>
+    <div data-site-id={site.id} className={cn(!site.enabled && "opacity-60")}>
       <div className="flex items-center gap-3 px-4 py-3">
         <Toggle
           checked={site.enabled}

@@ -236,6 +236,15 @@
     8%, 20% { opacity: 1; }
   }
 
+  /* Строка приложения, к которой перешли с другого экрана: мягкая подсветка ~1.5 с. */
+  .app-flash {
+    animation: app-flash 1.5s ease-out both;
+  }
+  @keyframes app-flash {
+    0%, 35% { background-color: oklch(76% 0.15 75 / 0.16); }
+    100% { background-color: transparent; }
+  }
+
   /* Reduced motion: не «ноль», а мягче - убираем движение, оставляем opacity. */
   @media (prefers-reduced-motion: reduce) {
     *,

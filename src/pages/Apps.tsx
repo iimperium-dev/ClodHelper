@@ -40,6 +40,8 @@ import type {
 import { fadeInUp, staggerContainer } from "../lib/motion";
 import { isMac } from "../lib/platform";
 import { cn } from "../lib/cn";
+import { trafficText } from "../lib/trafficText";
+import { useStatus } from "../lib/status";
 
 /** Статус по соединениям: раз в 5с, после действия - чаще (ждём переключения). */
 const TRAFFIC_POLL_MS = 5_000;
@@ -54,15 +56,10 @@ const RESTART_CLAUDE = isMac
   ? "Перезапустите Claude Desktop (Cmd+Q и открыть снова)."
   : "Перезапустите Claude Desktop (закройте его через значок в трее и откройте снова).";
 
-const n = (k: number) => `${k} ${k % 10 === 1 && k % 100 !== 11 ? "соединение" : k % 10 >= 2 && k % 10 <= 4 && (k % 100 < 10 || k % 100 >= 20) ? "соединения" : "соединений"}`;
-
 /** Общая часть статуса: что показывают живые соединения процесса. */
 function trafficStatus(t: AppTraffic | undefined, idle: string): RowStatus {
-  if (!t?.running) return { tone: "muted", text: idle };
-  if (t.via_bridge > 0 && t.direct === 0) return { tone: "ok", text: `Через мост · ${n(t.via_bridge)}` };
-  if (t.direct > 0 && t.via_bridge === 0) return { tone: "warn", text: "Напрямую, мимо моста" };
-  if (t.direct > 0) return { tone: "warn", text: `Частично мимо моста · напрямую ${t.direct}` };
-  return { tone: "muted", text: "Открыт · сейчас без соединений" };
+  const r = trafficText(t);
+  return { tone: r.tone, text: r.text ?? idle };
 }
 
 /*
@@ -72,7 +69,9 @@ function trafficStatus(t: AppTraffic | undefined, idle: string): RowStatus {
   «Подключить», а не отдельные панели. macOS и Windows - одна логика:
   соединения считаются по lsof / netstat.
 */
-export function Apps() {
+export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
+  const { status: shim } = useStatus();
+  const bridgeDown = shim !== null && !shim.running;
   const [apps, setApps] = useState<AppProfileStatus[] | null>(null);
   const [adding, setAdding] = useState(false);
   const [launchNote, setLaunchNote] = useState<{ id: string; text: string; restart: boolean } | null>(null);
@@ -123,6 +122,32 @@ export function Apps() {
     return () => window.removeEventListener("keydown", esc);
   }, [editing]);
   const fastTicks = useRef(0);
+
+  // Пришли с другого экрана «к этому приложению»: прокрутить к строке и подсветить ~1.5 с.
+  const focusDone = useRef(-1);
+  const rowsReady = apps !== null && savedLayout !== undefined;
+  useEffect(() => {
+    if (!focus || !rowsReady || focusDone.current === focus.n) return;
+    const sel = `[data-app-id="${CSS.escape(focus.id)}"]`;
+    let tries = 0;
+    let t = 0;
+    const go = () => {
+      const el = document.querySelector<HTMLElement>(sel);
+      if (!el) {
+        // Строка может появиться на кадр позже (раскладка, папки).
+        if (++tries < 10) t = window.setTimeout(go, 60);
+        return;
+      }
+      focusDone.current = focus.n;
+      el.scrollIntoView({ block: "center", behavior: "smooth" });
+      el.classList.remove("app-flash");
+      void el.offsetWidth;
+      el.classList.add("app-flash");
+      t = window.setTimeout(() => el.classList.remove("app-flash"), 1600);
+    };
+    t = window.setTimeout(go, 60);
+    return () => window.clearTimeout(t);
+  }, [focus, rowsReady]);
 
   const load = useCallback(async () => {
     setApps(await appsList().catch(() => []));
@@ -274,7 +299,12 @@ export function Apps() {
       }
       const st = trafficStatus(t, "Настроен · откроется через мост");
       if (st.tone === "warn") return { status: { tone: "warn", text: "Открыт до настройки - идёт мимо моста" }, action: relaunch, menu };
-      if (st.tone === "muted" && t?.running) return { status: { tone: "ok", text: "Через мост" }, action: null, menu };
+      if (st.tone === "muted" && t?.running) {
+        // Мост стоит или на паузе: «Через мост» было бы неправдой.
+        return bridgeDown
+          ? { status: { tone: "muted", text: "Открыт, мост сейчас стоит" }, action: null, menu }
+          : { status: { tone: "ok", text: "Через мост" }, action: null, menu };
+      }
       return { status: st, action: null, menu };
     }
 
@@ -322,7 +352,7 @@ export function Apps() {
       return {
         status: {
           tone: "warn",
-          text: ext.webrtc_only ? `${ext.name} выдаёт ваш IP через WebRTC` : `Прокси перехватывает ${ext.name}`,
+          text: ext.webrtc_only ? `${ext.name} выдаёт ваш IP через WebRTC` : `Расширение ${ext.name} в браузере забирает прокси себе`,
         },
         action: {
           label: "Отключить",

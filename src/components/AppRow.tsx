@@ -107,7 +107,8 @@ export function AppRow({
   return (
     <motion.div
       layout
-      className="px-4 py-3"
+      data-app-id={app.id}
+      className="rounded-xl px-4 py-3"
       onMouseEnter={() => setHover(true)}
       onMouseLeave={() => setHover(false)}
     >

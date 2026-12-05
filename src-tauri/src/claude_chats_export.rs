@@ -203,7 +203,7 @@ fn zip_time(t: Option<SystemTime>) -> DateTime {
 }
 
 /// Секунды UNIX → (год, месяц, день, часы, минуты, секунды) по UTC.
-fn civil(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
+pub(crate) fn civil(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
     // Алгоритм Хиннанта «days_from_civil» в обратную сторону.
