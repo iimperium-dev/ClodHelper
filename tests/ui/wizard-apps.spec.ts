@@ -58,7 +58,8 @@ test("Claude Desktop был открыт: «Перезапустить Claude»"
 
 test("Claude Desktop не подключился: мастер идёт дальше и говорит, где подключить", async ({ page }) => {
   await throughInstall(page, "&platform=win&claudeerr");
-  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByRole("heading", { name: "Почти готово" })).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByRole("button", { name: "Подключить" })).toBeVisible();
   await expect(page.getByText("Claude Desktop пока идёт напрямую. Подключите его в «Приложениях»")).toBeVisible();
   await expect(page.getByRole("button", { name: "Открыть Claude" })).toHaveCount(0);
 });
@@ -128,7 +129,7 @@ test("Claude Desktop поставили, но не подключился: мо�
   await claude.getByRole("button", { name: "Установить" }).click({ timeout: 10_000 });
   await install(page, "claude");
   await expect(claude.getByText("Установлено, подключить можно в «Приложениях»")).toBeVisible({ timeout: 8_000 });
-  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 5_000 });
+  await expect(page.getByRole("heading", { name: "Почти готово" })).toBeVisible({ timeout: 5_000 });
   await expect(page.getByText("Claude Desktop пока идёт напрямую. Подключите его в «Приложениях»")).toBeVisible();
 });
 

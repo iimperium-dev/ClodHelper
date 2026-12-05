@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { motion, useReducedMotion } from "framer-motion";
 import { AppWindow, ArrowRight, Check, Globe, Loader2, Monitor, Power } from "lucide-react";
 import { appsLaunch, appsRelaunch } from "../lib/api";
@@ -6,16 +6,18 @@ import { isRestartOffer } from "../lib/launch";
 import { Button } from "../components/Button";
 import { PrivacySwitches } from "../components/PrivacySwitches";
 import { WizardFooter, WizardTitle } from "../components/WizardShell";
-import type { PrivacyKey, WizardClaude, WizardInstallResult } from "../lib/types";
+import { TrayLegend, TrayPicture, TrayPinControl, useTrayPin } from "./TrayHint";
+import type { AppView, PrivacyKey, WizardClaude, WizardInstallResult } from "../lib/types";
 import { cn } from "../lib/cn";
-import { osName } from "../lib/platform";
+import { isMac, osName } from "../lib/platform";
 
 interface Props {
   result: WizardInstallResult;
   /** Автообновление, отчёты и статистика: по умолчанию включены, человек может снять. */
   privacy: Record<PrivacyKey, boolean>;
   onPrivacy: (key: PrivacyKey, on: boolean) => void;
-  onFinish: () => void;
+  /** Закончить мастер; to - на какую страницу открыть программу (по умолчанию «Обзор»). */
+  onFinish: (to?: AppView) => void;
 }
 
 /*
@@ -26,22 +28,27 @@ interface Props {
 */
 export function StepDone({ result, privacy, onPrivacy, onFinish }: Props) {
   const ok = result.test.ok;
+  // Мост работает, но Claude Desktop не подключился: «всё работает» было бы неправдой.
+  const claudeErr = ok && result.claude === "err";
   const reduce = useReducedMotion();
+  const tray = useTrayPin();
+  const finishRef = useRef<HTMLButtonElement | null>(null);
 
   return (
     <>
       <WizardTitle
+        tight
         sub={
           ok
             ? undefined // успех виден по маршруту ниже; место нужно переключателям
             : `${result.test.error ?? "Запрос через мост не прошёл."} Чаще всего прокси не отвечает. Его можно сменить в разделе «Прокси».`
         }
       >
-        {ok ? "Всё работает" : "Мост установлен, но проверка не прошла"}
+        {!ok ? "Мост установлен, но проверка не прошла" : claudeErr ? "Почти готово" : "Всё работает"}
       </WizardTitle>
 
       {/* Маршрут: этот компьютер → мост → выход в интернет. */}
-      <div className="mt-4 flex items-center gap-2 rounded-xl border border-vb-border bg-vb-surface px-4 py-2.5">
+      <div className="mt-2.5 flex items-center gap-2 rounded-xl border border-vb-border bg-vb-surface px-4 py-2">
         <RouteNode icon={<Monitor className="h-3.5 w-3.5" aria-hidden />} label="Этот компьютер" />
         <RouteLine ok reduce={!!reduce} delay={0.1} />
         <RouteNode icon={<Power className="h-3.5 w-3.5" aria-hidden />} label="Мост" />
@@ -63,8 +70,9 @@ export function StepDone({ result, privacy, onPrivacy, onFinish }: Props) {
       </div>
 
       <ul className="mt-2">
-        <Row icon={<Check className="h-4 w-4 text-vb-emerald" aria-hidden />}>
+        <Row icon={<Check className="h-4 w-4 text-vb-emerald" aria-hidden />} action={<TrayPicture mac={isMac} />}>
           Мост запускается сам при входе в {osName}
+          <TrayLegend />
         </Row>
         {result.env_on ? (
           <Row icon={<Globe className="h-4 w-4 text-vb-emerald" aria-hidden />}>
@@ -75,15 +83,15 @@ export function StepDone({ result, privacy, onPrivacy, onFinish }: Props) {
             Терминал пока идёт напрямую. Включить его можно в «Приложениях», в настройках Claude Desktop (шестерёнка)
           </Row>
         )}
-        <ClaudeRow claude={result.claude} running={result.claude_running} />
+        <ClaudeRow claude={result.claude} running={result.claude_running} onConnect={() => onFinish("apps")} />
       </ul>
 
-      <div className="mt-2 border-t border-vb-border/60 pt-3">
+      <div className="mt-1.5 border-t border-vb-border/60 pt-2">
         <PrivacySwitches dense idPrefix="wizard" values={privacy} onChange={onPrivacy} />
       </div>
 
-      <WizardFooter>
-        <Button onClick={onFinish} autoFocus>
+      <WizardFooter left={<TrayPinControl pin={tray.pin} run={tray.run} msg={tray.msg} onGone={() => finishRef.current?.focus()} />}>
+        <Button ref={finishRef} onClick={() => onFinish()} autoFocus>
           Открыть Clod Helper
           <ArrowRight className="h-4 w-4" aria-hidden />
         </Button>
@@ -127,7 +135,7 @@ function Row({ icon, children, action }: { icon: React.ReactNode; children: Reac
     <li className="flex items-start gap-2.5 px-1 py-1 text-[13px] leading-snug text-vb-silver">
       <span className="mt-px shrink-0">{icon}</span>
       <span className="min-w-0 flex-1">{children}</span>
-      {action && <span className="-my-1 shrink-0">{action}</span>}
+      {action && <span className="-my-1 shrink-0 self-center">{action}</span>}
     </li>
   );
 }
@@ -140,7 +148,7 @@ const CLAUDE_ID = "claude-desktop";
   кнопка «Перезапустить Claude». Не был открыт - «Открыть Claude», он сразу
   пойдёт через мост.
 */
-function ClaudeRow({ claude, running: wasRunning }: { claude: WizardClaude; running: boolean }) {
+function ClaudeRow({ claude, running: wasRunning, onConnect }: { claude: WizardClaude; running: boolean; onConnect: () => void }) {
   // Открыли его уже после подключения, мимо моста: «Открыть» ответит
   // предложением перезапуска - кнопка становится «Перезапустить Claude».
   const [running, setRunning] = useState(wasRunning);
@@ -156,7 +164,15 @@ function ClaudeRow({ claude, running: wasRunning }: { claude: WizardClaude; runn
   }
   if (claude === "err") {
     return (
-      <Row icon={<AppWindow className="h-4 w-4 text-vb-warn" aria-hidden />}>
+      <Row
+        icon={<AppWindow className="h-4 w-4 text-vb-warn" aria-hidden />}
+        action={
+          // Ведёт туда же, где Claude Desktop подключают сами: в «Приложения».
+          <Button size="sm" variant="secondary" onClick={onConnect}>
+            Подключить
+          </Button>
+        }
+      >
         Claude Desktop пока идёт напрямую. Подключите его в «Приложениях»
       </Row>
     );

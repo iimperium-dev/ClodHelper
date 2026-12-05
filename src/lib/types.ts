@@ -509,6 +509,35 @@ export interface NoticeItem {
   read: boolean;
 }
 
+/** Событие связи из журнала монитора (команда connection_events). */
+/*
+  Журнал связи (команда connection_events). Итог дня и «Сейчас нет связи» считаются
+  только по событиям уровня «вся связь»: net_down/net_up (не работает ни один
+  прокси, приложения без связи) и bridge_down/bridge_up (мост остановлен).
+  proxy_down/proxy_up одного прокси идут только в ленту и в итог не входят.
+*/
+export type ConnectionEventKind =
+  | "net_down"
+  | "net_up"
+  | "proxy_down"
+  | "proxy_up"
+  | "proxy_slow"
+  | "bridge_down"
+  | "bridge_up"
+  | "bridge_restart"
+  | "vpn_on"
+  | "vpn_off";
+
+export interface ConnectionEvent {
+  /** Unix-секунды. */
+  t: number;
+  kind: ConnectionEventKind;
+  /** Имя прокси (метка или страна) или адрес, если имени нет. */
+  proxy?: string;
+  /** Ответ прокси в мс (у proxy_slow). */
+  ms?: number;
+}
+
 /** Ход установки обновления (событие "update:progress"). */
 export interface UpdateProgress {
   stage: "download" | "verify" | "install" | "restart";

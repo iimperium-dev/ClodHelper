@@ -1,31 +1,49 @@
 import { useEffect, useRef, useState } from "react";
-import { AnimatePresence, motion } from "framer-motion";
-import { X } from "lucide-react";
+import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
+import { Check, TriangleAlert, X } from "lucide-react";
 import { LogoTile } from "../components/LogoTile";
+import { ProxyDownActions, UpdateActions, type ToastNote } from "../components/ToastActions";
 import { noticeEvent, noticesList, updateLatest, updateToastClose, updateToastOpen } from "../lib/api";
 import { isMac } from "../lib/platform";
+import { cn } from "../lib/cn";
 
-/** Сколько уведомление висит само; наведение мыши ставит отсчёт на паузу. */
+/** Сколько уведомление висит само; наведение мыши или фокус ставят отсчёт на паузу. */
 const LIFETIME_MS = 12_000;
+/** «Прокси снова работает» ничего не просит - уходит быстрее. */
+const BACK_LIFETIME_MS = 6_000;
+/** После удачной проверки в самом уведомлении. */
+const RECOVERED_MS = 3_000;
+const EASE = [0.22, 1, 0.36, 1] as const;
 
 /*
-  Уведомление «Доступно обновление» в углу экрана - как у Telegram: карточка
-  с логотипом, въезжает сбоку, тает через 12 с (полоска внизу показывает
-  остаток). Клик - главное окно с окном обновления. Окно прозрачное и не
+  Уведомление в углу экрана - как у Telegram: карточка с логотипом, въезжает
+  сбоку, тает через 12 с (полоска внизу показывает остаток). Клик - главное
+  окно (для обновления - с окном обновления). Виды: «update-X» (кнопки
+  «Обновить» и «Напомнить завтра»), «proxy-down» (проверка прокси прямо тут),
+  «proxy-back» (без кнопок), «vpn-…» и рассылки. Окно прозрачное и не
   забирает фокус (update_notify.rs), звук играет Rust.
 */
 export function UpdateToast() {
-  // Что показываем: «update-X» - вышло обновление, иначе id рассылки.
   const q = new URLSearchParams(window.location.search);
   const id = q.get("n") ?? "";
   const isUpdate = id === "" || id.startsWith("update-");
-  // Свои уведомления программы («vpn-…», «bypass-…»): текст приходит в адресе.
-  const isOwn = id.startsWith("vpn-") || id.startsWith("bypass-");
+  const isDown = id === "proxy-down";
+  const isBack = id === "proxy-back";
+  // Свои уведомления программы («vpn-…», «proxy-…», «bypass-…»): текст
+  // приходит в адресе. «bypass-…»: клик перезапускает приложения через мост.
+  const isOwn = id.startsWith("vpn-") || id.startsWith("bypass-") || isDown || isBack;
+  const reduced = !!useReducedMotion();
   const [title, setTitle] = useState(isUpdate ? "Доступно обновление" : isOwn ? (q.get("t") ?? "") : "");
-  const [sub, setSub] = useState(isUpdate ? "Нажмите, чтобы посмотреть, что нового" : isOwn ? (q.get("s") ?? "") : "");
+  const [sub, setSub] = useState(isUpdate ? "Исправления и улучшения" : isOwn ? (q.get("s") ?? "") : "");
   const [shown, setShown] = useState(true);
   const [hover, setHover] = useState(false);
-  const left = useRef(LIFETIME_MS);
+  const [focus, setFocus] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [recovered, setRecovered] = useState(false);
+  /** Совет или ошибка кнопок: вместо обычной подписи, высота карточки та же. */
+  const [note, setNote] = useState<ToastNote>(null);
+  const life = useRef(isBack ? BACK_LIFETIME_MS : LIFETIME_MS);
+  const left = useRef(life.current);
   const action = useRef<"open" | "close">("close");
   const [, tick] = useState(0);
 
@@ -33,7 +51,13 @@ export function UpdateToast() {
     if (isOwn) return;
     if (isUpdate) {
       void updateLatest()
-        .then((i) => i && setTitle(`Доступно обновление ${i.version}`))
+        .then((i) => {
+          if (!i) return;
+          setTitle(`Доступно обновление ${i.version}`);
+          // Суть версии: первый пункт «Что нового».
+          const first = i.highlights?.find((h) => h.trim())?.trim();
+          if (first) setSub(first);
+        })
         .catch(() => {});
     } else {
       void noticesList()
@@ -46,26 +70,59 @@ export function UpdateToast() {
     }
   }, [id, isUpdate, isOwn]);
 
-  // Отсчёт до автоскрытия (стоит, пока курсор над карточкой).
+  const closing = useRef(false);
+  const dismiss = (how: "open" | "close") => {
+    // Уже закрываемся (идёт выходная анимация): второй вызов не меняет, что откроется.
+    if (closing.current) return;
+    closing.current = true;
+    action.current = how;
+    setShown(false);
+  };
+
+  // Отсчёт до автоскрытия (стоит, пока курсор над карточкой, в ней фокус или идёт проверка).
+  const paused = hover || focus || busy;
   useEffect(() => {
-    if (hover || !shown) return;
+    if (paused || !shown) return;
     let last = performance.now();
-    const id = window.setInterval(() => {
+    const timer = window.setInterval(() => {
       const now = performance.now();
       left.current -= now - last;
       last = now;
       tick((n) => n + 1);
       if (left.current <= 0) dismiss("close");
     }, 100);
-    return () => window.clearInterval(id);
-  }, [hover, shown]);
+    return () => window.clearInterval(timer);
+  }, [paused, shown]);
 
-  const dismiss = (how: "open" | "close") => {
-    action.current = how;
-    setShown(false);
+  // Esc - закрыть.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && dismiss("close");
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const remaining = Math.max(0, left.current / life.current);
+  const hasActions = isUpdate || isDown;
+  const tone = isDown && !recovered ? "bg-vb-warn/70" : "bg-vb-emerald/70";
+
+  const onBusy = (b: boolean) => {
+    setBusy(b);
+    // Проверка не нашла связи - даём время прочитать итог.
+    if (!b) {
+      left.current = Math.max(left.current, 6_000);
+      life.current = Math.max(life.current, left.current);
+    }
   };
-
-  const remaining = Math.max(0, left.current / LIFETIME_MS);
+  const onRecovered = () => {
+    left.current = RECOVERED_MS;
+    life.current = RECOVERED_MS;
+    setRecovered(true);
+    // Кнопка «Проверить» исчезла вместе с фокусом - браузер blur не пришлёт.
+    setFocus(false);
+    setNote(null);
+    setTitle("Прокси снова работает");
+    setSub("Можно продолжать работу");
+  };
 
   return (
     // Windows - угол над панелью задач (снизу), macOS - под строкой меню.
@@ -76,37 +133,52 @@ export function UpdateToast() {
         {shown && (
           <motion.div
             key="toast"
-            role="button"
-            tabIndex={0}
+            role={hasActions ? "group" : "button"}
+            aria-label={hasActions ? title : undefined}
+            tabIndex={hasActions ? undefined : 0}
             onClick={() => dismiss("open")}
-            onKeyDown={(e) => e.key === "Enter" && dismiss("open")}
+            onKeyDown={(e) => !hasActions && e.key === "Enter" && dismiss("open")}
             onMouseEnter={() => setHover(true)}
             onMouseLeave={() => setHover(false)}
-            initial={{ opacity: 0, x: 60, scale: 0.96 }}
-            animate={{ opacity: 1, x: 0, scale: 1 }}
-            exit={{ opacity: 0, x: action.current === "open" ? 0 : 40, scale: action.current === "open" ? 0.97 : 1 }}
-            transition={{ type: "spring", bounce: 0.22, duration: 0.5 }}
-            className="group relative flex h-[88px] w-[340px] cursor-pointer select-none items-center gap-3 overflow-hidden rounded-2xl border border-vb-border bg-vb-surface/95 px-4 shadow-[0_12px_32px_rgba(0,0,0,0.55)] backdrop-blur-md transition-colors hover:border-vb-border-strong"
+            onFocus={() => setFocus(true)}
+            onBlur={(e) => !e.currentTarget.contains(e.relatedTarget as Node | null) && setFocus(false)}
+            initial={reduced ? { opacity: 0 } : { opacity: 0, x: 48, scale: 0.97 }}
+            animate={{ opacity: 1, x: 0, scale: 1, transition: { duration: 0.21, ease: EASE } }}
+            exit={
+              reduced
+                ? { opacity: 0, transition: { duration: 0.15 } }
+                : {
+                    opacity: 0,
+                    x: action.current === "open" ? 0 : 32,
+                    scale: action.current === "open" ? 0.98 : 1,
+                    transition: { duration: 0.16, ease: EASE },
+                  }
+            }
+            // Тень не больше отступа окна (16 px): иначе её режет край прозрачного окна.
+            className="group relative w-[340px] cursor-pointer select-none overflow-hidden rounded-2xl border border-vb-border bg-vb-surface/95 px-4 py-4 shadow-[0_4px_12px_rgba(0,0,0,0.35)] backdrop-blur-md transition-colors hover:border-vb-border-strong"
           >
-            <div className="relative shrink-0">
-              <motion.span
-                aria-hidden
-                className="absolute inset-0 rounded-[12px] border border-vb-emerald/50"
-                initial={{ opacity: 0.7, scale: 1 }}
-                animate={{ opacity: 0, scale: 1.5 }}
-                transition={{ duration: 1.8, repeat: 2, ease: "easeOut", delay: 0.3 }}
-              />
-              <LogoTile size={44} />
-            </div>
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-1.5 text-[11px] text-vb-silver-faint">
-                <span className="font-medium text-vb-silver-dim">Clod Helper</span>
-                <span>·</span>
-                <span>сейчас</span>
+            <div className="flex items-center gap-3">
+              <ToastIcon down={isDown && !recovered} check={isBack || recovered} />
+              <div className="min-w-0 flex-1 pr-6">
+                <div className="text-[11px] font-medium text-vb-silver-faint">Clod Helper</div>
+                <div className="truncate text-[14px] font-semibold text-vb-fg">{title}</div>
+                <div
+                  className={cn("line-clamp-2 text-[12px] leading-[1.35]", note?.tone === "error" ? "text-vb-loss" : "text-vb-silver-dim")}
+                >
+                  {note?.text ?? sub}
+                </div>
+                {/* Ошибка кнопок: область для чтения с экрана есть всегда, меняется только текст. */}
+                {isUpdate && (
+                  <span role="status" className="sr-only">
+                    {note?.tone === "error" ? note.text : ""}
+                  </span>
+                )}
               </div>
-              <div className="truncate text-[14px] font-semibold text-vb-fg">{title}</div>
-              <div className="truncate text-[12px] text-vb-silver-dim">{sub}</div>
             </div>
+            {isUpdate && <UpdateActions onOpen={() => dismiss("open")} onLater={() => dismiss("close")} onNote={setNote} onBusy={onBusy} />}
+            {isDown && (
+              <ProxyDownActions onOpen={() => dismiss("open")} onBusy={onBusy} onRecovered={onRecovered} onNote={setNote} />
+            )}
             <button
               type="button"
               aria-label="Закрыть"
@@ -116,19 +188,45 @@ export function UpdateToast() {
                 if (!isUpdate && !isOwn) void noticeEvent(id, "dismissed").catch(() => {});
                 dismiss("close");
               }}
-              className="absolute right-2 top-2 rounded-full p-1 text-vb-silver-faint opacity-0 transition-opacity hover:bg-vb-surface-2 hover:text-vb-silver group-hover:opacity-100"
+              className="absolute right-2 top-2 rounded-full p-1 text-vb-silver-faint opacity-0 transition-opacity hover:bg-vb-surface-2 hover:text-vb-silver focus-visible:opacity-100 group-focus-within:opacity-100 group-hover:opacity-100"
             >
               <X className="h-3.5 w-3.5" />
             </button>
             {/* Остаток времени до автоскрытия */}
             <span
               aria-hidden
-              className="absolute bottom-0 left-0 h-[2px] bg-vb-emerald/70"
+              className={`absolute bottom-0 left-0 h-[2px] ${tone}`}
               style={{ width: `${remaining * 100}%`, transition: "width 100ms linear" }}
             />
           </motion.div>
         )}
       </AnimatePresence>
+    </div>
+  );
+}
+
+/** Значок слева: логотип; при сбое - знак проблемы цвета предупреждения; check - изумрудная галочка. */
+function ToastIcon({ down, check }: { down: boolean; check: boolean }) {
+  return (
+    <div className="relative shrink-0">
+      {down ? (
+        <div key="down" className="grid h-11 w-11 place-items-center rounded-[12px] border border-vb-warn/40 bg-vb-warn/10 text-vb-warn">
+          <TriangleAlert className="h-5 w-5" aria-hidden />
+        </div>
+      ) : (
+        <motion.div key="logo" initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 0.2 }}>
+          <LogoTile size={44} />
+        </motion.div>
+      )}
+      {check && (
+        <motion.span
+          initial={{ opacity: 0, scale: 0.6 }}
+          animate={{ opacity: 1, scale: 1 }}
+          transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+          className="absolute -bottom-1 -right-1 grid h-[18px] w-[18px] place-items-center rounded-full border-2 border-vb-surface bg-vb-emerald text-black">
+          <Check className="h-2.5 w-2.5" strokeWidth={3.5} aria-hidden />
+        </motion.span>
+      )}
     </div>
   );
 }

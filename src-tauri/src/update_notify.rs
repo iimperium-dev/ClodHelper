@@ -16,7 +16,7 @@ use crate::updater::UpdateInfo;
 pub const TOAST_LABEL: &str = "toast";
 /// Логический размер окна: карточка 340×88 + поля под тень.
 const TOAST_W: f64 = 372.0;
-const TOAST_H: f64 = 120.0;
+const TOAST_H: f64 = 180.0;
 /// Отступ от края рабочей области (над панелью задач).
 const MARGIN: f64 = 8.0;
 
@@ -112,6 +112,8 @@ pub async fn check_update(app: &AppHandle, forced: bool) {
                 // Не получится (три неудачи, ручная установка) - обычное.
                 if crate::auto_update::handles_silently(&s, &info, crate::auto_update::now_secs()) {
                     crate::auto_update::on_update_found(app);
+                } else if crate::settings::update_snoozed(&s, crate::auto_update::now_secs()) {
+                    // «Напомнить завтра»: до срока молчим о любой версии.
                 } else if s.update_notified.as_deref() != Some(info.version.as_str()) {
                     let _ = crate::settings::set_update_notified(&info.version);
                     show_toast(app, &crate::notices::update_id(&info.version));
@@ -154,20 +156,31 @@ pub async fn refresh_notices(app: &AppHandle, toast: bool) {
 /// Показать уведомление `id` (обновление «update-X» или рассылка): Windows -
 /// справа внизу над панелью задач, macOS - справа вверху под строкой меню.
 pub fn show_toast(app: &AppHandle, id: &str) {
-    show_toast_with(app, id, &[]);
+    let _ = show_toast_with(app, id, &[]);
+}
+
+/// Чем кончилась попытка показать уведомление.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastOutcome {
+    /// Всплыло в углу.
+    Shown,
+    /// «Не беспокоить»: молчим намеренно.
+    Quiet,
+    /// Окно создать не вышло - можно сказать системным уведомлением.
+    Failed,
 }
 
 /// Уведомление со своим текстом (не из колокольчика): заголовок и строка
 /// под ним уходят в адрес страницы. Так показываются «vpn-…».
-pub fn show_toast_text(app: &AppHandle, id: &str, title: &str, sub: &str) {
-    show_toast_with(app, id, &[("t", title), ("s", sub)]);
+pub fn show_toast_text(app: &AppHandle, id: &str, title: &str, sub: &str) -> ToastOutcome {
+    show_toast_with(app, id, &[("t", title), ("s", sub)])
 }
 
-fn show_toast_with(app: &AppHandle, id: &str, extra: &[(&str, &str)]) {
+fn show_toast_with(app: &AppHandle, id: &str, extra: &[(&str, &str)]) -> ToastOutcome {
     // «Не беспокоить» в колокольчике: в углу ничего не всплывает, а сама
     // запись остаётся в колокольчике.
     if crate::settings::notices_quiet(&crate::settings::load(), crate::auto_update::now_secs()) {
-        return;
+        return ToastOutcome::Quiet;
     }
     let query = {
         let mut q = url::form_urlencoded::Serializer::new(String::new());
@@ -194,10 +207,13 @@ fn show_toast_with(app: &AppHandle, id: &str, extra: &[(&str, &str)]) {
                 let _ = w.run_on_main_thread(move || crate::mac_order_front(&w2));
                 crate::sound::chime();
                 report_shown(id);
+                return ToastOutcome::Shown;
             }
-            Err(e) => tracing::warn!("не удалось показать уведомление: {e}"),
+            Err(e) => {
+                tracing::warn!("не удалось показать уведомление: {e}");
+                return ToastOutcome::Failed;
+            }
         }
-        return;
     }
     // Windows: старое уведомление закрыть, новое создаётся с нуля - так
     // анимация появления проигрывается каждый раз.
@@ -241,21 +257,21 @@ fn show_toast_with(app: &AppHandle, id: &str, extra: &[(&str, &str)]) {
         }
         Err(e) => {
             tracing::warn!("не удалось создать окно уведомления: {e}");
-            return;
+            return ToastOutcome::Failed;
         }
     }
     crate::sound::chime();
     report_shown(id);
+    ToastOutcome::Shown
+}
+
+/// Свои уведомления программы («vpn-…», «proxy-…», «bypass-…»): не рассылки.
+fn is_own(id: &str) -> bool {
+    id.starts_with("vpn-") || id.starts_with("proxy-") || id.starts_with(crate::bypass_watch::TOAST_PREFIX)
 }
 
 /// Статистика рассылок: уведомление всплыло. Обновления и свои уведомления
-/// программы («vpn-…») - не рассылки, их не считаем.
-/// Свои уведомления программы (не рассылки и не обновления): текст приходит
-/// в адресе, в статистику рассылок не идут.
-fn is_own(id: &str) -> bool {
-    id.starts_with("vpn-") || id.starts_with(crate::bypass_watch::TOAST_PREFIX)
-}
-
+/// программы - не рассылки, их не считаем.
 fn report_shown(id: &str) {
     if !is_own(id) {
         crate::telemetry::report_notice_event(id, "shown");
@@ -304,6 +320,11 @@ pub fn open_from_toast(app: &AppHandle, id: &str) {
         }
         return;
     }
+    // Сбой прокси: колокольчик на вкладке «Связь» (так он читает этот id).
+    if id.starts_with("proxy-") {
+        let _ = app.emit_to("main", "notices:open", id);
+        return;
+    }
     let _ = crate::settings::mark_notices_read(&[id.to_string()]);
     let _ = app.emit("notices:changed", crate::notices::unread());
     if id.starts_with("update-") {
@@ -318,6 +339,16 @@ pub fn open_from_toast(app: &AppHandle, id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_toasts_are_not_mailings() {
+        assert!(is_own("vpn-ok"));
+        assert!(is_own("proxy-down"));
+        assert!(is_own("proxy-back"));
+        assert!(is_own("bypass-codex,custom-1"));
+        assert!(!is_own("update-0.9.5"));
+        assert!(!is_own("news-1"));
+    }
 
     #[test]
     fn jitter_stays_inside_the_window() {
