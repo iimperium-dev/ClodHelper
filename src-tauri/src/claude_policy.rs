@@ -6,11 +6,9 @@ use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
-use crate::regval::RegValue;
+use crate::regval::{RegStore, RegValue};
 
 pub const PROXY_URL: &str = "http://127.0.0.1:8890";
-#[cfg(target_os = "windows")]
-const POLICY_SCRIPT: &str = include_str!("../resources/claude-proxy-policy.ps1");
 /// macOS: `/Library/Managed Preferences/com.anthropic.claudefordesktop.plist`.
 #[cfg(not(target_os = "windows"))]
 const POLICY_SCRIPT: &str = include_str!("../resources/claude-proxy-policy.sh");
@@ -38,7 +36,8 @@ struct PolicyResult {
     error: Option<String>,
 }
 
-/// Ключ политики и запись владения Helper (HKLM, как в claude-proxy-policy.ps1).
+/// Ключ политики и запись владения Helper (HKLM; те же, что у прежнего
+/// скрипта claude-proxy-policy.ps1 - записи старых версий читаются).
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const POLICY_KEY: &str = r"SOFTWARE\Policies\Claude";
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -48,18 +47,20 @@ const OWNER_KEY: &str = r"SOFTWARE\ClodHelper\ClaudeProxyPolicy";
 /// straight from the registry: PowerShell costs seconds on every poll.
 #[cfg(target_os = "windows")]
 pub fn status() -> Result<ClaudePolicyStatus, String> {
-    use crate::win::{hklm, value};
-    let root = hklm();
-    status_from(
-        &value(&root, POLICY_KEY, "egressProxyUrl"),
-        &value(&root, POLICY_KEY, "egressProxyPacUrl"),
-        &value(&root, OWNER_KEY, "State"),
-    )
-    .map_err(|e| format!("Политика Claude: {e}"))
+    status_in(&crate::win::HiveStore::machine()).map_err(|e| format!("Политика Claude: {e}"))
 }
 
-/// The same rules as Get-ClaudePolicyStatus in claude-proxy-policy.ps1 (the
-/// script still does the elevated writes); messages are identical.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn status_in(store: &dyn RegStore) -> Result<ClaudePolicyStatus, String> {
+    status_from(
+        &store.read(POLICY_KEY, "egressProxyUrl"),
+        &store.read(POLICY_KEY, "egressProxyPacUrl"),
+        &store.read(OWNER_KEY, "State"),
+    )
+}
+
+/// The same rules as Get-ClaudePolicyStatus in the former
+/// claude-proxy-policy.ps1; messages are identical.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn status_from(fixed: &RegValue, pac: &RegValue, owner: &RegValue) -> Result<ClaudePolicyStatus, String> {
     let original = owned_original(owner)?;
@@ -108,6 +109,79 @@ fn owned_original(owner: &RegValue) -> Result<Option<RegValue>, String> {
         return Err(damaged());
     }
     Ok(Some(original))
+}
+
+/// Запись политики (в elevated-процессе) - перенос Invoke-ClaudeProxyPolicy
+/// из прежнего claude-proxy-policy.ps1 шаг в шаг, с теми же текстами:
+/// резервная копия до записи политики, проверка каждой записи, чужое
+/// значение не перетирается.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn apply(store: &dyn RegStore, operation: &str) -> Result<ClaudePolicyStatus, String> {
+    const FIXED: &str = "egressProxyUrl";
+    if operation == "Status" {
+        return status_in(store);
+    }
+    let desired = RegValue::Str(PROXY_URL.to_string());
+    let current = store.read(POLICY_KEY, FIXED);
+    let state = owned_original(&store.read(OWNER_KEY, "State"))?;
+    if operation == "Enable" {
+        if let Some(conflict) = status_in(store)?.conflict {
+            return Err(conflict);
+        }
+        if state.is_none() {
+            let record = serde_json::json!({
+                "owner": "ClodHelper",
+                "version": 1,
+                "proxy_url": PROXY_URL,
+                "original": current.backup_json(),
+            })
+            .to_string();
+            // Persist the backup before touching policy, so a failed write is recoverable.
+            store.write_str(OWNER_KEY, "State", &record)?;
+            if store.read(OWNER_KEY, "State") != RegValue::Str(record) {
+                return Err("Не удалось подтвердить резервную копию политики Claude. Политика прокси не изменена.".into());
+            }
+        }
+        // Detect an intervening policy writer before replacing the allowed empty value.
+        if store.read(POLICY_KEY, FIXED) != current {
+            return Err("Политика прокси Claude изменилась во время настройки. Проверьте её перед повторной попыткой.".into());
+        }
+        store.write_str(POLICY_KEY, FIXED, PROXY_URL)?;
+        let mut status = status_in(store)?;
+        if !status.configured || !status.managed || status.conflict.is_some() {
+            return Err("Не удалось подтвердить применение фиксированного прокси Claude. Резервная копия сохранена.".into());
+        }
+        status.notice =
+            Some("Готово. Перезапустите Claude Desktop (закройте его через значок в трее и откройте снова).".into());
+        return Ok(status);
+    }
+    if operation != "Disable" {
+        return Err("Неизвестная операция с политикой Claude.".into());
+    }
+    let Some(original) = state else { return status_in(store) };
+    // Re-read immediately before restoring, after loading the backup. Windows
+    // registry writes have no compare-and-swap, so a concurrent administrator
+    // can still race the subsequent operation, but an observed edit is preserved.
+    let current = store.read(POLICY_KEY, FIXED);
+    let changed_externally = current != desired && current != original;
+    if current == desired {
+        store.restore(POLICY_KEY, FIXED, &original)?;
+        if store.read(POLICY_KEY, FIXED) != original {
+            return Err("Не удалось подтвердить восстановление политики Claude. Резервная копия сохранена.".into());
+        }
+    }
+    // An externally changed value belongs to its writer. Do not overwrite it.
+    store.remove(OWNER_KEY, "State")?;
+    if owned_original(&store.read(OWNER_KEY, "State"))?.is_some() {
+        return Err("Не удалось удалить запись владения политикой Claude.".into());
+    }
+    let mut status = status_in(store)?;
+    status.notice = Some(if changed_externally {
+        "Политика изменена вне Helper и сохранена без изменений. Запись владения Helper удалена.".into()
+    } else {
+        "Предыдущая политика прокси Claude восстановлена. Перезапустите Claude Desktop, чтобы применить изменение.".into()
+    });
+    Ok(status)
 }
 
 /// Explicit user action only: this can present a Windows UAC prompt.
@@ -160,7 +234,6 @@ fn mutate(action: &str) -> Result<ClaudePolicyStatus, String> {
 /// Mac): из России Claude напрямую не работает, прямой выход только выдаёт IP.
 #[cfg(target_os = "windows")]
 fn elevate(action: &str) -> Result<ClaudePolicyStatus, String> {
-    let arguments = format!("-Action {action}");
     let guard = (action == "Enable")
         .then(crate::leak_guard::status)
         .and_then(Result::ok)
@@ -169,35 +242,11 @@ fn elevate(action: &str) -> Result<ClaudePolicyStatus, String> {
             // Уже включена с тем же набором - второй раз правила не трогаем.
             (!st.enabled || st.services != list).then_some(list)
         });
-    let outcome = match guard {
-        Some(list) => crate::elevate::run(
-            "claude-policy",
-            &[
-                ("operation.ps1", &enable_with_guard(&list)),
-                ("policy.ps1", POLICY_SCRIPT),
-                ("leak-guard.ps1", crate::leak_guard::SCRIPT),
-                // Пути exe для запрета UDP (WebRTC) у Claude Desktop.
-                ("programs.json", &crate::leak_guard::programs_file()),
-            ],
-            &arguments,
-        )?,
-        None => crate::elevate::run("claude-policy", &[("policy.ps1", POLICY_SCRIPT)], &arguments)?,
-    };
+    // Пути exe для запрета UDP (WebRTC) у Claude Desktop.
+    let programs = if guard.is_some() { crate::leak_guard::program_list() } else { Vec::new() };
+    let request = crate::elevate::Request::ClaudePolicy { action: action.to_string(), guard, programs };
+    let outcome = crate::elevate::run("claude-policy", &request)?;
     parse_elevated_result(&outcome)
-}
-
-/// Главный скрипт «Подключить»: сначала защита от утечек (молча - её сбой не
-/// мешает политике), затем политика: её итог и код выхода - итог операции.
-/// `services` уже проверен leak_guard::normalize: только claude/telegram.
-#[cfg(target_os = "windows")]
-fn enable_with_guard(services: &str) -> String {
-    format!(
-        "param([string]$Action, [string]$ResultPath)\n\
-         try {{ & (Join-Path $PSScriptRoot 'leak-guard.ps1') -Action Enable -Services '{services}' \
-         -ResultPath (Join-Path $PSScriptRoot 'guard.json') *> $null }} catch {{ }}\n\
-         & (Join-Path $PSScriptRoot 'policy.ps1') -Action $Action -ResultPath $ResultPath\n\
-         exit $LASTEXITCODE\n"
-    )
 }
 
 /// macOS: the shell script reads Managed Preferences without elevation.
@@ -395,16 +444,212 @@ mod tests {
         assert!(parse_elevated_result(&out(false, true, Some(SUCCESS))).is_ok());
     }
 
-    #[test]
-    #[cfg(target_os = "windows")]
-    fn enable_runs_leak_guard_before_policy_in_one_operation() {
-        let op = enable_with_guard("claude,telegram");
-        let guard = op.find("leak-guard.ps1").unwrap();
-        let policy = op.find("'policy.ps1') -Action $Action").unwrap();
-        assert!(guard < policy, "сначала защита, потом политика");
-        assert!(op.contains("-Services 'claude,telegram'"));
-        // Итог операции - итог политики, а не защиты.
-        assert!(op.contains("-ResultPath $ResultPath"));
-        assert!(op.trim_end().ends_with("exit $LASTEXITCODE"));
+    /// Запись политики - те же случаи, что были в tests/claude-proxy-policy.Tests.ps1.
+    mod apply_rules {
+        use super::super::*;
+        use crate::regval::mem::MemReg;
+        use std::cell::RefCell;
+
+        const FIXED: (&str, &str) = (POLICY_KEY, "egressProxyUrl");
+        const PAC: (&str, &str) = (POLICY_KEY, "egressProxyPacUrl");
+        const OWNER: (&str, &str) = (OWNER_KEY, "State");
+
+        fn id((k, n): (&str, &str)) -> String {
+            format!("{k}|{n}")
+        }
+        fn get(r: &MemReg, (k, n): (&str, &str)) -> RegValue {
+            r.read(k, n)
+        }
+        fn put(r: &MemReg, (k, n): (&str, &str), v: RegValue) {
+            r.set(k, n, v)
+        }
+        fn s(v: &str) -> RegValue {
+            RegValue::Str(v.into())
+        }
+
+        #[test]
+        fn enable_and_disable_restore_the_original() {
+            let r = MemReg::default();
+            let st = apply(&r, "Status").unwrap();
+            assert!(!st.configured && !st.managed);
+            assert!(r.writes.borrow().is_empty(), "Status performs no writes");
+
+            put(&r, (POLICY_KEY, "unrelatedSetting"), s("keep-me"));
+            let st = apply(&r, "Enable").unwrap();
+            assert!(st.configured && st.managed);
+            assert!(st.notice.unwrap().starts_with("Готово."));
+            assert_eq!(r.writes.borrow()[0], id(OWNER), "Backup is written before the proxy");
+            assert_eq!(r.writes.borrow()[1], id(FIXED), "Proxy follows the durable backup");
+            assert_eq!(get(&r, FIXED), s(PROXY_URL), "Fixed proxy is REG_SZ");
+            let saved = get(&r, OWNER);
+            apply(&r, "Enable").unwrap();
+            assert_eq!(get(&r, OWNER), saved, "Repeated enable retains original backup");
+            let st = apply(&r, "Disable").unwrap();
+            assert_eq!(get(&r, FIXED), RegValue::Absent, "Disable restores a missing original value");
+            assert!(!st.managed, "Successful disable removes ownership");
+            assert!(st.notice.unwrap().contains("восстановлена"));
+            assert_eq!(get(&r, (POLICY_KEY, "unrelatedSetting")), s("keep-me"), "Unrelated policy values survive");
+
+            let r = MemReg::default();
+            put(&r, FIXED, s(""));
+            apply(&r, "Enable").unwrap();
+            apply(&r, "Disable").unwrap();
+            assert_eq!(get(&r, FIXED), s(""), "An originally empty string is restored as REG_SZ");
+        }
+
+        #[test]
+        fn foreign_values_are_never_overwritten() {
+            for (setup, pattern) in [
+                (vec![(FIXED, s("http://corp:3128"))], "не принадлежит"),
+                (vec![(PAC, s("http://corp/proxy.pac"))], "PAC-"),
+                (vec![(FIXED, RegValue::Other("REG_DWORD".into()))], "не принадлежит"),
+            ] {
+                let r = MemReg::default();
+                for (at, v) in &setup {
+                    put(&r, *at, v.clone());
+                }
+                assert!(apply(&r, "Enable").unwrap_err().contains(pattern), "{pattern}");
+                assert!(r.writes.borrow().is_empty(), "conflict causes zero writes");
+                apply(&r, "Disable").unwrap();
+                for (at, v) in &setup {
+                    assert_eq!(&get(&r, *at), v, "Disable preserves unowned policy");
+                }
+            }
+        }
+
+        #[test]
+        fn external_edits_belong_to_their_writer() {
+            let r = MemReg::default();
+            apply(&r, "Enable").unwrap();
+            put(&r, FIXED, s("http://new-owner:8080"));
+            assert!(apply(&r, "Enable").unwrap_err().contains("изменена вне"));
+            let st = apply(&r, "Disable").unwrap();
+            assert_eq!(get(&r, FIXED), s("http://new-owner:8080"), "Disable preserves an external policy edit");
+            assert!(!st.managed, "External edit releases Helper ownership");
+            assert!(st.notice.unwrap().contains("сохранена без изменений"));
+
+            // PAC появился после включения: не «настроено», и Disable его не трогает.
+            let r = MemReg::default();
+            apply(&r, "Enable").unwrap();
+            put(&r, PAC, s("http://pac"));
+            assert!(!apply(&r, "Status").unwrap().configured);
+            apply(&r, "Disable").unwrap();
+            assert!(get(&r, PAC).exists(), "Disable never removes PAC added by another writer");
+        }
+
+        /// Значение меняется между чтением записи владения и восстановлением.
+        #[test]
+        fn disable_rereads_after_loading_the_backup() {
+            struct Racing<'a> {
+                inner: &'a MemReg,
+                replace: RefCell<Option<String>>,
+            }
+            impl RegStore for Racing<'_> {
+                fn read(&self, key: &str, name: &str) -> RegValue {
+                    let v = self.inner.read(key, name);
+                    if key == OWNER_KEY {
+                        if let Some(new) = self.replace.borrow_mut().take() {
+                            self.inner.set(POLICY_KEY, "egressProxyUrl", RegValue::Str(new));
+                        }
+                    }
+                    v
+                }
+                fn write_str(&self, k: &str, n: &str, d: &str) -> Result<(), String> {
+                    self.inner.write_str(k, n, d)
+                }
+                fn remove(&self, k: &str, n: &str) -> Result<(), String> {
+                    self.inner.remove(k, n)
+                }
+                fn remove_key_if_empty(&self, k: &str) -> Result<(), String> {
+                    self.inner.remove_key_if_empty(k)
+                }
+            }
+            let r = MemReg::default();
+            apply(&r, "Enable").unwrap();
+            let racing = Racing { inner: &r, replace: RefCell::new(Some("http://concurrent-owner:8080".into())) };
+            let st = apply(&racing, "Disable").unwrap();
+            assert_eq!(get(&r, FIXED), s("http://concurrent-owner:8080"));
+            assert!(st.notice.unwrap().contains("сохранена без изменений"));
+        }
+
+        #[test]
+        fn failed_writes_never_report_success() {
+            let r = MemReg::default();
+            *r.fail_write.borrow_mut() = id(OWNER);
+            assert!(apply(&r, "Enable").unwrap_err().contains("write denied"));
+            assert_eq!(get(&r, FIXED), RegValue::Absent, "Failed backup leaves proxy unchanged");
+
+            let r = MemReg::default();
+            *r.drop_write.borrow_mut() = id(OWNER);
+            assert!(apply(&r, "Enable").unwrap_err().contains("подтвердить резервную копию"));
+            assert_eq!(get(&r, FIXED), RegValue::Absent, "Unverified backup prevents policy change");
+
+            let r = MemReg::default();
+            *r.fail_write.borrow_mut() = id(FIXED);
+            assert!(apply(&r, "Enable").unwrap_err().contains("write denied"));
+            assert!(get(&r, OWNER).exists(), "Failed apply retains recovery backup");
+            r.fail_write.borrow_mut().clear();
+            apply(&r, "Disable").unwrap();
+            assert!(!get(&r, OWNER).exists(), "Disable recovers an interrupted apply");
+
+            let r = MemReg::default();
+            *r.drop_write.borrow_mut() = id(FIXED);
+            assert!(apply(&r, "Enable").unwrap_err().contains("подтвердить применение фиксированного прокси"));
+
+            let r = MemReg::default();
+            apply(&r, "Enable").unwrap();
+            *r.fail_remove.borrow_mut() = id(FIXED);
+            assert!(apply(&r, "Disable").unwrap_err().contains("removal denied"));
+            assert!(get(&r, OWNER).exists(), "Failed restore keeps ownership backup");
+
+            let r = MemReg::default();
+            put(&r, OWNER, s("{broken"));
+            assert!(apply(&r, "Enable").unwrap_err().contains("повреждена"));
+            assert!(apply(&r, "Disable").unwrap_err().contains("повреждена"));
+            assert!(r.writes.borrow().is_empty(), "Damaged state causes zero writes");
+            assert!(apply(&MemReg::default(), "Reset").unwrap_err().contains("Неизвестная операция"));
+        }
+
+        /// Запись прежних версий (скрипт PowerShell) читается, а новая запись -
+        /// той же формы.
+        #[test]
+        fn ownership_record_keeps_the_script_format() {
+            let r = MemReg::default();
+            put(&r, OWNER, s(r#"{"owner":"ClodHelper","version":1,"proxy_url":"http://127.0.0.1:8890","original":{"exists":false,"kind":null,"data":null}}"#));
+            put(&r, FIXED, s(PROXY_URL));
+            assert!(apply(&r, "Status").unwrap().managed);
+            apply(&r, "Disable").unwrap();
+            assert_eq!(get(&r, FIXED), RegValue::Absent);
+
+            let r = MemReg::default();
+            put(&r, FIXED, s(""));
+            apply(&r, "Enable").unwrap();
+            let RegValue::Str(record) = get(&r, OWNER) else { panic!("нет записи владения") };
+            let v: serde_json::Value = serde_json::from_str(&record).unwrap();
+            assert_eq!(v["original"], serde_json::json!({"exists": true, "kind": "String", "data": ""}));
+            assert_eq!(v["owner"], "ClodHelper");
+        }
+
+        /// Настоящий реестр: временная ветка HKCU, удаляется после теста.
+        #[test]
+        #[cfg(target_os = "windows")]
+        fn real_registry_roundtrip() {
+            let prefix = format!("Software\\ClodHelperTest-{}-claude", std::process::id());
+            let store = crate::win::HiveStore::under(crate::win::hkcu(), &prefix);
+            let run = || {
+                store.write_str(POLICY_KEY, "egressProxyUrl", "")?;
+                let st = apply(&store, "Enable")?;
+                assert!(st.configured && st.managed);
+                assert_eq!(store.read(POLICY_KEY, "egressProxyUrl"), RegValue::Str(PROXY_URL.into()));
+                let st = apply(&store, "Disable")?;
+                assert!(!st.managed && !st.configured);
+                assert_eq!(store.read(POLICY_KEY, "egressProxyUrl"), RegValue::Str(String::new()));
+                assert_eq!(store.read(OWNER_KEY, "State"), RegValue::Absent);
+                Ok::<(), String>(())
+            };
+            let result = run();
+            let _ = crate::win::hkcu().delete_subkey_all(&prefix);
+            result.unwrap();
+        }
     }
 }

@@ -656,7 +656,7 @@ pub fn sites_listener_available() -> bool {
 /// (STUN-кандидаты): Chrome и Edge слушают только первый флаг, движок
 /// Chromium без браузерной части - только второй (`force-`), поэтому оба.
 /// Electron (Claude Desktop, Codex) не передаёт ни один в процессы страниц -
-/// их закрывает запрет UDP в защите от утечек (leak-guard.ps1).
+/// их закрывает запрет UDP в защите от утечек (leak_guard.rs).
 const WEBRTC_FLAGS: [&str; 2] = [
     "--webrtc-ip-handling-policy=disable_non_proxied_udp",
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
@@ -1198,8 +1198,8 @@ pub enum ShortcutTarget {
 /// exe-приложений, задаёт рабочую среду. Для MSIX цель ярлыка - сам
 /// `shell:AppsFolder\<app_id>`, аргумент прокси добавляется в поле Arguments.
 ///
-/// Реализовано через PowerShell (WScript.Shell.CreateShortcut) - нативно, без
-/// сторонних зависимостей. Возвращает путь к созданному ярлыку.
+/// Windows: ярлык пишет COM оболочки (IShellLinkW), без PowerShell.
+/// Возвращает путь к созданному ярлыку.
 ///
 /// macOS: `.app`-обёртка (см. macos::create_app_wrapper) на рабочем столе или
 /// в `~/Applications` («Программы» - оттуда её можно перетащить в Dock).
@@ -1254,22 +1254,13 @@ pub fn create_shortcut(
     if p.id == crate::claude_desktop::PROFILE_ID {
         let installation = crate::claude_desktop::detect_fresh()?
             .ok_or_else(|| "Claude Desktop не найден - сначала установите приложение".to_string())?;
-        let launcher = crate::claude_desktop::install_launcher()?;
-        let system32 = std::env::var("SystemRoot")
-            .map(|root| PathBuf::from(root).join("System32"))
-            .map_err(|_| "Не найдена папка Windows".to_string())?;
-        // conhost --headless: когда консоль по умолчанию - Windows Terminal,
-        // -WindowStyle Hidden не прячет его вкладку; headless-conhost окна не создаёт.
-        let conhost = system32.join("conhost.exe");
-        let powershell = system32.join("WindowsPowerShell/v1.0/powershell.exe");
-        let arguments = format!(
-            "--headless \"{}\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{}\" -Port {} -ShowError",
-            powershell.display(), launcher.display(), crate::claude_desktop::PROXY_PORT
-        );
-        return run_create_shortcut_ps(
+        // Ярлык запускает сам Clod Helper без окна: он проверит мост и
+        // политику, запустит Claude Desktop и покажет причину отказа.
+        let helper = std::env::current_exe().map_err(|e| format!("Не найден exe Clod Helper: {e}"))?;
+        return write_shortcut(
             &format!("{} (proxy)", p.name),
-            &conhost.to_string_lossy(),
-            &arguments,
+            &helper.to_string_lossy(),
+            crate::claude_desktop::LAUNCH_FLAG,
             &installation.exe_path,
             target,
         );
@@ -1301,80 +1292,82 @@ pub fn create_shortcut(
     };
 
     let name = format!("{} (proxy)", p.name);
-    let out = run_create_shortcut_ps(&name, &target_path, &arguments, &target_path, target)?;
-    Ok(out)
+    write_shortcut(&name, &target_path, &arguments, &target_path, target)
 }
 
+/// Папка ярлыков пользователя в меню «Пуск».
 #[cfg(target_os = "windows")]
-fn run_create_shortcut_ps(
+fn start_menu_programs() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("Microsoft\\Windows\\Start Menu\\Programs"))
+}
+
+/// Desktop: .lnk в папку рабочего стола.
+/// StartMenu: .lnk в пользовательскую папку Programs меню Пуск + открываем
+///   папку, чтобы пользователь мог правым кликом «Закрепить на панели задач»
+///   (на Win11 это единственный рабочий путь - программный pin удалён).
+#[cfg(target_os = "windows")]
+fn write_shortcut(
     name: &str,
     target_path: &str,
     arguments: &str,
     icon_path: &str,
     target: ShortcutTarget,
 ) -> Result<String, String> {
-    // Экранируем одинарные кавычки для PS single-quoted строк.
-    let esc = |s: &str| s.replace('\'', "''");
-    let name_e = esc(name);
-    let target_e = esc(target_path);
-    let args_e = esc(arguments);
-    let icon_e = esc(icon_path);
-
-    // Desktop: .lnk в папку рабочего стола.
-    // StartMenu: .lnk в пользовательскую папку Programs меню Пуск + открываем
-    //   папку, чтобы пользователь мог правым кликом «Закрепить на панели задач»
-    //   (на Win11 это единственный рабочий путь - программный pin удалён).
-    let script = match target {
-        ShortcutTarget::Desktop => format!(
-            "$ws = New-Object -ComObject WScript.Shell; \
-             $desktop = [Environment]::GetFolderPath('Desktop'); \
-             $path = Join-Path $desktop '{name}.lnk'; \
-             $lnk = $ws.CreateShortcut($path); \
-             $lnk.TargetPath = '{target}'; \
-             $lnk.Arguments = '{args}'; \
-             $lnk.IconLocation = '{icon}'; \
-             $lnk.Save(); \
-             Write-Output ('SHORTCUT_OK:' + $path)",
-            name = name_e,
-            target = target_e,
-            args = args_e,
-            icon = icon_e,
-        ),
-        ShortcutTarget::StartMenu => format!(
-            "$ws = New-Object -ComObject WScript.Shell; \
-             $dir = Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs'; \
-             if (-not (Test-Path $dir)) {{ New-Item -ItemType Directory -Path $dir -Force | Out-Null }}; \
-             $path = Join-Path $dir '{name}.lnk'; \
-             $lnk = $ws.CreateShortcut($path); \
-             $lnk.TargetPath = '{target}'; \
-             $lnk.Arguments = '{args}'; \
-             $lnk.IconLocation = '{icon}'; \
-             $lnk.Save(); \
-             Start-Process explorer.exe -ArgumentList ('/select,' + '\"' + $path + '\"'); \
-             Write-Output ('SHORTCUT_OK:' + $path)",
-            name = name_e,
-            target = target_e,
-            args = args_e,
-            icon = icon_e,
-        ),
-    };
-
-    // Preserve Unicode desktop paths and stop before reporting success if COM
-    // or Save fails (the UI must not claim that a shortcut was created).
-    let script = format!(
-        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $ErrorActionPreference='Stop'; {script}"
-    );
-    let out = run_silent(
-        "powershell.exe",
-        &["-NoProfile", "-NonInteractive", "-Command", &script],
-    )
-    .ok_or_else(|| "powershell.exe не выполнил создание ярлыка".to_string())?;
-
-    if let Some(path) = out.lines().find_map(|l| l.strip_prefix("SHORTCUT_OK:")) {
-        Ok(path.trim().to_string())
-    } else {
-        Err(format!("Не удалось создать ярлык: {out}"))
+    let dir = match target {
+        ShortcutTarget::Desktop => desktop_dir(),
+        ShortcutTarget::StartMenu => start_menu_programs(),
     }
+    .ok_or_else(|| "Не нашёл папку для ярлыка".to_string())?;
+    if matches!(target, ShortcutTarget::StartMenu) {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Не удалось создать ярлык: {e}"))?;
+    }
+    let path = dir.join(format!("{name}.lnk"));
+    // Сбой COM или сохранения - ошибка: интерфейс не должен сообщать о
+    // ярлыке, которого нет.
+    crate::wincom::create_shortcut(&path, target_path, arguments, icon_path)?;
+    if matches!(target, ShortcutTarget::StartMenu) {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
+    }
+    Ok(path.to_string_lossy().to_string())
+}
+
+/// Ярлыки «Claude Desktop (proxy)» прежних версий запускали скрытый
+/// powershell.exe с claude-desktop-launch.ps1. Defender счёл такие запуски
+/// закреплением вредоноса - переписываем их на запуск самого Clod Helper
+/// (рабочий стол, меню «Пуск», закреплённые на панели задач). Фоном при
+/// старте; ошибки - в журнал.
+#[cfg(target_os = "windows")]
+pub fn migrate_claude_shortcuts() {
+    // Отладочная сборка не должна перенаправлять ярлыки на себя.
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let Ok(helper) = std::env::current_exe() else { return };
+    let helper = helper.to_string_lossy().to_string();
+    let pinned = dirs::config_dir().map(|d| d.join("Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar"));
+    for dir in [desktop_dir(), start_menu_programs(), pinned].into_iter().flatten() {
+        let path = dir.join("Claude Desktop (proxy).lnk");
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let Some(link) = crate::lnk::parse(&bytes, &dir) else { continue };
+        if !is_legacy_claude_launcher(&link) {
+            continue;
+        }
+        let icon = crate::claude_desktop::detect().map(|i| i.exe_path).unwrap_or_else(|| helper.clone());
+        match crate::wincom::create_shortcut(&path, &helper, crate::claude_desktop::LAUNCH_FLAG, &icon) {
+            Ok(()) => tracing::info!("ярлык Claude Desktop переведён на Clod Helper: {}", path.display()),
+            Err(e) => tracing::warn!("ярлык Claude Desktop не обновлён ({}): {e}", path.display()),
+        }
+    }
+}
+
+/// Ярлык прежних версий: conhost/powershell с лаунчером .ps1.
+#[cfg(any(target_os = "windows", test))]
+fn is_legacy_claude_launcher(link: &crate::lnk::Shortcut) -> bool {
+    let args = link.args.to_ascii_lowercase();
+    let target = link.target.to_ascii_lowercase();
+    args.contains("claude-desktop-launch.ps1")
+        && (target.ends_with("conhost.exe") || target.ends_with("powershell.exe"))
 }
 
 // ─── Резолв процессов в пути (для firewall-killswitch) ───────────
@@ -1484,54 +1477,60 @@ pub fn codex_main_exe() -> Option<PathBuf> {
     exe.exists().then_some(exe)
 }
 
-/// Найти все файлы с именем `name` рекурсивно в `dir` (для MSIX-рантаймов).
-/// Ограничиваем глубину и кол-во - WindowsApps может быть большой.
+/// Найти файлы с именем `name` (без учёта регистра) рекурсивно в `dir`
+/// (для MSIX-рантаймов), не больше 10 - WindowsApps может быть большой.
+/// Ссылки на папки не обходим.
 fn find_in_dir(dir: &std::path::Path, name: &str) -> Vec<String> {
-    let out = run_silent(
-        "powershell.exe",
-        &[
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &format!(
-                "Get-ChildItem -LiteralPath '{}' -Filter '{}' -Recurse -ErrorAction SilentlyContinue -File | Select-Object -First 10 -ExpandProperty FullName",
-                dir.to_string_lossy().replace('\'', "''"),
-                name.replace('\'', "''"),
-            ),
-        ],
-    );
-    match out {
-        Some(s) => s
-            .lines()
-            .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty())
-            .collect(),
-        None => Vec::new(),
+    fn walk(dir: &std::path::Path, name: &str, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        let mut subdirs = Vec::new();
+        for entry in entries.flatten() {
+            if out.len() >= 10 {
+                return;
+            }
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_dir() {
+                subdirs.push(entry.path());
+            } else if kind.is_file() && entry.file_name().to_string_lossy().eq_ignore_ascii_case(name) {
+                out.push(entry.path().to_string_lossy().to_string());
+            }
+        }
+        for sub in subdirs {
+            if out.len() >= 10 {
+                return;
+            }
+            walk(&sub, name, out);
+        }
     }
+    let mut out = Vec::new();
+    walk(dir, name, &mut out);
+    out
 }
 
-/// Все пути exe по имени (может вернуть несколько). Через PowerShell
-/// Get-Command с UTF-8-прелюдией: `where.exe` пишет в пайп OEM-866, и пути
-/// с кириллицей (профиль «Пётр») превращались в кашу → killswitch молча
-/// пропускал эти exe.
+/// Все пути exe по имени из PATH, по порядку (может вернуть несколько) -
+/// как Get-Command -All. Без внешних программ: `where.exe` писал в пайп
+/// OEM-866, и пути с кириллицей (профиль «Пётр») превращались в кашу.
 fn which_all(name: &str) -> Vec<String> {
-    let script = format!(
-        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; \
-         (Get-Command '{}' -All -ErrorAction SilentlyContinue -CommandType Application).Source",
-        name.replace('\'', "''"),
-    );
-    let out = run_silent(
-        "powershell.exe",
-        &["-NoProfile", "-NonInteractive", "-Command", &script],
-    );
-    match out {
-        Some(s) => s
-            .lines()
-            .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty() && l.to_lowercase().ends_with(".exe"))
-            .collect(),
-        None => Vec::new(),
+    let Some(path) = std::env::var_os("PATH") else { return Vec::new() };
+    which_in(&path, name)
+}
+
+fn which_in(path: &std::ffi::OsStr, name: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for dir in std::env::split_paths(path) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(name);
+        let text = candidate.to_string_lossy().to_string();
+        if candidate.is_file()
+            && text.to_lowercase().ends_with(".exe")
+            && !out.iter().any(|o| o.eq_ignore_ascii_case(&text))
+        {
+            out.push(text);
+        }
     }
+    out
 }
 
 // ─── helpers ─────────────────────────────────────────────────────
@@ -1546,19 +1545,6 @@ fn apply_no_window(cmd: &mut Command) {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = cmd;
-    }
-}
-
-fn run_silent(program: &str, args: &[&str]) -> Option<String> {
-    let mut cmd = Command::new(program);
-    cmd.args(args);
-    apply_no_window(&mut cmd);
-    let out = cmd.output().ok()?;
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() && !out.status.success() {
-        None
-    } else {
-        Some(s)
     }
 }
 
@@ -2351,5 +2337,46 @@ mod store_search_smoke {
             let found = super::search_with_hidden(q, &hidden);
             eprintln!("{q}: {:?}", found.iter().map(|f| (&f.name, &f.path)).collect::<Vec<_>>());
         }
+    }
+}
+
+/// Поиск exe без PowerShell (killswitch) и распознавание старых ярлыков.
+#[cfg(test)]
+mod native_lookup_tests {
+    use super::*;
+
+    #[test]
+    fn finds_files_recursively_and_in_path_order() {
+        let root = std::env::temp_dir().join(format!("clod-helper-find-test-{}", std::process::id()));
+        let (a, b) = (root.join("a"), root.join("b").join("deep"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("node.exe"), b"").unwrap();
+        std::fs::write(b.join("NODE.EXE"), b"").unwrap();
+        std::fs::write(b.join("node.txt"), b"").unwrap();
+        let found = find_in_dir(&root, "node.exe");
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found.iter().all(|f| f.to_lowercase().ends_with("node.exe")));
+
+        let path = std::env::join_paths([b.clone(), root.join("missing"), a.clone(), b.clone()]).unwrap();
+        let hits = which_in(&path, "node.exe");
+        assert_eq!(hits.len(), 2, "повторы PATH не дублируются: {hits:?}");
+        assert!(hits[0].starts_with(&*b.to_string_lossy()), "порядок PATH");
+        assert!(which_in(&path, "node.txt").is_empty(), "только .exe");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_claude_shortcut_is_recognized() {
+        let link = |target: &str, args: &str| crate::lnk::Shortcut { target: target.into(), args: args.into() };
+        assert!(is_legacy_claude_launcher(&link(
+            r"C:\Windows\System32\conhost.exe",
+            r#"--headless "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -File "C:\Users\u\AppData\Local\ClaudeDesktopProxy\claude-desktop-launch.ps1" -Port 8890 -ShowError"#,
+        )));
+        assert!(is_legacy_claude_launcher(&link(
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            r#"-File "C:\x\claude-desktop-launch.ps1" -Port 8889"#,
+        )));
+        assert!(!is_legacy_claude_launcher(&link(r"C:\Clod Helper\clod-helper.exe", "--launch-claude-desktop")));
     }
 }

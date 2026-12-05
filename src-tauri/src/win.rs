@@ -7,7 +7,8 @@
 //!   - реестр (winreg): политики Claude и браузеров, правила брандмауэра,
 //!     пакеты Store, обработчик ссылок tg://;
 //!   - иконки exe в PNG (SHDefExtractIcon + GDI).
-//! PowerShell остаётся только для действий с правами администратора.
+//! Действия с правами администратора - тоже без PowerShell: программа
+//! запускает сама себя через окно UAC (elevate.rs), запись - COM и winreg.
 
 use std::path::{Path, PathBuf};
 
@@ -110,6 +111,83 @@ pub fn string(root: &RegKey, path: &str, name: &str) -> Option<String> {
     open(root, path).ok()?.get_value::<String, _>(name).ok()
 }
 
+/// Запись политик в реестр (64-битное представление, как у прежних
+/// скриптов): HKLM в программе, `HKCU\<prefix>\…` в тестах.
+pub struct HiveStore {
+    root: RegKey,
+    prefix: String,
+}
+
+impl HiveStore {
+    pub fn machine() -> Self {
+        Self { root: hklm(), prefix: String::new() }
+    }
+
+    /// Тесты: все ключи - внутри `prefix` ветки `root`.
+    #[cfg(test)]
+    pub fn under(root: RegKey, prefix: &str) -> Self {
+        Self { root, prefix: prefix.trim_end_matches('\\').to_string() }
+    }
+
+    fn path(&self, key: &str) -> String {
+        if self.prefix.is_empty() {
+            key.to_string()
+        } else {
+            format!("{}\\{key}", self.prefix)
+        }
+    }
+}
+
+impl crate::regval::RegStore for HiveStore {
+    fn read(&self, key: &str, name: &str) -> RegValue {
+        value(&self.root, &self.path(key), name)
+    }
+
+    fn write_str(&self, key: &str, name: &str, data: &str) -> Result<(), String> {
+        use winreg::enums::KEY_ALL_ACCESS;
+        let path = self.path(key);
+        let (handle, _) = self
+            .root
+            .create_subkey_with_flags(&path, KEY_ALL_ACCESS | KEY_WOW64_64KEY)
+            .map_err(|e| format!("Не удалось открыть ключ реестра {path}: {e}"))?;
+        handle
+            .set_value(name, &data.to_string())
+            .map_err(|e| format!("Не удалось записать значение реестра {path}\\{name}: {e}"))
+    }
+
+    fn remove(&self, key: &str, name: &str) -> Result<(), String> {
+        use winreg::enums::KEY_SET_VALUE;
+        let path = self.path(key);
+        let handle = match self.root.open_subkey_with_flags(&path, KEY_SET_VALUE | KEY_WOW64_64KEY) {
+            Ok(h) => h,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("Не удалось открыть ключ реестра {path}: {e}")),
+        };
+        match handle.delete_value(name) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(format!("Не удалось удалить значение реестра {path}\\{name}: {e}"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn remove_key_if_empty(&self, key: &str) -> Result<(), String> {
+        let path = self.path(key);
+        let Ok(handle) = open(&self.root, &path) else { return Ok(()) };
+        let info = handle.query_info().map_err(|e| format!("Не удалось прочитать ключ реестра {path}: {e}"))?;
+        drop(handle);
+        if info.values == 0 && info.sub_keys == 0 {
+            match self.root.delete_subkey_with_flags(&path, KEY_WOW64_64KEY) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(format!("Не удалось удалить ключ реестра {path}: {e}"));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
 fn utf16_z(bytes: &[u8]) -> String {
     let words: Vec<u16> = bytes
         .chunks_exact(2)
@@ -198,15 +276,33 @@ fn send_environment_change(window: windows_sys::Win32::Foundation::HWND, timeout
     };
 }
 
-/// Правило брандмауэра Windows по имени (InstanceID) - строка вида
-/// «v2.33|Action=Block|Active=TRUE|Dir=Out|…». Читается без прав
-/// администратора. Err - нет доступа к хранилищу правил.
-pub fn firewall_rule(name: &str) -> Result<Option<String>, std::io::Error> {
-    let key = open(
-        &hklm(),
-        r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules",
-    )?;
-    Ok(key.get_value::<String, _>(name).ok())
+/// Хранилище правил брандмауэра Windows: записи вида
+/// «v2.33|Action=Block|Active=TRUE|Dir=Out|…», читаются без прав администратора.
+const FIREWALL_RULES: &str =
+    r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules";
+
+/// Все правила из хранилища брандмауэра: (InstanceID, запись). Правила,
+/// поставленные через COM, хранятся под GUID, поэтому свои ищем по группе
+/// (EmbedCtxt) и имени в записи. Err - нет доступа к хранилищу.
+pub fn firewall_rules() -> Result<Vec<(String, String)>, std::io::Error> {
+    use winreg::enums::RegType;
+    let key = open(&hklm(), FIREWALL_RULES)?;
+    Ok(key
+        .enum_values()
+        .flatten()
+        .filter(|(_, v)| v.vtype == RegType::REG_SZ)
+        .map(|(id, v)| (id, utf16_z(&v.bytes)))
+        .collect())
+}
+
+/// Окно с предупреждением (для режимов без интерфейса, например ярлыка
+/// Claude Desktop): заголовок и текст.
+pub fn message_box(title: &str, text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND};
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (title, text) = (wide(title), wide(text));
+    // SAFETY: строки с нулём живут до конца вызова; окна-владельца нет.
+    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING | MB_SETFOREGROUND) };
 }
 
 /// Установленные программы из «Приложений и возможностей» (ключи Uninstall
@@ -687,7 +783,9 @@ mod tests {
         let conns = established_tcp();
         println!("tcp: {} соединений за {:?}", conns.len(), t.elapsed());
         println!("claude: {:?}", store_packages("AnthropicPBC.Claude"));
-        println!("firewall sample: {:?}", firewall_rule("NETDIS-UPnPHost-Out-TCP"));
+        let t = std::time::Instant::now();
+        let rules = firewall_rules().map(|r| r.len());
+        println!("firewall: {rules:?} правил за {:?}", t.elapsed());
         let t = std::time::Instant::now();
         let png = exe_icon_png("C:\\Windows\\explorer.exe", 64);
         println!("icon: {:?} байт за {:?}", png.as_ref().map(Vec::len), t.elapsed());
