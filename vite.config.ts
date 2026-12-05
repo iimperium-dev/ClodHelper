@@ -43,8 +43,34 @@ function moveSourcemaps(): Plugin {
   };
 }
 
+/**
+ * Шрифты @fontsource подключаются парой woff2 + woff. WebView2 и WebKit
+ * всегда берут woff2, а woff только лежит в программе (~670 КБ). Убираем
+ * woff из собранного CSS и из dist.
+ */
+function dropWoffFallback(): Plugin {
+  return {
+    name: "drop-woff-fallback",
+    apply: "build",
+    generateBundle(_options, bundle) {
+      const woff = Object.keys(bundle).filter((f) => f.endsWith(".woff"));
+      if (woff.length === 0) return;
+      for (const item of Object.values(bundle)) {
+        if (item.type !== "asset" || !item.fileName.endsWith(".css")) continue;
+        const css = typeof item.source === "string" ? item.source : new TextDecoder().decode(item.source);
+        const out = css.replace(/,\s*url\([^)]*?\.woff\)\s*format\(["']woff["']\)/g, "");
+        if (/\.woff\)/.test(out)) {
+          this.error("drop-woff-fallback: в CSS остался woff без пары woff2");
+        }
+        item.source = out;
+      }
+      for (const f of woff) delete bundle[f];
+    },
+  };
+}
+
 export default defineConfig(async () => ({
-  plugins: [react(), tailwindcss(), moveSourcemaps()],
+  plugins: [react(), tailwindcss(), moveSourcemaps(), dropWoffFallback()],
 
   // Скрытые карты: файл есть, но в бандле нет ссылки на него.
   build: { sourcemap: "hidden" },
