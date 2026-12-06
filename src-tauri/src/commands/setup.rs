@@ -61,6 +61,8 @@ pub async fn claude_proxy_enable(app: AppHandle) -> Result<crate::claude_proxy::
     }
     crate::claude_proxy::check_bridge().await?;
     let policy = tokio::task::spawn_blocking(|| {
+        // macOS: лаунчер для ярлыка; на Windows ярлык запускает сам Clod Helper.
+        #[cfg(not(target_os = "windows"))]
         crate::claude_desktop::install_launcher()?;
         crate::claude_policy::enable()
     }).await.map_err(|e| e.to_string())??;

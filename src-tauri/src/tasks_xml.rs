@@ -5,13 +5,14 @@
 //! резервов, назначений и режима. XML ниже повторяет поле в поле и в том же
 //! порядке файл задачи, который записывал PowerShell (сверено с
 //! `%SystemRoot%\System32\Tasks\ClodBridge` и `schtasks /Query /XML`).
-//! Если schtasks отказал - прежний путь через PowerShell: он и задачу
-//! поставит, и вернёт понятный текст ошибки.
+//! Если schtasks отказал - тот же XML через COM Планировщика (ITaskService):
+//! он и задачу поставит, и вернёт понятный текст ошибки. PowerShell больше
+//! не запускается: Defender счёл его скрытые запуски закреплением вредоноса.
 
 use std::path::PathBuf;
 
 /// Пользователь в виде DOMAIN\user, как `$env:USERDOMAIN\$env:USERNAME`
-/// у PowerShell-регистрации.
+/// у прежней регистрации через PowerShell.
 fn task_user() -> Option<String> {
     let user = std::env::var("USERNAME").ok().filter(|u| !u.is_empty())?;
     Some(match std::env::var("USERDOMAIN") {
@@ -160,84 +161,30 @@ fn oem_to_string(bytes: &[u8]) -> String {
     String::from_utf16_lossy(&wide[..n.max(0) as usize])
 }
 
-/// Прежняя регистрация через PowerShell - запасной путь.
-fn register_via_powershell(name: &str, command: &str, arguments: &str) -> Result<(), String> {
-    let q = |s: &str| s.replace('\'', "''");
-    let script = format!(
-        "$user = \"$env:USERDOMAIN\\$env:USERNAME\"; \
-         $action = New-ScheduledTaskAction -Execute '{command}' -Argument '{arguments}'; \
-         $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user; \
-         $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries \
-           -StartWhenAvailable -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) \
-           -ExecutionTimeLimit (New-TimeSpan) -MultipleInstances IgnoreNew; \
-         $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited; \
-         Register-ScheduledTask -TaskName '{name}' -Action $action -Trigger $trigger \
-           -Settings $settings -Principal $principal -Force | Out-Null; \
-         Write-Output 'TASK_REGISTERED'",
-        command = q(command),
-        arguments = q(arguments),
-        name = q(name),
-    );
-    let out = super::run_ps_full(&script)
-        .ok_or_else(|| "powershell.exe не выполнил регистрацию задачи".to_string())?;
-    if !out.stdout.contains("TASK_REGISTERED") {
-        return Err(format!("Не удалось зарегистрировать задачу: {}", ps_reason(&out)));
-    }
-    Ok(())
-}
-
-/// Причина отказа PowerShell. Ошибка командлета приходит в stderr, а stdout
-/// пуст - раньше в отчёт уходило «Не удалось зарегистрировать задачу: » без
-/// текста. Пусто везде - хотя бы код выхода.
-pub(super) fn ps_reason(out: &super::PsOutput) -> String {
-    let first = |s: &str| {
-        s.lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            // Строки-указатели PowerShell («+ CategoryInfo», «At line:1») -
-            // шум, суть в первой строке ошибки.
-            .find(|l| !l.starts_with('+') && !l.starts_with("At line") && !l.starts_with("строка:"))
-            .map(str::to_string)
-    };
-    first(&out.stderr).or_else(|| first(&out.stdout)).unwrap_or_else(|| match (out.ok, out.code) {
-        (true, _) => "PowerShell не подтвердил регистрацию".to_string(),
-        (false, Some(c)) => format!("PowerShell завершился с кодом {c}"),
-        (false, None) => "PowerShell прерван".to_string(),
-    })
-}
-
 /// Зарегистрировать (или заменить) задачу `name`, которая при входе
 /// пользователя запускает `command arguments`.
 pub(crate) fn register_task(name: &str, command: &str, arguments: &str) -> Result<(), String> {
     match register_via_schtasks(name, command, arguments) {
         Ok(()) => Ok(()),
         Err(e) => {
-            tracing::warn!("регистрация задачи через schtasks не удалась ({e}), пробую PowerShell");
+            tracing::warn!("регистрация задачи через schtasks не удалась ({e}), пробую Планировщик через COM");
             // Оба пути отказали - в ошибку и ответ schtasks: часто он
             // точнее (нет прав, служба планировщика выключена).
-            register_via_powershell(name, command, arguments).map_err(|ps| format!("{ps} (schtasks: {e})"))
+            register_via_com(name, command, arguments)
+                .map_err(|com| format!("Не удалось зарегистрировать задачу: {com} (schtasks: {e})"))
         }
     }
+}
+
+/// Тот же XML через COM Планировщика - запасной путь.
+fn register_via_com(name: &str, command: &str, arguments: &str) -> Result<(), String> {
+    let user = task_user().ok_or("нет имени пользователя в окружении")?;
+    crate::wincom::register_task_xml(name, &task_xml(&user, command, arguments))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn ps(ok: bool, code: Option<i32>, stdout: &str, stderr: &str) -> super::super::PsOutput {
-        super::super::PsOutput { ok, code, stdout: stdout.into(), stderr: stderr.into() }
-    }
-
-    #[test]
-    fn ps_reason_is_never_empty() {
-        // Ошибка командлета - в stderr, первая содержательная строка.
-        let err = "Register-ScheduledTask : Отказано в доступе.\r\nстрока:1 знак:5\r\n+ CategoryInfo : PermissionDenied\r\n";
-        assert_eq!(ps_reason(&ps(false, Some(1), "", err)), "Register-ScheduledTask : Отказано в доступе.");
-        assert_eq!(ps_reason(&ps(false, Some(1), "\r\n", "")), "PowerShell завершился с кодом 1");
-        assert_eq!(ps_reason(&ps(true, Some(0), "", "")), "PowerShell не подтвердил регистрацию");
-        assert_eq!(ps_reason(&ps(false, None, "", "")), "PowerShell прерван");
-        assert_eq!(ps_reason(&ps(true, Some(0), "что-то иное", "")), "что-то иное");
-    }
 
     #[test]
     fn xml_escapes_paths_and_args() {

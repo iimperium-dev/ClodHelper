@@ -3,15 +3,14 @@
 //! программа, пошедшая мимо моста, получает отказ вместо утечки IP.
 //!   - macOS: pf, правила в своём якоре (resources/leak-guard.sh), служба
 //!     возвращает их после перезагрузки; одно системное окно пароля.
-//!   - Windows: исходящие правила брандмауэра Windows в своей группе
-//!     (resources/leak-guard.ps1) - постоянные сами по себе; одно окно UAC.
+//!   - Windows: исходящие правила брандмауэра Windows в своей группе -
+//!     постоянные сами по себе; одно окно UAC, правила ставит сама программа
+//!     с правами администратора через COM брандмауэра (elevate.rs).
 
 use serde::{Deserialize, Serialize};
 
 #[cfg(not(target_os = "windows"))]
 pub(crate) const SCRIPT: &str = include_str!("../resources/leak-guard.sh");
-#[cfg(target_os = "windows")]
-pub(crate) const SCRIPT: &str = include_str!("../resources/leak-guard.ps1");
 
 /// Сервисы, которые умеет закрывать защита. Codex - только на Windows: у
 /// OpenAI нет своих сетей, его защита - запрет UDP для exe (WebRTC), а pf на
@@ -162,13 +161,6 @@ pub fn status() -> Result<LeakGuardStatus, String> {
     Ok(probed(st))
 }
 
-/// programs.json для операций, которые зовут leak-guard.ps1 сами (политика
-/// Claude «Подключить»): пути exe кладутся рядом со скриптом.
-#[cfg(target_os = "windows")]
-pub fn programs_file() -> String {
-    programs_json(&programs())
-}
-
 /// Закрыт ли прямой выход для сервиса - по правилам, без живой проверки
 /// (для частых опросов статуса приложений).
 pub fn guards(service: &str) -> bool {
@@ -243,7 +235,56 @@ pub fn set(services: &str) -> Result<LeakGuardStatus, String> {
     confirm(services, status()?)
 }
 
-/// Имя (InstanceID) правила брандмауэра - как Get-LeakGuardRuleName в скрипте.
+/// Группа правил защиты в брандмауэре Windows. Группу «ClodHelper» целиком
+/// снимает прежний killswitch, смешивать их нельзя.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const GROUP: &str = "ClodHelper LeakGuard";
+
+/// Сети сервисов (официальные диапазоны; IPv4 и IPv6) - те же, что в
+/// leak-guard.sh для pf на macOS. У OpenAI нет своих сетей (общие облачные
+/// адреса) - у Codex только запрет UDP.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn nets(service: &str) -> &'static [&'static str] {
+    match service {
+        "claude" => &["160.79.104.0/21", "2607:6bc0::/48"],
+        "telegram" => &[
+            "149.154.160.0/20",
+            "91.108.0.0/16",
+            "91.105.192.0/23",
+            "95.161.64.0/20",
+            "185.76.151.0/24",
+            "2001:b28:f23d::/48",
+            "2001:b28:f23f::/48",
+            "2001:67c:4e8::/48",
+            "2a0a:f280::/32",
+        ],
+        _ => &[],
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn label(service: &str) -> &'static str {
+    match service {
+        "claude" => "Claude",
+        "telegram" => "Telegram",
+        "codex" => "Codex",
+        _ => "",
+    }
+}
+
+/// Отображаемые имена правил - те же, что ставил прежний leak-guard.ps1.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn net_title(service: &str) -> String {
+    format!("Clod Helper: защита от утечек ({})", label(service))
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn udp_title(service: &str) -> String {
+    format!("Clod Helper: защита от утечек ({}, WebRTC)", label(service))
+}
+
+/// Имя (InstanceID) правила у прежнего скрипта PowerShell
+/// (New-NetFirewallRule -Name). Правила из COM хранятся под GUID.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn rule_name(service: &str) -> String {
     format!("ClodHelper-LeakGuard-{service}")
@@ -257,22 +298,152 @@ fn rule_blocks(rule: &str) -> bool {
     ["Action=Block", "Active=TRUE", "Dir=Out"].iter().all(|f| fields.contains(f))
 }
 
-/// Windows: правила брандмауэра читаются без прав администратора - прямо из
-/// его хранилища в реестре (Get-NetFirewallRule через PowerShell - секунды).
-/// Сколько exe одного сервиса закрывает скрипт ($LeakGuardMaxPrograms).
+/// Сколько exe одного сервиса закрываем (текущая версия и ещё запущенная старая).
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const MAX_PROGRAMS: usize = 4;
 
-/// Имя правила «без UDP» для exe сервиса - как Get-LeakGuardUdpRuleName.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn udp_rule_name(service: &str, index: usize) -> String {
-    format!("ClodHelper-LeakGuard-{service}-udp-{index}")
+/// Правило из записи хранилища брандмауэра (поля Name, EmbedCtxt, App).
+#[cfg(any(target_os = "windows", test))]
+fn store_rule(id: &str, data: &str) -> crate::fwrule::FwRule {
+    let field = |key: &str| data.split('|').find_map(|f| f.strip_prefix(key)).map(str::to_string);
+    crate::fwrule::FwRule {
+        id: id.to_string(),
+        name: field("Name=").unwrap_or_default(),
+        group: field("EmbedCtxt=").unwrap_or_default(),
+        active_block: rule_blocks(data),
+        app: field("App="),
+    }
 }
 
-/// Путь программы из записи правила («…|App=C:\…\Claude.exe|…»).
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn rule_app(rule: &str) -> Option<&str> {
-    rule.split('|').find_map(|f| f.strip_prefix("App="))
+/// Своё ли правило защиты: (сервис, запрет UDP). Правила прежнего скрипта
+/// узнаём по InstanceID, новые (COM) - по группе и имени.
+#[cfg(any(target_os = "windows", test))]
+fn classify(rule: &crate::fwrule::FwRule) -> Option<(&'static str, bool)> {
+    for &service in ALL_SERVICES {
+        let id = rule_name(service);
+        if rule.id == id {
+            return Some((service, false));
+        }
+        let udp = rule.id.strip_prefix(&id).and_then(|rest| rest.strip_prefix("-udp-"));
+        if udp.is_some_and(|i| !i.is_empty() && i.chars().all(|c| c.is_ascii_digit())) {
+            return Some((service, true));
+        }
+    }
+    if rule.group != GROUP {
+        return None;
+    }
+    ALL_SERVICES.iter().find_map(|&service| {
+        if rule.name == net_title(service) {
+            Some((service, false))
+        } else if rule.name == udp_title(service) {
+            Some((service, true))
+        } else {
+            None
+        }
+    })
+}
+
+/// Все сервисы, которые знает защита на Windows (тесты - на любой ОС).
+#[cfg(any(target_os = "windows", test))]
+const ALL_SERVICES: &[&str] = &["claude", "telegram", "codex"];
+
+/// Сервисы под защитой (в каноничном порядке): сервис с сетями - по
+/// действующему правилу сетей, Codex - по действующему правилу «без UDP».
+#[cfg(any(target_os = "windows", test))]
+fn services_on(rules: &[crate::fwrule::FwRule]) -> String {
+    let mut on = Vec::new();
+    for &service in ALL_SERVICES {
+        let udp = nets(service).is_empty();
+        if rules.iter().any(|r| r.active_block && classify(r) == Some((service, udp))) {
+            on.push(service);
+        }
+    }
+    on.join(",")
+}
+
+/// Устарел ли запрет UDP: сервис защищён, его exe известен, но ни одно
+/// действующее правило «без UDP» не стоит на этот exe (обновился из Store
+/// или защиту включили, когда приложения ещё не было).
+#[cfg(any(target_os = "windows", test))]
+fn udp_stale(on: &[&str], programs: &[(&str, String)], rules: &[crate::fwrule::FwRule]) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for (service, exe) in programs {
+        let covered = rules.iter().any(|r| {
+            r.active_block
+                && classify(r) == Some((*service, true))
+                && r.app.as_deref().is_some_and(|app| app.eq_ignore_ascii_case(exe))
+        });
+        if on.contains(service) && !covered && !out.contains(service) {
+            out.push(service);
+        }
+    }
+    out.join(",")
+}
+
+/// Пути exe сервиса для запрета UDP: только существующие .exe с полным
+/// путём, без повторов (регистр не важен), не больше MAX_PROGRAMS.
+#[cfg(any(target_os = "windows", test))]
+fn service_programs(service: &str, programs: &[(String, String)], exists: &dyn Fn(&str) -> bool) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (s, path) in programs {
+        let p = std::path::Path::new(path);
+        let exe = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+        if s != service || !p.has_root() || !exe || !exists(path) {
+            continue;
+        }
+        if !out.iter().any(|o| o.eq_ignore_ascii_case(path)) {
+            out.push(path.clone());
+        }
+    }
+    out.truncate(MAX_PROGRAMS);
+    out
+}
+
+/// Какие правила поставить для `list` ("claude,telegram") и какой набор
+/// сервисов должен получиться - как Enable-LeakGuard прежнего скрипта.
+#[cfg(any(target_os = "windows", test))]
+fn plan(
+    list: &str,
+    programs: &[(String, String)],
+    exists: &dyn Fn(&str) -> bool,
+) -> Result<(Vec<crate::fwrule::NewRule>, String), String> {
+    let wanted: Vec<&str> = list.split(',').filter(|s| !s.is_empty()).collect();
+    if wanted.is_empty() || wanted.iter().any(|w| !ALL_SERVICES.contains(w)) {
+        return Err("Не выбраны сервисы для защиты.".into());
+    }
+    // Сервису без сетей (Codex) нужен exe - проверяем до того, как снять правила.
+    for service in &wanted {
+        if nets(service).is_empty() && service_programs(service, programs, exists).is_empty() {
+            return Err(format!("{} не найден на этом компьютере.", label(service)));
+        }
+    }
+    let mut rules = Vec::new();
+    let mut expected = Vec::new();
+    for &service in ALL_SERVICES.iter().filter(|s| wanted.contains(s)) {
+        if !nets(service).is_empty() {
+            rules.push(crate::fwrule::NewRule {
+                name: net_title(service),
+                description: "Запрещает прямой выход к сетям сервиса мимо прокси Clod Helper.".into(),
+                group: GROUP.into(),
+                remote: Some(nets(service).join(",")),
+                udp: false,
+                app: None,
+            });
+        }
+        for program in service_programs(service, programs, exists) {
+            rules.push(crate::fwrule::NewRule {
+                name: udp_title(service),
+                description: "Запрещает приложению UDP мимо прокси Clod Helper: WebRTC не раскроет настоящий IP."
+                    .into(),
+                group: GROUP.into(),
+                remote: None,
+                udp: true,
+                app: Some(program),
+            });
+        }
+        expected.push(service);
+    }
+    Ok((rules, expected.join(",")))
 }
 
 /// Текущие exe Claude Desktop и Codex, которым нужен запрет UDP.
@@ -288,70 +459,30 @@ fn programs() -> Vec<(&'static str, String)> {
     out
 }
 
-/// programs.json для скрипта: { "claude": [путь], "codex": [путь] }.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn programs_json(list: &[(&str, String)]) -> String {
-    let mut map = serde_json::Map::new();
-    for (service, path) in list {
-        map.entry(service.to_string())
-            .or_insert_with(|| serde_json::Value::Array(Vec::new()))
-            .as_array_mut()
-            .map(|a| a.push(serde_json::Value::String(path.clone())));
-    }
-    serde_json::Value::Object(map).to_string()
+/// Пути exe для elevated-операции (политика Claude «Подключить» включает
+/// защиту в том же окне UAC).
+#[cfg(target_os = "windows")]
+pub fn program_list() -> Vec<(String, String)> {
+    programs().into_iter().map(|(s, p)| (s.to_string(), p)).collect()
 }
 
-/// Устарел ли запрет UDP: сервис защищён, его exe известен, но ни одно
-/// действующее правило «без UDP» не стоит на этот exe (обновился из Store
-/// или защиту включили, когда приложения ещё не было).
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn udp_stale(on: &[&str], programs: &[(&str, String)], rules: &dyn Fn(&str) -> Option<String>) -> String {
-    let mut out: Vec<&str> = Vec::new();
-    for (service, exe) in programs {
-        let covered = (0..MAX_PROGRAMS).any(|i| {
-            rules(&udp_rule_name(service, i)).is_some_and(|r| {
-                rule_blocks(&r) && rule_app(&r).is_some_and(|app| app.eq_ignore_ascii_case(exe))
-            })
-        });
-        if on.contains(service) && !covered && !out.contains(service) {
-            out.push(service);
-        }
+/// Свои правила: из хранилища брандмауэра в реестре (читается без прав,
+/// за миллисекунды); хранилище закрыто - спросим сам брандмауэр (COM).
+#[cfg(target_os = "windows")]
+fn guard_rules() -> Result<Vec<crate::fwrule::FwRule>, String> {
+    match crate::win::firewall_rules() {
+        Ok(all) => Ok(all
+            .iter()
+            .filter(|(id, data)| id.starts_with("ClodHelper-LeakGuard-") || data.contains(&format!("|EmbedCtxt={GROUP}|")))
+            .map(|(id, data)| store_rule(id, data))
+            .collect()),
+        Err(_) => crate::wincom::group_rules(GROUP).map_err(|e| format!("Защита от утечек: {e}")),
     }
-    out.join(",")
 }
 
 #[cfg(target_os = "windows")]
 fn status_raw() -> Result<LeakGuardStatus, String> {
-    let read = |name: &str| crate::win::firewall_rule(name);
-    let mut on = Vec::new();
-    for &service in SERVICES {
-        // Сервис с сетями - по правилу сетей; Codex - по правилу «без UDP».
-        let names: Vec<String> = if service == "codex" {
-            (0..MAX_PROGRAMS).map(|i| udp_rule_name(service, i)).collect()
-        } else {
-            vec![rule_name(service)]
-        };
-        let mut active = false;
-        for name in &names {
-            match read(name) {
-                Ok(Some(rule)) if rule_blocks(&rule) => {
-                    active = true;
-                    break;
-                }
-                Ok(_) => {}
-                // Хранилище закрыто для чтения - спросим сам брандмауэр.
-                Err(_) => {
-                    let payload = crate::elevate::read_status(SCRIPT, "-Action Status")
-                        .map_err(|e| format!("Защита от утечек: {e}"))?;
-                    return parse(&payload);
-                }
-            }
-        }
-        if active {
-            on.push(service);
-        }
-    }
-    let services = on.join(",");
+    let services = services_on(&guard_rules()?);
     Ok(LeakGuardStatus {
         enabled: !services.is_empty(),
         auto_restore: !services.is_empty(),
@@ -366,7 +497,8 @@ fn status_raw() -> Result<LeakGuardStatus, String> {
 #[cfg(target_os = "windows")]
 fn with_stale(mut st: LeakGuardStatus) -> LeakGuardStatus {
     let on: Vec<&str> = st.services.split(',').filter(|s| !s.is_empty()).collect();
-    st.stale = udp_stale(&on, &programs(), &|name| crate::win::firewall_rule(name).ok().flatten());
+    let rules = guard_rules().unwrap_or_default();
+    st.stale = udp_stale(&on, &programs(), &rules);
     st
 }
 
@@ -396,17 +528,8 @@ pub fn refresh_if_stale(_service: &str) {}
 #[cfg(target_os = "windows")]
 pub fn set(services: &str) -> Result<LeakGuardStatus, String> {
     // services уже проверен normalize(): только известные имена и запятая.
-    let arguments = if services.is_empty() {
-        "-Action Disable".to_string()
-    } else {
-        format!("-Action Enable -Services {services}")
-    };
-    let programs = programs_json(&programs());
-    let outcome = crate::elevate::run(
-        "leak-guard",
-        &[("leak-guard.ps1", SCRIPT), ("programs.json", &programs)],
-        &arguments,
-    )?;
+    let request = crate::elevate::Request::LeakGuard { services: services.to_string(), programs: program_list() };
+    let outcome = crate::elevate::run("leak-guard", &request)?;
     if outcome.cancelled {
         return Err("Запрос прав администратора отменён".into());
     }
@@ -415,6 +538,38 @@ pub fn set(services: &str) -> Result<LeakGuardStatus, String> {
         .ok_or_else(|| "Не удалось изменить правила брандмауэра с правами администратора".to_string())?;
     parse(&payload)?;
     confirm(services, status()?)
+}
+
+/// Правила брандмауэра (в elevated-процессе) - перенос Enable-LeakGuard и
+/// Disable-LeakGuard прежнего leak-guard.ps1: с чистого листа (и смена набора
+/// сервисов, и починка правил, изменённых вручную), затем проверка по самому
+/// брандмауэру.
+#[cfg(target_os = "windows")]
+pub(crate) fn apply_elevated(services: &str, programs: &[(String, String)]) -> Result<LeakGuardStatus, String> {
+    let current = || crate::wincom::group_rules(GROUP).map(|rules| services_on(&rules));
+    if services.is_empty() {
+        let _ = crate::wincom::remove_group(GROUP);
+        if !current()?.is_empty() {
+            return Err("Не удалось снять правила брандмауэра.".into());
+        }
+    } else {
+        let (rules, expected) = plan(services, programs, &|p| std::path::Path::new(p).is_file())?;
+        let _ = crate::wincom::remove_group(GROUP);
+        for rule in &rules {
+            crate::wincom::add_rule(rule)?;
+        }
+        if current()? != expected {
+            return Err("Не удалось включить правила брандмауэра.".into());
+        }
+    }
+    let services = current()?;
+    Ok(LeakGuardStatus {
+        enabled: !services.is_empty(),
+        auto_restore: !services.is_empty(),
+        services,
+        verified: None,
+        stale: String::new(),
+    })
 }
 
 #[cfg(test)]
@@ -471,75 +626,131 @@ mod tests {
         assert!(!rule_blocks("v2.33|Action=Block|Active=FALSE|Dir=Out|"), "выключенное правило не защищает");
         assert!(!rule_blocks("v2.33|Action=Allow|Active=TRUE|Dir=Out|"));
         assert!(!rule_blocks("v2.33|Action=Block|Active=TRUE|Dir=In|"));
-        // Имя правила - то же, что создаёт скрипт Windows.
-        let ps = include_str!("../resources/leak-guard.ps1");
-        assert!(ps.contains("\"ClodHelper-LeakGuard-$Service\""));
         assert_eq!(rule_name("claude"), "ClodHelper-LeakGuard-claude");
     }
 
-    /// Запрет UDP (WebRTC): имена правил как в скрипте, путь exe из записи
-    /// брандмауэра, «устарело» - когда ни одно правило не стоит на нынешний exe.
+    /// Правила прежнего скрипта (InstanceID) и новые из COM (GUID, узнаём по
+    /// группе и имени) считаются одинаково.
+    #[test]
+    fn old_and_new_rules_are_recognized() {
+        let net = "v2.33|Action=Block|Active=TRUE|Dir=Out|RA4=160.79.104.0/255.255.248.0|Name=Clod Helper: защита от утечек (Claude)|Desc=x|EmbedCtxt=ClodHelper LeakGuard|";
+        let old = store_rule("ClodHelper-LeakGuard-claude", net);
+        let new = store_rule("{0A1B2C3D-0000-0000-0000-000000000000}", net);
+        assert_eq!(classify(&old), Some(("claude", false)));
+        assert_eq!(classify(&new), Some(("claude", false)));
+        let udp = "v2.33|Action=Block|Active=TRUE|Dir=Out|Protocol=17|App=C:\\Codex\\ChatGPT.exe|Name=Clod Helper: защита от утечек (Codex, WebRTC)|EmbedCtxt=ClodHelper LeakGuard|";
+        assert_eq!(classify(&store_rule("ClodHelper-LeakGuard-codex-udp-2", udp)), Some(("codex", true)));
+        assert_eq!(classify(&store_rule("{X}", udp)), Some(("codex", true)));
+        assert_eq!(store_rule("{X}", udp).app.as_deref(), Some("C:\\Codex\\ChatGPT.exe"));
+        // Чужая группа с похожим именем и правила killswitch - не наши.
+        let foreign = "v2.33|Action=Block|Active=TRUE|Dir=Out|Name=Clod Helper: защита от утечек (Claude)|EmbedCtxt=Other|";
+        assert_eq!(classify(&store_rule("{Y}", foreign)), None);
+        assert_eq!(classify(&store_rule("ClodHelper-LeakGuard-claude-udp-", foreign)), None, "без номера - не имя скрипта");
+
+        assert_eq!(services_on(&[old.clone(), store_rule("{X}", udp)]), "claude,codex");
+        let off = store_rule("{Z}", &net.replace("Active=TRUE", "Active=FALSE"));
+        assert_eq!(services_on(&[off]), "", "выключенное правило не защищает");
+        // Сервис с сетями - только по правилу сетей.
+        let claude_udp = udp.replace("(Codex, WebRTC)", "(Claude, WebRTC)");
+        assert_eq!(services_on(&[store_rule("{U}", &claude_udp)]), "");
+    }
+
+    /// Запрет UDP (WebRTC): «устарело» - когда ни одно правило не стоит на
+    /// нынешний exe.
     #[test]
     fn udp_rules_follow_the_current_exe() {
-        let ps = include_str!("../resources/leak-guard.ps1");
-        assert!(ps.contains("\"ClodHelper-LeakGuard-$Service-udp-$Index\""));
-        assert!(ps.contains("$script:LeakGuardMaxPrograms = 4"), "MAX_PROGRAMS = скрипт");
-        assert_eq!(udp_rule_name("codex", 0), "ClodHelper-LeakGuard-codex-udp-0");
-
         let new = r"C:\Program Files\WindowsApps\AnthropicPBC.Claude_2.0_x64__x\app\Claude.exe";
         let old = r"C:\Program Files\WindowsApps\AnthropicPBC.Claude_1.0_x64__x\app\Claude.exe";
-        let rule = |app: &str, active: &str| {
-            format!("v2.33|Action=Block|Active={active}|Dir=Out|Protocol=17|App={app}|Name=x|")
+        let rule = |id: &str, app: &str, active: &str| {
+            store_rule(
+                id,
+                &format!("v2.33|Action=Block|Active={active}|Dir=Out|Protocol=17|App={app}|Name=Clod Helper: защита от утечек (Claude, WebRTC)|EmbedCtxt=ClodHelper LeakGuard|"),
+            )
         };
-        assert_eq!(rule_app(&rule(new, "TRUE")), Some(new));
         let programs = vec![("claude", new.to_string())];
-        let only = |name: &'static str, r: String| move |n: &str| (n == name).then(|| r.clone());
-
-        let fresh = only("ClodHelper-LeakGuard-claude-udp-0", rule(&new.to_uppercase(), "TRUE"));
+        let fresh = [rule("ClodHelper-LeakGuard-claude-udp-0", &new.to_uppercase(), "TRUE")];
         assert_eq!(udp_stale(&["claude"], &programs, &fresh), "", "регистр пути не важен");
-        let moved = only("ClodHelper-LeakGuard-claude-udp-1", rule(new, "TRUE"));
-        assert_eq!(udp_stale(&["claude"], &programs, &moved), "", "любое из правил сервиса");
-        let updated = only("ClodHelper-LeakGuard-claude-udp-0", rule(old, "TRUE"));
-        assert_eq!(udp_stale(&["claude"], &programs, &updated), "claude", "приложение обновилось из Store");
-        let off = only("ClodHelper-LeakGuard-claude-udp-0", rule(new, "FALSE"));
-        assert_eq!(udp_stale(&["claude"], &programs, &off), "claude", "выключенное правило не защищает");
-        let none = |_: &str| None;
-        assert_eq!(udp_stale(&["claude"], &programs, &none), "claude", "защиту включили до установки приложения");
-        assert_eq!(udp_stale(&["telegram"], &programs, &none), "", "без защиты сервиса нечего обновлять");
-        assert_eq!(udp_stale(&["claude"], &[], &none), "", "приложение не найдено");
+        assert_eq!(udp_stale(&["claude"], &programs, &[rule("{G}", new, "TRUE")]), "", "правило из COM");
+        assert_eq!(udp_stale(&["claude"], &programs, &[rule("{G}", old, "TRUE")]), "claude", "приложение обновилось из Store");
+        assert_eq!(udp_stale(&["claude"], &programs, &[rule("{G}", new, "FALSE")]), "claude", "выключенное правило не защищает");
+        assert_eq!(udp_stale(&["claude"], &programs, &[]), "claude", "защиту включили до установки приложения");
+        assert_eq!(udp_stale(&["telegram"], &programs, &[]), "", "без защиты сервиса нечего обновлять");
+        assert_eq!(udp_stale(&["claude"], &[], &[]), "", "приложение не найдено");
+    }
 
-        let json: serde_json::Value =
-            serde_json::from_str(&programs_json(&[("claude", new.into()), ("codex", "C:\\c.exe".into())])).unwrap();
-        assert_eq!(json["claude"][0], new);
-        assert_eq!(json["codex"][0], "C:\\c.exe");
+    /// План правил - как Enable-LeakGuard прежнего скрипта.
+    #[test]
+    fn rules_plan_matches_the_former_script() {
+        let exists = |p: &str| !p.contains("missing");
+        let programs = vec![
+            ("claude".to_string(), "C:\\A\\Claude.exe".to_string()),
+            ("claude".to_string(), "c:\\a\\CLAUDE.EXE".to_string()),
+            ("claude".to_string(), "relative\\Claude.exe".to_string()),
+            ("claude".to_string(), "C:\\A\\claude.txt".to_string()),
+            ("claude".to_string(), "C:\\missing\\Claude.exe".to_string()),
+            ("codex".to_string(), "C:\\Codex\\ChatGPT.exe".to_string()),
+        ];
+        let (rules, expected) = plan("telegram,claude,codex", &programs, &exists).unwrap();
+        assert_eq!(expected, "claude,telegram,codex", "каноничный порядок");
+        let names: Vec<&str> = rules.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Clod Helper: защита от утечек (Claude)",
+                "Clod Helper: защита от утечек (Claude, WebRTC)",
+                "Clod Helper: защита от утечек (Telegram)",
+                "Clod Helper: защита от утечек (Codex, WebRTC)",
+            ]
+        );
+        assert_eq!(rules[0].remote.as_deref(), Some("160.79.104.0/21,2607:6bc0::/48"));
+        assert!(!rules[0].udp && rules[0].app.is_none());
+        assert!(rules[1].udp && rules[1].remote.is_none());
+        assert_eq!(rules[1].app.as_deref(), Some("C:\\A\\Claude.exe"), "один путь без повторов, только .exe");
+        assert!(rules.iter().all(|r| r.group == "ClodHelper LeakGuard"));
+        // Снова распознаются своими же проверками.
+        let back: Vec<_> = rules
+            .iter()
+            .map(|r| crate::fwrule::FwRule {
+                name: r.name.clone(),
+                group: r.group.clone(),
+                active_block: true,
+                app: r.app.clone(),
+                ..Default::default()
+            })
+            .collect();
+        assert_eq!(services_on(&back), "claude,telegram,codex");
+
+        let many: Vec<(String, String)> =
+            (0..6).map(|i| ("claude".to_string(), format!("C:\\v{i}\\Claude.exe"))).collect();
+        assert_eq!(plan("claude", &many, &exists).unwrap().0.len(), 1 + MAX_PROGRAMS);
+
+        assert_eq!(plan("", &[], &exists).unwrap_err(), "Не выбраны сервисы для защиты.");
+        assert_eq!(plan("claude,evil", &[], &exists).unwrap_err(), "Не выбраны сервисы для защиты.");
+        assert_eq!(plan("codex", &[], &exists).unwrap_err(), "Codex не найден на этом компьютере.");
+        assert_eq!(plan("claude", &[], &exists).unwrap().0.len(), 1, "без exe - только правило сетей");
     }
 
     /// Сети одинаковы в pf-скрипте macOS и в правилах брандмауэра Windows.
     #[test]
     fn mac_and_windows_block_the_same_networks() {
         let sh = include_str!("../resources/leak-guard.sh");
-        let ps = include_str!("../resources/leak-guard.ps1");
         for service in NET_SERVICES {
             let sh_line = sh
                 .lines()
                 .find(|l| l.contains(&format!("*,{service},*)")))
                 .expect("сети сервиса в leak-guard.sh");
-            let ps_line = ps
-                .lines()
-                .find(|l| l.trim_start().starts_with(&format!("{service} = @(")))
-                .expect("сети сервиса в leak-guard.ps1");
-            let nets = |l: &str| {
-                let mut v: Vec<String> = l
-                    .split(|c: char| !(c.is_ascii_hexdigit() || matches!(c, '.' | ':' | '/')))
-                    .filter(|t| t.contains('/') && (t.contains('.') || t.contains(':')))
-                    .map(String::from)
-                    .collect();
-                v.sort();
-                v
-            };
-            assert!(!nets(sh_line).is_empty());
-            assert_eq!(nets(sh_line), nets(ps_line), "сети {service}");
+            let mut from_sh: Vec<String> = sh_line
+                .split(|c: char| !(c.is_ascii_hexdigit() || matches!(c, '.' | ':' | '/')))
+                .filter(|t| t.contains('/') && (t.contains('.') || t.contains(':')))
+                .map(String::from)
+                .collect();
+            from_sh.sort();
+            let mut from_rust: Vec<String> = nets(service).iter().map(|s| s.to_string()).collect();
+            from_rust.sort();
+            assert!(!from_sh.is_empty());
+            assert_eq!(from_sh, from_rust, "сети {service}");
         }
+        assert!(nets("codex").is_empty());
     }
 
     /// Живой статус: cargo test live_leak_guard -- --ignored --nocapture

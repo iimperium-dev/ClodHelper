@@ -298,7 +298,7 @@ fn rules_json(s: &crate::settings::Settings) -> serde_json::Value {
 /// Только ключ реестра, без скана процессов: состояние тут не нужно.
 #[cfg(target_os = "windows")]
 pub fn is_registered() -> bool {
-    registered_in_cache().unwrap_or_else(|| status_via_powershell().registered)
+    registered_in_cache().unwrap_or_else(|| status_via_scheduler().registered)
 }
 
 /// Все прокси пула → повторяемые `--upstream`. ПОРЯДОК СВЯЩЕНЕН: индексы
@@ -357,7 +357,7 @@ pub fn status() -> BridgeTaskStatus {
                 .into(),
             ),
         },
-        None => status_via_powershell(),
+        None => status_via_scheduler(),
     }
 }
 
@@ -388,23 +388,13 @@ fn task_xml() -> Option<String> {
     Some(String::from_utf16_lossy(&words).trim_start_matches('\u{feff}').to_string())
 }
 
+/// Запасной путь, когда реестр не ответил: сам Планировщик через COM
+/// (раньше - Get-ScheduledTask в PowerShell). Состояние - те же слова.
 #[cfg(target_os = "windows")]
-fn status_via_powershell() -> BridgeTaskStatus {
-    let script = format!(
-        "$t = Get-ScheduledTask -TaskName '{TASK_NAME}' -ErrorAction SilentlyContinue; \
-         if ($t) {{ Write-Output ('TASK_STATE:' + $t.State) }} else {{ Write-Output 'TASK_MISSING' }}"
-    );
-    let out = run_ps(&script).unwrap_or_default();
-    if let Some(state) = out.lines().find_map(|l| l.trim().strip_prefix("TASK_STATE:")) {
-        BridgeTaskStatus {
-            registered: true,
-            state: Some(state.trim().to_string()),
-        }
-    } else {
-        BridgeTaskStatus {
-            registered: false,
-            state: None,
-        }
+fn status_via_scheduler() -> BridgeTaskStatus {
+    match crate::wincom::task_state(TASK_NAME) {
+        Ok(Some(state)) => BridgeTaskStatus { registered: true, state: Some(state) },
+        _ => BridgeTaskStatus { registered: false, state: None },
     }
 }
 
@@ -718,8 +708,8 @@ pub fn register(proxy_url: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Регистрация задачи: XML через schtasks (доли секунды), при отказе - как
-/// раньше через PowerShell (~2 с): он же даёт понятный текст ошибки.
+/// Регистрация задачи: XML через schtasks (доли секунды), при отказе - тот
+/// же XML через COM Планировщика: он же даёт понятный текст ошибки.
 #[cfg(target_os = "windows")]
 #[path = "tasks_xml.rs"]
 mod xml;
@@ -727,23 +717,13 @@ mod xml;
 pub(crate) use xml::register_task;
 
 /// Запустить задачу (мост поднимется скрыто). schtasks - десятки
-/// миллисекунд против ~2 с у Start-ScheduledTask; при отказе - PowerShell
-/// ради понятного текста ошибки.
+/// миллисекунд; при отказе - COM Планировщика ради понятного текста ошибки.
 #[cfg(target_os = "windows")]
 pub fn start() -> Result<(), String> {
     if schtasks(&["/Run", "/TN", TASK_NAME]) {
         return Ok(());
     }
-    let script = format!(
-        "Start-ScheduledTask -TaskName '{TASK_NAME}'; Write-Output 'TASK_STARTED'"
-    );
-    let out = run_ps_full(&script)
-        .ok_or_else(|| "powershell.exe не выполнил запуск задачи".to_string())?;
-    if out.stdout.contains("TASK_STARTED") {
-        Ok(())
-    } else {
-        Err(format!("Не удалось запустить задачу: {}", xml::ps_reason(&out)))
-    }
+    crate::wincom::run_task(TASK_NAME).map_err(|e| format!("Не удалось запустить задачу: {e}"))
 }
 
 /// schtasks.exe без окна; true - код выхода 0.
@@ -786,54 +766,6 @@ pub fn migrate_from_startup_vbs() {
         Ok(()) => tracing::info!("миграция автозапуска: Startup .vbs → задача {TASK_NAME}"),
         Err(e) => tracing::warn!("миграция автозапуска не удалась: {e}"),
     }
-}
-
-#[cfg(target_os = "windows")]
-fn run_ps(script: &str) -> Option<String> {
-    run_ps_full(script).map(|o| o.stdout)
-}
-
-/// Итог PowerShell: успех, stdout и stderr (там текст ошибки командлета).
-#[cfg(target_os = "windows")]
-pub(crate) struct PsOutput {
-    pub ok: bool,
-    pub code: Option<i32>,
-    pub stdout: String,
-    pub stderr: String,
-}
-
-#[cfg(target_os = "windows")]
-pub(crate) fn run_ps_full(script: &str) -> Option<PsOutput> {
-    use std::process::Command;
-    // UTF-8-прелюдия обязательна: PowerShell 5.1 пишет в пайп OEM-кодировкой
-    // (cp866 на русской Windows), и from_utf8_lossy превращает кириллицу
-    // (пути профиля, тексты ошибок) в кашу U+FFFD.
-    let script = format!(
-        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; \
-         $OutputEncoding=[System.Text.Encoding]::UTF8; {script}"
-    );
-    let mut cmd = Command::new("powershell.exe");
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        script.as_str(),
-    ]);
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let out = cmd.output().ok()?;
-    Some(PsOutput {
-        ok: out.status.success(),
-        code: out.status.code(),
-        stdout: String::from_utf8_lossy(&out.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
-    })
 }
 
 #[cfg(not(target_os = "windows"))]

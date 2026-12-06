@@ -58,6 +58,10 @@ mod vpn;
 mod usage;
 #[cfg(target_os = "windows")]
 mod win;
+#[cfg(target_os = "windows")]
+mod wincom;
+#[cfg(any(target_os = "windows", test))]
+mod fwrule;
 
 use tauri::{
     tray::{MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -65,8 +69,19 @@ use tauri::{
 };
 
 /// Служебные CLI-режимы, которые отрабатывают и выходят без GUI
-/// (LaunchAgent переменных прокси). None - обычный запуск приложения.
+/// (LaunchAgent переменных прокси; на Windows - операция с правами
+/// администратора и ярлык Claude Desktop). None - обычный запуск приложения.
 pub fn cli_mode() -> Option<i32> {
+    #[cfg(target_os = "windows")]
+    {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if let Some(code) = elevate::cli(&args) {
+            return Some(code);
+        }
+        if let Some(code) = claude_desktop::launch_cli(&args) {
+            return Some(code);
+        }
+    }
     #[cfg(not(target_os = "windows"))]
     {
         let args: Vec<String> = std::env::args().collect();
@@ -335,6 +350,9 @@ pub fn run() {
             // Миграция старых установок: .vbs в Startup → задача Планировщика
             // с автоперезапуском. Фоново - PS-вызовы медленные, UI не ждёт.
             std::thread::spawn(tasks::migrate_from_startup_vbs);
+            // Ярлыки Claude Desktop прежних версий запускали powershell.exe.
+            #[cfg(target_os = "windows")]
+            std::thread::spawn(apps::migrate_claude_shortcuts);
 
             // Мост обновляется вместе с приложением: встроенный новее
             // установленного - тихо заменить (перезапуск моста ~1 с).
