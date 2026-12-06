@@ -1,6 +1,6 @@
 [package]
 name = "clod-helper"
-version = "0.9.6"
+version = "0.9.7"
 description = "Установщик Claude Code и Claude Desktop через прокси"
 authors = ["iimperium"]
 edition = "2021"
@@ -70,6 +70,19 @@ windows-sys = { version = "0.61", features = [
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
+] }
+# COM без PowerShell: правила брандмауэра (INetFwPolicy2), Планировщик
+# (ITaskService), ярлыки (IShellLinkW). Крейт уже приходит с Tauri
+# (webview2-com), сборка не тяжелеет. Запуск powershell.exe из программы
+# Defender принимал за закрепление вредоноса (Behavior:Win32/Persistence).
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_NetworkManagement_WindowsFirewall",
+  "Win32_System_Com",
+  "Win32_System_Ole",
+  "Win32_System_TaskScheduler",
+  "Win32_System_Variant",
+  "Win32_UI_Shell",
 ] }
 # Одна копия программы: повторный запуск (ярлык, автозапуск) не плодит
 # второй значок в трее, а показывает уже запущенную.

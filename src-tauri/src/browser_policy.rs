@@ -3,17 +3,15 @@
 //! через мост, даже открытый из Dock или меню «Пуск».
 //!   - macOS: управляемые настройки (resources/browser-proxy-policy.sh),
 //!     одна системная просьба пароля, как у Claude;
-//!   - Windows: HKLM\SOFTWARE\Policies\<браузер>
-//!     (resources/browser-proxy-policy.ps1), одно окно UAC.
+//!   - Windows: HKLM\SOFTWARE\Policies\<браузер>, одно окно UAC: запись
+//!     делает сама программа с правами администратора (elevate.rs).
 
 use serde::{Deserialize, Serialize};
 
-use crate::regval::RegValue;
+use crate::regval::{RegStore, RegValue};
 
 #[cfg(not(target_os = "windows"))]
 const SCRIPT: &str = include_str!("../resources/browser-proxy-policy.sh");
-#[cfg(target_os = "windows")]
-const SCRIPT: &str = include_str!("../resources/browser-proxy-policy.ps1");
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct BrowserPolicyStatus {
@@ -146,7 +144,8 @@ fn policy_domain_known(domain: &str) -> Option<()> {
     .then_some(())
 }
 
-/// Windows: ключ политик браузера в HKLM (как в browser-proxy-policy.ps1).
+/// Windows: ключ политик браузера в HKLM (те же, что у прежнего скрипта
+/// browser-proxy-policy.ps1).
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn policy_key(domain: &str) -> Option<&'static str> {
     Some(match domain {
@@ -169,7 +168,7 @@ const LEGACY_PROXY: [&str; 5] = ["ProxyMode", "ProxyServerMode", "ProxyServer", 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const FOREIGN: &str = "У браузера уже есть чужая политика прокси - Clod Helper её не меняет.";
 
-/// Значение ProxySettings, которое пишет Helper (байт в байт как скрипт).
+/// Значение ProxySettings, которое пишет Helper (байт в байт как прежний скрипт).
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn proxy_settings(server: &str) -> String {
     if let Some(url) = server.strip_prefix("pac:") {
@@ -189,14 +188,14 @@ fn original_ok(v: &RegValue, proxy_settings: bool) -> bool {
     }
 }
 
-/// Состояние по значениям реестра - те же правила, что Get-BrowserPolicyStatus
-/// в browser-proxy-policy.ps1 (запись по-прежнему делает скрипт с правами).
+/// Запись владения: (вход моста, исходный ProxySettings, исходный
+/// WebRtcIPHandling); None - записи нет.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn status_from(proxy: &RegValue, webrtc: &RegValue, legacy: bool, owner: &RegValue) -> Result<BrowserPolicyStatus, String> {
+fn owned(owner: &RegValue) -> Result<Option<(String, RegValue, RegValue)>, String> {
     let damaged = || "Запись владения политикой браузера повреждена; политика не изменена.".to_string();
-    let state = match owner {
-        RegValue::Absent => None,
-        RegValue::Other(_) => return Err(damaged()),
+    match owner {
+        RegValue::Absent => Ok(None),
+        RegValue::Other(_) => Err(damaged()),
         RegValue::Str(json) => {
             let v: serde_json::Value = serde_json::from_str(json).map_err(|_| damaged())?;
             let server = v["server"].as_str().unwrap_or_default().to_string();
@@ -211,9 +210,16 @@ fn status_from(proxy: &RegValue, webrtc: &RegValue, legacy: bool, owner: &RegVal
             {
                 return Err(damaged());
             }
-            Some((server, orig_proxy, orig_webrtc))
+            Ok(Some((server, orig_proxy, orig_webrtc)))
         }
-    };
+    }
+}
+
+/// Состояние по значениям реестра - те же правила, что Get-BrowserPolicyStatus
+/// прежнего browser-proxy-policy.ps1.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn status_from(proxy: &RegValue, webrtc: &RegValue, legacy: bool, owner: &RegValue) -> Result<BrowserPolicyStatus, String> {
+    let state = owned(owner)?;
     // PAC («Сайты» в этом браузере) WebRTC не трогает - наше там значение
     // исходное; «весь трафик» - запрет UDP мимо прокси (как в скрипте).
     let ours = state.as_ref().is_some_and(|(server, _, ow)| {
@@ -244,16 +250,135 @@ fn status_from(proxy: &RegValue, webrtc: &RegValue, legacy: bool, owner: &RegVal
 /// реестра (PowerShell стоил бы секунды на каждое открытие окна).
 #[cfg(target_os = "windows")]
 pub fn status(domain: &str) -> Result<BrowserPolicyStatus, String> {
-    use crate::win::{hklm, value};
+    status_in(&crate::win::HiveStore::machine(), domain)
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn status_in(store: &dyn RegStore, domain: &str) -> Result<BrowserPolicyStatus, String> {
     let key = policy_key(domain).ok_or_else(|| "Неизвестный браузер".to_string())?;
-    let root = hklm();
-    let legacy = LEGACY_PROXY.iter().any(|name| value(&root, key, name).exists());
+    let legacy = LEGACY_PROXY.iter().any(|name| store.read(key, name).exists());
     status_from(
-        &value(&root, key, "ProxySettings"),
-        &value(&root, key, "WebRtcIPHandling"),
+        &store.read(key, "ProxySettings"),
+        &store.read(key, "WebRtcIPHandling"),
         legacy,
-        &value(&root, OWNER_KEY, domain),
+        &store.read(OWNER_KEY, domain),
     )
+}
+
+/// Запись политики (в elevated-процессе) - перенос прежнего
+/// browser-proxy-policy.ps1 шаг в шаг, с теми же текстами: сначала снять с
+/// `disable`, потом поставить `enable`. Итог - состояние последнего браузера;
+/// вызывающий перечитывает каждый сам.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn apply(
+    store: &dyn RegStore,
+    enable: &[String],
+    disable: &[String],
+    server: &str,
+) -> Result<BrowserPolicyStatus, String> {
+    let mut last = BrowserPolicyStatus::default();
+    for domain in disable {
+        last = disable_one(store, domain)?;
+    }
+    for domain in enable {
+        last = enable_one(store, domain, server)?;
+    }
+    Ok(last)
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn enable_one(store: &dyn RegStore, domain: &str, server: &str) -> Result<BrowserPolicyStatus, String> {
+    if valid_server(server).is_err() {
+        return Err("Ожидался вход моста 127.0.0.1:порт или PAC моста.".into());
+    }
+    if let Some(conflict) = status_in(store, domain)?.conflict {
+        return Err(conflict);
+    }
+    let key = policy_key(domain).ok_or_else(|| "Неизвестный браузер".to_string())?;
+    let proxy = store.read(key, "ProxySettings");
+    let webrtc = store.read(key, "WebRtcIPHandling");
+    let state = owned(&store.read(OWNER_KEY, domain))?;
+    let original_webrtc = match state {
+        Some((ref saved, _, ref ow)) if saved == server => ow.clone(),
+        _ => {
+            // Новый вход моста у той же записи - исходные значения прежние.
+            let (op, ow) = match state {
+                Some((_, op, ow)) => (op, ow),
+                None => (proxy.clone(), webrtc.clone()),
+            };
+            let record = serde_json::json!({
+                "owner": "ClodHelper",
+                "version": 1,
+                "server": server,
+                "original": {"ProxySettings": op.backup_json(), "WebRtcIPHandling": ow.backup_json()},
+            })
+            .to_string();
+            // Сначала запись владения, потом политика - сбой записи восстановим.
+            store.write_str(OWNER_KEY, domain, &record)?;
+            if store.read(OWNER_KEY, domain) != RegValue::Str(record) {
+                return Err("Не удалось сохранить запись владения. Политика браузера не изменена.".into());
+            }
+            ow
+        }
+    };
+    // Кто-то изменил политику между проверкой и записью - не перетираем.
+    if store.read(key, "ProxySettings") != proxy || store.read(key, "WebRtcIPHandling") != webrtc {
+        return Err("Политика браузера изменилась во время настройки. Проверьте её перед повторной попыткой.".into());
+    }
+    store.write_str(key, "ProxySettings", &proxy_settings(server))?;
+    let pac = server == PAC_SERVER;
+    if pac {
+        // PAC: WebRTC - как было до Clod Helper (переход с «весь трафик» тоже).
+        store.restore(key, "WebRtcIPHandling", &original_webrtc)?;
+    } else {
+        store.write_str(key, "WebRtcIPHandling", WEBRTC)?;
+    }
+    let mut status = status_in(store, domain)?;
+    if !status.configured {
+        return Err("Не удалось подтвердить политику браузера. Запись владения сохранена.".into());
+    }
+    status.notice = Some(if pac {
+        "Готово. Перезапустите браузер - сайты из списка пойдут через прокси.".into()
+    } else {
+        "Готово. Перезапустите браузер - дальше он всегда идёт через мост.".into()
+    });
+    Ok(status)
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn disable_one(store: &dyn RegStore, domain: &str) -> Result<BrowserPolicyStatus, String> {
+    let key = policy_key(domain).ok_or_else(|| "Неизвестный браузер".to_string())?;
+    let Some((server, orig_proxy, orig_webrtc)) = owned(&store.read(OWNER_KEY, domain))? else {
+        return status_in(store, domain);
+    };
+    let mut changed_externally = false;
+    for (name, ours, original) in [
+        ("ProxySettings", proxy_settings(&server), orig_proxy),
+        ("WebRtcIPHandling", WEBRTC.to_string(), orig_webrtc),
+    ] {
+        let current = store.read(key, name);
+        if current.is_str(&ours) {
+            store.restore(key, name, &original)?;
+            if store.read(key, name) != original {
+                return Err("Не удалось восстановить политику браузера. Запись владения сохранена.".into());
+            }
+        } else if current != original {
+            // Значение изменено вне Helper и принадлежит тому, кто его записал.
+            changed_externally = true;
+        }
+    }
+    store.remove_key_if_empty(key)?;
+    store.remove(OWNER_KEY, domain)?;
+    if owned(&store.read(OWNER_KEY, domain))?.is_some() {
+        return Err("Не удалось удалить запись владения политикой браузера.".into());
+    }
+    let mut status = status_in(store, domain)?;
+    status.notice = Some(if changed_externally {
+        "Политика изменена вне Clod Helper и сохранена без изменений. Перезапустите браузер.".into()
+    } else {
+        "Политика снята. Перезапустите браузер.".into()
+    });
+    Ok(status)
 }
 
 /// Windows: «Сайты» (PAC моста) - включить одним браузерам и снять с других
@@ -266,12 +391,12 @@ pub fn apply_pac(enable: &[&str], disable: &[&str]) -> Result<(), String> {
     if enable.iter().chain(disable).any(|d| policy_domain_known(d).is_none()) {
         return Err("Неизвестный браузер".into());
     }
-    let arguments = format!(
-        "-Action Apply -EnableDomains \"{}\" -DisableDomains \"{}\" -Server {PAC_SERVER}",
-        enable.join(","),
-        disable.join(",")
-    );
-    let outcome = crate::elevate::run("browser-policy", &[("browser-proxy-policy.ps1", SCRIPT)], &arguments)?;
+    let request = crate::elevate::Request::BrowserPolicy {
+        enable: enable.iter().map(|d| d.to_string()).collect(),
+        disable: disable.iter().map(|d| d.to_string()).collect(),
+        server: PAC_SERVER.to_string(),
+    };
+    let outcome = crate::elevate::run("browser-policy", &request)?;
     if outcome.cancelled {
         return Err("Запрос прав администратора отменён".into());
     }
@@ -354,19 +479,22 @@ pub fn set(domain: &str, server: Option<&str>) -> Result<BrowserPolicyStatus, St
     if policy_domain_known(domain).is_none() {
         return Err("Неизвестный браузер".into());
     }
-    // Домен и вход моста проверены - в командную строку ничего чужого.
-    let arguments = match server {
+    let request = match server {
         Some(srv) => {
             valid_server(srv)?;
-            format!("-Action Enable -Domain {domain} -Server {srv}")
+            crate::elevate::Request::BrowserPolicy {
+                enable: vec![domain.to_string()],
+                disable: Vec::new(),
+                server: srv.to_string(),
+            }
         }
-        None => format!("-Action Disable -Domain {domain}"),
+        None => crate::elevate::Request::BrowserPolicy {
+            enable: Vec::new(),
+            disable: vec![domain.to_string()],
+            server: String::new(),
+        },
     };
-    let outcome = crate::elevate::run(
-        "browser-policy",
-        &[("browser-proxy-policy.ps1", SCRIPT)],
-        &arguments,
-    )?;
+    let outcome = crate::elevate::run("browser-policy", &request)?;
     if outcome.cancelled {
         return Err("Запрос прав администратора отменён".into());
     }
@@ -412,7 +540,7 @@ mod tests {
         assert_eq!(d("D:\\Telegram Desktop\\Telegram.exe"), None);
     }
 
-    /// Статус из реестра - те же случаи, что в tests/browser-proxy-policy.Tests.ps1.
+    /// Статус из реестра - те же случаи, что были в tests/browser-proxy-policy.Tests.ps1.
     #[test]
     fn registry_status_matches_policy_script_rules() {
         use RegValue::{Absent, Other, Str};
@@ -463,19 +591,6 @@ mod tests {
         }
     }
 
-    /// Ключи политик и запись владения совпадают со скриптом, который пишет.
-    #[test]
-    fn registry_keys_match_windows_script() {
-        let ps = include_str!("../resources/browser-proxy-policy.ps1");
-        for d in ["com.google.Chrome", "com.brave.Browser", "com.microsoft.Edge", "org.chromium.Chromium"] {
-            assert!(ps.contains(&format!("'{d}' = '{}'", policy_key(d).unwrap())), "{d}");
-        }
-        assert!(ps.contains(&format!("'{OWNER_KEY}'")));
-        assert!(ps.contains(&format!("'{WEBRTC}'")));
-        assert!(LEGACY_PROXY.iter().all(|n| ps.contains(&format!("'{n}'"))));
-        assert!(ps.contains("'У браузера уже есть чужая политика прокси - Clod Helper её не меняет.'"));
-    }
-
     #[test]
     fn server_must_be_local_bridge() {
         assert!(valid_server("127.0.0.1:8890").is_ok());
@@ -503,9 +618,6 @@ mod tests {
         assert_eq!(st.server, PAC_SERVER);
         // Наш WebRTC-запрет при PAC - не «настроено» (так не должно остаться).
         assert!(!status_from(&Str(pac), &Str(WEBRTC.into()), false, &owner).unwrap().configured);
-        // Скрипт строит ту же строку.
-        let ps = include_str!("../resources/browser-proxy-policy.ps1");
-        assert!(ps.contains(r#"'{{"ProxyMode":"pac_script","ProxyPacUrl":"{0}"}}'"#));
     }
 
     /// Живой статус: cargo test live_browser_policy -- --ignored --nocapture
@@ -513,5 +625,197 @@ mod tests {
     #[ignore]
     fn live_browser_policy() {
         println!("chrome policy → {:?}", status("com.google.Chrome"));
+    }
+
+    /// Запись политики - те же случаи, что были в tests/browser-proxy-policy.Tests.ps1.
+    mod apply_rules {
+        use super::super::*;
+        use crate::regval::mem::MemReg;
+
+        const CHROME: &str = "com.google.Chrome";
+        const KEY: &str = r"SOFTWARE\Policies\Google\Chrome";
+        const EDGE_KEY: &str = r"SOFTWARE\Policies\Microsoft\Edge";
+
+        fn s(v: &str) -> RegValue {
+            RegValue::Str(v.into())
+        }
+        fn on(r: &MemReg, domain: &str, server: &str) -> Result<BrowserPolicyStatus, String> {
+            apply(r, &[domain.to_string()], &[], server)
+        }
+        fn off(r: &MemReg, domain: &str) -> Result<BrowserPolicyStatus, String> {
+            apply(r, &[], &[domain.to_string()], "")
+        }
+
+        #[test]
+        fn enable_and_disable_restore_the_original() {
+            let r = MemReg::default();
+            let st = status_in(&r, CHROME).unwrap();
+            assert!(!st.configured && st.conflict.is_none());
+            let st = on(&r, CHROME, "127.0.0.1:8890").unwrap();
+            assert!(st.configured && st.server == "127.0.0.1:8890");
+            assert!(st.notice.unwrap().contains("Перезапустите браузер"));
+            assert_eq!(r.read(KEY, "ProxySettings"), s(&proxy_settings("127.0.0.1:8890")));
+            assert_eq!(r.read(KEY, "WebRtcIPHandling"), s(WEBRTC), "WebRTC cannot bypass the proxy");
+            assert_eq!(r.writes.borrow()[0], format!("{OWNER_KEY}|{CHROME}"), "Ownership backup first");
+            let st = off(&r, CHROME).unwrap();
+            assert!(!st.configured && !st.managed);
+            assert!(r.values.borrow().is_empty(), "Absent values are restored as absent");
+            assert!(r.writes.borrow().contains(&format!("prune:{KEY}")), "An empty policy key is pruned");
+
+            let r = MemReg::default();
+            r.set(KEY, "ProxySettings", s(""));
+            r.set(KEY, "WebRtcIPHandling", s(WEBRTC));
+            r.set(KEY, "HomepageLocation", s("https://example.com"));
+            on(&r, CHROME, "127.0.0.1:8890").unwrap();
+            off(&r, CHROME).unwrap();
+            assert_eq!(r.read(KEY, "ProxySettings"), s(""), "An empty original ProxySettings is restored");
+            assert_eq!(r.read(KEY, "WebRtcIPHandling"), s(WEBRTC), "An existing WebRTC value is kept");
+            assert_eq!(r.read(KEY, "HomepageLocation"), s("https://example.com"), "Unrelated policies are untouched");
+        }
+
+        #[test]
+        fn foreign_policies_are_conflicts() {
+            let r = MemReg::default();
+            r.set(KEY, "ProxySettings", s(r#"{"ProxyMode":"pac_script","ProxyPacUrl":"https://corp/proxy.pac"}"#));
+            assert!(status_in(&r, CHROME).unwrap().conflict.unwrap().contains("чужая политика"));
+            assert!(on(&r, CHROME, "127.0.0.1:8890").unwrap_err().contains("чужая политика"));
+            assert!(r.writes.borrow().is_empty(), "A conflict writes nothing");
+            for (name, value) in [("ProxyServer", "10.0.0.1:3128"), ("WebRtcIPHandling", "default")] {
+                let r = MemReg::default();
+                r.set(KEY, name, s(value));
+                assert!(status_in(&r, CHROME).unwrap().conflict.unwrap().contains("чужая политика"), "{name}");
+            }
+        }
+
+        #[test]
+        fn external_edits_and_listener_switch() {
+            let r = MemReg::default();
+            on(&r, CHROME, "127.0.0.1:8890").unwrap();
+            r.set(KEY, "ProxySettings", s(r#"{"ProxyMode":"direct"}"#));
+            assert!(status_in(&r, CHROME).unwrap().conflict.unwrap().contains("изменена вне"));
+            let st = off(&r, CHROME).unwrap();
+            assert_eq!(r.read(KEY, "ProxySettings"), s(r#"{"ProxyMode":"direct"}"#), "External edit is preserved");
+            assert_eq!(r.read(KEY, "WebRtcIPHandling"), RegValue::Absent, "Our WebRTC value is still removed");
+            assert!(st.notice.unwrap().contains("изменена вне"));
+            assert!(!st.managed);
+
+            let r = MemReg::default();
+            on(&r, CHROME, "127.0.0.1:8890").unwrap();
+            let st = on(&r, CHROME, "127.0.0.1:8892").unwrap();
+            assert_eq!(st.server, "127.0.0.1:8892", "Re-enable switches the bridge listener");
+            assert_eq!(r.read(KEY, "ProxySettings"), s(&proxy_settings("127.0.0.1:8892")));
+            off(&r, CHROME).unwrap();
+            assert!(r.values.borrow().is_empty(), "Originals survive a listener switch");
+        }
+
+        /// Политику меняют между проверкой и записью.
+        #[test]
+        fn intervening_writer_stops_enable() {
+            struct Racing<'a>(&'a MemReg, std::cell::Cell<u32>);
+            impl RegStore for Racing<'_> {
+                fn read(&self, key: &str, name: &str) -> RegValue {
+                    let v = self.0.read(key, name);
+                    if key == OWNER_KEY && self.1.replace(self.1.get() + 1) == 1 {
+                        self.0.set(KEY, "ProxySettings", RegValue::Str(r#"{"ProxyMode":"system"}"#.into()));
+                    }
+                    v
+                }
+                fn write_str(&self, k: &str, n: &str, d: &str) -> Result<(), String> {
+                    self.0.write_str(k, n, d)
+                }
+                fn remove(&self, k: &str, n: &str) -> Result<(), String> {
+                    self.0.remove(k, n)
+                }
+                fn remove_key_if_empty(&self, k: &str) -> Result<(), String> {
+                    self.0.remove_key_if_empty(k)
+                }
+            }
+            let r = MemReg::default();
+            // Первое чтение записи владения - в проверке статуса, второе - после
+            // чтения значений политики: подмена - в этот момент.
+            let racing = Racing(&r, std::cell::Cell::new(0));
+            let err = enable_one(&racing, CHROME, "127.0.0.1:8890").unwrap_err();
+            assert!(err.contains("изменилась во время настройки"), "{err}");
+            assert_eq!(r.read(KEY, "ProxySettings"), s(r#"{"ProxyMode":"system"}"#), "The intervening value is kept");
+        }
+
+        #[test]
+        fn bad_servers_domains_and_records_are_refused() {
+            let r = MemReg::default();
+            for bad in ["10.0.0.1:8890", "127.0.0.1:0", "pac:http://evil.example/proxy.pac", "pac:http://127.0.0.1:8887/x.pac"] {
+                assert!(on(&r, CHROME, bad).unwrap_err().contains("127.0.0.1:порт или PAC моста"), "{bad}");
+            }
+            assert!(status_in(&r, "com.example.Unknown").unwrap_err().contains("Неизвестный браузер"));
+            assert!(on(&r, "com.evil.Browser", PAC_SERVER).unwrap_err().contains("Неизвестный браузер"));
+            r.set(OWNER_KEY, CHROME, s(r#"{"owner":"Someone","version":1}"#));
+            assert!(status_in(&r, CHROME).unwrap_err().contains("повреждена"));
+            r.set(OWNER_KEY, CHROME, s(r#"{"owner":"ClodHelper","version":1,"server":"127.0.0.1:8890","original":{"ProxySettings":{"exists":true,"kind":"String","data":"{\"ProxyMode\":\"direct\"}"},"WebRtcIPHandling":{"exists":false,"kind":null,"data":null}}}"#));
+            assert!(off(&r, CHROME).unwrap_err().contains("повреждена"), "A backup cannot restore an arbitrary policy");
+        }
+
+        #[test]
+        fn browsers_are_independent_and_pac_keeps_webrtc() {
+            let r = MemReg::default();
+            on(&r, "com.microsoft.Edge", "127.0.0.1:8890").unwrap();
+            assert_eq!(r.read(EDGE_KEY, "ProxySettings"), s(&proxy_settings("127.0.0.1:8890")));
+            on(&r, "com.brave.Browser", "127.0.0.1:8890").unwrap();
+            assert!(r.read(r"SOFTWARE\Policies\BraveSoftware\Brave", "ProxySettings").exists());
+            assert!(!status_in(&r, CHROME).unwrap().configured, "Browsers are independent");
+
+            let pac = proxy_settings(PAC_SERVER);
+            let r = MemReg::default();
+            let st = on(&r, CHROME, PAC_SERVER).unwrap();
+            assert!(st.configured && st.server == PAC_SERVER);
+            assert!(st.notice.unwrap().contains("сайты из списка"));
+            assert_eq!(r.read(KEY, "ProxySettings"), s(&pac));
+            assert_eq!(r.read(KEY, "WebRtcIPHandling"), RegValue::Absent, "PAC mode leaves WebRTC alone");
+            off(&r, CHROME).unwrap();
+            assert_eq!(r.read(KEY, "ProxySettings"), RegValue::Absent);
+
+            let r = MemReg::default();
+            r.set(KEY, "WebRtcIPHandling", s(WEBRTC));
+            on(&r, CHROME, "127.0.0.1:8890").unwrap();
+            on(&r, CHROME, PAC_SERVER).unwrap();
+            assert_eq!(r.read(KEY, "ProxySettings"), s(&pac));
+            assert_eq!(r.read(KEY, "WebRtcIPHandling"), s(WEBRTC), "Original WebRTC value is kept");
+            assert!(status_in(&r, CHROME).unwrap().configured);
+
+            let r = MemReg::default();
+            on(&r, CHROME, "127.0.0.1:8890").unwrap();
+            on(&r, CHROME, PAC_SERVER).unwrap();
+            assert_eq!(r.read(KEY, "WebRtcIPHandling"), RegValue::Absent, "Our WebRTC restriction is removed");
+            off(&r, CHROME).unwrap();
+            assert_eq!(r.read(KEY, "ProxySettings"), RegValue::Absent);
+
+            let r = MemReg::default();
+            let both = ["com.google.Chrome".to_string(), "com.microsoft.Edge".to_string()];
+            apply(&r, &both, &[], PAC_SERVER).unwrap();
+            assert_eq!(r.read(EDGE_KEY, "ProxySettings"), s(&pac), "Apply enables Edge in the same run");
+            apply(&r, &[], &["com.microsoft.Edge".to_string()], PAC_SERVER).unwrap();
+            assert_eq!(r.read(EDGE_KEY, "ProxySettings"), RegValue::Absent, "Apply disables Edge");
+            assert!(status_in(&r, CHROME).unwrap().configured, "Chrome keeps its policy");
+        }
+
+        /// Настоящий реестр: временная ветка HKCU, ключ браузера удаляется
+        /// пустым, как в HKLM.
+        #[test]
+        #[cfg(target_os = "windows")]
+        fn real_registry_roundtrip() {
+            let prefix = format!("Software\\ClodHelperTest-{}-browser", std::process::id());
+            let store = crate::win::HiveStore::under(crate::win::hkcu(), &prefix);
+            let run = || {
+                let st = apply(&store, &[CHROME.to_string()], &[], "127.0.0.1:8890")?;
+                assert!(st.configured && st.managed);
+                assert_eq!(store.read(KEY, "WebRtcIPHandling"), RegValue::Str(WEBRTC.into()));
+                let st = apply(&store, &[], &[CHROME.to_string()], "")?;
+                assert!(!st.managed);
+                let key = crate::win::hkcu().open_subkey(format!("{prefix}\\{KEY}"));
+                assert!(key.is_err(), "пустой ключ политик браузера удалён");
+                Ok::<(), String>(())
+            };
+            let result = run();
+            let _ = crate::win::hkcu().delete_subkey_all(&prefix);
+            result.unwrap();
+        }
     }
 }

@@ -1,18 +1,26 @@
 //! Windows: действие с правами администратора - ровно одно окно UAC.
 //!
-//! Скрипты операции пишутся в свежую папку настроек Helper
-//! (%APPDATA%\Clod Helper\<операция>-<pid>-<nonce>), а не в общий %TEMP%:
-//! «скрытый elevated powershell из темпа» - хрестоматийная AV-эвристика, а
-//! чистильщики темпа могут удалить файл между записью и запуском. Elevated
-//! `powershell -File <главный скрипт>` пишет итог (JSON) в result.json рядом:
-//! stdout elevated-процесса нам недоступен. Папка удаляется после операции.
+//! Раньше операцию выполнял скрытый elevated powershell.exe со скриптом.
+//! Microsoft Defender счёл такое поведение закреплением вредоноса
+//! (Behavior:Win32/Persistence.A!ml) и удалил программу. Теперь Clod Helper
+//! запускает сам себя через окно UAC (ShellExecuteExW, глагол "runas"):
+//! `clod-helper.exe --elevated <папка операции>`. Запрос (request.json) -
+//! только данные: тип операции и проверенные значения; всю работу делает
+//! Rust-код программы (winreg, COM брандмауэра). Итог (JSON, той же формы,
+//! что писали скрипты) - в result.json рядом: stdout elevated-процесса нам
+//! недоступен. Папка операции - в папке настроек Helper, не в общем %TEMP%,
+//! и удаляется после операции.
 //!
 //! Итогу на слово не верим: каждый вызывающий перечитывает фактическое
 //! состояние (реестр, правила брандмауэра) без прав администратора.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+/// Флаг командной строки elevated-режима.
+pub const FLAG: &str = "--elevated";
 
 /// Итог elevated-операции.
 pub struct Outcome {
@@ -20,120 +28,243 @@ pub struct Outcome {
     pub cancelled: bool,
     /// Elevated-процесс завершился с кодом 0.
     pub success: bool,
-    /// result.json, если скрипт успел его записать (в т.ч. с ошибкой).
+    /// result.json, если операция успела его записать (в т.ч. с ошибкой).
     pub result: Option<String>,
     /// Для отчёта о сбое: код выхода elevated-процесса или почему он не
     /// запустился. Без него «не удалось» в админке не разобрать.
     pub detail: String,
 }
 
-/// Windows PowerShell 5.1 надёжно читает UTF-8 скрипты (русские тексты)
-/// только с BOM.
-pub fn with_bom(script: &str) -> String {
-    format!("\u{feff}{}", script.trim_start_matches('\u{feff}'))
+/// Операция с правами администратора. Значения проверяет и вызывающий, и
+/// elevated-процесс: файл запроса лежит в папке пользователя.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+pub enum Request {
+    /// Политика Claude: "Enable" или "Disable". `guard` - сначала включить
+    /// защиту от утечек для этих сервисов (её сбой операции не мешает).
+    ClaudePolicy {
+        action: String,
+        #[serde(default)]
+        guard: Option<String>,
+        /// Пути exe для запрета UDP (сервис, путь).
+        #[serde(default)]
+        programs: Vec<(String, String)>,
+    },
+    /// Политика браузеров: сначала снять с `disable`, потом поставить
+    /// `enable` с входом моста `server`.
+    BrowserPolicy {
+        #[serde(default)]
+        enable: Vec<String>,
+        #[serde(default)]
+        disable: Vec<String>,
+        #[serde(default)]
+        server: String,
+    },
+    /// Защита от утечек: сервисы ("claude,telegram") или пусто - снять.
+    LeakGuard {
+        services: String,
+        #[serde(default)]
+        programs: Vec<(String, String)>,
+    },
+    /// Killswitch: пути exe; пусто - снять все правила.
+    Killswitch {
+        #[serde(default)]
+        programs: Vec<String>,
+    },
 }
 
-/// Записать `scripts` (имя файла, текст) в свежую папку операции и запустить
-/// ПЕРВЫЙ с правами администратора:
-/// `-File <первый> <arguments> -ResultPath <папка>\result.json`.
-/// `arguments` собирает вызывающий из проверенных значений.
-pub fn run(operation: &str, scripts: &[(&str, &str)], arguments: &str) -> Result<Outcome, String> {
-    let (entry, _) = scripts
-        .first()
-        .ok_or_else(|| "Нет скрипта операции".to_string())?;
+/// Записать запрос в свежую папку операции и выполнить его с правами
+/// администратора (одно окно UAC), дождавшись завершения.
+pub fn run(operation: &str, request: &Request) -> Result<Outcome, String> {
     let dir = OperationDir::create(operation)?;
-    for (name, text) in scripts {
-        std::fs::write(dir.path.join(name), with_bom(text))
-            .map_err(|e| format!("Не удалось подготовить операцию: {e}"))?;
-    }
-    let result = dir.path.join("result.json");
-    let output = powershell()
-        .arg("-Command")
-        .arg(wrapper(&dir.path.join(entry), arguments, &result))
-        .output()
-        .map_err(|e| format!("Не удалось запросить права администратора: {e}"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let failed = stdout.lines().find_map(|l| l.trim().strip_prefix("CLOD_UAC_FAILED")).map(|m| m.trim_start_matches(':').trim().to_string());
-    let detail = match failed {
-        Some(m) if !m.is_empty() => format!("не запустился: {}", m.chars().take(160).collect::<String>()),
-        Some(_) => "не запустился".to_string(),
-        None => output.status.code().map_or_else(|| "без кода выхода".to_string(), |c| format!("код {c}")),
-    };
-    Ok(Outcome {
-        cancelled: stdout.lines().any(|l| l.trim() == "CLOD_UAC_CANCELLED"),
-        success: output.status.success(),
-        result: std::fs::read_to_string(&result).ok(),
-        detail,
+    let body = serde_json::to_string(request).map_err(|e| format!("Не удалось подготовить операцию: {e}"))?;
+    std::fs::write(dir.path.join("request.json"), body)
+        .map_err(|e| format!("Не удалось подготовить операцию: {e}"))?;
+    let exe = std::env::current_exe().map_err(|e| format!("Не удалось запросить права администратора: {e}"))?;
+    let launched = shell_runas(&exe, &parameters(&dir.path));
+    let result = std::fs::read_to_string(dir.path.join("result.json")).ok();
+    Ok(match launched {
+        Launch::Exited(code) => Outcome {
+            cancelled: false,
+            success: code == 0,
+            result,
+            detail: format!("код {code}"),
+        },
+        Launch::Cancelled => Outcome { cancelled: true, success: false, result, detail: "отменено".into() },
+        Launch::Failed(message) => Outcome {
+            cancelled: false,
+            success: false,
+            result,
+            detail: format!("не запустился: {}", message.chars().take(160).collect::<String>()),
+        },
     })
 }
 
-/// Обёртка без прав: поднимает скрытый elevated powershell и ждёт его.
-/// Отказ в окне UAC (ERROR_CANCELLED, 1223) отличаем от прочих сбоев.
-fn wrapper(script: &Path, arguments: &str, result: &Path) -> String {
-    // В путях Windows не бывает кавычек: пути - в двойных кавычках внутри
-    // командной строки, апострофы экранируются для PowerShell-литерала.
-    let arguments = format!(
-        "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\" {} -ResultPath \"{}\"",
-        script.to_string_lossy(),
-        arguments,
-        result.to_string_lossy()
-    )
-    .replace('\'', "''");
-    format!(
-        "$ErrorActionPreference='Stop'; \
-         try {{ \
-           $p = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') \
-             -Verb RunAs -WindowStyle Hidden -PassThru -Wait -ArgumentList '{arguments}'; \
-           exit $p.ExitCode \
-         }} catch {{ \
-           $e = $_.Exception; \
-           while ($null -ne $e) {{ \
-             if ($e -is [System.ComponentModel.Win32Exception] -and $e.NativeErrorCode -eq 1223) {{ \
-               Write-Output 'CLOD_UAC_CANCELLED'; exit 1 \
-             }}; \
-             $e = $e.InnerException \
-           }}; \
-           Write-Output ('CLOD_UAC_FAILED: ' + $_.Exception.Message); exit 1 \
-         }}"
-    )
+/// Командная строка elevated-процесса. В путях Windows не бывает кавычек.
+fn parameters(dir: &Path) -> String {
+    format!("{FLAG} \"{}\"", dir.to_string_lossy())
 }
 
-/// Windows PowerShell без профиля и без окна (64-битный, из System32).
-pub fn powershell() -> Command {
-    let executable = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .map(|root| root.join("System32/WindowsPowerShell/v1.0/powershell.exe"))
-        .unwrap_or_else(|| PathBuf::from("powershell.exe"));
-    let mut command = Command::new(executable);
-    command.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-    ]);
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
-    command
+enum Launch {
+    Exited(u32),
+    Cancelled,
+    Failed(String),
 }
 
-/// Прочитать состояние скриптом без прав администратора: тело скрипта -
-/// в `-Command`, без временных файлов. stdout - одна строка JSON.
-pub fn read_status(script: &str, arguments: &str) -> Result<String, String> {
-    let output = powershell()
-        .arg("-Command")
-        .arg(format!(
-            "& {{\n{}\n}} {arguments}",
-            script.trim_start_matches('\u{feff}')
-        ))
-        .output()
-        .map_err(|e| e.to_string())?;
-    let payload = String::from_utf8_lossy(&output.stdout).to_string();
-    if payload.trim().is_empty() {
-        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+/// ShellExecuteExW "runas" без окна; ждём завершения процесса.
+fn shell_runas(exe: &Path, parameters: &str) -> Launch {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+    use windows_sys::Win32::UI::Shell::{
+        ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    let wide = |s: &std::ffi::OsStr| s.encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+    let verb = wide("runas".as_ref());
+    let file = wide(exe.as_os_str());
+    let params = wide(parameters.as_ref());
+    // SAFETY: структура заполнена нулями и нужными полями; строки живут до
+    // конца вызова; дескриптор процесса закрывается ниже.
+    unsafe {
+        let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+        info.lpVerb = verb.as_ptr();
+        info.lpFile = file.as_ptr();
+        info.lpParameters = params.as_ptr();
+        info.nShow = SW_HIDE;
+        if ShellExecuteExW(&mut info) == 0 {
+            let code = GetLastError();
+            // ERROR_CANCELLED: пользователь отказал в окне UAC.
+            if code == 1223 {
+                return Launch::Cancelled;
+            }
+            return Launch::Failed(std::io::Error::from_raw_os_error(code as i32).to_string());
+        }
+        if info.hProcess.is_null() {
+            return Launch::Failed("нет дескриптора процесса".into());
+        }
+        WaitForSingleObject(info.hProcess, INFINITE);
+        let mut code = 1u32;
+        GetExitCodeProcess(info.hProcess, &mut code);
+        CloseHandle(info.hProcess);
+        Launch::Exited(code)
     }
-    Ok(payload)
+}
+
+/// Режим elevated-процесса: `args` - аргументы после имени программы.
+/// None - это обычный запуск.
+pub fn cli(args: &[String]) -> Option<i32> {
+    if args.first().map(String::as_str) != Some(FLAG) {
+        return None;
+    }
+    let dir = PathBuf::from(args.get(1)?);
+    Some(execute(&dir))
+}
+
+/// Выполнить запрос из папки операции и записать result.json.
+fn execute(dir: &Path) -> i32 {
+    let request = std::fs::read_to_string(dir.join("request.json"))
+        .map_err(|e| format!("Не удалось прочитать операцию: {e}"))
+        .and_then(|t| serde_json::from_str::<Request>(&t).map_err(|e| format!("Некорректная операция: {e}")));
+    let result = match request {
+        Ok(request) => perform(&request, is_admin()),
+        Err(e) => Err(e),
+    };
+    let ok = result.is_ok();
+    let json = match result {
+        Ok(status) => serde_json::json!({"ok": true, "status": status, "error": null}),
+        Err(error) => serde_json::json!({"ok": false, "status": null, "error": error}),
+    };
+    let _ = std::fs::write(dir.join("result.json"), json.to_string());
+    if ok {
+        0
+    } else {
+        1
+    }
+}
+
+/// Выполнить операцию (в elevated-процессе).
+fn perform(request: &Request, admin: bool) -> Result<serde_json::Value, String> {
+    match request {
+        Request::ClaudePolicy { action, guard, programs } => {
+            if !admin {
+                return Err("Для изменения политики Claude требуются права администратора.".into());
+            }
+            // Сначала защита от утечек - молча: её сбой не мешает политике.
+            if let Some(services) = guard.as_deref().filter(|s| !s.is_empty()) {
+                if let Err(e) = crate::leak_guard::apply_elevated(services, programs) {
+                    tracing::warn!("защита от утечек вместе с политикой Claude: {e}");
+                }
+            }
+            with_mutex(
+                "Global\\ClodHelper.ClaudeProxyPolicy",
+                "Другая операция с политикой Claude ещё выполняется.",
+                || crate::claude_policy::apply(&crate::win::HiveStore::machine(), action),
+            )
+            .map(|s| json(&s))
+        }
+        Request::BrowserPolicy { enable, disable, server } => {
+            if !admin {
+                return Err("Нужны права администратора.".into());
+            }
+            with_mutex(
+                "Global\\ClodHelper.BrowserProxyPolicy",
+                "Другая операция с политикой браузера ещё выполняется.",
+                || crate::browser_policy::apply(&crate::win::HiveStore::machine(), enable, disable, server),
+            )
+            .map(|s| json(&s))
+        }
+        Request::LeakGuard { services, programs } => {
+            if !admin {
+                return Err("Нужны права администратора.".into());
+            }
+            crate::leak_guard::apply_elevated(services, programs).map(|s| json(&s))
+        }
+        Request::Killswitch { programs } => {
+            if !admin {
+                return Err("Нужны права администратора.".into());
+            }
+            crate::firewall::apply_elevated(programs).map(|()| serde_json::json!({}))
+        }
+    }
+}
+
+fn json<T: Serialize>(value: &T) -> serde_json::Value {
+    serde_json::to_value(value).unwrap_or(serde_json::Value::Null)
+}
+
+/// Процесс с правами администратора (токен повышен).
+fn is_admin() -> bool {
+    // SAFETY: функция без аргументов.
+    unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 }
+}
+
+/// Одна операция с политикой за раз - тот же именованный мьютекс, что у
+/// прежних скриптов (ждём до 15 с; брошенный мьютекс - наш).
+fn with_mutex<T>(name: &str, busy: &str, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: имя - строка с нулём; дескриптор закрывается ниже.
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) };
+    if handle.is_null() {
+        return Err(busy.to_string());
+    }
+    // SAFETY: живой дескриптор мьютекса.
+    let wait = unsafe { WaitForSingleObject(handle, 15_000) };
+    let locked = wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED;
+    let result = if locked { f() } else { Err(busy.to_string()) };
+    // SAFETY: освобождаем только захваченный мьютекс; дескриптор наш.
+    unsafe {
+        if locked {
+            ReleaseMutex(handle);
+        }
+        CloseHandle(handle);
+    }
+    result
 }
 
 struct OperationDir {
@@ -152,7 +283,7 @@ impl OperationDir {
             .map_err(|e| e.to_string())?
             .as_nanos();
         let path = parent.join(format!("{operation}-{}-{nonce}", std::process::id()));
-        // Никогда не переиспользуем скрипт или итог прошлой операции.
+        // Никогда не переиспользуем запрос или итог прошлой операции.
         std::fs::create_dir(&path)
             .map_err(|e| format!("Не удалось создать папку операции: {e}"))?;
         Ok(Self { path })
@@ -170,22 +301,71 @@ mod tests {
     use super::*;
 
     #[test]
-    fn uac_wrapper_quotes_paths_and_hides_child_window() {
-        let wrapper = wrapper(
-            Path::new("C:\\O'Brien\\policy.ps1"),
-            "-Action Enable -Services claude,telegram",
-            Path::new("C:\\A B\\result.json"),
-        );
-        assert!(wrapper.contains("-Verb RunAs -WindowStyle Hidden"));
-        assert!(wrapper.contains("-File \"C:\\O''Brien\\policy.ps1\" -Action Enable -Services claude,telegram"));
-        assert!(wrapper.contains("-ResultPath \"C:\\A B\\result.json\""));
-        assert!(wrapper.contains("NativeErrorCode -eq 1223"));
-        assert!(wrapper.contains("'CLOD_UAC_CANCELLED'"));
+    fn elevated_command_line_quotes_the_operation_dir() {
+        assert_eq!(parameters(Path::new("C:\\A B\\op-1")), "--elevated \"C:\\A B\\op-1\"");
+        assert_eq!(cli(&["--tray".into()]), None);
+        assert_eq!(cli(&[FLAG.into()]), None, "без папки - обычный запуск");
     }
 
     #[test]
-    fn scripts_get_exactly_one_bom() {
-        assert_eq!(with_bom("x"), "\u{feff}x");
-        assert_eq!(with_bom("\u{feff}x"), "\u{feff}x");
+    fn requests_roundtrip_as_plain_data() {
+        let all = [
+            Request::ClaudePolicy {
+                action: "Enable".into(),
+                guard: Some("claude,telegram".into()),
+                programs: vec![("claude".into(), "C:\\Claude.exe".into())],
+            },
+            Request::BrowserPolicy {
+                enable: vec!["com.google.Chrome".into()],
+                disable: vec![],
+                server: "127.0.0.1:8890".into(),
+            },
+            Request::LeakGuard { services: String::new(), programs: vec![] },
+            Request::Killswitch { programs: vec!["C:\\node.exe".into()] },
+        ];
+        for r in all {
+            let text = serde_json::to_string(&r).unwrap();
+            assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), r, "{text}");
+        }
+        let text = serde_json::to_string(&Request::LeakGuard { services: "claude".into(), programs: vec![] }).unwrap();
+        assert!(text.contains(r#""op":"leak-guard""#), "{text}");
+    }
+
+    /// Без прав администратора операции ничего не делают.
+    #[test]
+    fn operations_require_administrator() {
+        let deny = |r: Request| perform(&r, false).unwrap_err();
+        assert!(deny(Request::ClaudePolicy { action: "Enable".into(), guard: None, programs: vec![] })
+            .contains("требуются права администратора"));
+        assert_eq!(
+            deny(Request::LeakGuard { services: "claude".into(), programs: vec![] }),
+            "Нужны права администратора."
+        );
+        assert_eq!(deny(Request::Killswitch { programs: vec![] }), "Нужны права администратора.");
+        assert_eq!(
+            deny(Request::BrowserPolicy { enable: vec![], disable: vec![], server: String::new() }),
+            "Нужны права администратора."
+        );
+    }
+
+    /// Итог пишется в result.json той же формы, что у прежних скриптов.
+    #[test]
+    fn execute_writes_result_json() {
+        let dir = std::env::temp_dir().join(format!("clod-helper-elevate-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("request.json"), "{\"op\":\"unknown\"}").unwrap();
+        assert_eq!(execute(&dir), 1);
+        let result: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("result.json")).unwrap()).unwrap();
+        assert_eq!(result["ok"], false);
+        assert!(result["error"].as_str().unwrap().contains("Некорректная операция"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mutex_serializes_operations() {
+        let name = format!("Local\\ClodHelperTest-{}", std::process::id());
+        assert_eq!(with_mutex(&name, "занято", || Ok(7)), Ok(7));
+        assert_eq!(with_mutex(&name, "занято", || Err::<(), _>("x".to_string())), Err("x".into()));
     }
 }
