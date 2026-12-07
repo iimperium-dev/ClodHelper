@@ -221,6 +221,20 @@
   /* Статус «часть прокси с проблемой»: зелёный орб коротко вспыхивает
      жёлтым раз в 10 с (один прокси) или раз в 5 с (два и больше).
      Вспышка ~1,6 с в начале цикла. */
+  /* Окно скрыто или без фокуса: бесконечные CSS-анимации на паузе, иначе
+     WebView рисует кадр на каждой частоте монитора (lib/uiLive.ts). Человек
+     давно не трогал окно: на паузе декоративные петли (deco-loop).
+     Разовые анимации появления не трогаем: на паузе страница осталась бы
+     прозрачной. */
+  .ui-asleep .animate-spin,
+  .ui-asleep .animate-pulse,
+  .ui-asleep .animate-ping,
+  .ui-asleep .warn-pulse-5,
+  .ui-asleep .warn-pulse-10,
+  .ui-idle .deco-loop {
+    animation-play-state: paused !important;
+  }
+
   .warn-pulse-10 {
     animation: warn-pulse-10 10s ease-in-out infinite;
   }

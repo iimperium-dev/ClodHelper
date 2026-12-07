@@ -1620,7 +1620,7 @@ function PeekDialog({
           ) : groups.length === 0 ? (
             <div className="flex items-center justify-center gap-2 py-8 text-[12px] text-vb-silver-faint">
               <span className="relative flex h-2 w-2">
-                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-vb-emerald/60" />
+                <span className="deco-loop absolute inline-flex h-full w-full animate-ping rounded-full bg-vb-emerald/60" />
                 <span className="relative inline-flex h-2 w-2 rounded-full bg-vb-emerald" />
               </span>
               Жду запросов браузера…
