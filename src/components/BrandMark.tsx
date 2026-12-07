@@ -1,6 +1,7 @@
 import { useStatus } from "../lib/status";
 import { cn } from "../lib/cn";
 import { useReducedMotion } from "framer-motion";
+import { useUiActive } from "../lib/uiLive";
 import { WarnPulse } from "./StatusOrb";
 
 interface Props {
@@ -21,6 +22,7 @@ export function BrandMark({ size = 32, withStatus = true, className }: Props) {
   // Намеренная пауза - бейдж приглушённый, не красный.
   const st = pause.paused ? "paused" : orb;
   const reduce = useReducedMotion();
+  const active = useUiActive();
   const dotColor =
     st === "ok"
       ? "bg-vb-emerald"
@@ -67,7 +69,7 @@ export function BrandMark({ size = 32, withStatus = true, className }: Props) {
             bottom: -size * 0.07,
           }}
         >
-          <WarnPulse on={st === "ok" && !!orbPulse} period={orbPulse ?? 10} reduce={!!reduce} />
+          <WarnPulse on={st === "ok" && !!orbPulse} period={orbPulse ?? 10} reduce={!!reduce || !active} />
         </span>
       )}
     </span>
