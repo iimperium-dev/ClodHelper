@@ -59,6 +59,14 @@ const PRESETS: { name: string; domains: string[] }[] = [
   { name: "Netflix", domains: ["netflix.com", "nflxvideo.net", "nflximg.net", "nflxext.com", "nflxso.net"] },
   { name: "Spotify", domains: ["spotify.com", "scdn.co", "spotifycdn.com"] },
   { name: "LinkedIn", domains: ["linkedin.com", "licdn.com"] },
+  /* Gemini (сайт и приложение для Windows): сами чаты идут через
+     gemini.google.com, но вход и отправка сообщений - через общие адреса
+     Google. Без них сайт видит два разных IP и отвечает ошибкой. Поэтому
+     здесь весь Google, а не только Gemini. */
+  {
+    name: "Gemini",
+    domains: ["gemini.google.com", "gemini.google", "google.com", "googleapis.com", "gstatic.com", "googleusercontent.com", "gvt2.com"],
+  },
 ];
 
 /** Двухуровневые зоны, под которыми регистрируют домены (bbc.co.uk). */
@@ -801,7 +809,9 @@ export function Sites({ onOpenApps }: { onOpenApps: () => void }) {
             </div>
             {!pac.enabled && pac.foreign && (
               <p className="px-4 py-2.5 text-[11px] leading-snug text-vb-warn">
-                В {isMac ? "macOS" : "Windows"} уже задан {pac.foreign}. Включение заменит его, выключение - вернёт как было
+                {pac.foreign.startsWith("прокси ")
+                  ? `В ${isMac ? "macOS" : "Windows"} уже задан ${pac.foreign}. Сайты из списка пойдут через Clod Helper, остальные - через него, как раньше. Выключение вернёт всё как было`
+                  : `В ${isMac ? "macOS" : "Windows"} уже задан ${pac.foreign}. Включение заменит его, выключение - вернёт как было`}
               </p>
             )}
           </div>

@@ -49,7 +49,14 @@ apply() {
     /bin/chmod 644 "$RULES"
     # Якорь com.apple/* подключён в системном /etc/pf.conf; если основной
     # набор правил ещё не загружен (pf выключен с загрузки) - загрузить его.
-    /sbin/pfctl -sr 2>/dev/null | grep -q 'anchor "com.apple/\*"' || /sbin/pfctl -q -f /etc/pf.conf >/dev/null 2>&1
+    # Если правила уже есть, но без этого якоря, их поставила другая программа
+    # (например, Zapret): перезагрузка стёрла бы их, поэтому защиту не ставим.
+    if ! /sbin/pfctl -sr 2>/dev/null | grep -q 'anchor "com.apple/\*"'; then
+        if [ -n "$(/sbin/pfctl -sr 2>/dev/null)$(/sbin/pfctl -sn 2>/dev/null)" ]; then
+            return 2
+        fi
+        /sbin/pfctl -q -f /etc/pf.conf >/dev/null 2>&1
+    fi
     /sbin/pfctl -a "$ANCHOR" -f "$RULES" >/dev/null 2>&1 || return 1
     # Включить pf со своим токеном (не мешает другим, кто тоже его включил).
     tok=$(/sbin/pfctl -E 2>&1 | sed -n 's/^Token : //p')
@@ -110,7 +117,10 @@ if [ "$ACTION" = Enable ]; then
         *) fail "Не выбраны сервисы для защиты." ;;
     esac
     /bin/mkdir -p "$DIR" && /usr/sbin/chown root:wheel "$DIR" && /bin/chmod 755 "$DIR" || fail "Нет доступа к папке ClodHelper."
-    apply "$SERVICES" || fail "Не удалось включить правила брандмауэра."
+    apply "$SERVICES"
+    rc=$?
+    [ "$rc" = 2 ] && fail "Брандмауэр macOS уже настроен другой программой (например, Zapret). Защиту не включаю, чтобы не стереть её правила."
+    [ "$rc" = 0 ] || fail "Не удалось включить правила брандмауэра."
     printf 'ClodHelper 1 %s' "$SERVICES" > "$STATE" && /bin/chmod 644 "$STATE"
     install_daemon
     status_json; exit 0
