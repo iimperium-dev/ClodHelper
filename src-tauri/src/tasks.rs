@@ -158,7 +158,18 @@ pub const SERVICE_GROUPS: &[(&str, &[&str])] = &[
         "openai",
         &["openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com"],
     ),
-    ("google", &["generativelanguage.googleapis.com", "ai.google.dev"]),
+    (
+        "google",
+        &[
+            "generativelanguage.googleapis.com",
+            "ai.google.dev",
+            // Сам Gemini (сайт и приложение для Windows) и AI Studio. Без них
+            // Gemini открывался напрямую и отвечал, что недоступен в регионе.
+            "gemini.google.com",
+            "gemini.google",
+            "aistudio.google.com",
+        ],
+    ),
     (
         "other_ai",
         &[
