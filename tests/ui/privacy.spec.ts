@@ -50,6 +50,12 @@ test("настройки: группы по порядку, обновление
   expect([...order].sort((a, b) => a - b)).toEqual(order);
   const card = page.getByRole("region", { name: "Обновления и отчёты" });
   await expect(card.getByRole("button", { name: /^(Проверить|Обновить|Повторить)$/ })).toBeVisible();
+  // Переключатели свёрнуты, в строке видно, что включено.
+  const more = card.getByRole("button", { name: "Автообновление и отчёты" });
+  await expect(more).toHaveAttribute("aria-expanded", "false");
+  await expect(more).toContainText("обновляется сама, отчёты отправляются");
+  await expect(card.getByRole("switch")).toHaveCount(0);
+  await more.click();
   await expect(card.getByRole("switch", { name: "Обновлять автоматически" })).toBeVisible();
   await expect(card.getByText(/Clod Helper v.+ · мост v/)).toBeVisible();
   // Запуск: обе строки в одном блоке.
@@ -62,6 +68,7 @@ test("настройки: группы по порядку, обновление
 
 test("настройки: три переключателя с пояснениями", async ({ page }) => {
   await openSettings(page);
+  await page.getByRole("button", { name: "Автообновление и отчёты" }).click();
   const stats = page.getByRole("switch", { name: "Отправлять анонимную статистику" });
   await expect(page.getByRole("switch", { name: "Обновлять автоматически" })).toBeVisible();
   await expect(page.getByRole("switch", { name: "Отправлять отчёты об ошибках" })).toBeVisible();
@@ -401,6 +408,7 @@ test("отчёт: долгая отправка - строка про запас
 
 test("настройки: не прочиталось - ошибка и «Повторить», переключателей нет", async ({ page }) => {
   await openSettings(page, "&privacyfail");
+  await page.getByRole("button", { name: "Автообновление и отчёты" }).click();
   const card = page.getByRole("region", { name: "Обновления и отчёты" });
   await expect(card.getByRole("alert")).toContainText("Не получилось прочитать настройки");
   await expect(card.getByRole("switch")).toHaveCount(0);
