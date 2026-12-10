@@ -109,6 +109,8 @@ function App() {
   const [direction, setDirection] = useState(1);
   // Версия для окна «Что нового» (приложение только что обновилось).
   const [whatsNew, setWhatsNew] = useState<string | null>(null);
+  // С какой версии обновились: окно покажет пункты всех версий после неё.
+  const [whatsNewFrom, setWhatsNewFrom] = useState<string | null>(null);
   // Ответ «Что нового» получен (окно показано или его не будет).
   const [whatsNewTaken, setWhatsNewTaken] = useState(false);
   // Предложение автообновления: для установок до этой функции, один раз,
@@ -127,7 +129,10 @@ function App() {
     // До выбора мастер/Обзор: первый запуск после установки ещё без прокси -
     // это не обновление, «Что нового» не нужно.
     void whatsNewTake()
-      .then(setWhatsNew)
+      .then((w) => {
+        setWhatsNew(w?.version ?? null);
+        setWhatsNewFrom(w?.from ?? null);
+      })
       .catch(() => {})
       .finally(() => setWhatsNewTaken(true));
     void autoUpdateGet()
@@ -586,7 +591,7 @@ function App() {
           </div>
         </div>
         {shopDialog}
-        <WhatsNewModal version={view !== null ? whatsNew : null} onClose={closeWhatsNew} />
+        <WhatsNewModal version={view !== null ? whatsNew : null} from={whatsNewFrom} onClose={closeWhatsNew} />
         <AutoUpdateOffer
           open={view !== null && whatsNewTaken && !whatsNew && offerAuto}
           onAnswer={answerAutoUpdate}

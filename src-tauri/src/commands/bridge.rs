@@ -363,7 +363,7 @@ pub async fn tray_pin() -> Result<(), String> {
 
 /// Версия для окна «Что нового», если приложение только что обновилось.
 #[tauri::command]
-pub fn whats_new_take() -> Result<Option<String>, String> {
+pub fn whats_new_take() -> Result<Option<settings::WhatsNew>, String> {
     settings::take_whats_new(env!("CARGO_PKG_VERSION"))
 }
 
