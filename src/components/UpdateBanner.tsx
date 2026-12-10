@@ -41,7 +41,7 @@ async function checkOnce(force: boolean): Promise<{ info: UpdateInfo | null; err
   обновления (UpdateDialog): что нового и живой ход установки.
   compact - плашка для Обзора; иначе - блок для Настроек с ручной проверкой.
 */
-export function UpdateBanner({ compact }: { compact?: boolean }) {
+export function UpdateBanner({ compact, embedded }: { compact?: boolean; embedded?: boolean }) {
   const [info, setInfo] = useState<UpdateInfo | null>(null);
   const [checked, setChecked] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -84,10 +84,16 @@ export function UpdateBanner({ compact }: { compact?: boolean }) {
         animate={{ opacity: 1, y: 0 }}
         className={compact ? "mt-3" : ""}
       >
-        <div data-update-card className="flex items-center justify-between gap-3 rounded-xl border border-vb-border bg-vb-surface px-4 py-3">
+        <div
+          data-update-card
+          className={cn(
+            "flex items-center justify-between gap-3 px-4 py-3",
+            !embedded && "rounded-xl border border-vb-border bg-vb-surface",
+          )}
+        >
           <div className="min-w-0">
             <div className="text-[13px] font-medium text-vb-fg">
-              {info ? `Доступна версия ${info.version}` : "Обновления"}
+              {info ? `Доступна версия ${info.version}` : embedded ? "Версия программы" : "Обновления"}
             </div>
             <div className={cn("text-[12px]", error && !info ? "text-vb-warn" : "truncate text-vb-silver-faint")}>
               {info
