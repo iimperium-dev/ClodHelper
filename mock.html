@@ -324,7 +324,13 @@
           // &media - фото и видео с обложкой, &media=nocover - без обложки (кнопка «Посмотреть»).
           media: params.has("media") ? MOCK_MEDIA : [], cover: params.has("media") && params.get("media") !== "nocover" }]
       : [],
-    whats_new_take: params.has("whatsnew") ? "0.8.18" : null,
+    // ?whatsnew - «Что нового» 0.8.18; ?whatsnew=0.9.7&from=0.9.4 - обновление
+    // через несколько выпусков (пункты всех версий после from).
+    whats_new_take: params.has("whatsnew")
+      ? params.get("whatsnew")
+        ? { version: params.get("whatsnew"), from: params.get("from") }
+        : "0.8.18"
+      : null,
     bridge_file_issue: null,
     "plugin:app|version": "0.6.0",
     "plugin:autostart|is_enabled": true,

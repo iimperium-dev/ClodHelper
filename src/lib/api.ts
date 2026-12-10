@@ -626,9 +626,17 @@ export function updateToastClose(): Promise<void> {
   return invoke<void>("update_toast_close");
 }
 
-/** Версия для окна «Что нового», если приложение только что обновилось. */
-export function whatsNewTake(): Promise<string | null> {
-  return invoke<string | null>("whats_new_take");
+/** «Что нового», если приложение только что обновилось: новая версия и та,
+    с которой обновились (from: null - обновление со старой сборки). */
+export interface WhatsNew {
+  version: string;
+  from: string | null;
+}
+
+export async function whatsNewTake(): Promise<WhatsNew | null> {
+  // До 0.9.8 команда возвращала только версию строкой.
+  const r = await invoke<WhatsNew | string | null>("whats_new_take");
+  return typeof r === "string" ? { version: r, from: null } : r;
 }
 
 /** Автообновление: включено ли и надо ли один раз предложить его включить. */

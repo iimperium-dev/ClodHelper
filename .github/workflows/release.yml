@@ -299,6 +299,7 @@ jobs:
             scripts/make-manifest.mjs
             scripts/release-notes.mjs
             scripts/lib/controls.mjs
+            scripts/lib/highlights.mjs
           sparse-checkout-cone-mode: false
           path: src-repo
 

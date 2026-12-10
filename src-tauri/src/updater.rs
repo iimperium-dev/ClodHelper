@@ -149,6 +149,13 @@ struct ManifestFile {
     /// даёт. Нет поля - старый манифест: берём общий список.
     #[serde(default)]
     highlights: Option<Vec<String>>,
+    /// Пункты перенесены из прошлого выпуска (scripts/make-manifest.mjs): в
+    /// этой версии для ОС ничего нового, а в notes_from было. Установка этой
+    /// версии или новее его уже получила - не предлагаем. Ниже - предлагаем:
+    /// иначе выпуски «только для Windows» навсегда прячут от Mac общие
+    /// новшества (0.9.5 прожила 4 часа, и Mac остался на 0.9.4).
+    #[serde(default)]
+    notes_from: Option<String>,
 }
 
 /// Кто спрашивает: фоновая проверка уважает раскатку, ручная - нет.
@@ -426,6 +433,10 @@ fn update_from(m: Manifest, current: &str, platform: &str, ctx: &Ctx) -> Option<
     let f = m.platforms.get(platform)?;
     let empty_for_os = f.highlights.as_ref().is_some_and(|h| h.is_empty());
     if empty_for_os && !m.force {
+        return None;
+    }
+    let have_notes = f.notes_from.as_deref().and_then(parse_ver).zip(parse_ver(current)).is_some_and(|(from, cur)| cur >= from);
+    if have_notes && !m.force {
         return None;
     }
     let sha = f.sha256.to_lowercase();
@@ -1356,6 +1367,25 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(update_from(per_os, "0.8.8", "windows-x86_64", &bg()).unwrap().highlights, ["Общее"]);
+
+        // Пункты для Mac перенесены из 0.9.5: 0.9.4 зовём, 0.9.5 и новее - нет.
+        let carried = || -> Manifest {
+            serde_json::from_value(serde_json::json!({
+                "version": "0.9.7", "tag": "v0.9.7", "highlights": ["Только Windows"],
+                "platforms": {
+                    "windows-x86_64": { "file": "Clod.Helper_0.9.7_x64-setup.exe", "sha256": "a".repeat(64), "highlights": ["Только Windows"] },
+                    "darwin-universal": { "file": "Clod.Helper_0.9.7_universal.dmg", "sha256": "b".repeat(64), "highlights": ["Пауза моста"], "notes_from": "0.9.5" },
+                }
+            }))
+            .unwrap()
+        };
+        let mac = update_from(carried(), "0.9.4", "darwin-universal", &bg()).unwrap();
+        assert_eq!(mac.highlights, ["Пауза моста"]);
+        assert_eq!(mac.version, "0.9.7");
+        assert!(!none(carried(), "darwin-universal"), "0.8.8 тоже зовём");
+        assert!(update_from(carried(), "0.9.5", "darwin-universal", &bg()).is_none(), "0.9.5 эти пункты уже видела");
+        assert!(update_from(carried(), "0.9.6", "darwin-universal", &bg()).is_none());
+        assert!(update_from(carried(), "0.9.6", "windows-x86_64", &bg()).is_some(), "Windows notes_from не касается");
         assert!(parse_ver("v0.7.0") > parse_ver("0.6.0"));
         assert!(parse_ver("0.6.10") > parse_ver("0.6.9"));
         assert_eq!(urlencoding_decode("Clod%20Helper_0.6.0.dmg"), "Clod Helper_0.6.0.dmg");

@@ -1109,16 +1109,26 @@ pub fn set_update_notified(version: &str) -> Result<Settings, String> {
     })
 }
 
-/// Запомнить текущую версию как увиденную. Возвращает версию, о которой
-/// стоит показать «Что нового», - если приложение только что обновилось.
+/// «Что нового» после обновления: новая версия и та, с которой обновились
+/// (`from`; нет - обновление со сборки до поля last_version_seen). Окно
+/// показывает пункты всех версий после `from`: обновление могло перешагнуть
+/// через несколько выпусков (так Mac шёл с 0.9.4 сразу на 0.9.7).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WhatsNew {
+    pub version: String,
+    pub from: Option<String>,
+}
+
+/// Запомнить текущую версию как увиденную. Возвращает, о чём стоит показать
+/// «Что нового», - если приложение только что обновилось.
 /// Без записанной версии (обновление со сборки до этого поля) обновлением
 /// считается уже настроенная установка; первый запуск - нет.
-pub fn take_whats_new(current: &str) -> Result<Option<String>, String> {
+pub fn take_whats_new(current: &str) -> Result<Option<WhatsNew>, String> {
     let mut news = None;
     with_settings_strict(|s| {
         let configured = s.proxy_url.is_some() || !s.proxies.is_empty();
         if just_updated(s.last_version_seen.as_deref(), configured, current) {
-            news = Some(current.to_string());
+            news = Some(WhatsNew { version: current.to_string(), from: s.last_version_seen.clone() });
         }
         s.last_version_seen = Some(current.to_string());
         Ok(())
