@@ -226,14 +226,46 @@ export function ago(at: number): string {
   return `${Math.round(h / 24)} дн назад`;
 }
 
-/** Часть соединений хуже остальных: коротко в строку и подробно в подсказку. */
-export function speedIssue(e?: SpeedEntry): { text: string; tip: string } | null {
+/** Часть соединений хуже остальных: коротко в строку и подробно в подсказку.
+    `loud` - стоит сказать в строке: оборвалось хоть одно соединение или
+    медленных половина и больше. Одно медленное из четырёх - обычный разброс,
+    о нём только в подсказке у скорости. */
+export function speedIssue(e?: SpeedEntry): { text: string; tip: string; loud: boolean } | null {
   if (!e || !("mbps" in e)) return null;
   const { conns = 0, slow = 0, dropped = 0 } = e;
   if (!slow && !dropped) return null;
   const word = !dropped ? "медленно" : !slow ? "обрыв" : "сбоят";
   const parts = [slow && `медленных ${slow}`, dropped && `не открылись или оборвались: ${dropped}`].filter(Boolean);
-  return { text: `${slow + dropped} из ${conns} ${word}`, tip: `Соединений в замере ${conns}: ${parts.join(", ")}. Прокси работает неровно.` };
+  const loud = dropped > 0 || (conns > 0 && (slow + dropped) * 2 >= conns);
+  return {
+    text: `${slow + dropped} из ${conns} ${word}`,
+    tip: `Соединений в замере ${conns}: ${parts.join(", ")}.${loud ? " Прокси работает неровно." : " Это обычный разброс."}`,
+    loud,
+  };
+}
+
+/** Сколько видно пометку о неровном замере: сразу после замера, потом она
+    уходит в подсказку у скорости - висеть жёлтой строкой часами незачем. */
+const ISSUE_SHOW_MS = 60_000;
+
+/** Пометка «2 из 4 медленно» под скоростью: только заметные сбои и только
+    первую минуту после замера. */
+export function SpeedIssueNote({ entry }: { entry?: SpeedEntry }) {
+  const issue = speedIssue(entry);
+  const at = entry && "mbps" in entry ? entry.at : 0;
+  const left = ISSUE_SHOW_MS - (Date.now() - at);
+  const [, expire] = useState(0);
+  useEffect(() => {
+    if (!issue?.loud || left <= 0) return;
+    const t = window.setTimeout(() => expire((x) => x + 1), left);
+    return () => window.clearTimeout(t);
+  }, [issue?.loud, left > 0, at]); // eslint-disable-line react-hooks/exhaustive-deps
+  if (!issue?.loud || left <= 0) return null;
+  return (
+    <span className="whitespace-nowrap text-vb-warn" title={issue.tip}>
+      {issue.text}
+    </span>
+  );
 }
 
 const SPEED_STEPS = [1, 5, 15, 40, 100];
@@ -266,7 +298,13 @@ export function SpeedMeter({ entry, busy, showLabel = true }: { entry?: SpeedEnt
   return (
     <span
       className="inline-flex shrink-0 items-center gap-1.5"
-      title={ok ? `Скорость скачивания · ${ago(ok.at)}` : entry && "error" in entry ? entry.error : undefined}
+      title={
+        ok
+          ? `Скорость скачивания · ${ago(ok.at)}${speedIssue(ok) ? `\n${speedIssue(ok)!.tip}` : ""}`
+          : entry && "error" in entry
+            ? entry.error
+            : undefined
+      }
     >
       <span className="flex h-3 items-end gap-[2px]" aria-hidden>
         {SPEED_STEPS.map((_, k) => (
@@ -495,11 +533,7 @@ function RowA({ row, a }: { row: PoolRow; a: PoolActions }) {
                 ) : row.speed || row.speedBusy ? (
                   <>
                     <SpeedMeter entry={row.speed} busy={row.speedBusy} />
-                    {!row.speedBusy && speedIssue(row.speed) && (
-                      <span className="whitespace-nowrap text-vb-warn" title={speedIssue(row.speed)?.tip}>
-                        {speedIssue(row.speed)?.text}
-                      </span>
-                    )}
+                    {!row.speedBusy && <SpeedIssueNote entry={row.speed} />}
                   </>
                 ) : (
                   <span className="text-vb-silver-faint">скорость -</span>
