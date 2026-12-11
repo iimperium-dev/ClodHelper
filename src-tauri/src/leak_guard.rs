@@ -678,7 +678,9 @@ mod tests {
         assert_eq!(udp_stale(&["claude"], &[], &[]), "", "приложение не найдено");
     }
 
-    /// План правил - как Enable-LeakGuard прежнего скрипта.
+    /// План правил - как Enable-LeakGuard прежнего скрипта. Пути вида
+    /// `C:\...` абсолютные только на Windows: на macOS (CI) их не узнать.
+    #[cfg(target_os = "windows")]
     #[test]
     fn rules_plan_matches_the_former_script() {
         let exists = |p: &str| !p.contains("missing");
