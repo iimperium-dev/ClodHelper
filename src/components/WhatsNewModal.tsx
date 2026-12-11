@@ -13,8 +13,17 @@ import { useDialogFocus } from "../lib/useDialogFocus";
   версия и главные изменения из src/whats-new.json (тот же файл CI кладёт
   в описание релиза). Звук - тот же «динь», что у уведомления.
 */
-export function WhatsNewModal({ version, onClose }: { version: string | null; onClose: () => void }) {
-  const items = version ? whatsNewItems(version) : [];
+export function WhatsNewModal({
+  version,
+  from = null,
+  onClose,
+}: {
+  version: string | null;
+  /** С какой версии обновились: пункты - всех версий после неё. */
+  from?: string | null;
+  onClose: () => void;
+}) {
+  const items = version ? whatsNewItems(version, from) : [];
 
   useEffect(() => {
     if (version) void playChime().catch(() => {});
@@ -81,7 +90,7 @@ export function WhatsNewModal({ version, onClose }: { version: string | null; on
                     key={t}
                     initial={{ opacity: 0, x: -8 }}
                     animate={{ opacity: 1, x: 0 }}
-                    transition={{ delay: 0.35 + i * 0.07, duration: 0.28 }}
+                    transition={{ delay: 0.35 + Math.min(i, 8) * 0.07, duration: 0.28 }}
                     className="flex gap-2.5 rounded-lg bg-vb-surface-2/50 px-3 py-2 text-[13px] leading-snug text-vb-silver"
                   >
                     <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-vb-emerald" />

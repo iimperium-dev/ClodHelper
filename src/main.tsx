@@ -1,6 +1,7 @@
 import React, { type ComponentType } from "react";
 import ReactDOM from "react-dom/client";
 import "./index.css";
+import { startUiLive } from "./lib/uiLive";
 import { startUiWatchdog } from "./lib/uiWatchdog";
 
 // Трей-попап и уведомление об обновлении живут в прозрачных окнах: помечаем
@@ -22,6 +23,8 @@ window.addEventListener("contextmenu", (e) => {
 
 // Сторож окна: чёрный экран после долгой работы → журнал + восстановление.
 startUiWatchdog();
+// Бесконечные анимации - только в видимом окне в фокусе (lib/uiLive).
+startUiLive();
 
 /*
   Каждое окно грузит только свой код. Трей-попап, уведомление и заставка

@@ -332,10 +332,11 @@ export function SettingsTransfer() {
   const empty = !!info && countsText(info.counts) === "";
 
   return (
-    <section aria-labelledby={titleId} className="surface-card mt-4 p-4">
-      <h2 id={titleId} className="text-[14px] font-medium text-vb-fg">
+    <section aria-labelledby={titleId} className="mt-6">
+      <h2 id={titleId} className="mb-1.5 px-1 text-[11px] font-medium text-vb-silver-faint">
         Перенос на другой компьютер
       </h2>
+      <div className="surface-card p-4">
       <p className="text-[12px] text-vb-silver-faint">Прокси, сайты и приложения - одним файлом</p>
 
       <AnimatePresence initial={false} mode="wait">
@@ -534,6 +535,7 @@ export function SettingsTransfer() {
           </motion.div>
         )}
       </AnimatePresence>
+      </div>
     </section>
   );
 }

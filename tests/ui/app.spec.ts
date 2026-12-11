@@ -177,6 +177,28 @@ test("прокси: замер говорит, что часть соедине�
   }
 });
 
+test("прокси: одно медленное соединение - без пометки, заметная пометка уходит через минуту", async ({ page }) => {
+  test.setTimeout(60_000);
+  await page.clock.install();
+  await page.goto("/mock.html?speedone");
+  await go(page, "Прокси");
+  await page.getByText("Claude main").first().hover();
+  await page.getByRole("button", { name: "Замерить скорость", exact: true }).first().click();
+  await page.clock.runFor(6000);
+  await expect(page.getByText("46 Мбит/с", { exact: true })).toBeVisible();
+  await expect(page.getByText("1 из 4 медленно")).toHaveCount(0);
+
+  await page.goto("/mock.html?speedslow");
+  await go(page, "Прокси");
+  await page.getByText("Claude main").first().hover();
+  await page.getByRole("button", { name: "Замерить скорость", exact: true }).first().click();
+  await page.clock.runFor(6000);
+  await expect(page.getByText("2 из 4 медленно", { exact: true })).toBeVisible();
+  await page.clock.fastForward(61_000);
+  await expect(page.getByText("2 из 4 медленно", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("46 Мбит/с", { exact: true })).toBeVisible();
+});
+
 test("прокси: основной отдельно, звёздочка «сделать основным», замер без кнопок", async ({ page }) => {
   const errors = await open(page);
   await go(page, "Прокси");

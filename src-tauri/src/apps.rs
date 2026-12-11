@@ -885,6 +885,17 @@ fn claude_goes_around(traffic: Option<(u32, u32)>, policy: impl FnOnce() -> bool
     }
 }
 
+/// Программа, которая не запускается с флагом прокси в командной строке.
+/// Gemini для Windows (`%LOCALAPPDATA%\Google\Gemini\`) при `--proxy-server`
+/// пишет в журнал «refusing to start» и сразу закрывается. Такие программы
+/// запускаем без флагов: их ведёт системный прокси.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn rejects_proxy_switch(exe: &str) -> bool {
+    let path = exe.replace('/', "\\").to_lowercase();
+    let file = path.rsplit('\\').next().unwrap_or("");
+    path.contains("\\google\\gemini\\") && matches!(file, "gemini.exe" | "geminiapplauncher.exe")
+}
+
 /// `extra` - дополнительные флаги запуска (например, восстановить сессию).
 fn launch_exe(p: &AppProfile, extra: &[&str]) -> Result<(), String> {
     let (installed, location) = profile_installed(p);
@@ -921,9 +932,11 @@ fn launch_exe(p: &AppProfile, extra: &[&str]) -> Result<(), String> {
         }
     }
 
-    if p.id == TELEGRAM_ID {
+    if p.id == TELEGRAM_ID || rejects_proxy_switch(&exe) {
         // Прокси Telegram - в его настройках (SOCKS моста), флагов он не знает:
         // Telegram из Store можно открыть и простой активацией пакета.
+        // Gemini с флагом прокси отказывается запускаться: его ведёт системный
+        // прокси (режим «Сайты во всех браузерах»).
         return spawn_app(
             Path::new(&exe),
             |prog| {
@@ -931,7 +944,7 @@ fn launch_exe(p: &AppProfile, extra: &[&str]) -> Result<(), String> {
                 apply_no_window(&mut cmd);
                 cmd
             },
-            "Telegram",
+            &p.name,
             true,
         );
     }
@@ -1275,7 +1288,11 @@ pub fn create_shortcut(
     let (target_path, arguments) = match p.kind {
         LaunchKind::ExeFlag | LaunchKind::Custom => {
             let exe = location.ok_or_else(|| "Нет пути к exe".to_string())?;
-            (exe, format!("--proxy-server={proxy} {WEBRTC_GUARD}"))
+            if rejects_proxy_switch(&exe) {
+                (exe, String::new())
+            } else {
+                (exe, format!("--proxy-server={proxy} {WEBRTC_GUARD}"))
+            }
         }
         LaunchKind::Msix => {
             // Ярлык на ПРЯМОЙ exe пакета с флагом --proxy-server (как в launch)
@@ -1928,6 +1945,15 @@ mod search_tests {
         assert!(claude_goes_around(Some((0, 0)), || false), "тихо и без политики - открыт без флага");
         assert!(!claude_goes_around(Some((0, 0)), || true), "тихо, прокси задан политикой");
         assert!(!claude_goes_around(None, || true));
+    }
+
+    #[test]
+    fn gemini_runs_without_proxy_switch() {
+        assert!(rejects_proxy_switch(r"C:\Users\u\AppData\Local\Google\Gemini\Gemini.exe"));
+        assert!(rejects_proxy_switch(r"C:\Users\u\AppData\Local\Google\Gemini\app-1.16.0\Gemini.exe"));
+        assert!(rejects_proxy_switch("C:/Users/u/AppData/Local/Google/Gemini/GeminiAppLauncher.exe"));
+        assert!(!rejects_proxy_switch(r"C:\Program Files\Google\Chrome\Application\chrome.exe"));
+        assert!(!rejects_proxy_switch(r"C:\Tools\Gemini.exe"));
     }
 
     /// Оба флага WebRTC и в аргументах, и в строке для ярлыков.

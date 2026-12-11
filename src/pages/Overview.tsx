@@ -807,7 +807,7 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
                     />
                   </div>
                   <span className="tnum flex shrink-0 items-center gap-1.5 text-[12px] text-vb-silver-faint" title="Открытых соединений">
-                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-vb-emerald" />
+                    <span className="deco-loop h-1.5 w-1.5 animate-pulse rounded-full bg-vb-emerald" />
                     <NumberTicker value={health.active} /> сейчас
                   </span>
                   <Sparkline data={history} width={72} height={20} className="shrink-0 opacity-80" />
