@@ -1005,6 +1005,10 @@ fn spawn_app(exe: &Path, build: impl Fn(&Path) -> Command, name: &str, plain_ok:
             if let Some(alias) = &store.alias {
                 match build(alias).spawn() {
                     Ok(_) => return Ok(()),
+                    // 1920 «нет доступа к файлу из системы»: псевдоним есть,
+                    // но выключен в параметрах (или пакет обновляется) - как
+                    // если бы его не было, человеку нужен совет включить.
+                    Err(e) if e.raw_os_error() == Some(1920) => {}
                     Err(e) => via_alias = Some(e),
                 }
             }
