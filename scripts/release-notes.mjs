@@ -25,11 +25,9 @@ const badge = (os, logo) =>
 
 const notes = JSON.parse(readFileSync(whatsNew, "utf8"));
 const items = notes[version]?.items ?? [];
-// Пункт только для одной системы — значок впереди (в окне старой версии он тоже виден).
-const mark = (p) => (p.length === 1 ? (p[0] === "mac" ? "🍏 " : "🪟 ") : "");
+// Пункт только для одной системы - её имя впереди (в окне старой версии оно тоже видно).
+const mark = (p) => (p.length === 1 ? (p[0] === "mac" ? "macOS: " : "Windows: ") : "");
 const lines = items.map((i) => (typeof i === "string" ? `- ${i}` : `- ${mark(i.platforms ?? [])}${i.text}`));
-const onlyWin = items.some((i) => typeof i === "object" && (i.platforms ?? []).length === 1 && i.platforms[0] === "windows");
-const onlyMac = items.some((i) => typeof i === "object" && (i.platforms ?? []).length === 1 && i.platforms[0] === "mac");
 
 const out = [];
 out.push(`<div align="center">`);
@@ -41,7 +39,7 @@ out.push(``);
 out.push(`<a href="${exe}"><img src="${badge("Windows", "windows")}" alt="Скачать для Windows" /></a>`);
 out.push(`<a href="${dmg}"><img src="${badge("macOS", "apple")}" alt="Скачать для macOS" /></a>`);
 out.push(``);
-out.push(`<sub>Clod Helper уже установлен? Обновление установится само, когда программа свёрнута в трей.</sub>`);
+out.push(`<sub>Clod Helper уже установлен? Программа сама предложит обновление, а с автообновлением поставит его, пока вы не за компьютером.</sub>`);
 out.push(``);
 out.push(`</div>`);
 out.push(``);
@@ -50,11 +48,6 @@ if (lines.length) {
   out.push(``);
   out.push(...lines);
   out.push(``);
-  if (onlyWin || onlyMac) {
-    const legend = [onlyWin && "🪟 - только Windows", onlyMac && "🍏 - только macOS"].filter(Boolean).join(" · ");
-    out.push(`<sub>${legend}</sub>`);
-    out.push(``);
-  }
 }
 out.push(`<details>`);
 out.push(`<summary><b>Первая установка на Windows 10 / 11</b></summary>`);

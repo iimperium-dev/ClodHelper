@@ -1,0 +1,54 @@
+name: Что-то не работает
+description: Ошибка, сбой или программа ведёт себя не так, как ожидали
+labels: ["ошибка"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Спасибо, что пишете. Сначала попробуйте в программе **Настройки**, затем **Проверка по шагам**: часто она сразу показывает причину.
+
+        **Не вставляйте строку прокси с логином и паролем.** Если нужен адрес, замените пароль звёздочками.
+  - type: input
+    id: version
+    attributes:
+      label: Версия Clod Helper
+      description: Видна в «Настройках», в строке «Установлено»
+      placeholder: "0.9.8"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Система
+      options:
+        - Windows 11
+        - Windows 10
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: Что случилось
+      description: Что вы делали, что ожидали и что получилось на самом деле
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Как повторить
+      placeholder: |
+        1. Открыл «Сайты»
+        2. Включил «Во всех браузерах»
+        3. ...
+  - type: textarea
+    id: check
+    attributes:
+      label: Что показала «Проверка по шагам»
+      description: Можно приложить снимок экрана
+  - type: textarea
+    id: extra
+    attributes:
+      label: Что ещё может помочь
+      description: VPN или другие программы для сети, антивирус, тип прокси (HTTP или SOCKS5)

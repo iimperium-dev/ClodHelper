@@ -1,0 +1,23 @@
+name: Идея или пожелание
+description: Чего не хватает в программе
+labels: ["идея"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Какую задачу хотите решить
+      description: Опишите ситуацию, а не только готовое решение. Так проще найти лучший вариант
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: Как это могло бы выглядеть
+  - type: dropdown
+    id: os
+    attributes:
+      label: Для какой системы
+      options:
+        - Windows и macOS
+        - Только Windows
+        - Только macOS

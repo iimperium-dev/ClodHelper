@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Гайд от начала до конца
+    url: https://clodhelper.com/guide/
+    about: Установка, прокси, приложения и сайты по шагам
+  - name: Как поднять свой прокси
+    url: https://clodhelper.com/proxy/
+    about: Сервер и одна команда в консоли, строка прокси для программы в конце
+  - name: Сообщить об уязвимости закрыто
+    url: https://github.com/iimperium-dev/ClodHelper/security/advisories/new
+    about: Не пишите об уязвимостях в открытых обращениях
