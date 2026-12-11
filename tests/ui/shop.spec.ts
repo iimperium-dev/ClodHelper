@@ -244,3 +244,14 @@ test("срок прошёл и прокси не отвечает: «Срок з
   await page.getByRole("button", { name: "Продлить", exact: true }).click();
   expect((await extra(page)).renewed).toEqual(["http://buyer:s3cret@45.142.7.19:8000"]);
 });
+
+test("вставлен только IP сервера: подсказка про страницу настройки, а не «не получилось разобрать»", async ({ page }) => {
+  await openProxies(page);
+  await page.getByRole("button", { name: "Добавить" }).click();
+  await page.getByLabel("Адрес прокси").fill("185.12.34.56");
+  await expect(page.getByText(/Это только адрес сервера/)).toBeVisible();
+  await expect(page.getByText("Не получилось разобрать")).toBeHidden();
+  // С портом и логином - обычный разбор.
+  await page.getByLabel("Адрес прокси").fill("185.12.34.56:8000:u:p");
+  await expect(page.getByText(/Это только адрес сервера/)).toBeHidden();
+});

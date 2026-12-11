@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import { ChevronDown, Loader2 } from "lucide-react";
 import { Button } from "./Button";
@@ -7,26 +7,34 @@ import { privacyGet, privacySet } from "../lib/api";
 import { cn } from "../lib/cn";
 import type { PrivacyKey, PrivacyState } from "../lib/types";
 
-/** Раскрыть блок при следующем показе настроек: переход по ссылке «в
-    настройках» или с плашки про отчёты - там человек пришёл именно сюда. */
+/** Раскрыть переключатели при следующем показе настроек: переход по ссылке
+    «в настройках» или с плашки про отчёты - человек пришёл именно сюда. */
 let openNext = false;
 export function openPrivacyNext() {
   openNext = true;
 }
 
+/** Коротко, что сейчас включено, - видно и в свёрнутом виде. */
+function summary(s: PrivacyState | null): string {
+  if (!s) return "";
+  const parts = [
+    s.auto_update ? "обновляется сама" : "обновление вручную",
+    s.crash_reports || s.usage_stats ? "отчёты отправляются" : "отчёты выключены",
+  ];
+  return parts.join(", ");
+}
+
 /*
-  Настройки: «Обновления и отчёты» - тихий свёрнутый блок внизу страницы.
-  Три переключателя пишутся сразу; при ошибке записи возвращаются обратно.
-  Что именно отправляется - на сайте и в README, не в программе.
+  Настройки: «Обновления и отчёты». Сверху - строка обновления (top),
+  ниже свёрнутая строка «Автообновление и отчёты» с тремя переключателями:
+  их меняют редко, поэтому они спрятаны, а в строке видно, что включено.
+  Переключатели пишутся сразу, при ошибке записи возвращаются обратно.
 */
-export function PrivacyCard() {
-  const [open, setOpen] = useState(() => {
-    const v = openNext;
-    openNext = false;
-    return v;
-  });
+export function PrivacyCard({ top, footer }: { top?: ReactNode; footer?: ReactNode }) {
+  const ref = useRef<HTMLElement>(null);
   const reduce = useReducedMotion();
   const bodyId = useId();
+  const [open, setOpen] = useState(() => openNext);
   const [state, setState] = useState<PrivacyState | null>(null);
 
   // Не прочиталось - не рисуем переключатели с выдуманными значениями.
@@ -41,6 +49,12 @@ export function PrivacyCard() {
   };
   useEffect(load, []);
 
+  useEffect(() => {
+    if (!openNext) return;
+    openNext = false;
+    ref.current?.scrollIntoView({ block: "start" });
+  }, []);
+
   const change = (key: PrivacyKey, on: boolean) => {
     setState((s) => (s ? { ...s, [key]: on } : s));
     void privacySet(key, on)
@@ -49,50 +63,66 @@ export function PrivacyCard() {
   };
 
   return (
-    <section className="mt-4" aria-labelledby="privacy-card-title">
-      <h2 id="privacy-card-title" className="text-[13px] font-normal">
-        <button
-          type="button"
-          aria-expanded={open}
-          aria-controls={bodyId}
-          onClick={() => setOpen((o) => !o)}
-          className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-vb-silver-dim transition-colors hover:text-vb-silver"
-        >
-          Обновления и отчёты
-          <ChevronDown
-            className={cn("h-3.5 w-3.5 transition-transform duration-200", reduce && "transition-none", open && "rotate-180")}
-            aria-hidden
-          />
-        </button>
+    <section ref={ref} className="mt-6 scroll-mt-4" aria-labelledby="privacy-card-title">
+      <h2 id="privacy-card-title" className="mb-1.5 px-1 text-[11px] font-medium text-vb-silver-faint">
+        Обновления и отчёты
       </h2>
-      <AnimatePresence initial={false}>
-        {open && (
-          <motion.div
-            id={bodyId}
-            key="privacy"
-            initial={reduce ? { opacity: 1 } : { height: 0, opacity: 0 }}
-            animate={reduce ? { opacity: 1 } : { height: "auto", opacity: 1 }}
-            exit={reduce ? { opacity: 0, transition: { duration: 0 } } : { height: 0, opacity: 0 }}
-            transition={reduce ? { duration: 0 } : { duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-            className="overflow-hidden"
+      <div className="surface-card divide-y divide-vb-border/70 overflow-hidden">
+        {top}
+        <div>
+          <button
+            type="button"
+            aria-expanded={open}
+            aria-controls={bodyId}
+            onClick={() => setOpen((o) => !o)}
+            className="flex w-full items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-white/[0.03] focus-visible:bg-white/[0.04] focus-visible:outline-none"
           >
-            <div className="surface-card mt-2 px-4 py-3">
-              {loadError !== null ? (
-                <div role="alert" className="flex items-center gap-3">
-                  <p className="min-w-0 flex-1 text-[12px] leading-snug text-vb-loss">{loadError}</p>
-                  <Button variant="secondary" size="sm" onClick={load}>
-                    Повторить
-                  </Button>
-                </div>
-              ) : state === null ? (
-                <Loader2 className="h-4 w-4 animate-spin text-vb-silver-dim" role="status" aria-label="Загрузка настроек" />
-              ) : (
-                <PrivacySwitches idPrefix="settings" toggleSize="sm" values={state} onChange={change} />
+            <span className="min-w-0 flex-1">
+              <span className="block text-[13px] text-vb-fg">Автообновление и отчёты</span>
+              <span className={cn("block truncate text-[12px]", loadError ? "text-vb-loss" : "text-vb-silver-faint")}>
+                {loadError ? "Не получилось прочитать" : summary(state) || "Загружаю…"}
+              </span>
+            </span>
+            <ChevronDown
+              className={cn(
+                "h-4 w-4 shrink-0 text-vb-silver-faint transition-transform duration-200",
+                reduce && "transition-none",
+                open && "rotate-180",
               )}
-            </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+              aria-hidden
+            />
+          </button>
+          <AnimatePresence initial={false}>
+            {open && (
+              <motion.div
+                id={bodyId}
+                key="privacy"
+                initial={reduce ? { opacity: 1 } : { height: 0, opacity: 0 }}
+                animate={reduce ? { opacity: 1 } : { height: "auto", opacity: 1 }}
+                exit={reduce ? { opacity: 0, transition: { duration: 0 } } : { height: 0, opacity: 0 }}
+                transition={reduce ? { duration: 0 } : { duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+                className="overflow-hidden"
+              >
+                <div className="px-4 pb-3">
+                  {loadError !== null ? (
+                    <div role="alert" className="flex items-center gap-3">
+                      <p className="min-w-0 flex-1 text-[12px] leading-snug text-vb-loss">{loadError}</p>
+                      <Button variant="secondary" size="sm" onClick={load}>
+                        Повторить
+                      </Button>
+                    </div>
+                  ) : state === null ? (
+                    <Loader2 className="h-4 w-4 animate-spin text-vb-silver-dim" role="status" aria-label="Загрузка настроек" />
+                  ) : (
+                    <PrivacySwitches idPrefix="settings" toggleSize="sm" values={state} onChange={change} className="border-t border-vb-border/60 pt-2" />
+                  )}
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </div>
+        {footer}
+      </div>
     </section>
   );
 }

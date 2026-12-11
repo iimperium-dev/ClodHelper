@@ -63,6 +63,10 @@ function make(
   };
 }
 
+/** Вставили только адрес сервера. */
+export const BARE_HOST_HINT =
+  "Это только адрес сервера, а нужна строка прокси с портом, логином и паролем. Если сервер новый, откройте clodhelper.com/proxy, вставьте IP там и выполните команду на сервере. Готовую строку прокси страница покажет в конце - её и вставьте сюда.";
+
 /** Ошибка разбора с человеческим объяснением (например, SOCKS-прокси). */
 export interface ParseReject {
   error: string;
@@ -85,6 +89,13 @@ export function parseProxyInput(raw: string): ParsedProxy | ParseReject | null {
     return { error: `Протокол ${given}:// не поддерживается - нужен http, https или socks5.` };
   }
   const scheme = given === "https" ? "https" : given?.startsWith("socks") ? "socks5" : "http";
+  // Только адрес сервера, без порта и логина: так вставляют IP только что
+  // купленного сервера. Прокси на нём ещё нет - его ставит команда со
+  // страницы настройки на сайте.
+  const bare = trimmed.replace(/^[a-z0-9]+:\/\//i, "").replace(/\/+$/, "");
+  if (isIPv4(bare) || (bare.includes(".") && !bare.includes(":") && !bare.includes("@") && isHostLike(bare))) {
+    return { error: BARE_HOST_HINT };
+  }
   const r = parseInner(trimmed.replace(/^[a-z0-9]+:\/\//i, ""));
   if (!r || isParseReject(r) || scheme === "http") return r;
   const withScheme = (p: ParsedProxy): ParsedProxy => ({

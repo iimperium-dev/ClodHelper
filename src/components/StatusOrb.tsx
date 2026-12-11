@@ -1,5 +1,6 @@
 import { motion, useReducedMotion } from "framer-motion";
 import { cn } from "../lib/cn";
+import { useUiActive } from "../lib/uiLive";
 
 export type OrbState = "loading" | "ok" | "warn" | "down" | "paused";
 
@@ -18,7 +19,9 @@ interface Props {
   motion - статичный вариант, никаких bounce.
 */
 export function StatusOrb({ state, pulse, size = 14, className }: Props) {
-  const reduce = useReducedMotion();
+  // Окно не на виду или давно без дела - орб стоит: бесконечная петля
+  // заставляла бы WebView рисовать кадр на каждой частоте монитора.
+  const still = useReducedMotion() || !useUiActive();
 
   // «paused» - намеренная пауза: приглушённое ядро без свечения и движения.
   const core =
@@ -59,7 +62,7 @@ export function StatusOrb({ state, pulse, size = 14, className }: Props) {
         aria-hidden
       />
       {/* Дыхание - только для активного состояния */}
-      {state === "ok" && !reduce && (
+      {state === "ok" && !still && (
         <motion.span
           className="absolute inset-0 rounded-full border border-vb-emerald/25"
           animate={{ scale: [1, 1.28, 1], opacity: [0.7, 0, 0.7] }}
@@ -68,7 +71,7 @@ export function StatusOrb({ state, pulse, size = 14, className }: Props) {
         />
       )}
       {/* Пульс загрузки */}
-      {state === "loading" && !reduce && (
+      {state === "loading" && !still && (
         <motion.span
           className="absolute inset-0 rounded-full border border-vb-border-strong"
           animate={{ opacity: [0.3, 0.9, 0.3] }}
@@ -81,7 +84,7 @@ export function StatusOrb({ state, pulse, size = 14, className }: Props) {
         className={cn("relative rounded-full", core)}
         style={{ width: size, height: size, boxShadow: glow }}
       >
-        <WarnPulse on={state === "ok" && !!pulse} period={pulse ?? 10} reduce={!!reduce} />
+        <WarnPulse on={state === "ok" && !!pulse} period={pulse ?? 10} reduce={still} />
       </span>
     </span>
   );

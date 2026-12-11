@@ -9,7 +9,9 @@
 // Пункты «Что нового» (src/whats-new.json) — строка (для всех) или
 // { "text": "…", "platforms": ["mac"] | ["windows"] }. У каждой ОС в
 // манифесте свой список: пустой — в релизе для неё ничего нового, и
-// программа на этой ОС (≥0.8.11) обновление не предлагает.
+// программа на этой ОС (≥0.8.11) обновление не предлагает. Пустой список
+// заполняется пунктами ближайшей прошлой версии с пунктами для этой ОС
+// (поле notes_from) — см. scripts/lib/highlights.mjs.
 
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -19,6 +21,7 @@ import { join } from "node:path";
 // publish-release.mjs перед подписью): --rollout N, --paused, --force,
 // --min-version X. CI запускает без них.
 import { applyControls, parseArgs } from "./lib/controls.mjs";
+import { highlightsFor } from "./lib/highlights.mjs";
 
 let parsed;
 try {
@@ -54,17 +57,12 @@ function entry(suffix) {
 
 const notes = JSON.parse(readFileSync(whatsNew, "utf8"));
 const items = notes[version]?.items ?? [];
-/** Пункты для ОС ("windows" | "mac"): строки — всем, объекты — своим. */
-const itemsFor = (os) =>
-  items
-    .filter((i) => typeof i === "string" || (i.platforms ?? []).includes(os))
-    .map((i) => (typeof i === "string" ? i : i.text));
 
 const platforms = {};
 const win = entry("_x64-setup.exe");
 const mac = entry("_universal.dmg");
-if (win) platforms["windows-x86_64"] = { ...win, highlights: itemsFor("windows") };
-if (mac) platforms["darwin-universal"] = { ...mac, highlights: itemsFor("mac") };
+if (win) platforms["windows-x86_64"] = { ...win, ...highlightsFor(notes, version, "windows") };
+if (mac) platforms["darwin-universal"] = { ...mac, ...highlightsFor(notes, version, "mac") };
 if (!Object.keys(platforms).length) {
   console.error("нет ни одного установщика");
   process.exit(1);

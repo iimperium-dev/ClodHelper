@@ -324,7 +324,13 @@
           // &media - фото и видео с обложкой, &media=nocover - без обложки (кнопка «Посмотреть»).
           media: params.has("media") ? MOCK_MEDIA : [], cover: params.has("media") && params.get("media") !== "nocover" }]
       : [],
-    whats_new_take: params.has("whatsnew") ? "0.8.18" : null,
+    // ?whatsnew - «Что нового» 0.8.18; ?whatsnew=0.9.7&from=0.9.4 - обновление
+    // через несколько выпусков (пункты всех версий после from).
+    whats_new_take: params.has("whatsnew")
+      ? params.get("whatsnew")
+        ? { version: params.get("whatsnew"), from: params.get("from") }
+        : "0.8.18"
+      : null,
     bridge_file_issue: null,
     "plugin:app|version": "0.6.0",
     "plugin:autostart|is_enabled": true,
@@ -516,7 +522,7 @@
       if (cmd === "apps_remove" && params.has("removefail")) { await wait(100); throw "Нет прав, чтобы снять защиту от прямого соединения"; }
       if (cmd === "proxy_speedtest") {
         await new Promise((r) => setTimeout(r, 1500));
-        return args.url.startsWith("socks5") ? { mbps: 7.4, bytes: 7400000, secs: 8, conns: 4, slow: 0, dropped: 0 } : { mbps: 46.3, bytes: 25000000, secs: 4.3, conns: 4, slow: params.has("speedslow") ? 2 : 0, dropped: params.has("speeddrop") ? 1 : 0 };
+        return args.url.startsWith("socks5") ? { mbps: 7.4, bytes: 7400000, secs: 8, conns: 4, slow: 0, dropped: 0 } : { mbps: 46.3, bytes: 25000000, secs: 4.3, conns: 4, slow: params.has("speedslow") ? 2 : params.has("speedone") ? 1 : 0, dropped: params.has("speeddrop") ? 1 : 0 };
       }
       if (cmd === "shop_link_take") { const k = shopPending; shopPending = null; return k; }
       if (cmd === "shop_claim") {

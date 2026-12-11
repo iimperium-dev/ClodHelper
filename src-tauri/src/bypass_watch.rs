@@ -70,20 +70,35 @@ fn watched(p: &AppProfile) -> bool {
     p.enabled && !p.hidden && !SKIP.contains(&p.id.as_str())
 }
 
-/// Заголовок и подпись уведомления.
-pub fn toast_text(names: &[String]) -> (String, &'static str) {
+/// Браузер подключён только для сайтов из списка (или только для AI):
+/// остальные сайты в нём и должны идти напрямую. Прямые соединения при
+/// пустом мосте тут обычное дело - человек просто открыл сайт не из списка.
+fn browser_direct_by_design(p: &AppProfile) -> bool {
+    crate::apps::is_chromium_browser(p) && crate::apps::browser_mode(p) != "all"
+}
+
+/// Заголовок и подпись уведомления. `restart` - клик перезапустит программы;
+/// для браузеров клик только открывает Clod Helper: закрыть браузер с
+/// вкладками без вопроса - слишком неожиданно.
+pub fn toast_text(names: &[String], restart: bool) -> (String, &'static str) {
     let title = match names {
         [one] => format!("{one} открыт мимо прокси"),
         [a, b] => format!("{a} и {b} открыты мимо прокси"),
         [first, rest @ ..] => format!("{first} и ещё {} открыты мимо прокси", rest.len()),
         [] => String::new(),
     };
-    (title, "Нажмите, чтобы перезапустить через прокси")
+    let sub = if restart { "Нажмите, чтобы перезапустить через прокси" } else { "Нажмите, чтобы открыть Clod Helper" };
+    (title, sub)
 }
 
 /// Проверить и, если пора, показать уведомление.
 pub fn check(app: &AppHandle, watch: &mut Watch) {
-    let s = crate::settings::load_with_presets();
+    let mut s = crate::settings::load_with_presets();
+    if !s.app_profiles.iter().any(watched) {
+        return;
+    }
+    // Браузеры «только сайты» не проверяем вовсе (см. browser_direct_by_design).
+    s.app_profiles.retain(|p| !(watched(p) && browser_direct_by_design(p)));
     if !s.app_profiles.iter().any(watched) {
         return;
     }
@@ -97,7 +112,10 @@ pub fn check(app: &AppHandle, watch: &mut Watch) {
         .filter_map(|id| s.app_profiles.iter().find(|p| &p.id == id).map(|p| p.name.clone()))
         .collect();
     tracing::info!("мимо моста после открытия не через программу: {}", ids.join(", "));
-    let (title, sub) = toast_text(&names);
+    let restart = !ids
+        .iter()
+        .any(|id| s.app_profiles.iter().any(|p| &p.id == id && crate::apps::is_chromium_browser(p)));
+    let (title, sub) = toast_text(&names, restart);
     let id = format!("{TOAST_PREFIX}{}", ids.join(","));
     crate::update_notify::show_toast_text(app, &id, &title, sub);
 }
@@ -115,6 +133,12 @@ pub fn relaunch_from_toast(app: &AppHandle, id: &str) {
     let app = app.clone();
     std::thread::spawn(move || {
         let profiles = crate::settings::load_with_presets().app_profiles;
+        // Среди названных есть браузер: не закрываем его с вкладками, а
+        // открываем Clod Helper - там статус и кнопка «Перезапустить».
+        if ids.iter().any(|id| profiles.iter().any(|p| &p.id == id && crate::apps::is_chromium_browser(p))) {
+            crate::show_main_window(&app);
+            return;
+        }
         let mut errors = Vec::new();
         for id in ids {
             let Some(p) = profiles.iter().find(|p| p.id == id) else { continue };
@@ -211,8 +235,21 @@ mod tests {
     #[test]
     fn toast_names_one_two_many() {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        assert_eq!(toast_text(&s(&["ChatGPT Codex"])).0, "ChatGPT Codex открыт мимо прокси");
-        assert_eq!(toast_text(&s(&["ChatGPT Codex", "Claude Desktop"])).0, "ChatGPT Codex и Claude Desktop открыты мимо прокси");
-        assert_eq!(toast_text(&s(&["A", "B", "C"])).0, "A и ещё 2 открыты мимо прокси");
+        assert_eq!(toast_text(&s(&["ChatGPT Codex"]), true).0, "ChatGPT Codex открыт мимо прокси");
+        assert_eq!(toast_text(&s(&["ChatGPT Codex", "Claude Desktop"]), true).0, "ChatGPT Codex и Claude Desktop открыты мимо прокси");
+        assert_eq!(toast_text(&s(&["A", "B", "C"]), true).0, "A и ещё 2 открыты мимо прокси");
+        assert_eq!(toast_text(&s(&["Google Chrome"]), false).1, "Нажмите, чтобы открыть Clod Helper");
+    }
+
+    #[test]
+    fn sites_only_browser_is_not_watched() {
+        let mut chrome = profile("custom-chrome", true);
+        chrome.exe_path = Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe".into());
+        chrome.full_proxy = Some(false);
+        chrome.proxy = None;
+        assert!(crate::apps::is_chromium_browser(&chrome));
+        assert!(browser_direct_by_design(&chrome), "только сайты: прямые соединения - норма");
+        chrome.full_proxy = Some(true);
+        assert!(!browser_direct_by_design(&chrome), "весь трафик: мимо моста - повод сказать");
     }
 }

@@ -38,6 +38,7 @@ import { fadeInUp, staggerContainer } from "../lib/motion";
 import { playWipeSound, unlockWipeSound } from "../lib/wipeSound";
 import { isMac } from "../lib/platform";
 import { cn } from "../lib/cn";
+import { useUiActive } from "../lib/uiLive";
 import type { ChatsArchive, WipeGroup, WipeResult, WipeScan } from "../lib/types";
 
 /** Имя файла из полного пути (Windows и macOS). */
@@ -1057,6 +1058,8 @@ const SCAN_SAMPLE: { label: string; value: string }[] = [
 */
 function ClodScanCard() {
   const reduce = useReducedMotion();
+  // Декоративная полоса бежит только пока окном пользуются.
+  const active = useUiActive();
   const [expanded, setExpanded] = useState(false);
   const open = () => void import("@tauri-apps/plugin-opener").then((m) => m.openUrl(CLOD_SCAN_URL));
   return (
@@ -1095,7 +1098,7 @@ function ClodScanCard() {
         {expanded && (
           <motion.div {...reveal} className="overflow-hidden">
       <div className="relative mx-3.5 mb-3.5 overflow-hidden rounded-xl border border-vb-border bg-vb-surface-2/50 px-3 py-2.5">
-        {!reduce && (
+        {!reduce && active && (
           <motion.span
             aria-hidden
             className="pointer-events-none absolute inset-x-0 h-8 bg-gradient-to-b from-transparent via-vb-emerald/[0.07] to-transparent"

@@ -53,7 +53,15 @@ impl ProxyConf {
         }
         if self.flags & MANUAL != 0 {
             if let Some(s) = self.server.as_deref().filter(|s| !s.is_empty()) {
-                return Some(format!("прокси {s}"));
+                let mut addrs: Vec<String> = Vec::new();
+                for (_, h, p) in manual_entries(s) {
+                    let a = format!("{h}:{p}");
+                    if !addrs.contains(&a) {
+                        addrs.push(a);
+                    }
+                }
+                let shown = if addrs.is_empty() { s.to_string() } else { addrs.join(", ") };
+                return Some(format!("прокси {shown}"));
             }
         }
         None
@@ -68,16 +76,89 @@ impl ProxyConf {
 
 /// Адрес PAC с меткой свежести: браузеры кэшируют сценарий, а новый адрес
 /// заставляет перечитать его сразу (после правки сайтов, для «Подсмотреть»).
-pub fn pac_url(peek: bool) -> String {
+/// `fb` - запасной путь для сайтов не из списка (см. fallback_param).
+pub fn pac_url_with(peek: bool, fb: Option<&str>) -> String {
     let v = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
+    let fb = fb.filter(|f| !f.is_empty()).map(|f| format!("&fb={f}")).unwrap_or_default();
     if peek {
-        format!("{PAC_BASE}?all=1&v={v}")
+        format!("{PAC_BASE}?all=1&v={v}{fb}")
     } else {
-        format!("{PAC_BASE}?v={v}")
+        format!("{PAC_BASE}?v={v}{fb}")
     }
+}
+
+/// Адрес PAC с запасным путём из настроек, которые стояли до нас.
+pub fn pac_url(peek: bool) -> String {
+    let saved = crate::settings::load().system_pac_saved;
+    pac_url_with(peek, saved.as_ref().and_then(fallback_param).as_deref())
+}
+
+/// Ручной прокси по видам: `host:port` (один для всего) или в форме WinINet
+/// `http=h:p;https=h:p;socks=h:p`. Вид - "http", "https" или "socks".
+pub fn manual_entries(server: &str) -> Vec<(&'static str, String, u16)> {
+    let mut out = Vec::new();
+    let split_hp = |s: &str| -> Option<(String, u16)> {
+        let s = s.trim();
+        let s = s.split_once("://").map_or(s, |(_, rest)| rest).trim_end_matches('/');
+        let (h, p) = s.rsplit_once(':')?;
+        let port = p.parse::<u16>().ok().filter(|p| *p > 0)?;
+        let h = h.trim();
+        (!h.is_empty()).then(|| (h.to_string(), port))
+    };
+    if !server.contains('=') {
+        if let Some((h, p)) = split_hp(server) {
+            out.push(("http", h.clone(), p));
+            out.push(("https", h, p));
+        }
+        return out;
+    }
+    for part in server.split(';') {
+        let Some((kind, hp)) = part.split_once('=') else { continue };
+        let kind = match kind.trim().to_ascii_lowercase().as_str() {
+            "http" => "http",
+            "https" => "https",
+            "socks" | "socks5" => "socks",
+            _ => continue,
+        };
+        if let Some((h, p)) = split_hp(hp) {
+            out.push((kind, h, p));
+        }
+    }
+    out
+}
+
+/// Наш же мост на этом компьютере (входы 8880-8899) - не запасной путь.
+fn is_own_bridge(host: &str, port: u16) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]") && (8880..=8899).contains(&port)
+}
+
+/// Запасной путь для PAC: прокси, который стоял в системе до нас (например,
+/// локальный прокси Zapret). Без него сайты не из списка шли бы напрямую,
+/// мимо этой программы. Формат для моста: `http:h:p,socks:h:p` (HTTPS-прокси
+/// в браузере - тоже PROXY). Чужой PAC-сценарий сюда не переносится.
+pub fn fallback_param(saved: &ProxyConf) -> Option<String> {
+    if saved.flags & MANUAL == 0 {
+        return None;
+    }
+    let entries = manual_entries(saved.server.as_deref()?);
+    let ok_host = |h: &str| !h.is_empty() && h.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'));
+    let mut items: Vec<String> = Vec::new();
+    // Сначала HTTPS-прокси (большая часть сайтов), потом HTTP, потом SOCKS.
+    for want in ["https", "http", "socks"] {
+        for (kind, h, p) in entries.iter().filter(|(k, _, _)| *k == want) {
+            if !ok_host(h) || is_own_bridge(h, *p) {
+                continue;
+            }
+            let item = format!("{}:{h}:{p}", if *kind == "socks" { "socks" } else { "http" });
+            if !items.contains(&item) {
+                items.push(item);
+            }
+        }
+    }
+    (!items.is_empty()).then(|| items.join(","))
 }
 
 #[cfg(target_os = "windows")]
@@ -214,10 +295,35 @@ mod mac {
     }
 
     /// Разбор `scutil --proxy` (словарь «Ключ : значение», списки - по строкам).
+    /// Прокси одного вида из `scutil --proxy`: включён, адрес, порт.
+    #[derive(Default)]
+    struct Kind {
+        on: bool,
+        host: Option<String>,
+        port: Option<String>,
+    }
+
+    impl Kind {
+        fn addr(&self) -> Option<String> {
+            let h = self.host.as_deref().filter(|h| !h.is_empty())?;
+            if !self.on {
+                return None;
+            }
+            Some(match self.port.as_deref().filter(|p| !p.is_empty()) {
+                Some(p) => format!("{h}:{p}"),
+                None => h.to_string(),
+            })
+        }
+    }
+
+    /// Разбор `scutil --proxy` (словарь «Ключ : значение», списки - по строкам).
+    /// Ручной прокси - в форме WinINet: один `h:p`, если HTTP и HTTPS
+    /// совпадают, иначе `http=h:p;https=h:p;socks=h:p` (только включённые).
     pub fn parse_scutil(text: &str) -> ProxyConf {
         let mut flags = DIRECT;
-        let (mut host, mut port, mut pac, mut exceptions) = (None, None, None, Vec::new());
-        let (mut http_on, mut pac_on, mut in_exceptions) = (false, false, false);
+        let (mut http, mut https, mut socks) = (Kind::default(), Kind::default(), Kind::default());
+        let (mut pac, mut exceptions) = (None, Vec::new());
+        let (mut pac_on, mut in_exceptions) = (false, false);
         for line in text.lines().map(str::trim) {
             if in_exceptions {
                 if line.starts_with('}') {
@@ -230,9 +336,15 @@ mod mac {
             let Some((k, v)) = line.split_once(" : ") else { continue };
             let v = v.trim();
             match k.trim() {
-                "HTTPEnable" => http_on = v == "1",
-                "HTTPProxy" => host = Some(v.to_string()),
-                "HTTPPort" => port = Some(v.to_string()),
+                "HTTPEnable" => http.on = v == "1",
+                "HTTPProxy" => http.host = Some(v.to_string()),
+                "HTTPPort" => http.port = Some(v.to_string()),
+                "HTTPSEnable" => https.on = v == "1",
+                "HTTPSProxy" => https.host = Some(v.to_string()),
+                "HTTPSPort" => https.port = Some(v.to_string()),
+                "SOCKSEnable" => socks.on = v == "1",
+                "SOCKSProxy" => socks.host = Some(v.to_string()),
+                "SOCKSPort" => socks.port = Some(v.to_string()),
                 "ProxyAutoConfigEnable" => pac_on = v == "1",
                 "ProxyAutoConfigURLString" => pac = Some(v.to_string()),
                 "ProxyAutoDiscoveryEnable" if v == "1" => flags |= AUTO_DETECT,
@@ -240,12 +352,17 @@ mod mac {
                 _ => {}
             }
         }
-        let server = match (host, port) {
-            (Some(h), Some(p)) if !h.is_empty() => Some(format!("{h}:{p}")),
-            (Some(h), None) if !h.is_empty() => Some(h),
-            _ => None,
+        let (h, s, k) = (http.addr(), https.addr(), socks.addr());
+        let server = if h.is_some() && h == s && k.is_none() {
+            h
+        } else {
+            let parts: Vec<String> = [("http", h), ("https", s), ("socks", k)]
+                .into_iter()
+                .filter_map(|(kind, a)| a.map(|a| format!("{kind}={a}")))
+                .collect();
+            (!parts.is_empty()).then(|| parts.join(";"))
         };
-        if http_on && server.is_some() {
+        if server.is_some() {
             flags |= MANUAL;
         }
         if pac_on && pac.as_deref().is_some_and(|u| !u.is_empty()) {
@@ -283,20 +400,26 @@ mod mac {
                     networksetup(&["-setautoproxystate", s, "off"])?;
                 }
             }
-            let manual = conf
+            let entries = conf
                 .server
                 .as_deref()
                 .filter(|_| conf.flags & MANUAL != 0)
-                .and_then(|srv| srv.rsplit_once(':'))
-                .filter(|(_, p)| p.parse::<u16>().is_ok());
-            match manual {
-                Some((host, port)) => {
-                    networksetup(&["-setwebproxy", s, host, port])?;
-                    networksetup(&["-setsecurewebproxy", s, host, port])?;
-                }
-                None => {
-                    networksetup(&["-setwebproxystate", s, "off"])?;
-                    networksetup(&["-setsecurewebproxystate", s, "off"])?;
+                .map(super::manual_entries)
+                .unwrap_or_default();
+            // SOCKS не трогаем: включение его не выключает (PAC главнее), и
+            // при выключении возвращать нечего - так прокси Zapret и подобных
+            // программ остаётся на месте.
+            for (kind, set, state) in [
+                ("http", "-setwebproxy", "-setwebproxystate"),
+                ("https", "-setsecurewebproxy", "-setsecurewebproxystate"),
+            ] {
+                match entries.iter().find(|(k, _, _)| *k == kind) {
+                    Some((_, host, port)) => {
+                        networksetup(&[set, s, host, &port.to_string()])?;
+                    }
+                    None => {
+                        networksetup(&[state, s, "off"])?;
+                    }
                 }
             }
             networksetup(&["-setproxyautodiscovery", s, on(conf.flags & AUTO_DETECT != 0)])?;
@@ -440,13 +563,49 @@ mod tests {
         assert_eq!(ProxyConf { flags: DIRECT | MANUAL, ..Default::default() }.foreign(), None);
     }
 
+    #[test]
+    fn previous_proxy_becomes_pac_fallback() {
+        let manual = |s: &str| ProxyConf { flags: DIRECT | MANUAL, server: Some(s.into()), ..Default::default() };
+        // Один прокси на всё (Windows «Использовать прокси-сервер»).
+        assert_eq!(fallback_param(&manual("127.0.0.1:1080")).as_deref(), Some("http:127.0.0.1:1080"));
+        // Zapret и подобные: SOCKS (macOS, форма WinINet).
+        assert_eq!(fallback_param(&manual("socks=127.0.0.1:988")).as_deref(), Some("socks:127.0.0.1:988"));
+        assert_eq!(
+            fallback_param(&manual("http=10.0.0.1:3128;https=10.0.0.2:3129;socks=127.0.0.1:988")).as_deref(),
+            Some("http:10.0.0.2:3129,http:10.0.0.1:3128,socks:127.0.0.1:988")
+        );
+        // Наш мост и чужой PAC - не запасной путь; выключенный ручной - тоже.
+        assert_eq!(fallback_param(&manual("127.0.0.1:8890")), None);
+        assert_eq!(fallback_param(&ProxyConf { flags: DIRECT, server: Some("1.2.3.4:80".into()), ..Default::default() }), None);
+        let corp = ProxyConf { flags: DIRECT | AUTO_URL, pac_url: Some("http://corp/wpad.dat".into()), ..Default::default() };
+        assert_eq!(fallback_param(&corp), None);
+        // Мусор в адресе не попадает в сценарий.
+        assert_eq!(fallback_param(&manual("a\"b:80")), None);
+        // Адрес PAC несёт запасной путь, «Подсмотреть» - тоже.
+        assert!(pac_url_with(false, Some("socks:127.0.0.1:988")).ends_with("&fb=socks:127.0.0.1:988"));
+        assert!(pac_url_with(true, None).contains("all=1") && !pac_url_with(true, None).contains("fb="));
+        assert!(ProxyConf::ours(&pac_url_with(false, Some("http:1.1.1.1:80"))).is_ours());
+        assert_eq!(manual("socks=127.0.0.1:988").foreign().as_deref(), Some("прокси 127.0.0.1:988"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_scutil_socks_and_https() {
+        let text = "<dictionary> {\n  HTTPEnable : 0\n  HTTPSEnable : 1\n  HTTPSPort : 3129\n  HTTPSProxy : 10.0.0.2\n  SOCKSEnable : 1\n  SOCKSPort : 988\n  SOCKSProxy : 127.0.0.1\n}\n";
+        let c = mac::parse_scutil(text);
+        assert_eq!(c.server.as_deref(), Some("https=10.0.0.2:3129;socks=127.0.0.1:988"));
+        assert_ne!(c.flags & MANUAL, 0);
+        assert_eq!(fallback_param(&c).as_deref(), Some("http:10.0.0.2:3129,socks:127.0.0.1:988"));
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn mac_scutil_parse() {
         let text = "<dictionary> {\n  ExceptionsList : <array> {\n    0 : *.local\n    1 : 169.254/16\n  }\n  HTTPEnable : 1\n  HTTPPort : 2080\n  HTTPProxy : 127.0.0.1\n  ProxyAutoConfigEnable : 1\n  ProxyAutoConfigURLString : http://127.0.0.1:8887/proxy.pac?v=5\n}\n";
         let c = mac::parse_scutil(text);
         assert!(c.is_ours());
-        assert_eq!(c.server.as_deref(), Some("127.0.0.1:2080"));
+        // Только HTTP включён - только он и вернётся при выключении.
+        assert_eq!(c.server.as_deref(), Some("http=127.0.0.1:2080"));
         assert_eq!(c.bypass.as_deref(), Some("*.local;169.254/16"));
         assert_eq!(c.flags & AUTO_DETECT, 0);
         let off = mac::parse_scutil("<dictionary> {\n  HTTPEnable : 0\n  ProxyAutoConfigEnable : 0\n}\n");

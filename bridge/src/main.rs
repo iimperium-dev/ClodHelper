@@ -1974,7 +1974,46 @@ fn healthz_json(state: &State) -> String {
 /// пускать Claude и сайты из списка с настоящего IP.
 /// `all` - на время «Подсмотреть»: весь трафик через вход, иначе мост не
 /// увидел бы адресов, которых ещё нет в списке (решает он же: чужое - напрямую).
+#[cfg(test)]
 fn pac_js(state: &State, all: bool) -> String {
+    pac_js_with(state, all, "DIRECT")
+}
+
+/// Запасной путь PAC для сайтов не из списка: прокси, который стоял в
+/// системе до нас (например, локальный прокси Zapret). Параметр `fb` -
+/// `http:h:p,socks:h:p`; всё непонятное отбрасывается, пусто - DIRECT.
+fn pac_fallback(query: &str) -> String {
+    let Some(fb) = query.split('&').find_map(|kv| kv.strip_prefix("fb=")) else {
+        return "DIRECT".into();
+    };
+    let ok_host =
+        |h: &str| !h.is_empty() && h.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'));
+    let mut out: Vec<String> = Vec::new();
+    for item in fb.split(',').take(6) {
+        let Some((kind, hp)) = item.split_once(':') else { continue };
+        let Some((host, port)) = hp.rsplit_once(':') else { continue };
+        let Ok(port) = port.parse::<u16>() else { continue };
+        if port == 0 || !ok_host(host) {
+            continue;
+        }
+        match kind {
+            "http" => out.push(format!("PROXY {host}:{port}")),
+            "socks" => {
+                out.push(format!("SOCKS5 {host}:{port}"));
+                out.push(format!("SOCKS {host}:{port}"));
+            }
+            _ => {}
+        }
+    }
+    if out.is_empty() {
+        "DIRECT".into()
+    } else {
+        out.join("; ")
+    }
+}
+
+/// `fallback` - куда вести сайты не из списка (pac_fallback).
+fn pac_js_with(state: &State, all: bool, fallback: &str) -> String {
     let proxy = format!("PROXY {}", state.listen);
     let local = "if (isPlainHostName(host) || host === \"localhost\" || /^127\\./.test(host)) return \"DIRECT\";";
     if all {
@@ -2007,7 +2046,7 @@ fn pac_js(state: &State, all: bool) -> String {
         "var D = {d};\nvar N = {n};\nfunction FindProxyForURL(url, host) {{\n  host = host.toLowerCase();\n  {local}\n  \
          for (var i = 0; i < D.length; i++) {{\n    if (host === D[i] || dnsDomainIs(host, \".\" + D[i])) return \"{proxy}\";\n  }}\n  \
          if (/^\\d+\\.\\d+\\.\\d+\\.\\d+$/.test(host)) {{\n    for (var j = 0; j < N.length; j++) {{\n      \
-         if (isInNet(host, N[j][0], N[j][1])) return \"{proxy}\";\n    }}\n  }}\n  return \"DIRECT\";\n}}\n",
+         if (isInNet(host, N[j][0], N[j][1])) return \"{proxy}\";\n    }}\n  }}\n  return \"{fallback}\";\n}}\n",
         d = serde_json::to_string(&domains).unwrap_or_else(|_| "[]".into()),
         n = serde_json::to_string(&nets).unwrap_or_else(|_| "[]".into()),
     )
@@ -2017,7 +2056,7 @@ async fn serve_local(client: &mut TcpStream, path: &str, state: &State) {
     let (path, query) = path.split_once('?').unwrap_or((path, ""));
     if path == "/proxy.pac" && state.routing_policy == RoutingPolicy::Sites {
         let all = query.split('&').any(|kv| kv == "all=1");
-        let body = pac_js(state, all);
+        let body = pac_js_with(state, all, &pac_fallback(query));
         // no-store: таблица сайтов меняется на лету, а WinINET и браузеры
         // охотно кэшируют PAC (свежесть дополнительно форсирует ?v= в адресе).
         let resp = format!(
@@ -4156,6 +4195,31 @@ mod tests {
         // «Подсмотреть»: весь трафик через вход сайтов, кроме локального.
         let all = pac_js(&st, true);
         assert!(all.contains("return \"PROXY 127.0.0.1:8887\";") && !all.contains("var D"));
+        // Прокси, стоявший до нас (Zapret и т.п.), - путь для сайтов не из списка.
+        let fb = pac_fallback("v=1&fb=http:127.0.0.1:1080,socks:127.0.0.1:988");
+        assert_eq!(fb, "PROXY 127.0.0.1:1080; SOCKS5 127.0.0.1:988; SOCKS 127.0.0.1:988");
+        let pac = pac_js_with(&st, false, &fb);
+        assert!(pac.contains("return \"PROXY 127.0.0.1:1080; SOCKS5 127.0.0.1:988; SOCKS 127.0.0.1:988\";"));
+        assert!(!pac.contains("return \"DIRECT\";\n}"));
+        assert!(pac.contains("\"PROXY 127.0.0.1:8887\""), "сайты из списка - по-прежнему в мост");
+    }
+
+    #[test]
+    fn pac_fallback_rejects_junk() {
+        assert_eq!(pac_fallback("v=1"), "DIRECT");
+        assert_eq!(pac_fallback("fb="), "DIRECT");
+        assert_eq!(pac_fallback("fb=http:a\";alert(1):80"), "DIRECT");
+        assert_eq!(pac_fallback("fb=ftp:1.2.3.4:21,http:1.2.3.4:0,http:1.2.3.4:x"), "DIRECT");
+        assert_eq!(pac_fallback("fb=socks:[::1]:988"), "SOCKS5 [::1]:988; SOCKS [::1]:988");
+    }
+
+    #[tokio::test]
+    async fn pac_endpoint_uses_fallback() {
+        let st = sites_state(RoutingPolicy::Sites, r#"{"sites":[{"domains":["yt.invalid"]}]}"#);
+        let out =
+            single_request(Arc::new(st), "GET /proxy.pac?v=3&fb=socks:127.0.0.1:988 HTTP/1.1\r\nHost: x\r\n\r\n".into()).await;
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("return \"SOCKS5 127.0.0.1:988; SOCKS 127.0.0.1:988\";"), "{text}");
     }
 
     #[tokio::test]

@@ -12,6 +12,27 @@ import { telemetryUiError } from "./api";
 
 const LOW = 0.05;
 let rafTicks = 0;
+let counting = false;
+
+/* Счётчик кадров нужен только для диагностики зависшей страницы. Раньше он
+   крутился всегда и не давал WebView уснуть: на мониторе 180 Гц это сотни
+   кадров в секунду впустую. Теперь он идёт только пока страница кажется
+   прозрачной. */
+function startCounting() {
+  if (counting) return;
+  counting = true;
+  rafTicks = 0;
+  const tick = () => {
+    if (!counting) return;
+    rafTicks++;
+    requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+}
+
+function stopCounting() {
+  counting = false;
+}
 let lastLog = "";
 
 function log(level: string, message: string) {
@@ -87,12 +108,6 @@ export function reportCaughtUiError(err: unknown) {
 }
 
 export function startUiWatchdog() {
-  const tick = () => {
-    rafTicks++;
-    requestAnimationFrame(tick);
-  };
-  requestAnimationFrame(tick);
-
   window.addEventListener("error", (e) => {
     log("error", `js: ${e.message} @ ${e.filename}:${e.lineno}`);
     const stack = e.error instanceof Error && e.error.stack ? e.error.stack : `at ${e.filename}:${e.lineno}:${e.colno}`;
@@ -110,21 +125,22 @@ export function startUiWatchdog() {
   };
 
   let stuckSince = 0;
-  let lastRaf = 0;
   window.setInterval(() => {
-    const raf = rafTicks - lastRaf;
-    lastRaf = rafTicks;
     const page = document.querySelector("main")?.firstElementChild as HTMLElement | null;
     if (!page || document.visibilityState !== "visible" || !pageInvisible(page)) {
       stuckSince = 0;
+      stopCounting();
       return;
     }
     const now = Date.now();
     if (!stuckSince) {
       stuckSince = now;
+      startCounting();
       return;
     }
     if (now - stuckSince < 2000) return;
+    const raf = Math.round(rafTicks / ((now - stuckSince) / 1000));
+    stopCounting();
     const before = `hidden=${document.hidden} raf/s=${raf} page.op=${opacity(page)} ${describeAnimations()} view=${location.hash || location.search}`;
     heal(page);
     log("warn", `невидимая страница - восстановлено. ${before} → page.op=${opacity(page)}`);
