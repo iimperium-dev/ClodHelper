@@ -143,8 +143,10 @@ export function startUiWatchdog() {
     stopCounting();
     const before = `hidden=${document.hidden} raf/s=${raf} page.op=${opacity(page)} ${describeAnimations()} view=${location.hash || location.search}`;
     heal(page);
-    log("warn", `невидимая страница - восстановлено. ${before} → page.op=${opacity(page)}`);
-    reportUi("Окно зависло: страница прозрачна больше 2 секунд", before);
+    // Помогло ли восстановление: видна ли страница сразу после него.
+    const after = `after: page.op=${opacity(page)} invisible=${pageInvisible(page)}`;
+    log("warn", `невидимая страница - восстановлено. ${before} ${after}`);
+    reportUi("Окно зависло: страница прозрачна больше 2 секунд", `${before} ${after}`);
     stuckSince = 0;
   }, 1000);
 }

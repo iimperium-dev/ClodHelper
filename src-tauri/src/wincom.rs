@@ -46,6 +46,22 @@ impl Drop for Com {
     }
 }
 
+/// COM - в отдельном потоке. В главном потоке окна STA-COM, пока ждёт
+/// ответа службы (брандмауэр, Планировщик), прокачивает сообщения окна, и
+/// библиотека окна падает: «either event handler is re-entrant». Свой поток
+/// со своим COM этого не допускает; вызывающий просто ждёт результат.
+fn on_com_thread<T: Send>(f: impl FnOnce() -> Result<T, String> + Send) -> Result<T, String> {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let _com = Com::init();
+                f()
+            })
+            .join()
+            .unwrap_or_else(|_| Err("сбой при обращении к Windows".to_string()))
+    })
+}
+
 /// Текст ошибки COM: сообщение Windows и код.
 fn text(e: &windows::core::Error) -> String {
     let message = e.message();
@@ -108,74 +124,77 @@ fn describe(rule: &INetFwRule) -> windows::core::Result<FwRule> {
 
 /// Правила группы `group` (читается без прав администратора).
 pub fn group_rules(group: &str) -> Result<Vec<FwRule>, String> {
-    let _com = Com::init();
-    let run = || -> windows::core::Result<Vec<FwRule>> {
-        let mut out = Vec::new();
-        for rule in all_rules(&policy()?)? {
-            let r = describe(&rule)?;
-            if r.group == group {
-                out.push(r);
+    on_com_thread(|| {
+        let run = || -> windows::core::Result<Vec<FwRule>> {
+            let mut out = Vec::new();
+            for rule in all_rules(&policy()?)? {
+                let r = describe(&rule)?;
+                if r.group == group {
+                    out.push(r);
+                }
             }
-        }
-        Ok(out)
-    };
-    run().map_err(|e| format!("Брандмауэр Windows: {}", text(&e)))
+            Ok(out)
+        };
+        run().map_err(|e| format!("Брандмауэр Windows: {}", text(&e)))
+    })
 }
 
 /// Снять все правила группы. Правила с одинаковым именем снимаются по
 /// одному, поэтому несколько проходов. Итог проверяет вызывающий.
 pub fn remove_group(group: &str) -> Result<(), String> {
-    let _com = Com::init();
-    let run = || -> windows::core::Result<()> {
-        let policy = policy()?;
-        // SAFETY: вызовы COM над живыми интерфейсами.
-        let rules = unsafe { policy.Rules()? };
-        for _ in 0..8 {
-            let mut names: Vec<String> = Vec::new();
-            for rule in all_rules(&policy)? {
-                let r = describe(&rule)?;
-                if r.group == group && !names.contains(&r.name) {
-                    names.push(r.name);
+    on_com_thread(|| {
+        let run = || -> windows::core::Result<()> {
+            let policy = policy()?;
+            // SAFETY: вызовы COM над живыми интерфейсами.
+            let rules = unsafe { policy.Rules()? };
+            for _ in 0..8 {
+                let mut names: Vec<String> = Vec::new();
+                for rule in all_rules(&policy)? {
+                    let r = describe(&rule)?;
+                    if r.group == group && !names.contains(&r.name) {
+                        names.push(r.name);
+                    }
+                }
+                if names.is_empty() {
+                    break;
+                }
+                for name in names {
+                    // SAFETY: см. выше.
+                    let _ = unsafe { rules.Remove(&BSTR::from(name)) };
                 }
             }
-            if names.is_empty() {
-                break;
-            }
-            for name in names {
-                // SAFETY: см. выше.
-                let _ = unsafe { rules.Remove(&BSTR::from(name)) };
-            }
-        }
-        Ok(())
-    };
-    run().map_err(|e| format!("Брандмауэр Windows: {}", text(&e)))
+            Ok(())
+        };
+        run().map_err(|e| format!("Брандмауэр Windows: {}", text(&e)))
+    })
 }
 
 /// Добавить правило (нужны права администратора).
 pub fn add_rule(spec: &NewRule) -> Result<(), String> {
-    let _com = Com::init();
-    let run = || -> windows::core::Result<()> {
-        // SAFETY: CLSID и интерфейс правила брандмауэра; свойства - до Add.
-        unsafe {
-            let rule: INetFwRule = CoCreateInstance(&NetFwRule, None, CLSCTX_INPROC_SERVER)?;
-            rule.SetName(&BSTR::from(spec.name.as_str()))?;
-            rule.SetDescription(&BSTR::from(spec.description.as_str()))?;
-            rule.SetGrouping(&BSTR::from(spec.group.as_str()))?;
-            rule.SetDirection(NET_FW_RULE_DIR_OUT)?;
-            rule.SetAction(NET_FW_ACTION_BLOCK)?;
-            rule.SetProtocol(if spec.udp { NET_FW_IP_PROTOCOL_UDP.0 } else { NET_FW_IP_PROTOCOL_ANY.0 })?;
-            if let Some(remote) = &spec.remote {
-                rule.SetRemoteAddresses(&BSTR::from(remote.as_str()))?;
+    on_com_thread(|| {
+        let run = || -> windows::core::Result<()> {
+            // SAFETY: CLSID и интерфейс правила брандмауэра; свойства - до Add.
+            unsafe {
+                let rule: INetFwRule = CoCreateInstance(&NetFwRule, None, CLSCTX_INPROC_SERVER)?;
+                rule.SetName(&BSTR::from(spec.name.as_str()))?;
+                rule.SetDescription(&BSTR::from(spec.description.as_str()))?;
+                rule.SetGrouping(&BSTR::from(spec.group.as_str()))?;
+                rule.SetDirection(NET_FW_RULE_DIR_OUT)?;
+                rule.SetAction(NET_FW_ACTION_BLOCK)?;
+                rule.SetProtocol(if spec.udp { NET_FW_IP_PROTOCOL_UDP.0 } else { NET_FW_IP_PROTOCOL_ANY.0 })?;
+                if let Some(remote) = &spec.remote {
+                    rule.SetRemoteAddresses(&BSTR::from(remote.as_str()))?;
+                }
+                if let Some(app) = &spec.app {
+                    rule.SetApplicationName(&BSTR::from(app.as_str()))?;
+                }
+                rule.SetProfiles(NET_FW_PROFILE2_ALL.0)?;
+                rule.SetEnabled(VARIANT_TRUE)?;
+                policy()?.Rules()?.Add(&rule)
             }
-            if let Some(app) = &spec.app {
-                rule.SetApplicationName(&BSTR::from(app.as_str()))?;
-            }
-            rule.SetProfiles(NET_FW_PROFILE2_ALL.0)?;
-            rule.SetEnabled(VARIANT_TRUE)?;
-            policy()?.Rules()?.Add(&rule)
-        }
-    };
-    run().map_err(|e| format!("Не удалось добавить правило брандмауэра «{}»: {}", spec.name, text(&e)))
+        };
+        run().map_err(|e| format!("Не удалось добавить правило брандмауэра «{}»: {}", spec.name, text(&e)))
+    })
 }
 
 // ─── Планировщик заданий ────────────────────────────────────────
@@ -199,19 +218,20 @@ fn task_missing(e: &windows::core::Error) -> bool {
 /// Состояние задачи как у Get-ScheduledTask (Ready, Running, Disabled…).
 /// Ok(None) - задачи нет.
 pub fn task_state(name: &str) -> Result<Option<String>, String> {
-    let _com = Com::init();
-    let run = || -> windows::core::Result<Option<String>> {
-        // SAFETY: вызовы COM над живыми интерфейсами.
-        let task = match unsafe { task_root()?.GetTask(&BSTR::from(name)) } {
-            Ok(task) => task,
-            Err(e) if task_missing(&e) => return Ok(None),
-            Err(e) => return Err(e),
+    on_com_thread(|| {
+        let run = || -> windows::core::Result<Option<String>> {
+            // SAFETY: вызовы COM над живыми интерфейсами.
+            let task = match unsafe { task_root()?.GetTask(&BSTR::from(name)) } {
+                Ok(task) => task,
+                Err(e) if task_missing(&e) => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            // SAFETY: см. выше.
+            let state = unsafe { task.State()? };
+            Ok(Some(task_state_name(state.0).to_string()))
         };
-        // SAFETY: см. выше.
-        let state = unsafe { task.State()? };
-        Ok(Some(task_state_name(state.0).to_string()))
-    };
-    run().map_err(|e| text(&e))
+        run().map_err(|e| text(&e))
+    })
 }
 
 /// TASK_STATE → имя, как его пишет Get-ScheduledTask.
@@ -227,39 +247,41 @@ pub fn task_state_name(state: i32) -> &'static str {
 
 /// Запустить задачу.
 pub fn run_task(name: &str) -> Result<(), String> {
-    let _com = Com::init();
-    let run = || -> windows::core::Result<()> {
-        // SAFETY: вызовы COM над живыми интерфейсами.
-        unsafe {
-            let task = task_root()?.GetTask(&BSTR::from(name))?;
-            task.Run(&VARIANT::default())?;
-        }
-        Ok(())
-    };
-    run().map_err(|e| text(&e))
+    on_com_thread(|| {
+        let run = || -> windows::core::Result<()> {
+            // SAFETY: вызовы COM над живыми интерфейсами.
+            unsafe {
+                let task = task_root()?.GetTask(&BSTR::from(name))?;
+                task.Run(&VARIANT::default())?;
+            }
+            Ok(())
+        };
+        run().map_err(|e| text(&e))
+    })
 }
 
 /// Зарегистрировать (или заменить) задачу по XML - то же, что
 /// `schtasks /Create /XML /F`. Пользователь задачи - из XML.
 pub fn register_task_xml(name: &str, xml: &str) -> Result<(), String> {
-    let _com = Com::init();
-    let run = || -> windows::core::Result<()> {
-        let empty = VARIANT::default();
-        // SAFETY: вызовы COM над живыми интерфейсами.
-        unsafe {
-            task_root()?.RegisterTask(
-                &BSTR::from(name),
-                &BSTR::from(xml),
-                TASK_CREATE_OR_UPDATE.0,
-                &empty,
-                &empty,
-                TASK_LOGON_INTERACTIVE_TOKEN,
-                &empty,
-            )?;
-        }
-        Ok(())
-    };
-    run().map_err(|e| text(&e))
+    on_com_thread(|| {
+        let run = || -> windows::core::Result<()> {
+            let empty = VARIANT::default();
+            // SAFETY: вызовы COM над живыми интерфейсами.
+            unsafe {
+                task_root()?.RegisterTask(
+                    &BSTR::from(name),
+                    &BSTR::from(xml),
+                    TASK_CREATE_OR_UPDATE.0,
+                    &empty,
+                    &empty,
+                    TASK_LOGON_INTERACTIVE_TOKEN,
+                    &empty,
+                )?;
+            }
+            Ok(())
+        };
+        run().map_err(|e| text(&e))
+    })
 }
 
 // ─── Ярлыки ─────────────────────────────────────────────────────
@@ -267,18 +289,19 @@ pub fn register_task_xml(name: &str, xml: &str) -> Result<(), String> {
 /// Создать (или заменить) ярлык .lnk: цель, аргументы и иконка - как
 /// WScript.Shell.CreateShortcut.
 pub fn create_shortcut(path: &Path, target: &str, arguments: &str, icon: &str) -> Result<(), String> {
-    let _com = Com::init();
-    let run = || -> windows::core::Result<()> {
-        // SAFETY: CLSID и интерфейсы ярлыка оболочки Windows.
-        unsafe {
-            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
-            link.SetPath(&HSTRING::from(target))?;
-            link.SetArguments(&HSTRING::from(arguments))?;
-            link.SetIconLocation(&HSTRING::from(icon), 0)?;
-            link.cast::<IPersistFile>()?.Save(&HSTRING::from(path.as_os_str()), true)
-        }
-    };
-    run().map_err(|e| format!("Не удалось создать ярлык: {}", text(&e)))
+    on_com_thread(|| {
+        let run = || -> windows::core::Result<()> {
+            // SAFETY: CLSID и интерфейсы ярлыка оболочки Windows.
+            unsafe {
+                let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+                link.SetPath(&HSTRING::from(target))?;
+                link.SetArguments(&HSTRING::from(arguments))?;
+                link.SetIconLocation(&HSTRING::from(icon), 0)?;
+                link.cast::<IPersistFile>()?.Save(&HSTRING::from(path.as_os_str()), true)
+            }
+        };
+        run().map_err(|e| format!("Не удалось создать ярлык: {}", text(&e)))
+    })
 }
 
 #[cfg(test)]
