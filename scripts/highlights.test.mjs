@@ -5,6 +5,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { highlightsFor } from "./lib/highlights.mjs";
 
 const win = (text) => ({ text, platforms: ["windows"] });
@@ -43,7 +44,7 @@ test("make-manifest: Mac в выпуске только для Windows полу�
   writeFileSync(join(dir, "Clod Helper_0.9.7_universal.dmg"), "mac");
   const wn = join(dir, "whats-new.json");
   writeFileSync(wn, JSON.stringify(notes));
-  const script = new URL("./make-manifest.mjs", import.meta.url).pathname;
+  const script = fileURLToPath(new URL("./make-manifest.mjs", import.meta.url));
   execFileSync(process.execPath, [script, dir, "v0.9.7", wn], { stdio: "pipe" });
   const m = JSON.parse(readFileSync(join(dir, "latest.json"), "utf8"));
   assert.deepEqual(m.platforms["windows-x86_64"].highlights, ["без PowerShell"]);
