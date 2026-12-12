@@ -1,11 +1,10 @@
 import { useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { Minus, Settings } from "lucide-react";
-import { appBrand, BrandTile } from "./BrandLogos";
 import { cn } from "../lib/cn";
 import type { RowStatus } from "./AppRow";
 
-/** Иконка приложения: настоящая (macOS) → фирменная плитка → первая буква. */
+/** Иконка приложения: настоящая иконка программы, иначе - первая буква имени. */
 export function AppIcon({
   name,
   icon,
@@ -26,18 +25,6 @@ export function AppIcon({
         style={{ width: size, height: size }}
         className={cn("shrink-0 select-none", dim && "opacity-50 saturate-50")}
       />
-    );
-  }
-  const brand = appBrand(name);
-  if (brand) {
-    return (
-      <span style={{ width: size, height: size }} className="flex shrink-0 items-center justify-center">
-        <span style={{ transform: `scale(${size / 32})` }}>
-          <BrandTile glow={brand.glow} disabled={dim}>
-            {brand.glyph}
-          </BrandTile>
-        </span>
-      </span>
     );
   }
   return (
