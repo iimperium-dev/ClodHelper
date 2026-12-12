@@ -171,6 +171,21 @@
         ],
       }
     : null;
+  // Стенд не вытаскивает иконки из exe - рисуем простые цветные заглушки
+  // (как настоящие иконки программ), чтобы список выглядел как в жизни.
+  const APP_ICO = {
+    "claude-desktop": ["#ffb37a", "#d9552f"],
+    vscode: ["#4fb0ff", "#1f6fd6"],
+    codex: ["#bfe9d8", "#10a37f"],
+    antigravity: ["#6ba3ff", "#9a6cf2"],
+    telegram: ["#6fd0ff", "#1e96c8"],
+    "custom-1": ["#ffd34d", "#1a9e4b"],
+  };
+  const APP_ICONS = Object.fromEntries(
+    apps
+      .filter((a) => a.location)
+      .map((a) => [a.location, ICO(...(APP_ICO[a.id] || ["#8aa0b4", "#4a5a6a"]))]),
+  );
   // ?cause - почему не работает второй прокси (строки - как у proxies_ping и моста).
   const CAUSES = {
     auth: { ms: 131, alive: false, error: "Прокси не принял логин или пароль" },
@@ -288,7 +303,7 @@
         : { id: "telegram", running: true, via_bridge: 4, direct: 0, proxy_extension: null },
       { id: "custom-1", running: true, via_bridge: 0, direct: 9, proxy_extension: { id: "foxy", name: "FoxyProxy" } },
     ],
-    apps_icons: BROWSERS_DEMO ? BROWSERS_DEMO.exe : {},
+    apps_icons: BROWSERS_DEMO ? BROWSERS_DEMO.exe : APP_ICONS,
     claude_proxy_status: {
       policy: { configured: true, managed: true, conflict: null, proxy_url: "http://127.0.0.1:8890", pac_configured: false, notice: null, auto_restore: true },
       bridge_ready: true, bridge_error: null, network_enforced: false,
