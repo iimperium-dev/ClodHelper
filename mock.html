@@ -61,7 +61,7 @@
   ?restartfail - shim_restart падает (трей: «Мост перезапущен» не пишется), window.__restarts - вызовы shim_restart;
   window.__connOverride = [...] - connection_events отвечает этим списком; window.__emit("connection:changed") - журнал изменился.
   Трей, причина: ?rupin - Claude закреплён за вторым прокси (не за первым), и он в России: карточка «в России» должна быть.
-  Трей, быстрый запуск: ряд значков берётся из apps_list (по умолчанию 5 приложений, в ряду 3 + «Ещё 2»);
+  Трей, быстрый запуск: ряд значков берётся из apps_list (по умолчанию 6 приложений, в ряду 3 + «Ещё 3»);
   клик - apps_launch (window.__launched), ?claudedirect - вопрос «Перезапустить». Окно трея 332x460.
   ?longnames - имена «Telegram Desktop» и «Yandex Browser»; ?launchslow - запуск идёт 0,7 с; window.__mockApps - список
   apps_list (можно дописать); window.__emit("tauri://focus"|"tauri://blur") - окно трея показали / спрятали.
@@ -93,7 +93,7 @@
   ?vpn=wg&bypass=ok|blocked - мост ходит к прокси мимо VPN (ok) или VPN его не пускает (blocked).
   Перенос настроек («Настройки»): окна выбора файла подменены (plugin:dialog|save и |open для
   .clodhelper); settings_export / settings_import_preview / settings_import отвечают из подставного
-  файла (3 прокси, 4 сайта, 5 приложений, компьютер DESKTOP-4K7M2); загрузка реально добавляет
+  файла (3 прокси, 4 сайта, 6 приложений, компьютер DESKTOP-4K7M2); загрузка реально добавляет
   прокси и сайты стенда (видно на «Прокси» и «Сайтах»). ?importbad - файл не тот (bad_file);
   ?importnewer - файл от более новой версии; ?importnosecrets - в файле нет паролей прокси;
   ?dialogcancel - окно выбора закрыли без выбора; ?importfail - загрузка падает на последнем шаге.
@@ -123,6 +123,7 @@
         app("claude-desktop", "Claude Desktop", "msix", true, "AnthropicPBC.Claude_fnn82j28hfe8t!Claude"),
         app("vscode", "VS Code", "exe_flag", true, "C:\\Users\\u\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe"),
         app("codex", "ChatGPT Codex", "msix", true, "OpenAI.Codex_2p2nqsd0c76g0!App"),
+        app("antigravity", "Antigravity", "exe_flag", true, "C:\\Users\\u\\AppData\\Local\\Programs\\Antigravity\\Antigravity.exe"),
         app("telegram", "Telegram", "exe_flag", true, "C:\\Users\\u\\AppData\\Roaming\\Telegram Desktop\\Telegram.exe"),
         app("custom-1", CHROME_NAME, "custom", false, "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"),
       ]
@@ -130,6 +131,7 @@
         app("claude-desktop", "Claude Desktop", "exe_flag", true, "/Applications/Claude.app"),
         app("vscode", "VS Code", "exe_flag", true, "/Applications/Visual Studio Code.app"),
         app("codex", "ChatGPT Codex", "exe_flag", true, "/Applications/ChatGPT.app"),
+        app("antigravity", "Antigravity", "exe_flag", true, "/Applications/Antigravity.app"),
         app("telegram", "Telegram", "exe_flag", true, "/Applications/Telegram.app"),
         app("custom-1", CHROME_NAME, "custom", false, "/Applications/Google Chrome.app"),
       ];
@@ -218,11 +220,12 @@
     google_ads_get: true,
   };
   let sitesState = structuredClone(SITES.sites_get);
+  let agPatch = false; // патч региона Antigravity в стенде выключен по умолчанию
   if (params.has("sitesdead")) {
     SITES.sites_status = { supported: true, browsers: [] };
     SITES.system_pac_status = { supported: true, enabled: false, active: false, foreign: null };
   }
-  const MOCK_AI = ["claude.ai", "anthropic.com", "chatgpt.com", "openai.com", "gemini.google.com", "perplexity.ai", "x.ai"];
+  const MOCK_AI = ["claude.ai", "anthropic.com", "chatgpt.com", "openai.com", "gemini.google.com", "cloudcode-pa.googleapis.com", "perplexity.ai", "x.ai"];
   // Разбор адреса как в sites_normalize: хост из ссылки, без www и порта; иначе null.
   const mockHost = (input) => {
     let t = String(input || "").trim().toLowerCase().replace(/^[a-z][a-z0-9+.-]*:\/\//, "");
@@ -1047,6 +1050,14 @@
       if (cmd === "sites_get") return structuredClone(sitesState);
       if (cmd === "sites_set") { sitesState = structuredClone(args.sites); return structuredClone(sitesState); }
       if (cmd === "sites_normalize") return mockHost(args.input);
+      // Патч региона Antigravity: держим флаг, чтобы тумблер в стенде щёлкал вживую.
+      if (cmd === "antigravity_patch_get") return agPatch;
+      if (cmd === "antigravity_status")
+        return { installed: true, enabled: agPatch, has_targets: true, patched: agPatch, running: false };
+      if (cmd === "antigravity_patch_set") {
+        agPatch = !!args.on;
+        return { installed: true, enabled: agPatch, has_targets: true, patched: agPatch, running: false };
+      }
       if (cmd === "site_route") {
         (window.__routeCalls ||= []).push(args.input);
         if (params.has("routefail")) throw "мост не ответил";

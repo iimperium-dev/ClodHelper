@@ -7,6 +7,7 @@
 mod setup;
 mod control;
 mod apps;
+mod antigravity;
 mod killswitch;
 mod env;
 mod bridge;
@@ -22,6 +23,7 @@ pub(crate) use sites::*;
 pub(crate) use transfer::*;
 pub(crate) use control::*;
 pub(crate) use apps::*;
+pub(crate) use antigravity::*;
 pub(crate) use killswitch::*;
 pub(crate) use env::*;
 pub(crate) use bridge::*;

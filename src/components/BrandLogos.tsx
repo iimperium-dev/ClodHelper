@@ -95,6 +95,25 @@ export function GeminiMark({ className }: { className?: string }) {
   );
 }
 
+/** Antigravity: своя геометрическая метка (глиф в пакетах брендов отсутствует) -
+    устремлённый вверх шеврон с искрой, в сине-фиолетовом градиенте Google AI. */
+export function AntigravityMark({ className }: { className?: string }) {
+  const gid = useId();
+  return (
+    <svg viewBox="0 0 24 24" className={className ?? "h-4 w-4"}>
+      <defs>
+        <linearGradient id={gid} x1="0" y1="1" x2="1" y2="0">
+          <stop offset="0%" stopColor="#5B8CFF" />
+          <stop offset="100%" stopColor="#9B6CF2" />
+        </linearGradient>
+      </defs>
+      <g fill={`url(#${gid})`}>
+        <path d="M12 3.4 4.3 18.1a.9.9 0 0 0 .8 1.3h3.2a.9.9 0 0 0 .82-.53L12 11.9l2.86 6.97a.9.9 0 0 0 .82.53h3.2a.9.9 0 0 0 .8-1.3z" />
+      </g>
+    </svg>
+  );
+}
+
 export function CopilotMark({ className }: { className?: string }) {
   return (
     <svg viewBox="0 0 24 24" className={className ?? "h-4 w-4"}>
@@ -134,6 +153,9 @@ export function appBrand(name: string): { glyph: ReactNode; glow: string } | nul
   }
   if (n.includes("gemini")) {
     return { glyph: <GeminiMark />, glow: "oklch(70% 0.15 285 / 0.24)" };
+  }
+  if (n.includes("antigravity")) {
+    return { glyph: <AntigravityMark />, glow: "oklch(68% 0.16 270 / 0.24)" };
   }
   return null;
 }

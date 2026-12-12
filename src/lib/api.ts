@@ -437,6 +437,30 @@ export async function claudeTelemetrySet(on: boolean): Promise<boolean> {
   return invoke<boolean>("claude_telemetry_set", { on });
 }
 
+/** Состояние патча региона Antigravity. */
+export interface AntigravityStatus {
+  installed: boolean;
+  enabled: boolean;
+  has_targets: boolean;
+  patched: boolean;
+  running: boolean;
+}
+
+/** Состояние патча региона Antigravity (установлен, включён, наложен, запущен). */
+export async function antigravityStatus(): Promise<AntigravityStatus> {
+  return invoke<AntigravityStatus>("antigravity_status");
+}
+
+/** Включён ли патч региона Antigravity. */
+export async function antigravityPatchGet(): Promise<boolean> {
+  return invoke<boolean>("antigravity_patch_get");
+}
+
+/** Включить/выключить патч региона Antigravity (накладывает или откатывает файлы). */
+export async function antigravityPatchSet(on: boolean): Promise<AntigravityStatus> {
+  return invoke<AntigravityStatus>("antigravity_patch_set", { on });
+}
+
 /** Имена (тэги) прокси: URL → имя. */
 export async function proxyLabelsGet(): Promise<Record<string, string>> {
   return invoke<Record<string, string>>("proxy_labels_get");

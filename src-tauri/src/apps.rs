@@ -129,6 +129,22 @@ pub fn builtin_presets() -> Vec<AppProfile> {
             proxy: None,
             full_proxy: None,
         },
+        AppProfile {
+            id: "antigravity".into(),
+            name: "Antigravity".into(),
+            kind: LaunchKind::ExeFlag,
+            exe_path: find_antigravity_exe().map(|p| p.to_string_lossy().to_string()),
+            app_id: None,
+            // Electron-оболочка + Go-помощник language_server (он и ходит к
+            // модели) + node расширений. Запуск как у VS Code: умный вход,
+            // через прокси идут только адреса сервиса (см. tasks::SERVICE_GROUPS).
+            process_names: vec!["Antigravity".into(), "language_server".into(), "node".into()],
+            enabled: false,
+            builtin: true,
+            hidden: false,
+            proxy: None,
+            full_proxy: None,
+        },
         // Telegram не понимает --proxy-server и HTTP-прокси: он ходит через
         // SOCKS-вход моста, настраивается в самом Telegram (telegram.rs),
         // а «Открыть» просто запускает его.
@@ -158,6 +174,29 @@ pub const OBSOLETE_IDS: &[&str] = &["terminal"];
 #[cfg(not(target_os = "windows"))]
 fn find_codex_app() -> Option<PathBuf> {
     crate::macos::find_app(&["Codex.app", "ChatGPT.app"])
+}
+
+/// Antigravity на macOS - обычный бандл в /Applications.
+#[cfg(not(target_os = "windows"))]
+pub fn find_antigravity_exe() -> Option<PathBuf> {
+    crate::macos::find_app(&["Antigravity.app"])
+}
+
+/// Antigravity на Windows - установка Electron для пользователя (обычно в
+/// %LOCALAPPDATA%\Programs\Antigravity) либо общесистемно в Program Files.
+#[cfg(target_os = "windows")]
+pub fn find_antigravity_exe() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(&local).join("Programs/Antigravity/Antigravity.exe"));
+    }
+    if let Ok(pf) = std::env::var("PROGRAMFILES") {
+        candidates.push(PathBuf::from(&pf).join("Antigravity/Antigravity.exe"));
+    }
+    if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
+        candidates.push(PathBuf::from(&pf86).join("Antigravity/Antigravity.exe"));
+    }
+    candidates.into_iter().find(|p| p.exists())
 }
 
 #[cfg(target_os = "windows")]
@@ -199,6 +238,26 @@ pub fn builtin_presets() -> Vec<AppProfile> {
                 "codex.exe".into(),
                 "codex-command-runner.exe".into(),
                 "codex-code-mode-host.exe".into(),
+                "node.exe".into(),
+            ],
+            enabled: false,
+            builtin: true,
+            hidden: false,
+            proxy: None,
+            full_proxy: None,
+        },
+        AppProfile {
+            id: "antigravity".into(),
+            name: "Antigravity".into(),
+            kind: LaunchKind::ExeFlag,
+            exe_path: find_antigravity_exe().map(|p| p.to_string_lossy().to_string()),
+            app_id: None,
+            // Electron-оболочка Antigravity.exe + Go-помощник language_server.exe
+            // (он и ходит к модели) + node расширений. Запуск как у VS Code:
+            // умный вход, через прокси идут только адреса сервиса.
+            process_names: vec![
+                "Antigravity.exe".into(),
+                "language_server.exe".into(),
                 "node.exe".into(),
             ],
             enabled: false,
@@ -469,6 +528,7 @@ fn profile_installed(p: &AppProfile) -> (bool, Option<String>) {
                 .filter(|s| PathBuf::from(s).exists())
                 .or_else(|| match p.id.as_str() {
                     "vscode" => find_vscode_exe().map(|x| x.to_string_lossy().to_string()),
+                    "antigravity" => find_antigravity_exe().map(|x| x.to_string_lossy().to_string()),
                     #[cfg(not(target_os = "windows"))]
                     "codex" => find_codex_app().map(|x| x.to_string_lossy().to_string()),
                     _ => None,
@@ -839,6 +899,10 @@ pub fn launch(p: &AppProfile) -> Result<(), String> {
         crate::leak_guard::refresh_if_stale("claude");
     } else if p.id == "codex" {
         crate::leak_guard::refresh_if_stale("codex");
+    } else if p.id == "antigravity" {
+        // Если включён патч региона - доложить его на (возможно обновлённые)
+        // файлы до запуска. Программа ещё закрыта, менять файлы безопасно.
+        crate::antigravity::patch_before_launch_if_enabled();
     }
     // Уже запущенная программа на «Открыть» выводит своё окно вперёд.
     #[cfg(target_os = "windows")]
@@ -1990,6 +2054,21 @@ mod search_tests {
         assert_eq!(group_pin_port("openai", &s, 3), Some(crate::tasks::PIN_PORT_BASE + 2));
         assert_eq!(group_pin_port("openai", &s, 2), None, "назначение вне пула");
         assert_eq!(group_pin_port("openai", &crate::settings::Settings::default(), 0), None, "пул пуст");
+    }
+
+    #[test]
+    fn antigravity_routes_only_its_addresses() {
+        let presets = builtin_presets();
+        let ag = presets.iter().find(|p| p.id == "antigravity").unwrap();
+        // Как VS Code: не «весь трафик», своей группы полного прокси нет -
+        // через прокси идут только адреса сервиса из tasks::SERVICE_GROUPS.
+        assert!(!full_proxy_of(ag), "Antigravity - только нужные адреса через прокси");
+        assert_eq!(service_group_of(ag), None);
+        // Назначение прокси для Antigravity отдельно от Gemini: своя группа.
+        let group = crate::tasks::SERVICE_GROUPS.iter().find(|(k, _)| *k == "antigravity");
+        let (_, domains) = group.expect("группа antigravity есть в SERVICE_GROUPS");
+        assert!(domains.contains(&"cloudcode-pa.googleapis.com"));
+        assert!(domains.contains(&"aicode.googleapis.com"));
     }
 
     #[test]

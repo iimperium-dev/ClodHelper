@@ -21,7 +21,7 @@ export interface AppsLayout {
 
 /** Умные папки по умолчанию - в этом порядке. */
 const SMART: { id: string; name: string; match: RegExp }[] = [
-  { id: "ai", name: "AI", match: /claude|chatgpt|codex|cursor|copilot|gemini|ollama|lm studio|perplexity/i },
+  { id: "ai", name: "AI", match: /claude|chatgpt|codex|cursor|copilot|gemini|antigravity|ollama|lm studio|perplexity/i },
   {
     id: "browsers",
     name: "Браузеры",
