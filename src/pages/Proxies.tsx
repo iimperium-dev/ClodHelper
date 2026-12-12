@@ -41,6 +41,7 @@ const SERVICES: { id: ServiceGroup; name: string; sub: string }[] = [
   { id: "anthropic", name: "Claude", sub: "Anthropic · claude.ai" },
   { id: "openai", name: "ChatGPT", sub: "OpenAI · Codex" },
   { id: "google", name: "Gemini", sub: "Google AI" },
+  { id: "antigravity", name: "Antigravity", sub: "Среда разработки Google" },
   { id: "other_ai", name: "Остальные AI", sub: "Copilot · Cursor · Grok…" },
   // Telegram ходит через SOCKS-вход моста (macOS и Windows).
   { id: "telegram", name: "Telegram", sub: "Через мост · «Авто» = основной прокси" },

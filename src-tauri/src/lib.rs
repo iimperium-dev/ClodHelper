@@ -1,3 +1,4 @@
+mod antigravity;
 mod apps;
 mod auto_update;
 mod autostart;
@@ -296,6 +297,9 @@ pub fn run() {
             commands::claude_telemetry_set,
             commands::google_ads_get,
             commands::google_ads_set,
+            commands::antigravity_status,
+            commands::antigravity_patch_get,
+            commands::antigravity_patch_set,
             commands::proxies_ping,
             commands::proxy_replace,
             commands::vpn_status,

@@ -171,6 +171,20 @@ pub const SERVICE_GROUPS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        // Среда разработки Antigravity (десктоп, IDE и CLI) от Google. Клиент
+        // шлёт запросы к модели на cloudcode-pa и соседние адреса; Google
+        // смотрит на IP и из части стран отвечает «регион не поддерживается».
+        // Пускаем через прокси только эти три адреса - остальное (обновления,
+        // расширения) идёт напрямую. Отдельная группа, чтобы прокси Antigravity
+        // можно было назначить независимо от Gemini.
+        "antigravity",
+        &[
+            "cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.googleapis.com",
+            "aicode.googleapis.com",
+        ],
+    ),
+    (
         "other_ai",
         &[
             "x.ai",
