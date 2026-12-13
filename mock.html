@@ -1072,10 +1072,10 @@
       // Патч региона Antigravity: держим флаг, чтобы тумблер в стенде щёлкал вживую.
       if (cmd === "antigravity_patch_get") return agPatch;
       if (cmd === "antigravity_status")
-        return { installed: true, enabled: agPatch, has_targets: true, patched: agPatch, running: false };
+        return { installed: true, enabled: agPatch, has_targets: true, supported: true, patched: agPatch, running: false };
       if (cmd === "antigravity_patch_set") {
         agPatch = !!args.on;
-        return { installed: true, enabled: agPatch, has_targets: true, patched: agPatch, running: false };
+        return { installed: true, enabled: agPatch, has_targets: true, supported: true, patched: agPatch, running: false };
       }
       if (cmd === "site_route") {
         (window.__routeCalls ||= []).push(args.input);

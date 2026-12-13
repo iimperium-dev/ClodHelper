@@ -88,7 +88,7 @@ export function NotificationBell() {
       listen<string>("notices:open", (e) => {
         setFocusId(e.payload);
         // Свои уведомления о сбое прокси ведут во вкладку «Связь».
-        setTab(e.payload === "proxy-down" || e.payload === "proxy-back" ? "conn" : "notices");
+        setTab(e.payload.startsWith("proxy-") ? "conn" : "notices");
         setOpen(true);
         reload();
       }),

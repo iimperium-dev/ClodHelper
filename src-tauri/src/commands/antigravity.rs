@@ -23,13 +23,17 @@ pub fn antigravity_patch_get() -> bool {
 /// выключении - откатываем. Если программа запущена, вернётся понятная ошибка.
 #[tauri::command]
 pub async fn antigravity_patch_set(on: bool) -> Result<antigravity::PatchStatus, String> {
-    settings::set_antigravity_patch(on)?;
-    tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || -> Result<antigravity::PatchStatus, String> {
+        // Настройку меняем только после удачной правки файлов: иначе при
+        // открытой программе тумблер встал бы в «выкл», а правка осталась бы
+        // навсегда (перед запуском патч доливается только при «вкл»).
         if on {
-            antigravity::apply_all()
+            antigravity::apply_all()?;
         } else {
-            antigravity::restore_all()
+            antigravity::restore_all()?;
         }
+        settings::set_antigravity_patch(on)?;
+        Ok(antigravity::status())
     })
     .await
     .map_err(|e| format!("Внутренняя ошибка: {e}"))?
