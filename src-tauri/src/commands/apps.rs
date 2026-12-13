@@ -20,6 +20,22 @@ use super::*;
 
 // ─── App profiles (проксируемые приложения) ─────────────────────
 
+/// Синхронная работа с настройками и детектом приложений (реестр, диск,
+/// Store-пакеты - бывает секунды) - в отдельном потоке, а не на async-воркере:
+/// иначе она подтормаживает остальные команды.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("Внутренняя ошибка: {e}"))
+}
+
+/// Профиль по id (с детектом приложений - не на async-воркере).
+async fn profile_by_id(id: String) -> Result<AppProfile, String> {
+    blocking(move || settings::load_with_presets().app_profiles.into_iter().find(|p| p.id == id))
+        .await?
+        .ok_or_else(|| "Профиль не найден".to_string())
+}
+
 /// Список профилей + их runtime-статус (найдено ли приложение, есть ли ярлык).
 /// Внутри Get-AppxPackage (секунды!) - только spawn_blocking.
 #[tauri::command]
@@ -68,41 +84,46 @@ pub async fn apps_settings_set(
     proxy: Option<usize>,
     full_proxy: Option<bool>,
 ) -> Result<Vec<AppProfileStatus>, String> {
-    let mut s = settings::load_with_presets();
-    let p = s
-        .app_profiles
-        .iter_mut()
-        .find(|p| p.id == id)
-        .ok_or_else(|| "Профиль не найден".to_string())?;
-    p.proxy = proxy;
-    p.full_proxy = full_proxy;
-    let saved = settings::set_profiles(s.app_profiles)?;
-    Ok(apps::statuses(&saved.app_profiles))
+    blocking(move || -> Result<Vec<AppProfileStatus>, String> {
+        let mut s = settings::load_with_presets();
+        let p = s
+            .app_profiles
+            .iter_mut()
+            .find(|p| p.id == id)
+            .ok_or_else(|| "Профиль не найден".to_string())?;
+        p.proxy = proxy;
+        p.full_proxy = full_proxy;
+        let saved = settings::set_profiles(s.app_profiles)?;
+        Ok(apps::statuses(&saved.app_profiles))
+    })
+    .await?
 }
 
 /// Раскладка «Приложений» (вид, папки, порядок) - JSON от UI.
 #[tauri::command]
 pub async fn apps_layout_get() -> Result<Option<serde_json::Value>, String> {
-    Ok(settings::load().apps_layout)
+    blocking(|| settings::load().apps_layout).await
 }
 
 #[tauri::command]
 pub async fn apps_layout_set(layout: serde_json::Value) -> Result<(), String> {
-    settings::with_settings(|s| {
-        s.apps_layout = Some(layout);
-        Ok(())
+    blocking(move || {
+        settings::with_settings(|s| {
+            s.apps_layout = Some(layout);
+            Ok(())
+        })
+        .map(|_| ())
     })
-    .map(|_| ())
+    .await?
 }
 
 /// Открыть в браузере страницу расширения, перехватившего прокси.
 #[tauri::command]
 pub async fn apps_open_extension(id: String, ext_id: String) -> Result<(), String> {
-    let profile = settings::load_with_presets()
-        .app_profiles
-        .into_iter()
-        .find(|p| p.id == id && p.exe_path.is_some())
-        .ok_or_else(|| "Профиль не найден".to_string())?;
+    let profile = profile_by_id(id).await?;
+    if profile.exe_path.is_none() {
+        return Err("Профиль не найден".into());
+    }
     let path = profile.exe_path.clone().unwrap_or_default();
     #[cfg(not(target_os = "windows"))]
     return tokio::task::spawn_blocking(move || crate::browser_ext::open_extension_page(&path, &ext_id))
@@ -136,6 +157,10 @@ pub async fn apps_add_custom(
     name: String,
     exe_path: String,
 ) -> Result<Vec<AppProfileStatus>, String> {
+    blocking(move || add_custom_blocking(name, exe_path)).await?
+}
+
+fn add_custom_blocking(name: String, exe_path: String) -> Result<Vec<AppProfileStatus>, String> {
     let mut s = settings::load_with_presets();
     // Программа уже есть, но убрана из списка (в т.ч. встроенная) - вернуть.
     // Путь сверяем с тем, где она стоит сейчас: поиск отдаёт путь из «Пуска»
@@ -189,7 +214,7 @@ pub async fn apps_remove(id: String) -> Result<Vec<AppProfileStatus>, String> {
     // Браузер с политикой «Всегда через мост»: убрать из списка = снять и её,
     // иначе браузер продолжает ходить через мост при любом запуске (политика
     // главнее флагов). Отмена пароля - не убираем, чтобы не было рассинхрона.
-    if let Ok(domain) = browser_domain_of(&id) {
+    if let Ok(domain) = browser_domain_of(&id).await {
         let configured = tokio::task::spawn_blocking(move || crate::browser_policy::status(domain))
             .await
             .map_err(|e| format!("Внутренняя ошибка: {e}"))?
@@ -210,15 +235,18 @@ pub async fn apps_remove(id: String) -> Result<Vec<AppProfileStatus>, String> {
             .map_err(|e| format!("Внутренняя ошибка: {e}"))?
             .map_err(|e| format!("Не удалось снять защиту от утечек: {e}"))?;
     }
-    let mut s = settings::load_with_presets();
-    // Встроенный не удаляем (пресеты пересеялись бы при запуске) - прячем.
-    if let Some(p) = s.app_profiles.iter_mut().find(|p| p.id == id && p.builtin) {
-        p.hidden = true;
-    } else {
-        s.app_profiles.retain(|p| p.id != id);
-    }
-    let saved = settings::set_profiles(s.app_profiles)?;
-    Ok(apps::statuses(&saved.app_profiles))
+    blocking(move || -> Result<Vec<AppProfileStatus>, String> {
+        let mut s = settings::load_with_presets();
+        // Встроенный не удаляем (пресеты пересеялись бы при запуске) - прячем.
+        if let Some(p) = s.app_profiles.iter_mut().find(|p| p.id == id && p.builtin) {
+            p.hidden = true;
+        } else {
+            s.app_profiles.retain(|p| p.id != id);
+        }
+        let saved = settings::set_profiles(s.app_profiles)?;
+        Ok(apps::statuses(&saved.app_profiles))
+    })
+    .await?
 }
 
 /// Сервис защиты от утечек, который закрывает прямой выход приложению.
@@ -235,13 +263,7 @@ fn guard_service_of(id: &str) -> Option<&'static str> {
 /// Запустить приложение через мост.
 #[tauri::command]
 pub async fn apps_launch(id: String) -> Result<(), String> {
-    let s = settings::load_with_presets();
-    let profile = s
-        .app_profiles
-        .iter()
-        .find(|p| p.id == id)
-        .ok_or_else(|| "Профиль не найден".to_string())?
-        .clone();
+    let profile = profile_by_id(id).await?;
     let builtin = profile.builtin;
     wait_claude_bridge(&profile.id).await;
     let r = tokio::task::spawn_blocking(move || apps::launch(&profile))
@@ -254,11 +276,7 @@ pub async fn apps_launch(id: String) -> Result<(), String> {
 /// Закрыть приложение, открытое мимо моста, и запустить через мост.
 #[tauri::command]
 pub async fn apps_relaunch(id: String) -> Result<(), String> {
-    let profile = settings::load_with_presets()
-        .app_profiles
-        .into_iter()
-        .find(|p| p.id == id)
-        .ok_or_else(|| "Профиль не найден".to_string())?;
+    let profile = profile_by_id(id).await?;
     let builtin = profile.builtin;
     let r = tokio::task::spawn_blocking(move || apps::relaunch(&profile))
         .await
@@ -341,13 +359,7 @@ pub async fn apps_create_shortcut(
     id: String,
     target: ShortcutTarget,
 ) -> Result<String, String> {
-    let s = settings::load_with_presets();
-    let profile = s
-        .app_profiles
-        .iter()
-        .find(|p| p.id == id)
-        .ok_or_else(|| "Профиль не найден".to_string())?
-        .clone();
+    let profile = profile_by_id(id).await?;
     tokio::task::spawn_blocking(move || apps::create_shortcut(&profile, target))
         .await
         .map_err(|e| format!("Внутренняя ошибка: {e}"))?
@@ -378,12 +390,10 @@ pub async fn privacy_check() -> Result<crate::privacy::PrivacyReport, String> {
     Ok(crate::privacy::check_within(leaking, std::time::Duration::from_secs(25)).await)
 }
 
-fn browser_domain_of(id: &str) -> Result<&'static str, String> {
-    let path = settings::load_with_presets()
-        .app_profiles
-        .into_iter()
-        .find(|p| p.id == id)
-        .and_then(|p| p.exe_path)
+async fn browser_domain_of(id: &str) -> Result<&'static str, String> {
+    let path = profile_by_id(id.to_string())
+        .await?
+        .exe_path
         .ok_or_else(|| "Профиль не найден".to_string())?;
     crate::browser_policy::policy_domain(&path)
         .ok_or_else(|| "Этот браузер не поддерживает закрепление политикой".to_string())
@@ -392,7 +402,7 @@ fn browser_domain_of(id: &str) -> Result<&'static str, String> {
 /// Состояние «всегда через мост» у браузера; None - браузер без политик.
 #[tauri::command]
 pub async fn browser_policy_status(id: String) -> Result<Option<crate::browser_policy::BrowserPolicyStatus>, String> {
-    let Ok(domain) = browser_domain_of(&id) else { return Ok(None) };
+    let Ok(domain) = browser_domain_of(&id).await else { return Ok(None) };
     tokio::task::spawn_blocking(move || crate::browser_policy::status(domain).map(Some))
         .await
         .map_err(|e| format!("Внутренняя ошибка: {e}"))?
@@ -401,13 +411,9 @@ pub async fn browser_policy_status(id: String) -> Result<Option<crate::browser_p
 /// Включить/снять «всегда через мост» (пароль Mac / окно UAC). Вход - как у «Открыть».
 #[tauri::command]
 pub async fn browser_policy_set(id: String, enable: bool) -> Result<crate::browser_policy::BrowserPolicyStatus, String> {
-    let domain = browser_domain_of(&id)?;
+    let domain = browser_domain_of(&id).await?;
     let server = if enable {
-        let profile = settings::load_with_presets()
-            .app_profiles
-            .into_iter()
-            .find(|p| p.id == id)
-            .ok_or_else(|| "Профиль не найден".to_string())?;
+        let profile = profile_by_id(id).await?;
         Some(apps::launch_proxy_url(&profile).trim_start_matches("http://").to_string())
     } else {
         None
