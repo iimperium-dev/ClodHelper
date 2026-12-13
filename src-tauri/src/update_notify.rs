@@ -196,15 +196,29 @@ fn show_toast_with(app: &AppHandle, id: &str, extra: &[(&str, &str)]) -> ToastOu
     // падает (KVO, «Cannot remove an observer», abort) - так 0.9.3 падал по
     // клику на уведомление. Окно живёт до выхода, как меню значка: прячем
     // и показываем заново с новой страницей - анимация проигрывается снова.
-    #[cfg(target_os = "macos")]
+    // Окно уведомления уже есть (прежнее ещё не истекло): не пересоздаём, а
+    // перезагружаем на новый адрес. Пересоздание окна с тем же ярлыком на
+    // Windows не успевало за destroy и падало на втором уведомлении подряд
+    // (прокси упал, затем «снова работает») - вместо нашего окна всплывало
+    // убогое системное. macOS окно уничтожать вообще нельзя (подменённый
+    // класс, AppKit падает). navigate перезагружает страницу - въездная
+    // анимация проигрывается снова.
     if let Some(w) = app.get_webview_window(TOAST_LABEL) {
         match w.url() {
             Ok(mut u) => {
                 u.set_query(Some(&query));
                 let _ = w.navigate(u);
                 let _ = w.set_position(tauri::LogicalPosition::new(x, y));
-                let w2 = w.clone();
-                let _ = w.run_on_main_thread(move || crate::mac_order_front(&w2));
+                #[cfg(target_os = "macos")]
+                {
+                    let w2 = w.clone();
+                    let _ = w.run_on_main_thread(move || crate::mac_order_front(&w2));
+                }
+                // Windows: окно уже видимое и поверх всех; переназначим «поверх
+                // всех», чтобы подняться над другими такими окнами, не забирая
+                // фокус (человек печатает в другой программе).
+                #[cfg(not(target_os = "macos"))]
+                let _ = w.set_always_on_top(true);
                 crate::sound::chime();
                 report_shown(id);
                 return ToastOutcome::Shown;
@@ -214,12 +228,6 @@ fn show_toast_with(app: &AppHandle, id: &str, extra: &[(&str, &str)]) -> ToastOu
                 return ToastOutcome::Failed;
             }
         }
-    }
-    // Windows: старое уведомление закрыть, новое создаётся с нуля - так
-    // анимация появления проигрывается каждый раз.
-    #[cfg(not(target_os = "macos"))]
-    if let Some(old) = app.get_webview_window(TOAST_LABEL) {
-        let _ = old.destroy();
     }
     // Окно сразу создаётся видимым, на своём месте и без фокуса. Показ потом
     // через show() активировал его (ввод уходил из программы, где человек
