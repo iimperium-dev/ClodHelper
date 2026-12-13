@@ -904,7 +904,7 @@ mod launchd {
         if modern {
             // Пул - файлом 0600: argv процесса видит любой пользователь Mac
             // через ps, а в URL лежит пароль прокси.
-            let file = write_upstream_file(pool)?;
+            let file = write_upstream_file(&pool)?;
             args.push("--upstream-file".into());
             args.push(file.to_string_lossy().to_string());
         } else {
