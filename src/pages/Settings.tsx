@@ -14,6 +14,7 @@ import { autostartGet, autostartSet, bridgeTaskRegister } from "../lib/api";
 import { fadeInUp, staggerContainer } from "../lib/motion";
 import { isMac } from "../lib/platform";
 import { cn } from "../lib/cn";
+import { isWinterSeason, setWinterMode, useWinterMode, type WinterMode } from "../lib/season";
 
 /** Подпись группы - как на странице «Прокси». */
 const GROUP = "mb-1.5 px-1 text-[11px] font-medium text-vb-silver-faint";
@@ -155,6 +156,16 @@ export function Settings() {
         </div>
       </motion.section>
 
+      {/* ── Оформление: зимняя тема ── */}
+      <motion.section variants={fadeInUp} className="mt-6" aria-labelledby="settings-look">
+        <h2 id="settings-look" className={GROUP}>
+          Оформление
+        </h2>
+        <div className="surface-card px-4 py-3">
+          <WinterSetting />
+        </div>
+      </motion.section>
+
       {/* ── Обновления и отчёты: строка обновления, переключатели, версии ── */}
       <motion.div variants={fadeInUp}>
         <PrivacyCard
@@ -201,5 +212,60 @@ export function Settings() {
       </motion.div>
       <ReportDialog open={reportOpen} onClose={() => setReportOpen(false)} returnFocusTo={reportBtn} />
     </motion.div>
+  );
+}
+
+const WINTER_OPTS: { id: WinterMode; label: string }[] = [
+  { id: "auto", label: "Авто" },
+  { id: "on", label: "Вкл" },
+  { id: "off", label: "Выкл" },
+];
+
+/** Зимнее оформление: авто по датам, всегда или никогда. */
+function WinterSetting() {
+  const mode = useWinterMode();
+  const sub =
+    mode === "auto"
+      ? isWinterSeason()
+        ? "Снег и северное сияние. Сейчас включено, выключится само 21 января"
+        : "Снег и северное сияние с 10 декабря по 20 января"
+      : mode === "on"
+        ? "Снег и северное сияние в любое время года"
+        : "Обычное оформление круглый год";
+  return (
+    <div className="flex items-center justify-between gap-4">
+      <div className="min-w-0">
+        <div className="text-[13px] text-vb-fg">Зимнее оформление</div>
+        <div className="text-[12px] text-vb-silver-faint">{sub}</div>
+      </div>
+      <div
+        className="flex shrink-0 rounded-lg border border-vb-border bg-vb-surface p-0.5"
+        role="radiogroup"
+        aria-label="Зимнее оформление"
+      >
+        {WINTER_OPTS.map(({ id, label }) => (
+          <button
+            key={id}
+            type="button"
+            role="radio"
+            aria-checked={mode === id}
+            onClick={() => setWinterMode(id)}
+            className={cn(
+              "relative h-7 rounded-md px-2.5 text-[12px] transition-colors",
+              mode === id ? "text-vb-fg" : "text-vb-silver-faint hover:text-vb-silver",
+            )}
+          >
+            {mode === id && (
+              <motion.span
+                layoutId="winter-switch"
+                className="absolute inset-0 rounded-md bg-vb-surface-2"
+                transition={{ type: "spring", bounce: 0, duration: 0.3 }}
+              />
+            )}
+            <span className="relative">{label}</span>
+          </button>
+        ))}
+      </div>
+    </div>
   );
 }

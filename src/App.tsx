@@ -1,6 +1,7 @@
 import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { Titlebar } from "./components/Titlebar";
 import { Sidebar, NAV_ORDER } from "./components/Sidebar";
+import { WinterLayer } from "./components/WinterLayer";
 import { WizardShell } from "./components/WizardShell";
 import { LoadingScreen, PageBoundary, useCalmLoading } from "./components/LoadingScreen";
 import { UpdateDialogHost } from "./components/UpdateDialogHost";
@@ -514,7 +515,8 @@ function App() {
     // ─── App shell: titlebar + sidebar + контент ─────────────────
     content = (
       <>
-        <div className="flex h-screen w-screen flex-col overflow-hidden">
+        <WinterLayer />
+        <div className="relative z-[1] flex h-screen w-screen flex-col overflow-hidden">
           <Titlebar />
           {noProxy && (
             <div className="flex items-center gap-3 border-b border-vb-warn/25 bg-vb-warn/[0.07] px-5 py-2.5">

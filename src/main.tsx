@@ -3,6 +3,7 @@ import ReactDOM from "react-dom/client";
 import "./index.css";
 import { startUiLive } from "./lib/uiLive";
 import { startUiWatchdog } from "./lib/uiWatchdog";
+import { startSeason } from "./lib/season";
 
 // Трей-попап и уведомление об обновлении живут в прозрачных окнах: помечаем
 // body, чтобы CSS убрал фон (скругление и тень рисует контент).
@@ -25,6 +26,8 @@ window.addEventListener("contextmenu", (e) => {
 startUiWatchdog();
 // Бесконечные анимации - только в видимом окне в фокусе (lib/uiLive).
 startUiLive();
+// Зимнее оформление: флаг на <html> во всех окнах (lib/season).
+startSeason();
 
 /*
   Каждое окно грузит только свой код. Трей-попап, уведомление и заставка

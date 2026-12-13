@@ -332,3 +332,64 @@
 .video-range:hover::-webkit-slider-thumb {
   transform: scale(1.2);
 }
+
+/*
+  Зимнее оформление (lib/season.ts, data-season="winter" на <html>).
+  Идея - «северное сияние»: изумруд бренда переходит в сияние над окном,
+  нейтрали уходят из зеленоватых в ледяные синие. Акцент и цвета статуса
+  прежние: зелёный «работает» читается так же.
+*/
+html[data-season="winter"] {
+  --color-vb-bg: oklch(14.5% 0.016 252);
+  --color-vb-surface: oklch(18.5% 0.018 250);
+  --color-vb-surface-2: oklch(22.5% 0.02 250);
+  --color-vb-border: oklch(28% 0.022 248);
+  --color-vb-border-strong: oklch(35% 0.026 246);
+  --color-vb-fg: oklch(97% 0.008 240);
+  --color-vb-silver: oklch(85% 0.014 244);
+  --color-vb-silver-dim: oklch(68% 0.018 246);
+  --color-vb-silver-faint: oklch(60% 0.018 246);
+}
+
+/* Статичное сияние в фоне главного окна (трей и уведомления прозрачные). */
+html[data-season="winter"] body:not([data-view]) #root {
+  background:
+    radial-gradient(900px 380px at 14% -12%, oklch(76% 0.16 158 / 0.1), transparent 64%),
+    radial-gradient(820px 360px at 58% -16%, oklch(74% 0.12 205 / 0.09), transparent 62%),
+    radial-gradient(720px 320px at 96% -10%, oklch(68% 0.14 300 / 0.08), transparent 60%),
+    var(--color-vb-bg);
+}
+
+/* Живое сияние: медленно колышущиеся ленты. Только transform и opacity -
+   дёшево для видеокарты; в простое и в свёрнутом окне стоит (deco-loop). */
+.winter-aurora {
+  position: absolute;
+  inset: -10px -12% auto -12%;
+  height: 380px;
+  background:
+    radial-gradient(30% 55% at 16% 42%, oklch(80% 0.18 158 / 0.24), transparent 72%),
+    radial-gradient(26% 46% at 36% 34%, oklch(82% 0.16 175 / 0.16), transparent 70%),
+    radial-gradient(30% 52% at 60% 40%, oklch(78% 0.13 205 / 0.2), transparent 72%),
+    radial-gradient(28% 50% at 86% 36%, oklch(72% 0.16 300 / 0.22), transparent 72%);
+  transform-origin: 50% 0;
+  animation: winter-aurora 22s ease-in-out infinite alternate;
+  will-change: transform, opacity;
+  -webkit-mask-image: linear-gradient(to bottom, #000 35%, transparent);
+  mask-image: linear-gradient(to bottom, #000 35%, transparent);
+}
+@keyframes winter-aurora {
+  0% { transform: translateX(-4%) skewX(-4deg) scaleY(0.88); opacity: 0.7; }
+  50% { transform: translateX(2%) skewX(3deg) scaleY(1.1); opacity: 1; }
+  100% { transform: translateX(5%) skewX(-2deg) scaleY(0.96); opacity: 0.85; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .winter-aurora { animation: none; }
+}
+
+/* Карточки зимой - чуть стеклянные: сияние и снег мягко просвечивают. */
+html[data-season="winter"] .surface-card {
+  background: oklch(18.5% 0.018 250 / 0.88);
+  box-shadow:
+    inset 0 1px 0 oklch(100% 0 0 / 0.05),
+    0 1px 2px oklch(0% 0 0 / 0.3);
+}
