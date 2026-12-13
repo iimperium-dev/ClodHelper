@@ -820,12 +820,15 @@ pub fn relaunch(p: &AppProfile) -> Result<(), String> {
             main_pids(&image, exe.as_deref())
         }
     };
-    let wait = |secs: u64| {
+    // Ждём выхода тех самых процессов: в цикле - дешёвая проверка только их
+    // PID, без снимка всех процессов системы с путями (раньше выходило до 40
+    // полных снимков на один клик). Итог - один полный снимок: что осталось.
+    let wait = |watch: &[u32], secs: u64| -> Vec<u32> {
         let deadline = Instant::now() + Duration::from_secs(secs);
-        while !pids().is_empty() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(250));
+        while !alive_pids(watch).is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(400));
         }
-        pids().is_empty()
+        pids()
     };
     let not_closed = || format!("{} не закрылся - закройте его и нажмите «Открыть»", p.name);
     let running = pids();
@@ -835,9 +838,10 @@ pub fn relaunch(p: &AppProfile) -> Result<(), String> {
     if !crate::win::end_session(&running) {
         return Err(not_closed());
     }
-    if !wait(5) {
-        kill_pids(&pids());
-        if !wait(5) {
+    let left = wait(&running, 5);
+    if !left.is_empty() {
+        kill_pids(&left);
+        if !wait(&left, 5).is_empty() {
             return Err(not_closed());
         }
     }
@@ -880,11 +884,29 @@ pub(crate) fn pids_where(image: &str, path_ok: impl Fn(&str) -> bool) -> Vec<u32
         .collect()
 }
 
+/// Какие из этих PID ещё живы. Обновляет только их - без снимка всех
+/// процессов системы и без путей к exe.
+#[cfg(target_os = "windows")]
+pub(crate) fn alive_pids(pids: &[u32]) -> Vec<u32> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    if pids.is_empty() {
+        return Vec::new();
+    }
+    let list: Vec<Pid> = pids.iter().map(|p| Pid::from_u32(*p)).collect();
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&list), true, ProcessRefreshKind::new());
+    pids.iter().copied().filter(|p| sys.process(Pid::from_u32(*p)).is_some()).collect()
+}
+
 #[cfg(target_os = "windows")]
 pub(crate) fn kill_pids(pids: &[u32]) {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    if pids.is_empty() {
+        return;
+    }
+    let list: Vec<Pid> = pids.iter().map(|p| Pid::from_u32(*p)).collect();
     let mut sys = System::new();
-    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::new());
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&list), true, ProcessRefreshKind::new());
     for pid in pids {
         if let Some(proc) = sys.process(Pid::from_u32(*pid)) {
             proc.kill();
@@ -2003,6 +2025,17 @@ fn squirrel_app(update: &std::path::Path, args: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod search_tests {
     use super::*;
+
+    /// Ожидание закрытия при «Перезапустить» проверяет только свои PID:
+    /// живой (сам тест) находится, несуществующий - нет.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn alive_pids_checks_only_given_pids() {
+        let me = std::process::id();
+        let gone = u32::MAX - 7;
+        assert_eq!(alive_pids(&[me, gone]), vec![me]);
+        assert!(alive_pids(&[]).is_empty());
+    }
 
     /// Открытый Claude Desktop: когда предлагать перезапуск, а когда просто
     /// вывести окно вперёд.
