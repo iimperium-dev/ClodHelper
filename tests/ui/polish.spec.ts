@@ -14,7 +14,13 @@ async function open(page: Page, query = "still", size = { width: 700, height: 58
   return errors;
 }
 
-const go = (page: Page, label: string) => page.getByRole("tab", { name: label }).click();
+async function go(page: Page, label: string) {
+  await page.getByRole("tab", { name: label }).click();
+  // Раздел грузится лениво: пока его код не пришёл, на экране прежний раздел,
+  // и поиск по тексту нашёл бы строку в нём (Telegram в «Кто идёт через
+  // прокси» на «Обзоре») вместо строки нового раздела.
+  if (label !== "Обзор") await expect(page.getByRole("heading", { level: 1, name: label })).toBeVisible({ timeout: 15_000 });
+}
 const ask = (page: Page) => page.getByRole("group", { name: "Подтверждение" });
 
 test("приложения: «Убрать из списка» спрашивает, Esc и клик мимо - отмена", async ({ page }) => {

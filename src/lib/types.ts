@@ -402,7 +402,7 @@ export interface ProxySpeed {
 }
 
 /** Группы сервисов для назначений (mirror tasks::SERVICE_GROUPS). */
-export type ServiceGroup = "anthropic" | "openai" | "google" | "other_ai" | "telegram";
+export type ServiceGroup = "anthropic" | "openai" | "google" | "antigravity" | "other_ai" | "telegram";
 
 /** Внешний IP с подписью (страна, сеть). */
 export interface IpInfo {

@@ -171,6 +171,20 @@ pub const SERVICE_GROUPS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        // Среда разработки Antigravity (десктоп, IDE и CLI) от Google. Клиент
+        // шлёт запросы к модели на cloudcode-pa и соседние адреса; Google
+        // смотрит на IP и из части стран отвечает «регион не поддерживается».
+        // Пускаем через прокси только эти три адреса - остальное (обновления,
+        // расширения) идёт напрямую. Отдельная группа, чтобы прокси Antigravity
+        // можно было назначить независимо от Gemini.
+        "antigravity",
+        &[
+            "cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.googleapis.com",
+            "aicode.googleapis.com",
+        ],
+    ),
+    (
         "other_ai",
         &[
             "x.ai",
@@ -594,6 +608,72 @@ pub fn bridge_exe_is_legacy() -> bool {
     !bridge_supports_rules(&exe)
 }
 
+/// Аргументы моста-супервизора (мост 1.3.0+) - те же, что у задачи.
+#[cfg(target_os = "windows")]
+fn supervise_args(exe: &std::path::Path, pool: &[String]) -> Result<Vec<String>, String> {
+    let rules_path = write_rules_file()?;
+    let mut parts: Vec<String> = vec![
+        "--supervise".into(),
+        "--listen".into(),
+        format!("127.0.0.1:{LISTEN_PORT}"),
+    ];
+    if bridge_supports_upstream_file(exe) {
+        // Пароль прокси - в файле, а не в аргументах задачи (их видно в
+        // Планировщике и в списке процессов).
+        let file = write_upstream_file(pool)?;
+        parts.push("--upstream-file".into());
+        parts.push(format!("\"{}\"", file.to_string_lossy()));
+    } else {
+        for u in pool {
+            parts.push("--upstream".into());
+            parts.push(format!("\"{}\"", u.replace('"', "")));
+        }
+    }
+    parts.push("--rules".into());
+    parts.push(format!("\"{}\"", rules_path.to_string_lossy()));
+    parts.push("--quiet".into());
+    if bridge_supports_pin_listen(exe) {
+        for i in 0..pin_count(&pool) {
+            parts.push("--pin-listen".into());
+            parts.push(format!("127.0.0.1:{}={i}", PIN_PORT_BASE + i as u16));
+        }
+    }
+    if let Some((file, listen)) = sites_args(exe)? {
+        parts.push("--sites".into());
+        parts.push(format!("\"{}\"", file.to_string_lossy()));
+        parts.push("--sites-listen".into());
+        parts.push(listen);
+    }
+    Ok(parts)
+}
+
+/// Запустить мост напрямую, без Планировщика. Нужен, когда Windows не даёт
+/// запустить или пересоздать задачу (отказано в доступе: задачу создал другой
+/// пользователь или администратор). Мост сам себя перезапускает
+/// (--supervise); после перезагрузки его снова поднимет программа.
+#[cfg(target_os = "windows")]
+pub fn start_direct(proxy_url: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let exe = shim::bridge_exe_path()
+        .filter(|p| p.exists())
+        .ok_or_else(|| "не найден файл моста".to_string())?;
+    if !(bridge_supports_rules(&exe) && bridge_supports_supervise(&exe)) {
+        return Err("мост слишком старый для запуска без Планировщика".into());
+    }
+    let args = supervise_args(&exe, &upstream_pool(proxy_url))?.join(" ");
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    std::process::Command::new(&exe)
+        .raw_arg(args)
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("мост не запустился напрямую: {e}"))
+}
+
 /// Зарегистрировать (или перерегистрировать) задачу автозапуска моста.
 ///
 /// Пишет runner-vbs с актуальным upstream-URL, регистрирует задачу и - только
@@ -624,39 +704,7 @@ pub fn register(proxy_url: &str) -> Result<(), String> {
     // «exe пишет VBS + задача на wscript» + депрекация VBScript).
     // Старые мосты - прежний VBS-путь, до первого «Обновить мост».
     let (execute_e, argument_e) = if supports_supervise {
-        let rules_path = write_rules_file()?;
-        let mut parts: Vec<String> = vec![
-            "--supervise".into(),
-            "--listen".into(),
-            format!("127.0.0.1:{LISTEN_PORT}"),
-        ];
-        if bridge_supports_upstream_file(&exe) {
-            // Пароль прокси - в файле, а не в аргументах задачи (их видно в
-            // Планировщике и в списке процессов).
-            let file = write_upstream_file(&pool)?;
-            parts.push("--upstream-file".into());
-            parts.push(format!("\"{}\"", file.to_string_lossy()));
-        } else {
-            for u in &pool {
-                parts.push("--upstream".into());
-                parts.push(format!("\"{}\"", u.replace('"', "")));
-            }
-        }
-        parts.push("--rules".into());
-        parts.push(format!("\"{}\"", rules_path.to_string_lossy()));
-        parts.push("--quiet".into());
-        if bridge_supports_pin_listen(&exe) {
-            for i in 0..pin_count(&pool) {
-                parts.push("--pin-listen".into());
-                parts.push(format!("127.0.0.1:{}={i}", PIN_PORT_BASE + i as u16));
-            }
-        }
-        if let Some((file, listen)) = sites_args(&exe)? {
-            parts.push("--sites".into());
-            parts.push(format!("\"{}\"", file.to_string_lossy()));
-            parts.push("--sites-listen".into());
-            parts.push(listen);
-        }
+        let parts = supervise_args(&exe, &pool)?;
         // Старый runner-vbs больше не нужен - подчищаем, чтобы не смущал AV.
         if vbs_path.exists() {
             let _ = std::fs::remove_file(&vbs_path);
@@ -1095,6 +1143,9 @@ fn task_result_hint(code: u32) -> String {
         0x8007_04DD => Some("пользователь не вошёл в систему"),
         0x8007_04EC => Some("запуск запрещён политикой"),
         0x8007_10E0 => Some("запуск отклонён системой (условия задачи или политика)"),
+        0x8007_11C6 | 0x8007_11C7 => Some(
+            "Windows не пускает мост: его заблокировал Smart App Control или политика организации",
+        ),
         0xC000_0005 => Some("процесс упал"),
         0xC000_0135 => Some("не найдена системная библиотека"),
         0xC000_0142 => Some("процесс не смог запуститься"),
@@ -1197,6 +1248,10 @@ mod windows_hint_tests {
         assert_eq!(
             task_result_hint(0x8007_10E0),
             "итог задачи 0x800710E0 - запуск отклонён системой (условия задачи или политика)"
+        );
+        assert_eq!(
+            task_result_hint(win32_to_hresult(4551)),
+            "итог задачи 0x800711C7 - Windows не пускает мост: его заблокировал Smart App Control или политика организации"
         );
         assert_eq!(task_result_hint(0x41303), "итог задачи 0x00041303 - задача ещё ни разу не запускалась");
         assert_eq!(task_result_hint(1), "процесс задачи вышел с кодом 1");

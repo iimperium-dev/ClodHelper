@@ -356,6 +356,19 @@ fn start_inner() -> Result<(), String> {
         }
     }
 
+    // Планировщик отказал в доступе (задачу создал другой пользователь или
+    // администратор, пересоздать её нельзя) - поднять мост напрямую.
+    #[cfg(target_os = "windows")]
+    if task_error.as_deref().is_some_and(|e| e.contains("0x80070005")) {
+        if let Some(proxy_url) = crate::settings::load().proxy_url {
+            match crate::tasks::start_direct(&proxy_url) {
+                Ok(()) if wait_for_bridge_process() => return Ok(()),
+                Ok(()) => {}
+                Err(e) => task_error = task_error.map(|t| format!("{t}; {e}")),
+            }
+        }
+    }
+
     // Не маскировать отсутствие самого бинарника под поломанный Startup .vbs.
     // Defender может убрать exe в карантин, и повторный запуск тогда не поможет.
     if let Some(exe) = bridge_exe_path().filter(|path| !path.exists()) {

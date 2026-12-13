@@ -61,6 +61,7 @@ const SERVICE_NAMES: Record<string, string> = {
   anthropic: "Claude",
   openai: "ChatGPT",
   google: "Gemini",
+  antigravity: "Antigravity",
   other_ai: "остальные AI",
   telegram: "Telegram",
 };

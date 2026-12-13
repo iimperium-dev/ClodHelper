@@ -24,6 +24,10 @@ async function gear(page: Page, name: string) {
 
 async function go(page: Page, label: string) {
   await page.getByRole("tab", { name: label }).click();
+  // Раздел грузится лениво: пока его код не пришёл, на экране прежний раздел,
+  // и поиск по тексту нашёл бы строку в нём (Telegram в «Кто идёт через
+  // прокси» на «Обзоре») вместо строки нового раздела.
+  if (label !== "Обзор") await expect(page.getByRole("heading", { level: 1, name: label })).toBeVisible({ timeout: 15_000 });
 }
 
 test("обзор: IP один раз, проверка приватности с вердиктом", async ({ page }) => {

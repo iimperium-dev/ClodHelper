@@ -129,6 +129,22 @@ pub fn builtin_presets() -> Vec<AppProfile> {
             proxy: None,
             full_proxy: None,
         },
+        AppProfile {
+            id: "antigravity".into(),
+            name: "Antigravity".into(),
+            kind: LaunchKind::ExeFlag,
+            exe_path: find_antigravity_exe().map(|p| p.to_string_lossy().to_string()),
+            app_id: None,
+            // Electron-оболочка + Go-помощник language_server (он и ходит к
+            // модели) + node расширений. Запуск как у VS Code: умный вход,
+            // через прокси идут только адреса сервиса (см. tasks::SERVICE_GROUPS).
+            process_names: vec!["Antigravity".into(), "language_server".into(), "node".into()],
+            enabled: false,
+            builtin: true,
+            hidden: false,
+            proxy: None,
+            full_proxy: None,
+        },
         // Telegram не понимает --proxy-server и HTTP-прокси: он ходит через
         // SOCKS-вход моста, настраивается в самом Telegram (telegram.rs),
         // а «Открыть» просто запускает его.
@@ -158,6 +174,29 @@ pub const OBSOLETE_IDS: &[&str] = &["terminal"];
 #[cfg(not(target_os = "windows"))]
 fn find_codex_app() -> Option<PathBuf> {
     crate::macos::find_app(&["Codex.app", "ChatGPT.app"])
+}
+
+/// Antigravity на macOS - обычный бандл в /Applications.
+#[cfg(not(target_os = "windows"))]
+pub fn find_antigravity_exe() -> Option<PathBuf> {
+    crate::macos::find_app(&["Antigravity.app"])
+}
+
+/// Antigravity на Windows - установка Electron для пользователя (обычно в
+/// %LOCALAPPDATA%\Programs\Antigravity) либо общесистемно в Program Files.
+#[cfg(target_os = "windows")]
+pub fn find_antigravity_exe() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(&local).join("Programs/Antigravity/Antigravity.exe"));
+    }
+    if let Ok(pf) = std::env::var("PROGRAMFILES") {
+        candidates.push(PathBuf::from(&pf).join("Antigravity/Antigravity.exe"));
+    }
+    if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
+        candidates.push(PathBuf::from(&pf86).join("Antigravity/Antigravity.exe"));
+    }
+    candidates.into_iter().find(|p| p.exists())
 }
 
 #[cfg(target_os = "windows")]
@@ -199,6 +238,26 @@ pub fn builtin_presets() -> Vec<AppProfile> {
                 "codex.exe".into(),
                 "codex-command-runner.exe".into(),
                 "codex-code-mode-host.exe".into(),
+                "node.exe".into(),
+            ],
+            enabled: false,
+            builtin: true,
+            hidden: false,
+            proxy: None,
+            full_proxy: None,
+        },
+        AppProfile {
+            id: "antigravity".into(),
+            name: "Antigravity".into(),
+            kind: LaunchKind::ExeFlag,
+            exe_path: find_antigravity_exe().map(|p| p.to_string_lossy().to_string()),
+            app_id: None,
+            // Electron-оболочка Antigravity.exe + Go-помощник language_server.exe
+            // (он и ходит к модели) + node расширений. Запуск как у VS Code:
+            // умный вход, через прокси идут только адреса сервиса.
+            process_names: vec![
+                "Antigravity.exe".into(),
+                "language_server.exe".into(),
                 "node.exe".into(),
             ],
             enabled: false,
@@ -469,6 +528,7 @@ fn profile_installed(p: &AppProfile) -> (bool, Option<String>) {
                 .filter(|s| PathBuf::from(s).exists())
                 .or_else(|| match p.id.as_str() {
                     "vscode" => find_vscode_exe().map(|x| x.to_string_lossy().to_string()),
+                    "antigravity" => find_antigravity_exe().map(|x| x.to_string_lossy().to_string()),
                     #[cfg(not(target_os = "windows"))]
                     "codex" => find_codex_app().map(|x| x.to_string_lossy().to_string()),
                     _ => None,
@@ -760,12 +820,15 @@ pub fn relaunch(p: &AppProfile) -> Result<(), String> {
             main_pids(&image, exe.as_deref())
         }
     };
-    let wait = |secs: u64| {
+    // Ждём выхода тех самых процессов: в цикле - дешёвая проверка только их
+    // PID, без снимка всех процессов системы с путями (раньше выходило до 40
+    // полных снимков на один клик). Итог - один полный снимок: что осталось.
+    let wait = |watch: &[u32], secs: u64| -> Vec<u32> {
         let deadline = Instant::now() + Duration::from_secs(secs);
-        while !pids().is_empty() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(250));
+        while !alive_pids(watch).is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(400));
         }
-        pids().is_empty()
+        pids()
     };
     let not_closed = || format!("{} не закрылся - закройте его и нажмите «Открыть»", p.name);
     let running = pids();
@@ -775,9 +838,10 @@ pub fn relaunch(p: &AppProfile) -> Result<(), String> {
     if !crate::win::end_session(&running) {
         return Err(not_closed());
     }
-    if !wait(5) {
-        kill_pids(&pids());
-        if !wait(5) {
+    let left = wait(&running, 5);
+    if !left.is_empty() {
+        kill_pids(&left);
+        if !wait(&left, 5).is_empty() {
             return Err(not_closed());
         }
     }
@@ -820,11 +884,29 @@ pub(crate) fn pids_where(image: &str, path_ok: impl Fn(&str) -> bool) -> Vec<u32
         .collect()
 }
 
+/// Какие из этих PID ещё живы. Обновляет только их - без снимка всех
+/// процессов системы и без путей к exe.
+#[cfg(target_os = "windows")]
+pub(crate) fn alive_pids(pids: &[u32]) -> Vec<u32> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    if pids.is_empty() {
+        return Vec::new();
+    }
+    let list: Vec<Pid> = pids.iter().map(|p| Pid::from_u32(*p)).collect();
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&list), true, ProcessRefreshKind::new());
+    pids.iter().copied().filter(|p| sys.process(Pid::from_u32(*p)).is_some()).collect()
+}
+
 #[cfg(target_os = "windows")]
 pub(crate) fn kill_pids(pids: &[u32]) {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    if pids.is_empty() {
+        return;
+    }
+    let list: Vec<Pid> = pids.iter().map(|p| Pid::from_u32(*p)).collect();
     let mut sys = System::new();
-    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::new());
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&list), true, ProcessRefreshKind::new());
     for pid in pids {
         if let Some(proc) = sys.process(Pid::from_u32(*pid)) {
             proc.kill();
@@ -839,6 +921,10 @@ pub fn launch(p: &AppProfile) -> Result<(), String> {
         crate::leak_guard::refresh_if_stale("claude");
     } else if p.id == "codex" {
         crate::leak_guard::refresh_if_stale("codex");
+    } else if p.id == "antigravity" {
+        // Если включён патч региона - доложить его на (возможно обновлённые)
+        // файлы до запуска. Программа ещё закрыта, менять файлы безопасно.
+        crate::antigravity::patch_before_launch_if_enabled();
     }
     // Уже запущенная программа на «Открыть» выводит своё окно вперёд.
     #[cfg(target_os = "windows")]
@@ -1005,6 +1091,10 @@ fn spawn_app(exe: &Path, build: impl Fn(&Path) -> Command, name: &str, plain_ok:
             if let Some(alias) = &store.alias {
                 match build(alias).spawn() {
                     Ok(_) => return Ok(()),
+                    // 1920 «нет доступа к файлу из системы»: псевдоним есть,
+                    // но выключен в параметрах (или пакет обновляется) - как
+                    // если бы его не было, человеку нужен совет включить.
+                    Err(e) if e.raw_os_error() == Some(1920) => {}
                     Err(e) => via_alias = Some(e),
                 }
             }
@@ -1426,6 +1516,12 @@ pub fn resolve_process_paths(enabled_profiles: &[AppProfile]) -> Vec<String> {
         for name in &prof.process_names {
             let lname = name.to_lowercase();
             match lname.as_str() {
+                // Antigravity: к модели ходит его Go-помощник, а не оболочка.
+                "language_server.exe" => {
+                    if let Some(p) = crate::antigravity::language_server_path() {
+                        push(p.to_string_lossy().to_string());
+                    }
+                }
                 "code.exe" => {
                     if let Some(p) = find_vscode_exe() {
                         push(p.to_string_lossy().to_string());
@@ -1936,6 +2032,17 @@ fn squirrel_app(update: &std::path::Path, args: &str) -> Option<PathBuf> {
 mod search_tests {
     use super::*;
 
+    /// Ожидание закрытия при «Перезапустить» проверяет только свои PID:
+    /// живой (сам тест) находится, несуществующий - нет.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn alive_pids_checks_only_given_pids() {
+        let me = std::process::id();
+        let gone = u32::MAX - 7;
+        assert_eq!(alive_pids(&[me, gone]), vec![me]);
+        assert!(alive_pids(&[]).is_empty());
+    }
+
     /// Открытый Claude Desktop: когда предлагать перезапуск, а когда просто
     /// вывести окно вперёд.
     #[test]
@@ -1986,6 +2093,21 @@ mod search_tests {
         assert_eq!(group_pin_port("openai", &s, 3), Some(crate::tasks::PIN_PORT_BASE + 2));
         assert_eq!(group_pin_port("openai", &s, 2), None, "назначение вне пула");
         assert_eq!(group_pin_port("openai", &crate::settings::Settings::default(), 0), None, "пул пуст");
+    }
+
+    #[test]
+    fn antigravity_routes_only_its_addresses() {
+        let presets = builtin_presets();
+        let ag = presets.iter().find(|p| p.id == "antigravity").unwrap();
+        // Как VS Code: не «весь трафик», своей группы полного прокси нет -
+        // через прокси идут только адреса сервиса из tasks::SERVICE_GROUPS.
+        assert!(!full_proxy_of(ag), "Antigravity - только нужные адреса через прокси");
+        assert_eq!(service_group_of(ag), None);
+        // Назначение прокси для Antigravity отдельно от Gemini: своя группа.
+        let group = crate::tasks::SERVICE_GROUPS.iter().find(|(k, _)| *k == "antigravity");
+        let (_, domains) = group.expect("группа antigravity есть в SERVICE_GROUPS");
+        assert!(domains.contains(&"cloudcode-pa.googleapis.com"));
+        assert!(domains.contains(&"aicode.googleapis.com"));
     }
 
     #[test]

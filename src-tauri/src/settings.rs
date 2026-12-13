@@ -126,6 +126,10 @@ pub struct Settings {
     /// с «Сайтами». None - включено (по умолчанию).
     #[serde(default)]
     pub block_google_ads: Option<bool>,
+    /// Снимать ли проверку региона в файлах Antigravity. None/false - выключено
+    /// (по умолчанию): правка чужой программы, включается тумблером вручную.
+    #[serde(default)]
+    pub antigravity_patch: Option<bool>,
     /// Резервы прокси: URL прокси пула → его резервы по порядку (до 5).
     /// Ключ - URL, а не индекс: при перестановке пула резервы едут вместе
     /// со своим прокси.
@@ -837,6 +841,18 @@ pub fn google_ads_blocked(s: &Settings) -> bool {
 pub fn set_google_ads_blocked(on: bool) -> Result<Settings, String> {
     with_settings(|s| {
         s.block_google_ads = Some(on);
+        Ok(())
+    })
+}
+
+/// Включён ли патч региона Antigravity (по умолчанию - нет).
+pub fn antigravity_patch_on(s: &Settings) -> bool {
+    s.antigravity_patch.unwrap_or(false)
+}
+
+pub fn set_antigravity_patch(on: bool) -> Result<Settings, String> {
+    with_settings(|s| {
+        s.antigravity_patch = Some(on);
         Ok(())
     })
 }

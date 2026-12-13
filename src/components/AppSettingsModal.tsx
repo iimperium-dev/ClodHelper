@@ -24,12 +24,15 @@ import {
   checkProxy,
   claudeTelemetryGet,
   claudeTelemetrySet,
+  antigravityStatus,
+  antigravityPatchSet,
   proxiesGet,
   proxyAssignmentsGet,
   proxyAssignmentsSet,
   proxyLabelsGet,
 } from "../lib/api";
 import type { AppFolder } from "../lib/appLayout";
+import type { AntigravityStatus } from "../lib/api";
 import type { AppProfileStatus, BrowserPolicyStatus, LeakGuardStatus, ProxyCheckResult } from "../lib/types";
 import { cn } from "../lib/cn";
 import { isMac } from "../lib/platform";
@@ -236,6 +239,8 @@ export function AppSettingsModal({
   const [guard, setGuard] = useState<LeakGuardStatus | null>(null);
   /** Claude Desktop: мост не выпускает его телеметрию (null - ещё не знаем). */
   const [telemetryOff, setTelemetryOff] = useState<boolean | null>(null);
+  const [agPatch, setAgPatch] = useState<AntigravityStatus | null>(null);
+  const [agError, setAgError] = useState<string | null>(null);
   // Тело прокручено - под закреплённой шапкой появляется линия.
   const [scrolled, setScrolled] = useState(false);
   // Системные переменные прокси (Claude Code в терминале) - общее состояние.
@@ -265,7 +270,11 @@ export function AppSettingsModal({
       appId === "claude-desktop"
         ? claudeTelemetryGet().then(setTelemetryOff).catch(() => setTelemetryOff(null))
         : Promise.resolve(setTelemetryOff(null)),
+      appId === "antigravity"
+        ? antigravityStatus().then(setAgPatch).catch(() => setAgPatch(null))
+        : Promise.resolve(setAgPatch(null)),
     ]);
+    setAgError(null);
   }, [appId]);
   useEffect(() => {
     if (!appId) return;
@@ -386,6 +395,23 @@ export function AppSettingsModal({
       setTelemetryOff(await claudeTelemetrySet(next));
       return null;
     }, next ? "Телеметрия Claude больше не уходит" : "Телеметрия Claude снова отправляется");
+  };
+
+  // Патч региона Antigravity: накладывает/откатывает прямо в файлах программы.
+  // Если Antigravity открыт, бэкенд вернёт понятную ошибку - показываем её.
+  const toggleAgPatch = () => {
+    if (busy) return;
+    const next = !(agPatch?.enabled ?? false);
+    setAgError(null);
+    void run(async () => {
+      try {
+        setAgPatch(await antigravityPatchSet(next));
+      } catch (e) {
+        setAgError(String(e));
+        setAgPatch(await antigravityStatus().catch(() => null) as AntigravityStatus | null);
+      }
+      return null;
+    });
   };
 
   const run = async (fn: () => Promise<unknown>, done?: string) => {
@@ -662,6 +688,38 @@ export function AppSettingsModal({
                       label="Весь трафик через прокси"
                     />
                   </div>
+                </Section>
+              )}
+
+              {/* Antigravity: снять проверку региона прямо в файлах программы.
+                  Выключено по умолчанию, с предупреждением. */}
+              {app.id === "antigravity" && agPatch?.installed && (
+                <Section title="Доступ из вашей страны">
+                  <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+                    <span className="min-w-0">
+                      <span className="block text-[13px] text-vb-fg">Снять проверку региона в программе</span>
+                      <span className="block text-[11px] leading-snug text-vb-silver-faint">
+                        Если программа пишет, что недоступна в вашей стране. Правка файлов программы, откат в один
+                        клик. Google это не одобряет - аккаунт могут ограничить. Включайте, только если без этого
+                        не работает
+                      </span>
+                    </span>
+                    <Toggle
+                      checked={agPatch.enabled}
+                      disabled={busy}
+                      onChange={toggleAgPatch}
+                      label="Снять проверку региона в программе"
+                    />
+                  </div>
+                  {agPatch.enabled && (!agPatch.has_targets || !agPatch.supported) && (
+                    <p className="px-3.5 pb-2.5 text-[11px] leading-snug text-vb-warn">
+                      Эту версию Antigravity пока не получается поправить - проверка региона осталась
+                    </p>
+                  )}
+                  {agError && <p className="px-3.5 pb-2.5 text-[11px] leading-snug text-vb-warn">{agError}</p>}
+                  <p className="px-3.5 pb-2.5 text-[11px] leading-snug text-vb-silver-faint">
+                    Адреса сервиса и так идут через прокси - часто этого достаточно, и проверку снимать не нужно
+                  </p>
                 </Section>
               )}
 
