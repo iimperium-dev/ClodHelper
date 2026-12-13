@@ -2611,6 +2611,16 @@ fn parse_args_from(argv: Vec<String>) -> Result<Args, String> {
     if a.upstreams.is_empty() {
         return Err("--upstream is required".into());
     }
+    // Главный вход (smart/PAC) без пароля - только на loopback, иначе это
+    // открытый прокси в локальную сеть (случайный --listen 0.0.0.0 отдал бы
+    // прокси всем соседям по Wi-Fi).
+    let listen_addr = a
+        .listen
+        .parse::<SocketAddr>()
+        .map_err(|_| "--listen requires a literal loopback IP and port")?;
+    if !listen_addr.ip().is_loopback() || listen_addr.port() == 0 {
+        return Err("--listen must use a loopback IP and a non-zero port".into());
+    }
     let strict_addr = a
         .strict_listen
         .parse::<SocketAddr>()
@@ -3578,6 +3588,30 @@ mod tests {
             "192.0.2.1:8890",
             "[::]:8890",
             "localhost:8890",
+            "127.0.0.1:0",
+        ] {
+            assert!(args(Some(endpoint)).is_err(), "accepted {endpoint}");
+        }
+    }
+
+    #[test]
+    fn main_listen_is_loopback_only_and_has_stable_default() {
+        let args = |endpoint: Option<&str>| {
+            let mut argv = vec!["--upstream".into(), "http://127.0.0.1:9999".into()];
+            if let Some(endpoint) = endpoint {
+                argv.extend(["--listen".into(), endpoint.into()]);
+            }
+            parse_args_from(argv)
+        };
+        assert_eq!(args(None).unwrap().listen, "127.0.0.1:8888");
+        assert!(args(Some("[::1]:8888")).is_ok());
+        // Открытый наружу вход, не-IP и порт 0 - отклоняем: иначе смарт-прокси
+        // (роутит весь трафик) оказался бы открыт в локальную сеть.
+        for endpoint in [
+            "0.0.0.0:8888",
+            "192.0.2.1:8888",
+            "[::]:8888",
+            "localhost:8888",
             "127.0.0.1:0",
         ] {
             assert!(args(Some(endpoint)).is_err(), "accepted {endpoint}");
