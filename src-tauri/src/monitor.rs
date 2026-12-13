@@ -18,6 +18,8 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -338,11 +340,14 @@ fn run(app: AppHandle, h: TrayHandles) {
             crate::telemetry::note_used();
         }
 
-        // Латентность до upstream - раз в LATENCY_EVERY_TICKS.
+        // Латентность до upstream - раз в LATENCY_EVERY_TICKS. Сам замер идёт
+        // в отдельном потоке (мёртвый прокси блокировал бы монитор до 12 с);
+        // здесь оцениваем результат прошлого замера - он уже готов - и тут же
+        // запускаем следующий в фоне.
         if tick % LATENCY_EVERY_TICKS == 0 {
             if let Some(hh) = &health {
                 if let Some(addr) = hh.upstreams.first().and_then(|u| upstream_addr(&u.url)) {
-                    last_latency_ms = measure_latency_median(&addr);
+                    last_latency_ms = latency_ms();
                     let high = last_latency_ms.is_some_and(|ms| ms > LATENCY_WARN_MS);
                     ping_high_streak = if high { ping_high_streak + 1 } else { 0 };
                     if ping_high_streak == PING_ALERT_STREAK && internet_ok() {
@@ -353,6 +358,7 @@ fn run(app: AppHandle, h: TrayHandles) {
                             corner_toast(&app, "proxy-slow", "Прокси отвечает медленно", &format!("{ms} мс уже пару минут - соединения могут тормозить"));
                         }
                     }
+                    spawn_latency_probe(addr);
                 }
             }
         }
@@ -735,6 +741,44 @@ fn measure_latency_median(addr: &str) -> Option<u128> {
     Some(v[v.len() / 2])
 }
 
+/// Пинг до upstream меряем в отдельном коротком потоке, а не в потоке
+/// монитора: мёртвый или медленный прокси давал до 12 секунд блокировки
+/// (3 коннекта по 4 с), и на это время замирали иконка трея, tooltip и
+/// уведомления. Монитор запускает замер и читает прошлый результат, не
+/// блокируясь.
+static LATENCY_MS: Mutex<Option<u128>> = Mutex::new(None);
+static LATENCY_PROBING: AtomicBool = AtomicBool::new(false);
+
+/// Отметить начало замера; false - прошлый ещё идёт, второй не запускаем.
+fn begin_latency_probe() -> bool {
+    !LATENCY_PROBING.swap(true, Ordering::SeqCst)
+}
+
+/// Замер закончился - можно запускать следующий.
+fn end_latency_probe() {
+    LATENCY_PROBING.store(false, Ordering::SeqCst);
+}
+
+/// Запустить замер пинга в фоне (если прошлый уже закончился). Результат
+/// попадёт в LATENCY_MS к следующему тику латентности.
+fn spawn_latency_probe(addr: String) {
+    if !begin_latency_probe() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let ms = measure_latency_median(&addr);
+        if let Ok(mut g) = LATENCY_MS.lock() {
+            *g = ms;
+        }
+        end_latency_probe();
+    });
+}
+
+/// Последний измеренный пинг (из фонового замера), не блокируя.
+fn latency_ms() -> Option<u128> {
+    LATENCY_MS.lock().ok().and_then(|g| *g)
+}
+
 /// Есть ли интернет у самого Mac (мимо прокси)? Если нет - проблема в Wi‑Fi,
 /// а не в прокси, и тревожить «прокси не отвечает» нельзя. Два независимых
 /// адреса: Cloudflare и Яндекс DNS.
@@ -757,7 +801,17 @@ fn measure_connect_ms(addr: &str) -> Option<u128> {
 
 #[cfg(test)]
 mod tests {
-    use super::{win_tray_file, BridgeState, extra_poll_due, merge_listener, proxy_toast_text, vpn_toast_due, vpn_toast_text, BypassHealth, HIDDEN_EXTRA_EVERY_TICKS};
+    use super::{win_tray_file, begin_latency_probe, end_latency_probe, BridgeState, extra_poll_due, merge_listener, proxy_toast_text, vpn_toast_due, vpn_toast_text, BypassHealth, HIDDEN_EXTRA_EVERY_TICKS};
+
+    #[test]
+    fn latency_probe_does_not_overlap() {
+        // Гарантия неблокирующего замера: пока один идёт, второй не стартует.
+        assert!(begin_latency_probe(), "первый замер стартует");
+        assert!(!begin_latency_probe(), "второй не стартует, пока идёт первый");
+        end_latency_probe();
+        assert!(begin_latency_probe(), "после завершения можно снова");
+        end_latency_probe();
+    }
 
     #[test]
     fn win_tray_file_picks_by_state_and_taskbar() {
