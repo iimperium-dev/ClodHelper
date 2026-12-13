@@ -253,3 +253,19 @@ test("SOTA VPN: одна причина без «ещё», пояснение н
   await step(page, "apps").getByRole("button", { expanded: false }).click();
   await expect(step(page, "apps")).not.toContainText("Claude Code не подключён:");
 });
+
+// ── 6. «Прокси»: сбой чтения пула ───────────────────────────────────
+
+test("6.1 сбой чтения пула - ошибка и «Повторить», а не «Прокси ещё не добавлены»", async ({ page }) => {
+  const errors = await open(page, "poolfail");
+  await page.getByRole("tab", { name: "Прокси" }).click();
+  const alert = page.getByRole("alert").filter({ hasText: "Не удалось прочитать список прокси" });
+  await expect(alert).toBeVisible();
+  await expect(page.getByText("Прокси ещё не добавлены.")).toHaveCount(0);
+  // Чтение снова работает - «Повторить» показывает пул.
+  await page.evaluate(() => ((window as unknown as { __poolFailOff: boolean }).__poolFailOff = true));
+  await alert.getByRole("button", { name: "Повторить" }).click();
+  await expect(page.getByText("Claude main").first()).toBeVisible();
+  await expect(alert).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
