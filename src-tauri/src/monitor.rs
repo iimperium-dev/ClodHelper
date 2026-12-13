@@ -491,13 +491,13 @@ fn run(app: AppHandle, h: TrayHandles) {
             let bad = health.as_ref().and_then(|hh| hh.upstreams.iter().find(|u| !u.healthy)).map(|u| u.url.as_str());
             let name = health_proxy_name(bad);
             let (title, sub) = proxy_toast_text(false, pool, name.as_deref());
-            toast_or_notify(&app, "proxy-down", &title, &sub, &upstream_down_text(pool));
+            proxy_toast(&app, "proxy-down", &title, &sub);
             upstream_alerted = true;
         }
         // Парное «отбой тревоги» - иначе пользователь не знает, кончилось ли.
         if upstream_alerted && !prev_upstream_ok && upstream_ok && nf_upstream_back.ready() {
             let (title, sub) = proxy_toast_text(true, 1, None);
-            toast_or_notify(&app, "proxy-back", &title, &sub, "Прокси снова отвечает - соединения идут как обычно");
+            proxy_toast(&app, "proxy-back", &title, &sub);
             upstream_alerted = false;
         }
 
@@ -516,12 +516,11 @@ fn health_proxy_name(url: Option<&str>) -> Option<String> {
     Some(conn_log::display_name(&labels, url)).filter(|n| !n.is_empty())
 }
 
-/// Уведомление о сбое / возвращении прокси: наше окно в углу. «Не беспокоить» -
-/// молчим; окно не создалось - прежнее системное уведомление.
-fn toast_or_notify(app: &AppHandle, id: &str, title: &str, sub: &str, fallback: &str) {
-    if crate::update_notify::show_toast_text(app, id, title, sub) == crate::update_notify::ToastOutcome::Failed {
-        notify(app, fallback);
-    }
+/// Уведомление о сбое / возвращении прокси: наше окно в углу (как у всех
+/// наших уведомлений). «Не беспокоить» - молчим. Системным не дублируем:
+/// убогий дубль всплывал из-за пересоздания окна, теперь оно переиспользуется.
+fn proxy_toast(app: &AppHandle, id: &str, title: &str, sub: &str) {
+    let _ = crate::update_notify::show_toast_text(app, id, title, sub);
 }
 
 /// Тексты окна о прокси: заголовок и строка под ним (до ~70 знаков).
@@ -544,21 +543,6 @@ fn proxy_toast_text(back: bool, pool: usize, name: Option<&str>) -> (String, Str
         None => base.to_string(),
     };
     (title.to_string(), sub)
-}
-
-/// Текст тревоги по прокси. Закреплённый сервис (Claude) НИКОГДА не уходит
-/// на другой прокси - обещать «failover» нельзя: мост повторяет попытку к
-/// тому же прокси и ждёт его, выходной IP не меняется.
-fn upstream_down_text(pool: usize) -> String {
-    if pool > 1 {
-        "Прокси перестал отвечать. Claude ждёт свой прокси (IP не меняется), \
-         остальные сервисы переходят на резервный"
-            .into()
-    } else {
-        "Прокси перестал отвечать. Мост повторяет подключение к нему же - \
-         IP не меняется, трафик в обход прокси не идёт"
-            .into()
-    }
 }
 
 fn describe(
