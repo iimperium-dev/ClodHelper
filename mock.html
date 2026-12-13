@@ -61,14 +61,15 @@
   ?restartfail - shim_restart падает (трей: «Мост перезапущен» не пишется), window.__restarts - вызовы shim_restart;
   window.__connOverride = [...] - connection_events отвечает этим списком; window.__emit("connection:changed") - журнал изменился.
   Трей, причина: ?rupin - Claude закреплён за вторым прокси (не за первым), и он в России: карточка «в России» должна быть.
-  Трей, быстрый запуск: ряд значков берётся из apps_list (по умолчанию 5 приложений, в ряду 3 + «Ещё 2»);
+  Трей, быстрый запуск: ряд значков берётся из apps_list (по умолчанию 6 приложений, в ряду 3 + «Ещё 3»);
   клик - apps_launch (window.__launched), ?claudedirect - вопрос «Перезапустить». Окно трея 332x460.
   ?longnames - имена «Telegram Desktop» и «Yandex Browser»; ?launchslow - запуск идёт 0,7 с; window.__mockApps - список
   apps_list (можно дописать); window.__emit("tauri://focus"|"tauri://blur") - окно трея показали / спрятали.
   Уведомление в углу (?view=toast&n=...): n=update-0.9.5 - обновление с кнопками «Обновить» и «Напомнить завтра» (update_snooze пишет в
   window.__snoozed; ?snoozefail - команды нет, ошибка); n=proxy-down&t=...&s=...[&h=адрес] - «Прокси не отвечает» с кнопкой
   «Проверить» (настоящий запрос через мост, shim_test, 0,8 с; по умолчанию не прошёл, &testok - прошёл); n=proxy-back&t=...&s=... - «Прокси снова работает»
-  без кнопок. window.__toastOpened - id, с которыми просили открыть главное окно (update_toast_open).
+  без кнопок. n=proxy-slow / n=bridge-down - знак внимания (жёлтая полоска); n=bridge-up - галочка (как proxy-back). Текст у них в t/s.
+  window.__toastOpened - id, с которыми просили открыть главное окно (update_toast_open).
   История связи (колокольчик, вкладка «Связь», команда connection_events): по умолчанию события за сегодня, вчера и
   позавчера (по часам от текущего дня; будущие отбрасываются); ?events=empty - журнал пуст, ?events=fail - команда
   падает, ?events=slow - ответ через 1,5 с, ?events=ongoing - связи нет уже 12 минут (net_down без пары, сбой идёт сейчас).
@@ -79,7 +80,8 @@
   tray_pin отвечает через 0,4 с, пишет window.__trayPinned = true; ?pinfail - tray_pin падает (?pinfail=human - с понятным текстом из Rust), ?pinmissing - команды нет (как в сборке без неё).
   ?longapp - у браузера в списке очень длинное имя.
   ?trafficfail - «Обзор»: соединения приложений не читаются (window.__trafficFailOff = true - снова
-  читаются); ?noapps - ни одно приложение не запущено;
+  читаются); ?noapps - ни одно приложение не запущено; ?poolfail - «Прокси»: список не читается
+  (window.__poolFailOff = true - снова читается);
   window.__appsListCalls - сколько раз спросили apps_list.
   Пауза моста («Обзор»): ?paused=15 - мост уже на паузе, осталось 15 мин; bridge_pause ставит
   running=false и таймер, по истечении стенд сам включает мост и шлёт событие bridge-pause;
@@ -93,7 +95,7 @@
   ?vpn=wg&bypass=ok|blocked - мост ходит к прокси мимо VPN (ok) или VPN его не пускает (blocked).
   Перенос настроек («Настройки»): окна выбора файла подменены (plugin:dialog|save и |open для
   .clodhelper); settings_export / settings_import_preview / settings_import отвечают из подставного
-  файла (3 прокси, 4 сайта, 5 приложений, компьютер DESKTOP-4K7M2); загрузка реально добавляет
+  файла (3 прокси, 4 сайта, 6 приложений, компьютер DESKTOP-4K7M2); загрузка реально добавляет
   прокси и сайты стенда (видно на «Прокси» и «Сайтах»). ?importbad - файл не тот (bad_file);
   ?importnewer - файл от более новой версии; ?importnosecrets - в файле нет паролей прокси;
   ?dialogcancel - окно выбора закрыли без выбора; ?importfail - загрузка падает на последнем шаге.
@@ -123,6 +125,7 @@
         app("claude-desktop", "Claude Desktop", "msix", true, "AnthropicPBC.Claude_fnn82j28hfe8t!Claude"),
         app("vscode", "VS Code", "exe_flag", true, "C:\\Users\\u\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe"),
         app("codex", "ChatGPT Codex", "msix", true, "OpenAI.Codex_2p2nqsd0c76g0!App"),
+        app("antigravity", "Antigravity", "exe_flag", true, "C:\\Users\\u\\AppData\\Local\\Programs\\Antigravity\\Antigravity.exe"),
         app("telegram", "Telegram", "exe_flag", true, "C:\\Users\\u\\AppData\\Roaming\\Telegram Desktop\\Telegram.exe"),
         app("custom-1", CHROME_NAME, "custom", false, "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"),
       ]
@@ -130,6 +133,7 @@
         app("claude-desktop", "Claude Desktop", "exe_flag", true, "/Applications/Claude.app"),
         app("vscode", "VS Code", "exe_flag", true, "/Applications/Visual Studio Code.app"),
         app("codex", "ChatGPT Codex", "exe_flag", true, "/Applications/ChatGPT.app"),
+        app("antigravity", "Antigravity", "exe_flag", true, "/Applications/Antigravity.app"),
         app("telegram", "Telegram", "exe_flag", true, "/Applications/Telegram.app"),
         app("custom-1", CHROME_NAME, "custom", false, "/Applications/Google Chrome.app"),
       ];
@@ -169,6 +173,21 @@
         ],
       }
     : null;
+  // Стенд не вытаскивает иконки из exe - рисуем простые цветные заглушки
+  // (как настоящие иконки программ), чтобы список выглядел как в жизни.
+  const APP_ICO = {
+    "claude-desktop": ["#ffb37a", "#d9552f"],
+    vscode: ["#4fb0ff", "#1f6fd6"],
+    codex: ["#bfe9d8", "#10a37f"],
+    antigravity: ["#6ba3ff", "#9a6cf2"],
+    telegram: ["#6fd0ff", "#1e96c8"],
+    "custom-1": ["#ffd34d", "#1a9e4b"],
+  };
+  const APP_ICONS = Object.fromEntries(
+    apps
+      .filter((a) => a.location)
+      .map((a) => [a.location, ICO(...(APP_ICO[a.id] || ["#8aa0b4", "#4a5a6a"]))]),
+  );
   // ?cause - почему не работает второй прокси (строки - как у proxies_ping и моста).
   const CAUSES = {
     auth: { ms: 131, alive: false, error: "Прокси не принял логин или пароль" },
@@ -218,11 +237,12 @@
     google_ads_get: true,
   };
   let sitesState = structuredClone(SITES.sites_get);
+  let agPatch = false; // патч региона Antigravity в стенде выключен по умолчанию
   if (params.has("sitesdead")) {
     SITES.sites_status = { supported: true, browsers: [] };
     SITES.system_pac_status = { supported: true, enabled: false, active: false, foreign: null };
   }
-  const MOCK_AI = ["claude.ai", "anthropic.com", "chatgpt.com", "openai.com", "gemini.google.com", "perplexity.ai", "x.ai"];
+  const MOCK_AI = ["claude.ai", "anthropic.com", "chatgpt.com", "openai.com", "gemini.google.com", "cloudcode-pa.googleapis.com", "perplexity.ai", "x.ai"];
   // Разбор адреса как в sites_normalize: хост из ссылки, без www и порта; иначе null.
   const mockHost = (input) => {
     let t = String(input || "").trim().toLowerCase().replace(/^[a-z][a-z0-9+.-]*:\/\//, "");
@@ -285,7 +305,7 @@
         : { id: "telegram", running: true, via_bridge: 4, direct: 0, proxy_extension: null },
       { id: "custom-1", running: true, via_bridge: 0, direct: 9, proxy_extension: { id: "foxy", name: "FoxyProxy" } },
     ],
-    apps_icons: BROWSERS_DEMO ? BROWSERS_DEMO.exe : {},
+    apps_icons: BROWSERS_DEMO ? BROWSERS_DEMO.exe : APP_ICONS,
     claude_proxy_status: {
       policy: { configured: true, managed: true, conflict: null, proxy_url: "http://127.0.0.1:8890", pac_configured: false, notice: null, auto_restore: true },
       bridge_ready: true, bridge_error: null, network_enforced: false,
@@ -504,6 +524,8 @@
       }
       // ?trafficfail - соединения приложений не читаются, пока window.__trafficFailOff не true;
       // ?noapps - ни одно приложение не запущено.
+      // ?poolfail - список прокси не читается, пока window.__poolFailOff не true.
+      if (cmd === "proxies_get" && params.has("poolfail") && !window.__poolFailOff) throw "Не удалось прочитать настройки";
       if (cmd === "apps_list") window.__appsListCalls = (window.__appsListCalls || 0) + 1;
       if (cmd === "apps_traffic") {
         if (params.has("trafficfail") && !window.__trafficFailOff) throw "Не удалось прочитать соединения";
@@ -1047,6 +1069,14 @@
       if (cmd === "sites_get") return structuredClone(sitesState);
       if (cmd === "sites_set") { sitesState = structuredClone(args.sites); return structuredClone(sitesState); }
       if (cmd === "sites_normalize") return mockHost(args.input);
+      // Патч региона Antigravity: держим флаг, чтобы тумблер в стенде щёлкал вживую.
+      if (cmd === "antigravity_patch_get") return agPatch;
+      if (cmd === "antigravity_status")
+        return { installed: true, enabled: agPatch, has_targets: true, supported: true, patched: agPatch, running: false };
+      if (cmd === "antigravity_patch_set") {
+        agPatch = !!args.on;
+        return { installed: true, enabled: agPatch, has_targets: true, supported: true, patched: agPatch, running: false };
+      }
       if (cmd === "site_route") {
         (window.__routeCalls ||= []).push(args.input);
         if (params.has("routefail")) throw "мост не ответил";

@@ -41,6 +41,7 @@ const SERVICES: { id: ServiceGroup; name: string; sub: string }[] = [
   { id: "anthropic", name: "Claude", sub: "Anthropic · claude.ai" },
   { id: "openai", name: "ChatGPT", sub: "OpenAI · Codex" },
   { id: "google", name: "Gemini", sub: "Google AI" },
+  { id: "antigravity", name: "Antigravity", sub: "Среда разработки Google" },
   { id: "other_ai", name: "Остальные AI", sub: "Copilot · Cursor · Grok…" },
   // Telegram ходит через SOCKS-вход моста (macOS и Windows).
   { id: "telegram", name: "Telegram", sub: "Через мост · «Авто» = основной прокси" },
@@ -89,6 +90,8 @@ export function Proxies() {
   const { proxies, refresh, refreshPoolPing, bridgeFile, setAlertMuted } = useStatus();
 
   const [pool, setPool] = useState<string[] | null>(null);
+  // Пул не прочитался: вместо «Прокси ещё не добавлены» - ошибка и «Повторить».
+  const [loadFailed, setLoadFailed] = useState(false);
   const [labels, setLabels] = useState<Record<string, string>>({});
   // Прокси из магазина: срок (ключ живёт только в Rust).
   const [shopMeta, setShopMeta] = useState<Record<string, ShopInfo>>({});
@@ -149,12 +152,24 @@ export function Proxies() {
   useEffect(() => setConfirmDel(null), [poolKey]);
 
   const load = useCallback(async () => {
-    setPool(await proxiesGet().catch(() => []));
-    setLabels(await proxyLabelsGet().catch(() => ({})));
-    setAssignments(await proxyAssignmentsGet().catch(() => ({})));
-    setBackups((await proxyBackupsGet().catch(() => null)) ?? {});
-    setApps(await appsList().catch(() => []));
-    setShopMeta((await shopMetaGet().catch(() => null)) ?? {});
+    // Сбой чтения пула - не «пусто»: человек решил бы, что потерял прокси.
+    // Уже показанный пул при сбое обновления не стираем.
+    setLoadFailed(false);
+    try {
+      setPool(await proxiesGet());
+      setLoadFailed(false);
+    } catch {
+      setLoadFailed(true);
+    }
+    // Подписи, закрепления, резервы, приложения, магазин: сбой не стирает
+    // уже загруженное.
+    await Promise.all([
+      proxyLabelsGet().then(setLabels).catch(() => {}),
+      proxyAssignmentsGet().then(setAssignments).catch(() => {}),
+      proxyBackupsGet().then((b) => setBackups(b ?? {})).catch(() => {}),
+      appsList().then(setApps).catch(() => {}),
+      shopMetaGet().then((m) => setShopMeta(m ?? {})).catch(() => {}),
+    ]);
   }, []);
 
   useEffect(() => {
@@ -563,7 +578,18 @@ export function Proxies() {
 
       {/* ── Пул ── */}
       <motion.section variants={fadeInUp} className="mt-5">
-        {pool === null ? (
+        {pool === null && loadFailed ? (
+          <div role="alert" className="surface-card flex flex-col items-center gap-3 p-8 text-center text-[13px] text-vb-silver-dim">
+            Не удалось прочитать список прокси
+            <button
+              type="button"
+              onClick={() => void load()}
+              className="rounded-lg border border-vb-border px-3 py-1.5 text-[12px] text-vb-silver transition-colors hover:border-vb-border-strong hover:text-vb-fg"
+            >
+              Повторить
+            </button>
+          </div>
+        ) : pool === null ? (
           <div className="surface-card flex items-center justify-center gap-2 p-8 text-[13px] text-vb-silver-dim">
             <Loader2 className="h-4 w-4 animate-spin" />
             Загружаю…

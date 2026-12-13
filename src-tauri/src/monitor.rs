@@ -18,12 +18,13 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use tauri::tray::TrayIcon;
 use tauri::{AppHandle, Emitter};
-use tauri_plugin_notification::NotificationExt;
 
 use crate::conn_log::{self, Kind};
 use crate::shim::{self, LISTEN_PORT};
@@ -339,11 +340,14 @@ fn run(app: AppHandle, h: TrayHandles) {
             crate::telemetry::note_used();
         }
 
-        // Латентность до upstream - раз в LATENCY_EVERY_TICKS.
+        // Латентность до upstream - раз в LATENCY_EVERY_TICKS. Сам замер идёт
+        // в отдельном потоке (мёртвый прокси блокировал бы монитор до 12 с);
+        // здесь оцениваем результат прошлого замера - он уже готов - и тут же
+        // запускаем следующий в фоне.
         if tick % LATENCY_EVERY_TICKS == 0 {
             if let Some(hh) = &health {
                 if let Some(addr) = hh.upstreams.first().and_then(|u| upstream_addr(&u.url)) {
-                    last_latency_ms = measure_latency_median(&addr);
+                    last_latency_ms = latency_ms(&addr);
                     let high = last_latency_ms.is_some_and(|ms| ms > LATENCY_WARN_MS);
                     ping_high_streak = if high { ping_high_streak + 1 } else { 0 };
                     if ping_high_streak == PING_ALERT_STREAK && internet_ok() {
@@ -351,9 +355,10 @@ fn run(app: AppHandle, h: TrayHandles) {
                         let name = health_proxy_name(hh.upstreams.first().map(|u| u.url.as_str()));
                         conn_log::record(Kind::ProxySlow, name.as_deref(), Some(ms.min(u128::from(u32::MAX)) as u32));
                         if nf_ping.ready() {
-                            notify(&app, &format!("Прокси отвечает медленно ({ms} мс) уже пару минут - соединения могут тормозить"));
+                            corner_toast(&app, "proxy-slow", "Прокси отвечает медленно", &format!("{ms} мс уже пару минут - соединения могут тормозить"));
                         }
                     }
+                    spawn_latency_probe(addr);
                 }
             }
         }
@@ -420,7 +425,7 @@ fn run(app: AppHandle, h: TrayHandles) {
                     conn_log::record(Kind::BridgeDown, None, None);
                     bridge_logged_down = true;
                     if nf_down.ready() {
-                        notify(&app, "Мост остановился - он перезапустится автоматически в течение ~5 секунд");
+                        corner_toast(&app, "bridge-down", "Мост остановился", "Перезапустится автоматически за ~5 секунд");
                     }
                 }
             }
@@ -431,7 +436,7 @@ fn run(app: AppHandle, h: TrayHandles) {
                     bridge_logged_down = false;
                 }
                 if prev_state.is_some() && nf_up.ready() {
-                    notify(&app, "Мост снова работает");
+                    corner_toast(&app, "bridge-up", "Мост снова работает", "Соединения идут как обычно");
                 }
             }
             _ => {}
@@ -491,13 +496,13 @@ fn run(app: AppHandle, h: TrayHandles) {
             let bad = health.as_ref().and_then(|hh| hh.upstreams.iter().find(|u| !u.healthy)).map(|u| u.url.as_str());
             let name = health_proxy_name(bad);
             let (title, sub) = proxy_toast_text(false, pool, name.as_deref());
-            toast_or_notify(&app, "proxy-down", &title, &sub, &upstream_down_text(pool));
+            corner_toast(&app, "proxy-down", &title, &sub);
             upstream_alerted = true;
         }
         // Парное «отбой тревоги» - иначе пользователь не знает, кончилось ли.
         if upstream_alerted && !prev_upstream_ok && upstream_ok && nf_upstream_back.ready() {
             let (title, sub) = proxy_toast_text(true, 1, None);
-            toast_or_notify(&app, "proxy-back", &title, &sub, "Прокси снова отвечает - соединения идут как обычно");
+            corner_toast(&app, "proxy-back", &title, &sub);
             upstream_alerted = false;
         }
 
@@ -516,12 +521,11 @@ fn health_proxy_name(url: Option<&str>) -> Option<String> {
     Some(conn_log::display_name(&labels, url)).filter(|n| !n.is_empty())
 }
 
-/// Уведомление о сбое / возвращении прокси: наше окно в углу. «Не беспокоить» -
-/// молчим; окно не создалось - прежнее системное уведомление.
-fn toast_or_notify(app: &AppHandle, id: &str, title: &str, sub: &str, fallback: &str) {
-    if crate::update_notify::show_toast_text(app, id, title, sub) == crate::update_notify::ToastOutcome::Failed {
-        notify(app, fallback);
-    }
+/// Наше уведомление в углу экрана (прокси, мост, медленная связь). «Не
+/// беспокоить» - молчим. Системным тостом не дублируем и не заменяем: он
+/// выглядел убого, а состояние и так видно в окне программы.
+fn corner_toast(app: &AppHandle, id: &str, title: &str, sub: &str) {
+    let _ = crate::update_notify::show_toast_text(app, id, title, sub);
 }
 
 /// Тексты окна о прокси: заголовок и строка под ним (до ~70 знаков).
@@ -544,21 +548,6 @@ fn proxy_toast_text(back: bool, pool: usize, name: Option<&str>) -> (String, Str
         None => base.to_string(),
     };
     (title.to_string(), sub)
-}
-
-/// Текст тревоги по прокси. Закреплённый сервис (Claude) НИКОГДА не уходит
-/// на другой прокси - обещать «failover» нельзя: мост повторяет попытку к
-/// тому же прокси и ждёт его, выходной IP не меняется.
-fn upstream_down_text(pool: usize) -> String {
-    if pool > 1 {
-        "Прокси перестал отвечать. Claude ждёт свой прокси (IP не меняется), \
-         остальные сервисы переходят на резервный"
-            .into()
-    } else {
-        "Прокси перестал отвечать. Мост повторяет подключение к нему же - \
-         IP не меняется, трафик в обход прокси не идёт"
-            .into()
-    }
 }
 
 fn describe(
@@ -590,15 +579,6 @@ fn describe(
             None => "Clod Helper - мост активен (легаси, без телеметрии)".into(),
         },
     }
-}
-
-fn notify(app: &AppHandle, body: &str) {
-    let _ = app
-        .notification()
-        .builder()
-        .title("Clod Helper")
-        .body(body)
-        .show();
 }
 
 /// Порт моста слушается? Лёгкий connect - без скана процессов.
@@ -761,6 +741,48 @@ fn measure_latency_median(addr: &str) -> Option<u128> {
     Some(v[v.len() / 2])
 }
 
+/// Пинг до upstream меряем в отдельном коротком потоке, а не в потоке
+/// монитора: мёртвый или медленный прокси давал до 12 секунд блокировки
+/// (3 коннекта по 4 с), и на это время замирали иконка трея, tooltip и
+/// уведомления. Монитор запускает замер и читает прошлый результат, не
+/// блокируясь.
+/// Последний замер: адрес прокси и пинг до него. Адрес нужен, чтобы после
+/// смены основного прокси не оценивать новый по пингу старого.
+static LATENCY_MS: Mutex<Option<(String, Option<u128>)>> = Mutex::new(None);
+static LATENCY_PROBING: AtomicBool = AtomicBool::new(false);
+
+/// Отметить начало замера; false - прошлый ещё идёт, второй не запускаем.
+fn begin_latency_probe() -> bool {
+    !LATENCY_PROBING.swap(true, Ordering::SeqCst)
+}
+
+/// Замер закончился - можно запускать следующий.
+fn end_latency_probe() {
+    LATENCY_PROBING.store(false, Ordering::SeqCst);
+}
+
+/// Запустить замер пинга в фоне (если прошлый уже закончился). Результат
+/// попадёт в LATENCY_MS к следующему тику латентности.
+fn spawn_latency_probe(addr: String) {
+    if !begin_latency_probe() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let ms = measure_latency_median(&addr);
+        if let Ok(mut g) = LATENCY_MS.lock() {
+            *g = Some((addr, ms));
+        }
+        end_latency_probe();
+    });
+}
+
+/// Последний измеренный пинг до этого прокси (из фонового замера), не
+/// блокируя. Замер другого адреса не считается.
+fn latency_ms(addr: &str) -> Option<u128> {
+    let g = LATENCY_MS.lock().ok()?;
+    g.as_ref().filter(|(a, _)| a == addr).and_then(|(_, ms)| *ms)
+}
+
 /// Есть ли интернет у самого Mac (мимо прокси)? Если нет - проблема в Wi‑Fi,
 /// а не в прокси, и тревожить «прокси не отвечает» нельзя. Два независимых
 /// адреса: Cloudflare и Яндекс DNS.
@@ -783,7 +805,25 @@ fn measure_connect_ms(addr: &str) -> Option<u128> {
 
 #[cfg(test)]
 mod tests {
-    use super::{win_tray_file, BridgeState, extra_poll_due, merge_listener, proxy_toast_text, vpn_toast_due, vpn_toast_text, BypassHealth, HIDDEN_EXTRA_EVERY_TICKS};
+    use super::{win_tray_file, begin_latency_probe, end_latency_probe, BridgeState, extra_poll_due, merge_listener, proxy_toast_text, vpn_toast_due, vpn_toast_text, BypassHealth, HIDDEN_EXTRA_EVERY_TICKS};
+
+    #[test]
+    fn latency_counts_only_for_the_same_proxy() {
+        // После смены основного прокси пинг старого не оценивает новый.
+        *super::LATENCY_MS.lock().unwrap() = Some(("1.2.3.4:8000".into(), Some(900)));
+        assert_eq!(super::latency_ms("1.2.3.4:8000"), Some(900));
+        assert_eq!(super::latency_ms("5.6.7.8:8000"), None);
+    }
+
+    #[test]
+    fn latency_probe_does_not_overlap() {
+        // Гарантия неблокирующего замера: пока один идёт, второй не стартует.
+        assert!(begin_latency_probe(), "первый замер стартует");
+        assert!(!begin_latency_probe(), "второй не стартует, пока идёт первый");
+        end_latency_probe();
+        assert!(begin_latency_probe(), "после завершения можно снова");
+        end_latency_probe();
+    }
 
     #[test]
     fn win_tray_file_picks_by_state_and_taskbar() {

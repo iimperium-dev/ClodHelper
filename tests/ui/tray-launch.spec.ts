@@ -126,6 +126,7 @@ test("трей: список приложений обновляется при 
     const w = window as unknown as { __mockApps: { id: string; installed: boolean }[] };
     w.__mockApps.find((a) => a.id === "telegram")!.installed = false;
     w.__mockApps.find((a) => a.id === "custom-1")!.installed = false;
+    w.__mockApps.find((a) => a.id === "antigravity")!.installed = false;
     (window as unknown as { __emit: (e: string, p: unknown) => void }).__emit("tauri://focus", null);
   });
   // Приложений стало три: «Ещё» больше нет.

@@ -4,7 +4,6 @@ import { FolderOpen, Loader2, Search } from "lucide-react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { appsIcons, appsSearch } from "../lib/api";
 import type { FoundApp } from "../lib/types";
-import { appBrand, BrandTile } from "./BrandLogos";
 import { cn } from "../lib/cn";
 import { isMac } from "../lib/platform";
 
@@ -167,7 +166,6 @@ export function AppSearchAdd({ existing, onAdd, onClose }: Props) {
               </li>
             ) : (
               results.map((r, i) => {
-                const brand = appBrand(r.name);
                 const icon = r.icon ?? icons[r.path];
                 return (
                   <li key={r.path} role="option" aria-selected={i === active}>
@@ -183,8 +181,6 @@ export function AppSearchAdd({ existing, onAdd, onClose }: Props) {
                     >
                       {icon ? (
                         <img src={icon} alt="" className="h-8 w-8 shrink-0" draggable={false} />
-                      ) : brand ? (
-                        <BrandTile glow={brand.glow}>{brand.glyph}</BrandTile>
                       ) : (
                         <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-vb-surface-2 text-[13px] font-semibold text-vb-silver">
                           {r.name.slice(0, 1).toUpperCase()}

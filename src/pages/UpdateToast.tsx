@@ -29,9 +29,14 @@ export function UpdateToast() {
   const isUpdate = id === "" || id.startsWith("update-");
   const isDown = id === "proxy-down";
   const isBack = id === "proxy-back";
-  // Свои уведомления программы («vpn-…», «proxy-…», «bypass-…»): текст
-  // приходит в адресе. «bypass-…»: клик перезапускает приложения через мост.
-  const isOwn = id.startsWith("vpn-") || id.startsWith("bypass-") || isDown || isBack;
+  // Тревожные (знак внимания, жёлтая полоска) и «всё хорошо» (галочка,
+  // короче висят): прокси и мост делят одно окно в углу.
+  const isWarn = isDown || id === "proxy-slow" || id === "bridge-down";
+  const isOk = isBack || id === "bridge-up";
+  // Свои уведомления программы («vpn-…», «proxy-…», «bridge-…», «bypass-…»):
+  // текст приходит в адресе. «bypass-…»: клик перезапускает приложения.
+  const isOwn =
+    id.startsWith("vpn-") || id.startsWith("proxy-") || id.startsWith("bridge-") || id.startsWith("bypass-");
   const reduced = !!useReducedMotion();
   const [title, setTitle] = useState(isUpdate ? "Доступно обновление" : isOwn ? (q.get("t") ?? "") : "");
   const [sub, setSub] = useState(isUpdate ? "Исправления и улучшения" : isOwn ? (q.get("s") ?? "") : "");
@@ -42,7 +47,7 @@ export function UpdateToast() {
   const [recovered, setRecovered] = useState(false);
   /** Совет или ошибка кнопок: вместо обычной подписи, высота карточки та же. */
   const [note, setNote] = useState<ToastNote>(null);
-  const life = useRef(isBack ? BACK_LIFETIME_MS : LIFETIME_MS);
+  const life = useRef(isOk ? BACK_LIFETIME_MS : LIFETIME_MS);
   const left = useRef(life.current);
   const action = useRef<"open" | "close">("close");
   const [, tick] = useState(0);
@@ -103,7 +108,7 @@ export function UpdateToast() {
 
   const remaining = Math.max(0, left.current / life.current);
   const hasActions = isUpdate || isDown;
-  const tone = isDown && !recovered ? "bg-vb-warn/70" : "bg-vb-emerald/70";
+  const tone = isWarn && !recovered ? "bg-vb-warn/70" : "bg-vb-emerald/70";
 
   const onBusy = (b: boolean) => {
     setBusy(b);
@@ -158,7 +163,7 @@ export function UpdateToast() {
             className="group relative w-[340px] cursor-pointer select-none overflow-hidden rounded-2xl border border-vb-border bg-vb-surface/95 px-4 py-4 shadow-[0_4px_12px_rgba(0,0,0,0.35)] backdrop-blur-md transition-colors hover:border-vb-border-strong"
           >
             <div className="flex items-center gap-3">
-              <ToastIcon down={isDown && !recovered} check={isBack || recovered} />
+              <ToastIcon down={isWarn && !recovered} check={isOk || recovered} />
               <div className="min-w-0 flex-1 pr-6">
                 <div className="text-[11px] font-medium text-vb-silver-faint">Clod Helper</div>
                 <div className="truncate text-[14px] font-semibold text-vb-fg">{title}</div>
