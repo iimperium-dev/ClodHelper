@@ -4,68 +4,142 @@ import { useWinter } from "../lib/season";
 import { useUiActive } from "../lib/uiLive";
 
 /*
-  Зимний слой главного окна: северное сияние вверху, снег и сугроб внизу.
-  Лежит под содержимым (карточки непрозрачные, снег виден в промежутках) и
-  не ловит мышь.
+  Зимний слой главного окна. Сдержанно, как хорошая фотография:
+  - крупный кристалл тонкой линией в углу, как гравюра; поворачивается
+    очень медленно (полный оборот - 6 минут);
+  - редкий медленный снег с глубиной резкости: мелкие резкие хлопья
+    вдали и крупные размытые вблизи;
+  - курсор как фонарик: хлопья рядом с ним чуть светлее.
 
-  Нагрузка: снег рисуется на canvas не чаще 30 кадров в секунду и только
-  пока окно живо (видно, в фокусе, им пользуются - lib/uiLive). В простое
-  кадр замирает, и окно не тратит процессор. При «уменьшить движение» -
-  неподвижные снежинки без анимации.
+  Нагрузка: кристалл крутится через CSS transform (класс deco-loop). Снег на canvas не чаще 30 кадров в секунду и
+  только пока окно живо (видно, в фокусе, им пользуются - lib/uiLive).
+  При «уменьшить движение» снег неподвижен.
 */
+
+function fitCanvas(c: HTMLCanvasElement, ctx: CanvasRenderingContext2D) {
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const w = c.clientWidth;
+  const h = c.clientHeight;
+  c.width = Math.round(w * dpr);
+  c.height = Math.round(h * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { w, h, dpr };
+}
+
+// ─── Кристалл-гравюра ────────────────────────────────────────────────────
+
+/** Ветка луча: ёлочка из пар отростков под 60 градусов, к концу короче. */
+function arm(len: number): string {
+  let d = `M0 0 L0 ${-len} `;
+  const pairs = 5;
+  for (let i = 1; i <= pairs; i++) {
+    const y = -len * (0.2 + 0.15 * i);
+    const l = len * (0.3 - 0.045 * i);
+    const dx = l * Math.sin(Math.PI / 3);
+    const dy = l * Math.cos(Math.PI / 3);
+    d += `M0 ${y.toFixed(1)} L${(-dx).toFixed(1)} ${(y - dy).toFixed(1)} M0 ${y.toFixed(1)} L${dx.toFixed(1)} ${(y - dy).toFixed(1)} `;
+    // Вторичные иглы на двух нижних отростках.
+    if (i <= 2) {
+      const mx = -dx * 0.55;
+      const my = y - dy * 0.55;
+      d += `M${mx.toFixed(1)} ${my.toFixed(1)} L${(mx - l * 0.18).toFixed(1)} ${(my - l * 0.3).toFixed(1)} `;
+      d += `M${(-mx).toFixed(1)} ${my.toFixed(1)} L${(-mx + l * 0.18).toFixed(1)} ${(my - l * 0.3).toFixed(1)} `;
+    }
+  }
+  return d;
+}
+
+function hexagon(r: number): string {
+  let d = "";
+  for (let i = 0; i < 6; i++) {
+    const a = (i * Math.PI) / 3 - Math.PI / 2;
+    d += `${i ? "L" : "M"}${(Math.cos(a) * r).toFixed(1)} ${(Math.sin(a) * r).toFixed(1)} `;
+  }
+  return d + "Z";
+}
+
+const ARM = arm(250);
+const RINGS = [34, 62, 200].map(hexagon).join(" ");
+
+/** Крупный кристалл тонкой линией в углу окна: водяной знак сезона. */
+function Crystal() {
+  return (
+    <svg
+      className="absolute -right-[170px] -top-[150px] h-[600px] w-[600px]"
+      viewBox="-300 -300 600 600"
+      data-testid="winter-crystal"
+    >
+      <g className="winter-crystal deco-loop" fill="none" strokeLinecap="round">
+        <g stroke="oklch(92% 0.03 225 / 0.11)" strokeWidth="0.9">
+          {[0, 60, 120, 180, 240, 300].map((r) => (
+            <path key={r} d={ARM} transform={`rotate(${r})`} />
+          ))}
+        </g>
+        <path d={RINGS} stroke="oklch(92% 0.03 225 / 0.06)" strokeWidth="0.7" />
+        <circle r="3" fill="oklch(95% 0.03 225 / 0.12)" />
+      </g>
+    </svg>
+  );
+}
+
+// ─── Снег ────────────────────────────────────────────────────────────────
 
 interface Flake {
   x: number;
   y: number;
-  r: number;
+  size: number;
   vy: number;
   sway: number;
   phase: number;
   freq: number;
   alpha: number;
-  /** Сдвиг от курсора: снежинки мягко расходятся вокруг него. */
-  push: number;
+  bokeh: boolean;
 }
 
 const FRAME_MS = 1000 / 30;
+const LIGHT_R = 150;
 
-/** Мягкая снежинка: заранее нарисованный круг с размытым краем. */
-function makeSprite(): HTMLCanvasElement {
+function makeSprite(soft: boolean): HTMLCanvasElement {
   const s = document.createElement("canvas");
-  s.width = s.height = 32;
+  s.width = s.height = 64;
   const g = s.getContext("2d");
   if (g) {
-    const grad = g.createRadialGradient(16, 16, 0, 16, 16, 16);
-    grad.addColorStop(0, "rgba(255,255,255,1)");
-    grad.addColorStop(0.45, "rgba(235,245,255,0.85)");
-    grad.addColorStop(1, "rgba(220,235,255,0)");
+    const grad = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+    if (soft) {
+      // Размытый «боке»: ровное пятно с мягким краем.
+      grad.addColorStop(0, "rgba(235,244,255,0.9)");
+      grad.addColorStop(0.55, "rgba(235,244,255,0.75)");
+      grad.addColorStop(1, "rgba(235,244,255,0)");
+    } else {
+      grad.addColorStop(0, "rgba(255,255,255,1)");
+      grad.addColorStop(0.35, "rgba(244,249,255,0.85)");
+      grad.addColorStop(1, "rgba(235,244,255,0)");
+    }
     g.fillStyle = grad;
-    g.fillRect(0, 0, 32, 32);
+    g.fillRect(0, 0, 64, 64);
   }
   return s;
 }
 
 function spawn(w: number, h: number, anywhere: boolean): Flake {
-  // Три слоя глубины: дальние мелкие и медленные, ближние крупнее и быстрее.
+  const bokeh = Math.random() < 0.12;
   const depth = Math.random();
-  const r = 0.9 + depth * depth * 2.6;
   return {
     x: Math.random() * w,
-    y: anywhere ? Math.random() * h : -10 - Math.random() * 40,
-    r,
-    vy: 14 + depth * 34,
-    sway: 6 + Math.random() * 18,
+    y: anywhere ? Math.random() * h : -30 - Math.random() * 40,
+    size: bokeh ? 16 + Math.random() * 16 : 1.6 + depth * 2.6,
+    vy: bokeh ? 22 + Math.random() * 10 : 7 + depth * 13,
+    sway: bokeh ? 10 + Math.random() * 10 : 4 + Math.random() * 9,
     phase: Math.random() * Math.PI * 2,
-    freq: 0.25 + Math.random() * 0.5,
-    alpha: 0.35 + depth * 0.5,
-    push: 0,
+    freq: 0.15 + Math.random() * 0.3,
+    alpha: bokeh ? 0.05 + Math.random() * 0.05 : 0.22 + depth * 0.4,
+    bokeh,
   };
 }
 
 function Snowfall({ animate }: { animate: boolean }) {
   const ref = useRef<HTMLCanvasElement | null>(null);
   const flakes = useRef<Flake[]>([]);
-  const sprite = useRef<HTMLCanvasElement | null>(null);
   const size = useRef({ w: 0, h: 0 });
   const time = useRef(0);
 
@@ -73,32 +147,30 @@ function Snowfall({ animate }: { animate: boolean }) {
     const c = ref.current;
     const ctx = c?.getContext("2d");
     if (!c || !ctx) return;
-    sprite.current ??= makeSprite();
+    const sharp = makeSprite(false);
+    const soft = makeSprite(true);
+    let pointer: { x: number; y: number } | null = null;
 
     const draw = () => {
       const { w, h } = size.current;
       ctx.clearRect(0, 0, w, h);
-      const img = sprite.current;
-      if (!img) return;
       for (const f of flakes.current) {
-        const x = f.x + Math.sin(f.phase + time.current * f.freq) * f.sway + f.push;
-        const d = f.r * 4;
-        ctx.globalAlpha = f.alpha;
-        ctx.drawImage(img, x - d / 2, f.y - d / 2, d, d);
+        const x = f.x + Math.sin(f.phase + time.current * f.freq) * f.sway;
+        let a = f.alpha;
+        if (pointer) {
+          const d = Math.hypot(x - pointer.x, f.y - pointer.y);
+          if (d < LIGHT_R) a = Math.min(0.95, a * (1 + 1.4 * (1 - d / LIGHT_R)));
+        }
+        ctx.globalAlpha = a;
+        ctx.drawImage(f.bokeh ? soft : sharp, x - f.size / 2, f.y - f.size / 2, f.size, f.size);
       }
       ctx.globalAlpha = 1;
     };
 
     const resize = () => {
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
-      const w = c.clientWidth;
-      const h = c.clientHeight;
+      const { w, h } = fitCanvas(c, ctx);
       size.current = { w, h };
-      c.width = Math.round(w * dpr);
-      c.height = Math.round(h * dpr);
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      // Плотность - по площади окна, без перебора на больших экранах.
-      const want = Math.max(36, Math.min(110, Math.round((w * h) / 9500)));
+      const want = Math.max(18, Math.min(48, Math.round((w * h) / 18000)));
       const list = flakes.current;
       while (list.length < want) list.push(spawn(w, h, true));
       list.length = want;
@@ -107,10 +179,8 @@ function Snowfall({ animate }: { animate: boolean }) {
     resize();
     const ro = new ResizeObserver(resize);
     ro.observe(c);
-
     if (!animate) return () => ro.disconnect();
 
-    let pointer: { x: number; y: number } | null = null;
     const onMove = (e: PointerEvent) => {
       pointer = { x: e.clientX, y: e.clientY };
     };
@@ -128,27 +198,15 @@ function Snowfall({ animate }: { animate: boolean }) {
       acc += now - last;
       last = now;
       if (acc < FRAME_MS) return;
-      // После паузы (окно спало) не прыгаем вперёд.
       const dt = Math.min(acc, 100) / 1000;
       acc = 0;
       time.current += dt;
       const { w, h } = size.current;
-      // Лёгкий ветер, медленно меняющий направление.
-      const wind = Math.sin(time.current * 0.07) * 9;
+      const wind = Math.sin(time.current * 0.05) * 6;
       for (const f of flakes.current) {
         f.y += f.vy * dt;
-        f.x += wind * dt * (f.r / 2);
-        if (pointer) {
-          const dx = f.x + f.push - pointer.x;
-          const dy = f.y - pointer.y;
-          const dist2 = dx * dx + dy * dy;
-          if (dist2 < 90 * 90) {
-            const dist = Math.sqrt(dist2) || 1;
-            f.push += (dx / dist) * (90 - dist) * 0.06;
-          }
-        }
-        f.push *= 0.96;
-        if (f.y > h + 12 || f.x < -40 || f.x > w + 40) Object.assign(f, spawn(w, h, false));
+        f.x += wind * dt * (f.bokeh ? 1.6 : 0.6);
+        if (f.y > h + 30 || f.x < -40 || f.x > w + 40) Object.assign(f, spawn(w, h, false));
       }
       draw();
     };
@@ -171,22 +229,8 @@ export function WinterLayer() {
   if (!winter) return null;
   return (
     <div className="pointer-events-none fixed inset-0 z-0 overflow-hidden" aria-hidden data-testid="winter-layer">
-      <div className="winter-aurora deco-loop" />
+      <Crystal />
       <Snowfall animate={active && !reduce} />
-      <svg
-        className="absolute inset-x-0 bottom-0 h-[46px] w-full"
-        viewBox="0 0 1200 46"
-        preserveAspectRatio="none"
-      >
-        <path
-          d="M0 30 C120 18 210 26 320 22 C450 17 520 30 650 26 C780 22 860 12 980 18 C1080 23 1140 20 1200 16 V46 H0 Z"
-          fill="oklch(96% 0.012 240 / 0.07)"
-        />
-        <path
-          d="M0 38 C140 30 260 36 380 33 C520 29 600 38 740 35 C880 32 980 27 1100 31 C1150 33 1180 32 1200 30 V46 H0 Z"
-          fill="oklch(96% 0.012 240 / 0.07)"
-        />
-      </svg>
     </div>
   );
 }

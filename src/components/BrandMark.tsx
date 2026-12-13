@@ -60,21 +60,17 @@ export function BrandMark({ size = 32, withStatus = true, className }: Props) {
           strokeLinecap="round"
         />
         <circle cx="25.2" cy="16" r="2.3" fill="var(--color-vb-emerald-bright)" />
-        {/* Зимой - снежная шапка на плитке, с наплывами на краю. */}
+        {/* Зимой - ледяной блик по кромке плитки, ярче у верхнего края. */}
         {winter && (
-          <g data-testid="brand-snowcap">
+          <g data-testid="brand-frost">
             <defs>
-              <linearGradient id="brand-snow" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0" stopColor="oklch(99% 0.004 240)" />
-                <stop offset="1" stopColor="oklch(88% 0.03 235)" />
+              <linearGradient id="brand-rim" x1="0" y1="0" x2="0.35" y2="1">
+                <stop offset="0" stopColor="oklch(96% 0.03 225)" stopOpacity="0.75" />
+                <stop offset="0.45" stopColor="oklch(96% 0.03 225)" stopOpacity="0.12" />
+                <stop offset="1" stopColor="oklch(96% 0.03 225)" stopOpacity="0" />
               </linearGradient>
             </defs>
-            <path
-              d="M0.6 7.4 Q0.6 0.6 7.5 0.6 H24.5 Q31.4 0.6 31.4 7.4 Q30.2 8.6 28.8 7.6 Q27.5 6.7 26.3 8 Q25 9.6 23.6 8.3 Q22.4 7.1 20.9 7.7 Q19.4 8.3 18.1 7.3 Q16.5 6.2 14.9 7.5 Q13.4 8.8 12 7.7 Q10.6 6.7 9.2 8 Q7.8 9.4 6.5 8 Q5.3 6.8 3.9 7.8 Q2.2 8.9 0.6 7.4 Z"
-              fill="url(#brand-snow)"
-            />
-            <circle cx="6.5" cy="9.3" r="0.9" fill="oklch(92% 0.02 235)" />
-            <circle cx="23.6" cy="9.6" r="0.8" fill="oklch(92% 0.02 235)" />
+            <rect x="0.5" y="0.5" width="31" height="31" rx="7" fill="none" stroke="url(#brand-rim)" />
           </g>
         )}
       </svg>

@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from "react";
 
 /*
-  Зимнее оформление: северное сияние, снег, ледяные оттенки.
+  Зимнее оформление: тихий снег, кристалл-гравюра, ледяные блики.
 
   Режим хранится в localStorage (общий у всех окон программы: главное, трей,
   уведомления). «Авто» включает оформление с 10 декабря по 20 января, потом
@@ -94,3 +94,4 @@ export function useWinterMode(): WinterMode {
 export function useWinter(): boolean {
   return useSyncExternalStore(subscribe, () => active);
 }
+

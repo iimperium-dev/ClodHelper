@@ -13,17 +13,17 @@ async function open(page: Page, date: Date, query = "still") {
 
 const season = (page: Page) => page.evaluate(() => document.documentElement.dataset.season ?? "");
 
-test("авто: зимой снег, сияние и шапка на значке; летом обычный вид", async ({ page }) => {
+test("авто: зимой снег, иней и блик на значке; летом обычный вид", async ({ page }) => {
   await open(page, new Date(2026, 11, 20, 12, 0));
   expect(await season(page)).toBe("winter");
   await expect(page.getByTestId("winter-layer")).toHaveCount(1);
   await expect(page.getByTestId("snowfall")).toHaveCount(1);
-  await expect(page.getByTestId("brand-snowcap").first()).toBeAttached();
+  await expect(page.getByTestId("brand-frost").first()).toBeAttached();
 
   await open(page, new Date(2026, 6, 1, 12, 0));
   expect(await season(page)).toBe("");
   await expect(page.getByTestId("winter-layer")).toHaveCount(0);
-  await expect(page.getByTestId("brand-snowcap")).toHaveCount(0);
+  await expect(page.getByTestId("brand-frost")).toHaveCount(0);
 });
 
 test("границы сезона: 10 декабря и 20 января - зима, 9 декабря и 21 января - нет", async ({ page }) => {
