@@ -80,7 +80,8 @@
   tray_pin отвечает через 0,4 с, пишет window.__trayPinned = true; ?pinfail - tray_pin падает (?pinfail=human - с понятным текстом из Rust), ?pinmissing - команды нет (как в сборке без неё).
   ?longapp - у браузера в списке очень длинное имя.
   ?trafficfail - «Обзор»: соединения приложений не читаются (window.__trafficFailOff = true - снова
-  читаются); ?noapps - ни одно приложение не запущено;
+  читаются); ?noapps - ни одно приложение не запущено; ?poolfail - «Прокси»: список не читается
+  (window.__poolFailOff = true - снова читается);
   window.__appsListCalls - сколько раз спросили apps_list.
   Пауза моста («Обзор»): ?paused=15 - мост уже на паузе, осталось 15 мин; bridge_pause ставит
   running=false и таймер, по истечении стенд сам включает мост и шлёт событие bridge-pause;
@@ -523,6 +524,8 @@
       }
       // ?trafficfail - соединения приложений не читаются, пока window.__trafficFailOff не true;
       // ?noapps - ни одно приложение не запущено.
+      // ?poolfail - список прокси не читается, пока window.__poolFailOff не true.
+      if (cmd === "proxies_get" && params.has("poolfail") && !window.__poolFailOff) throw "Не удалось прочитать настройки";
       if (cmd === "apps_list") window.__appsListCalls = (window.__appsListCalls || 0) + 1;
       if (cmd === "apps_traffic") {
         if (params.has("trafficfail") && !window.__trafficFailOff) throw "Не удалось прочитать соединения";
