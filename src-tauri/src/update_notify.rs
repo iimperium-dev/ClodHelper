@@ -275,7 +275,10 @@ fn show_toast_with(app: &AppHandle, id: &str, extra: &[(&str, &str)]) -> ToastOu
 
 /// Свои уведомления программы («vpn-…», «proxy-…», «bypass-…»): не рассылки.
 fn is_own(id: &str) -> bool {
-    id.starts_with("vpn-") || id.starts_with("proxy-") || id.starts_with(crate::bypass_watch::TOAST_PREFIX)
+    id.starts_with("vpn-")
+        || id.starts_with("proxy-")
+        || id.starts_with("bridge-")
+        || id.starts_with(crate::bypass_watch::TOAST_PREFIX)
 }
 
 /// Статистика рассылок: уведомление всплыло. Обновления и свои уведомления
@@ -326,6 +329,10 @@ pub fn open_from_toast(app: &AppHandle, id: &str) {
         if id == "vpn-blocked" {
             let _ = app.emit_to("main", "vpn:help", ());
         }
+        return;
+    }
+    // Мост встал/поднялся: своего колокольчика нет - просто главное окно.
+    if id.starts_with("bridge-") {
         return;
     }
     // Сбой прокси: колокольчик на вкладке «Связь» (так он читает этот id).

@@ -23,7 +23,6 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use tauri::tray::TrayIcon;
 use tauri::{AppHandle, Emitter};
-use tauri_plugin_notification::NotificationExt;
 
 use crate::conn_log::{self, Kind};
 use crate::shim::{self, LISTEN_PORT};
@@ -351,7 +350,7 @@ fn run(app: AppHandle, h: TrayHandles) {
                         let name = health_proxy_name(hh.upstreams.first().map(|u| u.url.as_str()));
                         conn_log::record(Kind::ProxySlow, name.as_deref(), Some(ms.min(u128::from(u32::MAX)) as u32));
                         if nf_ping.ready() {
-                            notify(&app, &format!("Прокси отвечает медленно ({ms} мс) уже пару минут - соединения могут тормозить"));
+                            corner_toast(&app, "proxy-slow", "Прокси отвечает медленно", &format!("{ms} мс уже пару минут - соединения могут тормозить"));
                         }
                     }
                 }
@@ -420,7 +419,7 @@ fn run(app: AppHandle, h: TrayHandles) {
                     conn_log::record(Kind::BridgeDown, None, None);
                     bridge_logged_down = true;
                     if nf_down.ready() {
-                        notify(&app, "Мост остановился - он перезапустится автоматически в течение ~5 секунд");
+                        corner_toast(&app, "bridge-down", "Мост остановился", "Перезапустится автоматически за ~5 секунд");
                     }
                 }
             }
@@ -431,7 +430,7 @@ fn run(app: AppHandle, h: TrayHandles) {
                     bridge_logged_down = false;
                 }
                 if prev_state.is_some() && nf_up.ready() {
-                    notify(&app, "Мост снова работает");
+                    corner_toast(&app, "bridge-up", "Мост снова работает", "Соединения идут как обычно");
                 }
             }
             _ => {}
@@ -491,13 +490,13 @@ fn run(app: AppHandle, h: TrayHandles) {
             let bad = health.as_ref().and_then(|hh| hh.upstreams.iter().find(|u| !u.healthy)).map(|u| u.url.as_str());
             let name = health_proxy_name(bad);
             let (title, sub) = proxy_toast_text(false, pool, name.as_deref());
-            proxy_toast(&app, "proxy-down", &title, &sub);
+            corner_toast(&app, "proxy-down", &title, &sub);
             upstream_alerted = true;
         }
         // Парное «отбой тревоги» - иначе пользователь не знает, кончилось ли.
         if upstream_alerted && !prev_upstream_ok && upstream_ok && nf_upstream_back.ready() {
             let (title, sub) = proxy_toast_text(true, 1, None);
-            proxy_toast(&app, "proxy-back", &title, &sub);
+            corner_toast(&app, "proxy-back", &title, &sub);
             upstream_alerted = false;
         }
 
@@ -516,10 +515,10 @@ fn health_proxy_name(url: Option<&str>) -> Option<String> {
     Some(conn_log::display_name(&labels, url)).filter(|n| !n.is_empty())
 }
 
-/// Уведомление о сбое / возвращении прокси: наше окно в углу (как у всех
-/// наших уведомлений). «Не беспокоить» - молчим. Системным не дублируем:
-/// убогий дубль всплывал из-за пересоздания окна, теперь оно переиспользуется.
-fn proxy_toast(app: &AppHandle, id: &str, title: &str, sub: &str) {
+/// Наше уведомление в углу экрана (прокси, мост, медленная связь). «Не
+/// беспокоить» - молчим. Системным тостом не дублируем и не заменяем: он
+/// выглядел убого, а состояние и так видно в окне программы.
+fn corner_toast(app: &AppHandle, id: &str, title: &str, sub: &str) {
     let _ = crate::update_notify::show_toast_text(app, id, title, sub);
 }
 
@@ -574,15 +573,6 @@ fn describe(
             None => "Clod Helper - мост активен (легаси, без телеметрии)".into(),
         },
     }
-}
-
-fn notify(app: &AppHandle, body: &str) {
-    let _ = app
-        .notification()
-        .builder()
-        .title("Clod Helper")
-        .body(body)
-        .show();
 }
 
 /// Порт моста слушается? Лёгкий connect - без скана процессов.
