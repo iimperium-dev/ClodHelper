@@ -98,6 +98,9 @@ test("notices:open с proxy-down открывает «Связь», с друг�
   await emit("whats-new-0-9-1");
   await expect(panel.getByRole("tab", { name: "Уведомления" })).toHaveAttribute("aria-selected", "true");
   await expect(panel.getByText("Вышла версия 0.9.1")).toBeVisible();
+  // «Прокси отвечает медленно» тоже про связь: ведёт во вкладку «Связь».
+  await emit("proxy-slow");
+  await expect(panel.getByRole("tab", { name: "Связь" })).toHaveAttribute("aria-selected", "true");
 });
 
 test("?events=ongoing: сбой идёт сейчас - точка у «Связи» и итог со временем", async ({ page }) => {

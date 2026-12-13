@@ -113,19 +113,23 @@ fn app_root() -> Option<PathBuf> {
     }
 }
 
+/// Go-помощник `language_server` внутри установки Antigravity: он и ходит к
+/// модели. Нужен и патчу, и защите от утечек (правило брандмауэра по пути).
+pub fn language_server_path() -> Option<PathBuf> {
+    let root = app_root()?;
+    #[cfg(target_os = "windows")]
+    let ls = root.join("resources").join("bin").join("language_server.exe");
+    #[cfg(not(target_os = "windows"))]
+    let ls = root.join("Contents").join("Resources").join("bin").join("language_server");
+    ls.is_file().then_some(ls)
+}
+
 /// Go-бинарники клиента внутри установки + отдельный CLI agy.
 fn binary_targets() -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = Vec::new();
-    if let Some(root) = app_root() {
-        #[cfg(target_os = "windows")]
-        let ls = root.join("resources").join("bin").join("language_server.exe");
-        #[cfg(not(target_os = "windows"))]
-        let ls = root.join("Contents").join("Resources").join("bin").join("language_server");
-        if ls.is_file() {
-            out.push(ls);
-        }
-    }
+    let mut out: Vec<PathBuf> = language_server_path().into_iter().collect();
     // Отдельный CLI agy (ставится в домашние каталоги инструментом Antigravity).
+    // В общих папках берём только agy: имя language_server бывает у чужих
+    // программ, их файлы трогать нельзя.
     if let Some(home) = dirs::home_dir() {
         let mut dirs_to_check = vec![home.join(".gemini").join("bin"), home.join(".local").join("bin")];
         #[cfg(target_os = "windows")]
@@ -138,7 +142,7 @@ fn binary_targets() -> Vec<PathBuf> {
             dirs_to_check.push(PathBuf::from("/opt/homebrew/bin"));
         }
         for d in dirs_to_check {
-            for name in ["agy", "agy.exe", "language_server", "language_server.exe"] {
+            for name in ["agy", "agy.exe"] {
                 let p = d.join(name);
                 if p.is_file() && !out.iter().any(|o| o == &p) {
                     out.push(p);
@@ -175,15 +179,84 @@ pub struct PatchStatus {
     pub enabled: bool,
     /// Найдены ли файлы, которые можно пропатчить (бинарник или main.js).
     pub has_targets: bool,
-    /// Все найденные цели уже пропатчены.
+    /// Хотя бы одну цель эта версия программы позволяет поправить (нашлась
+    /// проверка или правка уже стоит). false при has_targets - сборка новая,
+    /// патч к ней не подходит.
+    pub supported: bool,
+    /// Патч стоит: хотя бы одна цель поправлена и ни одна не ждёт правки.
     pub patched: bool,
     /// Программа сейчас запущена (патч нельзя наложить, пока она открыта).
     pub running: bool,
 }
 
-/// Antigravity сейчас запущен (главный процесс или его Go-помощник)?
+/// Состояние одной цели патча.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TargetState {
+    /// Правка уже стоит.
+    Patched,
+    /// Проверка найдена, правки ещё нет.
+    Unpatched,
+    /// Ни проверки, ни правки: сборка, которую патч не знает.
+    Unsupported,
+}
+
+fn binary_state(data: &[u8]) -> TargetState {
+    if binary_is_patched(data) {
+        TargetState::Patched
+    } else if data.windows(BIN_FROM.len()).any(|w| w == BIN_FROM) {
+        TargetState::Unpatched
+    } else {
+        TargetState::Unsupported
+    }
+}
+
+fn main_js_state(text: &str) -> TargetState {
+    if main_js_is_patched(text) {
+        TargetState::Patched
+    } else if ide_gate_re().is_match(text) {
+        TargetState::Unpatched
+    } else {
+        TargetState::Unsupported
+    }
+}
+
+/// Размер и время изменения файла: если не поменялись, состояние бинарника
+/// берём из кэша, а не читаем заново сотни мегабайт.
+type FileSig = (u64, Option<std::time::SystemTime>);
+
+fn file_sig(path: &Path) -> Option<FileSig> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.len(), m.modified().ok()))
+}
+
+static BIN_CACHE: std::sync::Mutex<Vec<(PathBuf, FileSig, TargetState)>> = std::sync::Mutex::new(Vec::new());
+
+fn remember_binary(path: &Path, state: TargetState) {
+    let Some(sig) = file_sig(path) else { return };
+    if let Ok(mut c) = BIN_CACHE.lock() {
+        c.retain(|(p, _, _)| p != path);
+        c.push((path.to_path_buf(), sig, state));
+    }
+}
+
+/// Состояние бинарника: из кэша, если файл не менялся, иначе читаем.
+fn binary_state_of(path: &Path) -> Result<TargetState, String> {
+    let sig = file_sig(path);
+    if let (Some(sig), Ok(c)) = (sig, BIN_CACHE.lock()) {
+        if let Some((_, _, st)) = c.iter().find(|(p, s, _)| p == path && *s == sig) {
+            return Ok(*st);
+        }
+    }
+    let data = std::fs::read(path).map_err(|e| format!("чтение {}: {e}", path.display()))?;
+    let st = binary_state(&data);
+    remember_binary(path, st);
+    Ok(st)
+}
+
+/// Antigravity сейчас запущен (главный процесс, его Go-помощник или CLI agy)?
+/// Запущенный exe на Windows не заменить, поэтому agy тоже считается.
 pub fn app_running() -> bool {
-    let want = ["antigravity", "language_server"];
+    let want = ["antigravity", "language_server", "agy"];
     crate::apps::running_processes().iter().any(|p| {
         let n = p.name.to_ascii_lowercase();
         want.iter().any(|w| n == *w || n == format!("{w}.exe"))
@@ -196,24 +269,18 @@ pub fn status() -> PatchStatus {
     let bins = binary_targets();
     let js = main_js_target();
     let has_targets = !bins.is_empty() || js.is_some();
-    let mut all_patched = has_targets;
-    for b in &bins {
-        match std::fs::read(b) {
-            Ok(data) if binary_is_patched(&data) => {}
-            _ => all_patched = false,
-        }
-    }
+    // Нечитаемую цель считаем ждущей правки: «патч стоит» не обещаем.
+    let mut states: Vec<TargetState> =
+        bins.iter().map(|b| binary_state_of(b).unwrap_or(TargetState::Unpatched)).collect();
     if let Some(ref j) = js {
-        match std::fs::read_to_string(j) {
-            Ok(t) if main_js_is_patched(&t) => {}
-            _ => all_patched = false,
-        }
+        states.push(std::fs::read_to_string(j).map(|t| main_js_state(&t)).unwrap_or(TargetState::Unpatched));
     }
     PatchStatus {
         installed: crate::apps::find_antigravity_exe().is_some(),
         enabled,
         has_targets,
-        patched: has_targets && all_patched,
+        supported: states.iter().any(|s| *s != TargetState::Unsupported),
+        patched: states.contains(&TargetState::Patched) && !states.contains(&TargetState::Unpatched),
         running: app_running(),
     }
 }
@@ -231,6 +298,11 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
             .unwrap_or(0)
     ));
     std::fs::write(&tmp, data).map_err(|e| format!("запись {}: {e}", tmp.display()))?;
+    // Права - как у исходного файла: новый файл создаётся без бита
+    // исполнения, и на macOS помощник и agy перестали бы запускаться.
+    if let Ok(meta) = std::fs::metadata(path) {
+        let _ = std::fs::set_permissions(&tmp, meta.permissions());
+    }
     match std::fs::rename(&tmp, path) {
         Ok(()) => Ok(()),
         Err(e) => {
@@ -257,30 +329,35 @@ fn resign_macos(path: &Path) {
 
 /// Пропатчить один бинарник (если ещё не пропатчен). Возвращает true - изменили.
 fn apply_binary(path: &Path) -> Result<bool, String> {
-    let mut data = std::fs::read(path).map_err(|e| format!("чтение {}: {e}", path.display()))?;
-    if binary_is_patched(&data) {
+    // Уже поправлен или сборка неизвестна - не читаем файл заново (кэш).
+    if binary_state_of(path)? != TargetState::Unpatched {
         return Ok(false);
     }
+    let mut data = std::fs::read(path).map_err(|e| format!("чтение {}: {e}", path.display()))?;
     if patch_binary_bytes(&mut data) == 0 {
         // Строки нет - сборка неизвестна, молча не трогаем.
+        remember_binary(path, TargetState::Unsupported);
         return Ok(false);
     }
     atomic_write(path, &data)?;
     #[cfg(not(target_os = "windows"))]
     resign_macos(path);
+    // После переподписи: она тоже меняет файл.
+    remember_binary(path, TargetState::Patched);
     Ok(true)
 }
 
 /// Откатить один бинарник. Возвращает true - изменили.
 fn restore_binary(path: &Path) -> Result<bool, String> {
-    let mut data = std::fs::read(path).map_err(|e| format!("чтение {}: {e}", path.display()))?;
-    if !binary_is_patched(&data) {
+    if binary_state_of(path)? != TargetState::Patched {
         return Ok(false);
     }
+    let mut data = std::fs::read(path).map_err(|e| format!("чтение {}: {e}", path.display()))?;
     restore_binary_bytes(&mut data);
     atomic_write(path, &data)?;
     #[cfg(not(target_os = "windows"))]
     resign_macos(path);
+    remember_binary(path, TargetState::Unpatched);
     Ok(true)
 }
 
@@ -291,10 +368,11 @@ fn apply_main_js(path: &Path) -> Result<bool, String> {
         None => Ok(false), // шаблон не найден - сборку не трогаем
         Some(new) if new == text => Ok(false),
         Some(new) => {
+            // Копия - всегда с текущего, ещё не поправленного файла: после
+            // обновления программы старая копия от прошлой версии вернула бы
+            // при откате чужой main.js.
             let bak = path.with_extension("js.orig");
-            if !bak.exists() {
-                std::fs::copy(path, &bak).map_err(|e| format!("копия {}: {e}", bak.display()))?;
-            }
+            std::fs::write(&bak, text.as_bytes()).map_err(|e| format!("копия {}: {e}", bak.display()))?;
             atomic_write(path, new.as_bytes())?;
             clear_ide_caches();
             #[cfg(not(target_os = "windows"))]
@@ -340,42 +418,37 @@ fn clear_ide_caches() {
 // ─── Оркестрация ─────────────────────────────────────────────────────
 
 /// Наложить патч на все найденные цели. Пока программа запущена - не трогаем.
-pub fn apply_all() -> Result<PatchStatus, String> {
+pub fn apply_all() -> Result<(), String> {
     if app_running() {
         return Err("Antigravity сейчас запущен - закройте его и повторите".into());
     }
-    let mut touched = 0usize;
-    for b in binary_targets() {
-        if apply_binary(&b)? {
-            touched += 1;
-        }
+    let bins = binary_targets();
+    let js = main_js_target();
+    if bins.is_empty() && js.is_none() {
+        return Err("Файлы Antigravity для патча не найдены".into());
     }
-    if let Some(js) = main_js_target() {
-        if apply_main_js(&js)? {
-            touched += 1;
-        }
+    // Патч идемпотентен: уже наложенный - не ошибка.
+    for b in &bins {
+        apply_binary(b)?;
     }
-    let st = status();
-    if st.has_targets {
-        let _ = touched; // патч идемпотентен: уже наложенный не ошибка
-        Ok(st)
-    } else {
-        Err("Файлы Antigravity для патча не найдены".into())
+    if let Some(js) = js {
+        apply_main_js(&js)?;
     }
+    Ok(())
 }
 
 /// Откатить патч со всех целей.
-pub fn restore_all() -> Result<PatchStatus, String> {
+pub fn restore_all() -> Result<(), String> {
     if app_running() {
         return Err("Antigravity сейчас запущен - закройте его и повторите".into());
     }
     for b in binary_targets() {
-        let _ = restore_binary(&b)?;
+        restore_binary(&b)?;
     }
     if let Some(js) = main_js_target() {
-        let _ = restore_main_js(&js)?;
+        restore_main_js(&js)?;
     }
-    Ok(status())
+    Ok(())
 }
 
 /// Перед запуском Antigravity: если патч включён в настройках, доложить его на
@@ -431,6 +504,65 @@ mod tests {
         assert!(main_js_is_patched(&patched));
         // Повторный патч идемпотентен.
         assert_eq!(patch_main_js(&patched).as_deref(), Some(patched.as_str()));
+    }
+
+    #[test]
+    fn target_states_tell_patched_waiting_and_unknown_builds() {
+        assert_eq!(binary_state(b"x ineligible y"), TargetState::Unpatched);
+        assert_eq!(binary_state(b"x inexigible y"), TargetState::Patched);
+        assert_eq!(binary_state(b"no gate"), TargetState::Unsupported);
+        assert_eq!(main_js_state("resetIsTierGCPTos(),this.a.isGoogleInternal"), TargetState::Unpatched);
+        assert_eq!(main_js_state("resetIsTierGCPTos(),true"), TargetState::Patched);
+        assert_eq!(main_js_state("function main(){}"), TargetState::Unsupported);
+    }
+
+    /// Правка и откат на настоящем файле: кэш состояния идёт за файлом, права
+    /// (бит исполнения на macOS) сохраняются.
+    #[test]
+    fn binary_patch_on_disk_keeps_permissions_and_cache_follows() {
+        let dir = std::env::temp_dir().join(format!("clodhelper-ag-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("language_server");
+        std::fs::write(&bin, b"head ineligible tail").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(binary_state_of(&bin).unwrap(), TargetState::Unpatched);
+        assert!(apply_binary(&bin).unwrap());
+        assert_eq!(std::fs::read(&bin).unwrap(), b"head inexigible tail");
+        assert_eq!(binary_state_of(&bin).unwrap(), TargetState::Patched);
+        assert!(!apply_binary(&bin).unwrap(), "второй раз не трогаем");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&bin).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755, "бит исполнения на месте");
+        }
+        assert!(restore_binary(&bin).unwrap());
+        assert_eq!(std::fs::read(&bin).unwrap(), b"head ineligible tail");
+        assert_eq!(binary_state_of(&bin).unwrap(), TargetState::Unpatched);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Копия .orig всегда с текущего файла: после обновления программы откат
+    /// возвращает свежий main.js, а не от прошлой версии.
+    #[test]
+    fn main_js_backup_is_refreshed_from_current_file() {
+        let dir = std::env::temp_dir().join(format!("clodhelper-ag-js-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let js = dir.join("main.js");
+        let bak = js.with_extension("js.orig");
+        std::fs::write(&bak, "старая версия").unwrap();
+        let fresh = "v2;resetIsTierGCPTos(),this.q.isGoogleInternal?a():b();";
+        std::fs::write(&js, fresh).unwrap();
+        assert!(apply_main_js(&js).unwrap());
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), fresh);
+        assert!(restore_main_js(&js).unwrap());
+        assert_eq!(std::fs::read_to_string(&js).unwrap(), fresh);
+        assert!(!bak.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -347,7 +347,7 @@ fn run(app: AppHandle, h: TrayHandles) {
         if tick % LATENCY_EVERY_TICKS == 0 {
             if let Some(hh) = &health {
                 if let Some(addr) = hh.upstreams.first().and_then(|u| upstream_addr(&u.url)) {
-                    last_latency_ms = latency_ms();
+                    last_latency_ms = latency_ms(&addr);
                     let high = last_latency_ms.is_some_and(|ms| ms > LATENCY_WARN_MS);
                     ping_high_streak = if high { ping_high_streak + 1 } else { 0 };
                     if ping_high_streak == PING_ALERT_STREAK && internet_ok() {
@@ -746,7 +746,9 @@ fn measure_latency_median(addr: &str) -> Option<u128> {
 /// (3 коннекта по 4 с), и на это время замирали иконка трея, tooltip и
 /// уведомления. Монитор запускает замер и читает прошлый результат, не
 /// блокируясь.
-static LATENCY_MS: Mutex<Option<u128>> = Mutex::new(None);
+/// Последний замер: адрес прокси и пинг до него. Адрес нужен, чтобы после
+/// смены основного прокси не оценивать новый по пингу старого.
+static LATENCY_MS: Mutex<Option<(String, Option<u128>)>> = Mutex::new(None);
 static LATENCY_PROBING: AtomicBool = AtomicBool::new(false);
 
 /// Отметить начало замера; false - прошлый ещё идёт, второй не запускаем.
@@ -768,15 +770,17 @@ fn spawn_latency_probe(addr: String) {
     std::thread::spawn(move || {
         let ms = measure_latency_median(&addr);
         if let Ok(mut g) = LATENCY_MS.lock() {
-            *g = ms;
+            *g = Some((addr, ms));
         }
         end_latency_probe();
     });
 }
 
-/// Последний измеренный пинг (из фонового замера), не блокируя.
-fn latency_ms() -> Option<u128> {
-    LATENCY_MS.lock().ok().and_then(|g| *g)
+/// Последний измеренный пинг до этого прокси (из фонового замера), не
+/// блокируя. Замер другого адреса не считается.
+fn latency_ms(addr: &str) -> Option<u128> {
+    let g = LATENCY_MS.lock().ok()?;
+    g.as_ref().filter(|(a, _)| a == addr).and_then(|(_, ms)| *ms)
 }
 
 /// Есть ли интернет у самого Mac (мимо прокси)? Если нет - проблема в Wi‑Fi,
@@ -802,6 +806,14 @@ fn measure_connect_ms(addr: &str) -> Option<u128> {
 #[cfg(test)]
 mod tests {
     use super::{win_tray_file, begin_latency_probe, end_latency_probe, BridgeState, extra_poll_due, merge_listener, proxy_toast_text, vpn_toast_due, vpn_toast_text, BypassHealth, HIDDEN_EXTRA_EVERY_TICKS};
+
+    #[test]
+    fn latency_counts_only_for_the_same_proxy() {
+        // После смены основного прокси пинг старого не оценивает новый.
+        *super::LATENCY_MS.lock().unwrap() = Some(("1.2.3.4:8000".into(), Some(900)));
+        assert_eq!(super::latency_ms("1.2.3.4:8000"), Some(900));
+        assert_eq!(super::latency_ms("5.6.7.8:8000"), None);
+    }
 
     #[test]
     fn latency_probe_does_not_overlap() {

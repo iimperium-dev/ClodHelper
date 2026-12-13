@@ -711,9 +711,9 @@ export function AppSettingsModal({
                       label="Снять проверку региона в программе"
                     />
                   </div>
-                  {agPatch.enabled && !agPatch.has_targets && (
+                  {agPatch.enabled && (!agPatch.has_targets || !agPatch.supported) && (
                     <p className="px-3.5 pb-2.5 text-[11px] leading-snug text-vb-warn">
-                      Файлы для правки не найдены - возможно, это сборка, которую программа пока не поддерживает
+                      Эту версию Antigravity пока не получается поправить - проверка региона осталась
                     </p>
                   )}
                   {agError && <p className="px-3.5 pb-2.5 text-[11px] leading-snug text-vb-warn">{agError}</p>}

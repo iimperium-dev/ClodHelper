@@ -442,6 +442,8 @@ export interface AntigravityStatus {
   installed: boolean;
   enabled: boolean;
   has_targets: boolean;
+  /** Эта версия программы поддаётся патчу (нашлась проверка или правка уже стоит). */
+  supported: boolean;
   patched: boolean;
   running: boolean;
 }

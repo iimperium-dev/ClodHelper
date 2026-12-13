@@ -1516,6 +1516,12 @@ pub fn resolve_process_paths(enabled_profiles: &[AppProfile]) -> Vec<String> {
         for name in &prof.process_names {
             let lname = name.to_lowercase();
             match lname.as_str() {
+                // Antigravity: к модели ходит его Go-помощник, а не оболочка.
+                "language_server.exe" => {
+                    if let Some(p) = crate::antigravity::language_server_path() {
+                        push(p.to_string_lossy().to_string());
+                    }
+                }
                 "code.exe" => {
                     if let Some(p) = find_vscode_exe() {
                         push(p.to_string_lossy().to_string());

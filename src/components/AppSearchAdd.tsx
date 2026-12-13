@@ -3,7 +3,6 @@ import { AnimatePresence, motion } from "framer-motion";
 import { FolderOpen, Loader2, Search } from "lucide-react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { appsIcons, appsSearch } from "../lib/api";
-// (без фирменных плиток: показываем настоящую иконку программы или первую букву)
 import type { FoundApp } from "../lib/types";
 import { cn } from "../lib/cn";
 import { isMac } from "../lib/platform";
