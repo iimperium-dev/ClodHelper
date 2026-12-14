@@ -26,7 +26,9 @@ pub struct ProxyCheckResult {
     /// Почему проверка не прошла - для понятной подсказки в мастере:
     /// "auth" - прокси не принял логин или пароль, "refused" - на этом
     /// адресе и порту никто не отвечает, "timeout" - не ответил вовремя,
-    /// "protocol" - на порту другой протокол (например, SOCKS5 вместо HTTP).
+    /// "protocol" - на порту другой протокол (например, SOCKS5 вместо HTTP),
+    /// "denied" - прокси ответил 403: не оплачен или пускает только с
+    /// разрешённых IP.
     /// Нет - проверка прошла или причина неизвестна (сервис проверки бывает
     /// недоступен или ограничивает запросы).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -200,8 +202,14 @@ async fn check_at(url: &str, target: &str, timeout: std::time::Duration) -> Prox
             country_code: None,
             country_name: None,
             isp: None,
-            // 407 - HTTP-прокси сам ответил, что логин или пароль не те.
-            cause: (status_code == 407).then_some("auth"),
+            // 407 - HTTP-прокси сам ответил, что логин или пароль не те;
+            // 403 - не пустил (оплата, доступ по IP), как «Прокси отказал в
+            // доступе» в проверке пула.
+            cause: match status_code {
+                407 => Some("auth"),
+                403 => Some("denied"),
+                _ => None,
+            },
         };
     }
 
@@ -337,6 +345,19 @@ mod tests {
         let r = check_local(format!("http://u:bad@127.0.0.1:{port}")).await;
         assert!(!r.reachable);
         assert_eq!((r.status_code, r.cause), (Some(407), Some("auth")), "{r:?}");
+    }
+
+    /// HTTP-прокси ответил 403 - «отказал в доступе» (оплата, доступ по IP),
+    /// а не «быстрая проверка не ответила».
+    #[tokio::test]
+    async fn http_403_is_denied() {
+        let port = serve(|mut s| {
+            read_request(&mut s);
+            let _ = s.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+        });
+        let r = check_local(format!("http://u:p@127.0.0.1:{port}")).await;
+        assert!(!r.reachable);
+        assert_eq!((r.status_code, r.cause), (Some(403), Some("denied")), "{r:?}");
     }
 
     /// На порту никого нет - «сервер не отвечает, проверьте адрес и порт».

@@ -132,12 +132,16 @@ const PROBE_TARGETS: &[&str] = &[
     "https://www.google.com/generate_204",
 ];
 
-/// Прокси отказал сам (код вместо ответа сайта) - причина по-русски.
+/// Прокси отказал сам (код вместо ответа сайта) - причина по-русски. Код
+/// человеку ничего не говорит: он в журнале.
 fn refusal_text(code: u16) -> String {
     match code {
         407 => "Прокси не принял логин или пароль".into(),
         403 => format!("{REFUSED} (403)"),
-        _ => format!("Прокси ответил кодом {code} вместо ответа сайта"),
+        _ => {
+            tracing::warn!("проверка прокси: прокси ответил кодом {code} вместо ответа сайта");
+            "Прокси не пустил к сайту проверки".into()
+        }
     }
 }
 
@@ -703,7 +707,7 @@ mod tests {
     async fn redirect_is_not_alive() {
         let port = proxy_answering(b"HTTP/1.1 302 Found\r\nLocation: http://login.example/\r\nContent-Length: 0\r\n\r\n");
         let err = probe_through(&format!("http://u:p@127.0.0.1:{port}")).await.unwrap_err();
-        assert!(err.contains("302"), "{err}");
+        assert_eq!(err, "Прокси не пустил к сайту проверки");
     }
 
     /// Отказ на CONNECT reqwest отдаёт без кода - узнаём его по виду ошибки.
@@ -727,7 +731,9 @@ mod tests {
         let denied = refusal_text(403);
         assert!(denied.starts_with(REFUSED), "{denied}");
         assert!(!denied.contains("логин") && !denied.contains("407"), "окно не должно принять это за неверный пароль");
-        assert!(refusal_text(302).contains("302"));
+        let other = refusal_text(302);
+        assert_eq!(other, "Прокси не пустил к сайту проверки");
+        assert!(!other.chars().any(|c| c.is_ascii_digit()), "без сырого кода: {other}");
     }
 
     /// Как ведёт себя сервер за прокси в проверке на замирание.

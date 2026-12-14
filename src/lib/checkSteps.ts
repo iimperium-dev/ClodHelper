@@ -131,7 +131,7 @@ async function stepBridge(ctx: Ctx): Promise<Outcome> {
     const pause = await bridgePauseGet().catch(() => null);
     const action: StepAction = { kind: "startBridge", label: "Запустить мост" };
     if (pause) {
-      const when = pause.resume_at ? `${pauseResumePhrase(pause.resume_at)}.` : "Он ждёт, пока вы его включите.";
+      const when = pause.resume_at ? `${pauseResumePhrase(pause.resume_at)}.` : "Мост ждёт, пока вы его включите.";
       // Политика Claude или защита от утечек: без моста Claude без связи, а не «без прокси».
       const why = pauseStepNote(await loadCutOff().catch(() => null));
       return bad("Мост на паузе", "мост на паузе", `${why} ${when}`, action, "all");

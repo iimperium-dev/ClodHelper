@@ -14,6 +14,7 @@ import { useStatus } from "../lib/status";
 import { autostartGet, autostartSet, bridgeTaskRegister, openLoginItems, openWindowsSecurity } from "../lib/api";
 import { fadeInUp, staggerContainer } from "../lib/motion";
 import { isMac } from "../lib/platform";
+import { AV_HINT } from "../lib/winSecurity";
 import { cn } from "../lib/cn";
 import { isWinterSeason, setWinterMode, useWinterMode, type WinterMode } from "../lib/season";
 
@@ -159,7 +160,7 @@ export function Settings() {
               </p>
             )}
             {/* Планировщику мешает антивирус: сразу в «Безопасность Windows», как в мастере. */}
-            {!isMac && taskError && /антивирус|карантин|журнал защиты/i.test(taskError) && (
+            {!isMac && taskError && AV_HINT.test(taskError) && (
               <Button size="sm" variant="secondary" className="mt-2" onClick={() => void openWindowsSecurity().catch(() => {})}>
                 <ShieldAlert className="h-3.5 w-3.5" aria-hidden />
                 Безопасность Windows

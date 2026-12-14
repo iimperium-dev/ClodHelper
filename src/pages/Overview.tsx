@@ -59,9 +59,7 @@ import type { AppProfileStatus, PrivacyReport, ShimTestResult, SiteEntry } from 
 import { fadeInUp, staggerContainer } from "../lib/motion";
 import { cn } from "../lib/cn";
 import { isMac } from "../lib/platform";
-
-/** Совет проверить антивирус или Smart App Control - как в мастере и «Настройках». */
-const AV_HINT = /антивирус|карантин|журнал защиты|smart app control/i;
+import { AV_HINT } from "../lib/winSecurity";
 
 interface Props {
   /** Переход в раздел «Прокси» (клик по строке пула). */

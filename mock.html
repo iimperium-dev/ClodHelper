@@ -90,7 +90,7 @@
   События: net_down/net_up (ни один прокси не работает), bridge_down/bridge_up (мост), proxy_down/proxy_up (один прокси, только лента). window.__connCalls - вызовов команды. window.__emit("notices:open", "proxy-down") открывает вкладку «Связь».
   Мастер, «Готово»: блок «Программа остаётся у часов» (Windows - с кнопкой «Закрепить значок»; на Mac без ?platform=win - про строку меню).
   tray_pin отвечает через 0,4 с, пишет window.__trayPinned = true; ?pinfail - tray_pin падает (?pinfail=human - с понятным текстом из Rust), ?pinmissing - команды нет (как в сборке без неё).
-  Мастер, «Вставьте прокси»: ?pcheck=auth|refused|timeout|protocol|other - быстрая проверка прокси не прошла по этой причине;
+  Мастер, «Вставьте прокси»: ?pcheck=auth|refused|denied|timeout|protocol|other - быстрая проверка прокси не прошла по этой причине;
   ?pcheck=socks - это SOCKS5: по http:// не отвечает, по socks5:// - да; ?pcheck=socksauth - SOCKS5 не принял пароль.
   window.__checked - адреса проверок, window.__wizInstalls - с какими адресами запускали установку мастера.
   ?longapp - у браузера в списке очень длинное имя.
@@ -788,6 +788,7 @@
         if (kind === "socksauth" && socks) return fail("auth", "Прокси не принял логин или пароль");
         if (kind === "auth") return fail("auth", "ip-api.com вернул код 407", { status_code: 407 });
         if (kind === "refused") return fail("refused", "Не удалось подключиться к прокси (проверьте адрес и порт)");
+        if (kind === "denied") return fail("denied", "ip-api.com вернул код 403", { status_code: 403 });
         if (kind === "timeout") return fail("timeout", "Прокси не ответил за 10 секунд");
         if (kind === "other") return fail(null, "Ошибка: error sending request");
         // SOCKS5-сервер на HTTP-запрос просто закрывает соединение.

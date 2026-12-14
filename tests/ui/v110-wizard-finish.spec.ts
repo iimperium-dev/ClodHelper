@@ -50,7 +50,7 @@ test("установка: фаза браузера и честная строк
   await start(page, "&platform=win&wizhold");
   await expect(page.getByText("Направляю claude.ai и chatgpt.com в браузере через мост")).toBeVisible({ timeout: 10_000 });
   await expect(
-    page.getByText("Вместе с ним включается защита от утечек: к Anthropic все программы ходят только через мост"),
+    page.getByText("Вместе с ним включается защита от утечек: к Claude все программы ходят только через мост"),
   ).toBeVisible();
   // Совет «прокси оплачен» больше не висит мёртвым текстом.
   await expect(page.getByText("Проверьте, что прокси оплачен")).toHaveCount(0);

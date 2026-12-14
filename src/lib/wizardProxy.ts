@@ -65,6 +65,8 @@ export function quickCheckNote(q: QuickCheck, schemeGiven: boolean): { text: str
       };
     case "refused":
       return { text: "Сервер не отвечает - проверьте адрес и порт", warn: true };
+    case "denied":
+      return { text: "Прокси отказал в доступе - проверьте оплату и список разрешённых IP", warn: true };
     case "timeout":
       return { text: "Прокси не ответил за 10 секунд. Проверьте адрес или попробуйте позже", warn: true };
     case "protocol":

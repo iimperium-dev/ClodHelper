@@ -132,7 +132,7 @@ export function StepApps({ initial, onClaude, onDone }: Props) {
                 {/* Подключение Claude Desktop включает и защиту от утечек - говорим честно. */}
                 <span className="block text-[12px] text-vb-silver-faint">
                   {id === "claude" && r === "connect"
-                    ? "Вместе с ним включается защита от утечек: к Anthropic все программы ходят только через мост"
+                    ? "Вместе с ним включается защита от утечек: к Claude все программы ходят только через мост"
                     : what}
                 </span>
               </span>

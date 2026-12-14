@@ -749,9 +749,11 @@ async fn test_via(bridge: &str, target: &str, timeout: Duration) -> ShimTestResu
             } else if status.as_u16() == 407 {
                 test_fail(Some(latency), "Прокси не принял логин или пароль".into())
             } else {
+                // Код - в журнал, человеку - что это значит.
+                tracing::warn!("проверка через мост: сайт проверки ответил кодом {}", status.as_u16());
                 test_fail(
                     Some(latency),
-                    format!("Прокси на связи, но сайт проверки ответил ошибкой {}", status.as_u16()),
+                    "Прокси на связи, но сайт проверки не ответил. Обычно это проходит за несколько минут".into(),
                 )
             }
         }
@@ -870,7 +872,9 @@ mod tests {
         let r = test_via(&bad, "https://ip.test/", t).await;
         assert_eq!(r.error.as_deref(), Some("Мост не смог открыть соединение через прокси"), "{r:?}");
         let r = test_via(&bad, "http://ip.test/", t).await;
-        assert!(r.error.as_deref().unwrap().contains("ошибкой 502"), "{r:?}");
+        let text = r.error.as_deref().unwrap();
+        assert!(text.starts_with("Прокси на связи, но сайт проверки не ответил"), "{r:?}");
+        assert!(!text.contains("502"), "код - в журнал, не человеку: {r:?}");
 
         // Мост не слушает порт.
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();

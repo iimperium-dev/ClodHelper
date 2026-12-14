@@ -12,7 +12,7 @@ import { backupUrls, withBackups } from "../../src/lib/wizardProxy";
   Первый шаг мастера «Вставьте прокси» (1.1.0).
   Разбор строки прокси - чистые тесты парсера (в поле ввода WebView меняет
   переводы строк на пробелы, поэтому каждый список проверяется в обоих видах).
-  Быстрая проверка на стенде: ?pcheck=auth|refused|timeout|protocol|other|socks|socksauth -
+  Быстрая проверка на стенде: ?pcheck=auth|refused|denied|timeout|protocol|other|socks|socksauth -
   причина сбоя (см. mock.html), window.__checked - адреса проверок,
   window.__wizInstalls - с чем запустилась установка, window.__poolWrites - записи пула.
 */
@@ -254,6 +254,7 @@ const NOT_SCARY = "Быстрая проверка не ответила - не 
 for (const [kind, text] of [
   ["auth", "Прокси не принял логин или пароль"],
   ["refused", "Сервер не отвечает - проверьте адрес и порт"],
+  ["denied", "Прокси отказал в доступе - проверьте оплату и список разрешённых IP"],
   ["timeout", "Прокси не ответил за 10 секунд. Проверьте адрес или попробуйте позже"],
 ] as const) {
   test(`мастер: быстрая проверка называет причину (${kind}), «Дальше» доступна`, async ({ page }) => {
@@ -281,7 +282,7 @@ test("мастер: схемы нет, по HTTP не вышло - тихо пр
   await openWizard(page, "&pcheck=socks");
   await page.getByLabel("Строка прокси").fill(PROXY);
   await expect(page.getByText("Finland")).toBeVisible();
-  await expect(page.getByText("Это SOCKS5-прокси, настроил")).toBeVisible();
+  await expect(page.getByText("Определил: это SOCKS5-прокси")).toBeVisible();
   expect(await read<string[]>(page, "__checked")).toEqual([
     "http://user:pass@185.68.187.138:8000",
     "socks5://user:pass@185.68.187.138:8000",
@@ -323,12 +324,12 @@ test("мастер: вернулись с установки - в поле ис�
   await openWizard(page, "&pcheck=socks&wizfail");
   const raw = `${PROXY} 1.2.3.5:8000:u2:p2`;
   await page.getByLabel("Строка прокси").fill(raw);
-  await expect(page.getByText("Это SOCKS5-прокси, настроил")).toBeVisible();
+  await expect(page.getByText("Определил: это SOCKS5-прокси")).toBeVisible();
   await page.getByRole("checkbox", { name: /Добавить второй как запасной/ }).uncheck();
   await page.getByRole("button", { name: "Дальше" }).click();
   await page.getByRole("button", { name: "Другой прокси" }).click();
   await expect(page.getByLabel("Строка прокси")).toHaveValue(raw);
-  await expect(page.getByText("Это SOCKS5-прокси, настроил")).toBeVisible();
+  await expect(page.getByText("Определил: это SOCKS5-прокси")).toBeVisible();
   await expect(page.getByRole("checkbox", { name: /Добавить второй как запасной/ })).not.toBeChecked();
 });
 
@@ -346,7 +347,7 @@ test("мастер: схема указана - SOCKS5 не подставляе
   await page.getByLabel("Строка прокси").fill(`http://user:pass@185.68.187.138:8000`);
   await expect(page.getByText("Прокси отвечает по другому протоколу - проверьте, HTTP это или SOCKS5")).toBeVisible();
   expect(await read<string[]>(page, "__checked")).toEqual(["http://user:pass@185.68.187.138:8000"]);
-  await expect(page.getByText("Это SOCKS5-прокси, настроил")).toHaveCount(0);
+  await expect(page.getByText("Определил: это SOCKS5-прокси")).toHaveCount(0);
 });
 
 test("мастер: список - первый основной, остальные запасными в пул после установки", async ({ page }) => {

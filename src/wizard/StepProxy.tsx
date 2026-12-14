@@ -256,7 +256,7 @@ export function StepProxy({ initialUrl, restore = false, onNext, onSkipToTools }
                           <span className="tnum text-vb-silver-faint">· {geo.latency_ms} мс</span>
                         )}
                       </div>
-                      {socksUrl && <p className="mt-1 text-vb-silver-dim">Это SOCKS5-прокси, настроил</p>}
+                      {socksUrl && <p className="mt-1 text-vb-silver-dim">Определил: это SOCKS5-прокси</p>}
                     </motion.div>
                   ) : note ? (
                     <motion.div

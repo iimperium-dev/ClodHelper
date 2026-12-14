@@ -9,6 +9,7 @@ import { openWindowsSecurity, wizardInstall } from "../lib/api";
 import type { WizardInstallResult } from "../lib/types";
 import { cn } from "../lib/cn";
 import { isMac } from "../lib/platform";
+import { AV_HINT } from "../lib/winSecurity";
 
 interface Props {
   proxyUrl: string;
@@ -53,9 +54,6 @@ const LATER: Record<string, string> = {
   browser: "Не включилось, можно позже: «Сайты», «Во всех браузерах»",
   claude: "Не подключился, можно позже: «Приложения», Claude Desktop, «Подключить»",
 };
-
-/** Совет проверить антивирус или Smart App Control: тогда рядом кнопка «Безопасность Windows». */
-const AV_HINT = /антивирус|карантин|журнал защиты|smart app control/i;
 
 type PhaseState = "pending" | "run" | "ok" | "err" | "skip";
 
@@ -218,7 +216,7 @@ export function StepInstall({ proxyUrl, onBack, onDone }: Props) {
                 {/* Подключение Claude Desktop включает и защиту от утечек - говорим честно. */}
                 {id === "claude" && (st === "run" || st === "ok") && (
                   <span className="mt-0.5 block text-[12px] text-vb-silver-faint">
-                    Вместе с ним включается защита от утечек: к Anthropic все программы ходят только через мост
+                    Вместе с ним включается защита от утечек: к Claude все программы ходят только через мост
                   </span>
                 )}
               </span>
