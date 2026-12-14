@@ -287,6 +287,8 @@ pub fn start() -> Result<(), String> {
     MANUALLY_STOPPED.store(false, Ordering::Relaxed);
     // И паузу на время (кнопка, трей, перезапуск при смене настроек, таймер).
     crate::bridge_pause::clear();
+    // И отметку «Отключить и вернуть как было»: программу включили снова.
+    crate::restore::bridge_started();
     // Человек сам запустил мост (или сменил настройки): у watchdog'а
     // сбрасывается пауза, а самовосстановление задачи снова разрешено.
     WATCHDOG_KICK.store(true, Ordering::Relaxed);

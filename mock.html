@@ -103,6 +103,11 @@
   window.__dialogs - сколько раз открывали окна выбора файла. ?transfercmdmissing - команд переноса
   в программе нет (ответ «Command settings_export not found»); ?importslow - загрузка идёт 1,5 с; ?importleak - загрузка падает с текстом,
   где адрес прокси с логином и паролем (окно такой текст не показывает).
+  «Отключить и вернуть как было» («Настройки»): restore_run снимает всё (мост стоит, задачи нет, полоса
+  «Clod Helper отключён» сверху); ?restorecancel - отказ в окне разрешения (ничего не снято);
+  ?restorefail - защита от утечек не снялась, отключение остановлено; ?restorepartial - отключено, но
+  переменные прокси не сняты; ?restoreslow - команда идёт 1,5 с; ?off - программа уже отключена.
+  window.__restoreRuns - вызовы restore_run. Запуск моста (shim_start, мастер) снимает отметку.
   Используется тестами tests/ui (Playwright).
 -->
 <script>
@@ -452,6 +457,45 @@
     for (const l of listeners) if (l.event === event) callbacks[l.handler]?.({ event, id: l.id, payload });
   };
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  // «Отключить и вернуть как было»: отметка и итог по частям, как restore.rs.
+  // ?off - уже отключено (мост стоит, задачи нет).
+  const restoreOff = params.has("off") ? { off: true, since: Date.now() - 3 * 86400_000 } : { off: false, since: null };
+  if (restoreOff.off) {
+    R.shim_status = { ...R.shim_status, running: false };
+    R.bridge_task_status = { registered: false, state: null };
+  }
+  window.__restoreRuns = 0;
+  const clearRestoreOff = () => {
+    if (!restoreOff.off) return;
+    restoreOff.off = false;
+    restoreOff.since = null;
+    window.__emit("restore:changed", { ...restoreOff });
+  };
+  const restoreRun = async () => {
+    window.__restoreRuns++;
+    await wait(params.has("restoreslow") ? 1500 : params.has("still") ? 100 : 400);
+    const step = (part, state = "done", error = null) => ({ part, state, error });
+    const user = ["system_pac", "env", "autostart", "bridge", "task"];
+    const base = { claude_running: true, telegram: true, error: null };
+    if (params.has("restorecancel")) {
+      return { ...base, cancelled: true, off: false, steps: [step("claude_policy", "failed"), step("leak_guard", "failed"), ...user.map((p) => step(p, "kept"))] };
+    }
+    if (params.has("restorefail")) {
+      return {
+        ...base, cancelled: false, off: false,
+        steps: [step("claude_policy"), step("leak_guard", "failed", "Не удалось снять правила брандмауэра."), ...user.map((p) => step(p, "kept"))],
+      };
+    }
+    // Второй запуск на уже отключённой программе: снимать нечего.
+    const steps = restoreOff.off ? [] : [step("claude_policy"), step("leak_guard"), ...user.map((p) => step(p))];
+    if (params.has("restorepartial") && !restoreOff.off) steps[3] = step("env", "failed", "Нет доступа к переменным среды");
+    restoreOff.off = true;
+    restoreOff.since = Date.now();
+    R.shim_status = { ...R.shim_status, running: false };
+    R.bridge_task_status = { registered: false, state: null };
+    window.__emit("restore:changed", { ...restoreOff });
+    return { ...base, cancelled: false, off: true, steps };
+  };
   // ?live: монитор программы присылает /healthz событием (по умолчанию стенд молчит,
   // чтобы не менять поведение тестов).
   window.__healthEvents = 0;
@@ -498,9 +542,12 @@
       if (cmd === "shim_start" && params.has("startfail")) { await wait(100); throw "os error 5: access denied (secret detail)"; }
       // Остановка и запуск моста: остановка идёт заметное время (кнопка со спиннером).
       if (cmd === "shim_stop") { window.__stops = (window.__stops || 0) + 1; await wait(700); R.shim_status = { ...R.shim_status, running: false }; return 0; }
+      if (cmd === "restore_state") return { ...restoreOff };
+      if (cmd === "restore_run") return restoreRun();
       if (cmd === "shim_start") {
         await wait(300);
         clearPause();
+        clearRestoreOff();
         R.shim_status = { ...R.shim_status, running: true };
         window.__emit("bridge-pause", null);
         return 1;
@@ -1057,7 +1104,13 @@
           window.__emit("wizard:step", ph + ":ok");
         }
         if (params.has("wizhold")) await new Promise((r) => (window.__wizRelease = r));
-        const claude = !wizApps.claude ? "absent" : params.has("claudeerr") ? "err" : "ok";
+        // Установка запускает мост: отключённая программа снова включена.
+        if (restoreOff.off) {
+          clearRestoreOff();
+          R.shim_status = { ...R.shim_status, running: true };
+          R.bridge_task_status = { registered: true, state: "Running" };
+        }
+        const claude =!wizApps.claude ? "absent" : params.has("claudeerr") ? "err" : "ok";
         return { test: structuredClone(R.shim_test), env_on: true, claude, claude_running: claude === "ok" && params.has("claudeopen") };
       }
       // «Сайты»: список запоминается, чтобы «В список» и «Включить» были видны.

@@ -71,6 +71,19 @@ pub enum Request {
         #[serde(default)]
         programs: Vec<String>,
     },
+    /// «Отключить и вернуть как было» (restore.rs): всё, что требует прав, -
+    /// в одном окне UAC. Каждая часть - своей обычной операцией выключения.
+    Restore {
+        #[serde(default)]
+        claude_policy: bool,
+        #[serde(default)]
+        leak_guard: bool,
+        /// Браузеры, с которых снять политику.
+        #[serde(default)]
+        browsers: Vec<String>,
+        #[serde(default)]
+        killswitch: bool,
+    },
 }
 
 /// Записать запрос в свежую папку операции и выполнить его с правами
@@ -229,6 +242,38 @@ fn perform(request: &Request, admin: bool) -> Result<serde_json::Value, String> 
             }
             crate::firewall::apply_elevated(programs).map(|()| serde_json::json!({}))
         }
+        Request::Restore { claude_policy, leak_guard, browsers, killswitch } => {
+            if !admin {
+                return Err("Нужны права администратора.".into());
+            }
+            // Сбой одной части не мешает остальным. Итог по частям: null -
+            // без ошибки; вызывающий всё равно перечитывает состояние сам.
+            let part = |r: Result<(), String>| r.err().map_or(serde_json::Value::Null, serde_json::Value::String);
+            let mut out = serde_json::Map::new();
+            if *claude_policy {
+                let r = with_mutex(
+                    "Global\\ClodHelper.ClaudeProxyPolicy",
+                    "Другая операция с политикой Claude ещё выполняется.",
+                    || crate::claude_policy::apply(&crate::win::HiveStore::machine(), "Disable"),
+                );
+                out.insert("claude_policy".into(), part(r.map(|_| ())));
+            }
+            if *leak_guard {
+                out.insert("leak_guard".into(), part(crate::leak_guard::apply_elevated("", &[]).map(|_| ())));
+            }
+            if !browsers.is_empty() {
+                let r = with_mutex(
+                    "Global\\ClodHelper.BrowserProxyPolicy",
+                    "Другая операция с политикой браузера ещё выполняется.",
+                    || crate::browser_policy::apply(&crate::win::HiveStore::machine(), &[], browsers, ""),
+                );
+                out.insert("browsers".into(), part(r.map(|_| ())));
+            }
+            if *killswitch {
+                out.insert("killswitch".into(), part(crate::firewall::apply_elevated(&[])));
+            }
+            Ok(serde_json::Value::Object(out))
+        }
     }
 }
 
@@ -322,6 +367,12 @@ mod tests {
             },
             Request::LeakGuard { services: String::new(), programs: vec![] },
             Request::Killswitch { programs: vec!["C:\\node.exe".into()] },
+            Request::Restore {
+                claude_policy: true,
+                leak_guard: true,
+                browsers: vec!["com.microsoft.Edge".into()],
+                killswitch: false,
+            },
         ];
         for r in all {
             let text = serde_json::to_string(&r).unwrap();
@@ -345,6 +396,16 @@ mod tests {
         assert_eq!(
             deny(Request::BrowserPolicy { enable: vec![], disable: vec![], server: String::new() }),
             "Нужны права администратора."
+        );
+        assert_eq!(
+            deny(Request::Restore { claude_policy: true, leak_guard: true, browsers: vec![], killswitch: true }),
+            "Нужны права администратора."
+        );
+        let text = r#"{"op":"restore","leak_guard":true}"#;
+        assert_eq!(
+            serde_json::from_str::<Request>(text).unwrap(),
+            Request::Restore { claude_policy: false, leak_guard: true, browsers: vec![], killswitch: false },
+            "необязательные поля - по умолчанию"
         );
     }
 

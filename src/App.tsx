@@ -28,6 +28,7 @@ import { WhatsNewModal } from "./components/WhatsNewModal";
 import { AutoUpdateOffer } from "./components/AutoUpdateOffer";
 import { ShopClaimDialog, type ShopClaimState } from "./components/ShopClaimDialog";
 import { SHOP_KEY_EVENT } from "./lib/shopClaim";
+import { REWIZARD_EVENT, openRewizard, useSwitchedOff } from "./lib/restore";
 import { useTrayProxyIntent } from "./lib/trayIntent";
 import { listen } from "@tauri-apps/api/event";
 import { openPrivacyNext } from "./components/PrivacyCard";
@@ -276,6 +277,24 @@ function App() {
       void un.then((f) => f()).catch(() => {});
     };
   }, [loadClaim]);
+
+  // ─── «Отключить и вернуть как было» ──────────────────────────
+  // Отключено - полоса сверху; «Включить снова» - мастер с прежним прокси
+  // в поле (установка запустит мост и снимет отметку).
+  const switchedOff = useSwitchedOff();
+  useEffect(() => {
+    const onRewizard = () =>
+      void settingsGet()
+        .catch(() => null)
+        .then((s) => {
+          setWizProxyUrl(s?.proxy_url ?? null);
+          setWizFill((n) => n + 1);
+          setStep("proxy");
+          showView("wizard");
+        });
+    window.addEventListener(REWIZARD_EVENT, onRewizard);
+    return () => window.removeEventListener(REWIZARD_EVENT, onRewizard);
+  }, [showView]);
 
   // «Показано» ставится, только когда человек правда мог это увидеть: окно
   // видимо и в фокусе (не --tray и не тихий перезапуск после установки),
@@ -532,6 +551,21 @@ function App() {
                 }}
               >
                 Добавить прокси
+              </Button>
+            </div>
+          )}
+          {switchedOff?.off && !noProxy && (
+            <div
+              role="region"
+              aria-label="Clod Helper отключён"
+              className="flex items-center gap-3 border-b border-vb-border/60 bg-vb-surface px-5 py-2"
+            >
+              <Info className="h-4 w-4 shrink-0 text-vb-silver-dim" aria-hidden />
+              <span className="min-w-0 flex-1 text-[12px] text-vb-silver">
+                Clod Helper отключён и ничего не меняет в системе
+              </span>
+              <Button variant="secondary" size="sm" onClick={openRewizard}>
+                Включить снова
               </Button>
             </div>
           )}
