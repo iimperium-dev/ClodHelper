@@ -438,13 +438,15 @@ pub struct SeenHosts {
 /// «Подсмотреть»: хосты со входа сайтов, к которым ходили с момента `since`
 /// (миллисекунды по часам моста - их отдаёт тот же ответ в now_ms).
 /// `reset` - начать запись с чистого листа (мост ≥1.10.2 забывает прежние
-/// хосты; старый параметр игнорирует).
+/// хосты; старый параметр игнорирует). Сброс мост принимает только с
+/// заголовком программы (мост ≥1.18.2): чужая страница его не подделает.
 #[tauri::command]
 pub async fn sites_hosts(since: u64, reset: Option<bool>) -> Result<SeenHosts, String> {
     let reset = if reset.unwrap_or(false) { "&reset=1" } else { "" };
     // Опрос раз в 1,5 с, пока идёт «Подсмотреть»: клиент общий, не новый.
     crate::monitor::loopback_client()?
         .get(format!("http://127.0.0.1:{}/hosts?since={since}{reset}", crate::tasks::SITES_PORT))
+        .header("X-Clod-Helper", "1")
         .timeout(std::time::Duration::from_secs(3))
         .send()
         .await

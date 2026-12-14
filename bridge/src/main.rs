@@ -2120,6 +2120,22 @@ fn local_host_allowed(head: &[u8]) -> bool {
         .all(|(_, value)| is_loopback_authority(value.trim()))
 }
 
+/// Заголовок, которым программа помечает свои запросы к мосту, меняющие
+/// состояние (сброс записи «Подсмотреть»). Простой <img> или форма с чужой
+/// страницы его не пошлют, а fetch с ним требует предварительного запроса,
+/// который мост не одобряет. Проверка Host от этого не спасает: браузер сам
+/// шлёт «Host: 127.0.0.1:8887».
+const APP_HEADER: &str = "x-clod-helper";
+
+fn from_app(head: &[u8]) -> bool {
+    let end = find_head_end(head).unwrap_or(head.len());
+    String::from_utf8_lossy(&head[..end])
+        .split('\n')
+        .skip(1)
+        .filter_map(|line| line.trim_end_matches('\r').split_once(':'))
+        .any(|(name, value)| name.trim().eq_ignore_ascii_case(APP_HEADER) && value.trim() == "1")
+}
+
 /// «127.0.0.1:8887», «localhost», «[::1]:8887» - адрес этого компьютера.
 fn is_loopback_authority(value: &str) -> bool {
     let value = value.to_ascii_lowercase();
@@ -2140,7 +2156,9 @@ fn is_loopback_authority(value: &str) -> bool {
     host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-async fn serve_local(client: &mut TcpStream, path: &str, state: &State) {
+/// `app` - запрос пришёл от программы (заголовок `APP_HEADER`): только тогда
+/// он может менять состояние моста.
+async fn serve_local(client: &mut TcpStream, path: &str, state: &State, app: bool) {
     let (path, query) = path.split_once('?').unwrap_or((path, ""));
     if path == "/proxy.pac" && state.routing_policy == RoutingPolicy::Sites {
         let all = query.split('&').any(|kv| kv == "all=1");
@@ -2161,8 +2179,9 @@ async fn serve_local(client: &mut TcpStream, path: &str, state: &State) {
     let (code, body) = if path == "/hosts" && state.seen.is_some() {
         // «Подсмотреть» начинает запись с чистого листа: тогда first_ms -
         // когда хост появился ПОСЛЕ старта записи, и по нему видно, какие
-        // адреса пришли вместе со страницей сайта, а какие - фон.
-        if query.split('&').any(|kv| kv == "reset=1") {
+        // адреса пришли вместе со страницей сайта, а какие - фон. Сброс -
+        // только по просьбе программы: чужая страница не сотрёт запись.
+        if app && query.split('&').any(|kv| kv == "reset=1") {
             if let Some(Ok(mut map)) = state.seen.as_ref().map(|m| m.lock()) {
                 map.clear();
             }
@@ -2288,7 +2307,7 @@ async fn handle(mut client: TcpStream, state: Arc<State>, sem: Arc<Semaphore>) {
                 .await;
             return;
         }
-        serve_local(&mut client, &path, &state).await;
+        serve_local(&mut client, &path, &state, from_app(&head)).await;
         return;
     }
 
@@ -4353,9 +4372,31 @@ mod tests {
         st.seen = Some(Mutex::new(std::collections::HashMap::new()));
         note_host(&st, "old.invalid", false, None);
         let st = Arc::new(st);
-        let out = single_request(st.clone(), "GET /hosts?reset=1&since=0 HTTP/1.1\r\nHost: 127.0.0.1:8887\r\n\r\n".into()).await;
+        let out = single_request(
+            st.clone(),
+            "GET /hosts?reset=1&since=0 HTTP/1.1\r\nHost: 127.0.0.1:8887\r\nX-Clod-Helper: 1\r\n\r\n".into(),
+        )
+        .await;
         assert!(!String::from_utf8_lossy(&out).contains("old.invalid"));
         assert!(st.seen.as_ref().unwrap().lock().unwrap().is_empty());
+    }
+
+    /// Чужая страница (<img src="http://127.0.0.1:8887/hosts?reset=1">) шлёт
+    /// тот же запрос, но без заголовка программы: запись не стирается.
+    #[tokio::test]
+    async fn hosts_reset_needs_the_app_header() {
+        let mut st = test_state(RoutingPolicy::Sites, Vec::new());
+        st.seen = Some(Mutex::new(std::collections::HashMap::new()));
+        note_host(&st, "kept.invalid", false, None);
+        let st = Arc::new(st);
+        for head in [
+            "GET /hosts?reset=1&since=0 HTTP/1.1\r\nHost: 127.0.0.1:8887\r\n\r\n",
+            "GET /hosts?reset=1&since=0 HTTP/1.1\r\nHost: 127.0.0.1:8887\r\nX-Clod-Helper: 0\r\n\r\n",
+        ] {
+            let out = single_request(st.clone(), head.into()).await;
+            assert!(String::from_utf8_lossy(&out).contains("kept.invalid"), "{head}");
+        }
+        assert_eq!(st.seen.as_ref().unwrap().lock().unwrap().len(), 1);
     }
 
     #[test]
