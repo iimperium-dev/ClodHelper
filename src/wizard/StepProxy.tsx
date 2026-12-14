@@ -9,6 +9,7 @@ import { isParseReject, parseProxyInput, type ParsedProxy } from "../lib/proxyPa
 import { hostPortOf, openShopKey, shopKeyFrom } from "../lib/shopClaim";
 import { backupsOf, backupUrls, quickCheck, quickCheckNote, waitQuickCheck, type QuickCheck } from "../lib/wizardProxy";
 import { cn } from "../lib/cn";
+import { isLinux } from "../lib/platform";
 
 /** Инструкция «Свой прокси» на сайте проекта. */
 const OWN_PROXY_GUIDE = "https://clodhelper.com/proxy/";
@@ -327,7 +328,7 @@ export function StepProxy({ initialUrl, restore = false, onNext, onSkipToTools }
             >
               Нет прокси? <span className="text-vb-emerald">Свой за 15 минут</span>
             </button>
-            {onSkipToTools && (
+            {onSkipToTools && !isLinux && (
               <button
                 type="button"
                 onClick={onSkipToTools}

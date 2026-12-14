@@ -5,6 +5,7 @@ import { Button } from "./Button";
 import { PrivacySwitches } from "./PrivacySwitches";
 import { privacyGet, privacySet } from "../lib/api";
 import { cn } from "../lib/cn";
+import { isLinux } from "../lib/platform";
 import type { PrivacyKey, PrivacyState } from "../lib/types";
 
 /** Раскрыть переключатели при следующем показе настроек: переход по ссылке
@@ -17,11 +18,10 @@ export function openPrivacyNext() {
 /** Коротко, что сейчас включено, - видно и в свёрнутом виде. */
 function summary(s: PrivacyState | null): string {
   if (!s) return "";
-  const parts = [
-    s.auto_update ? "обновляется сама" : "обновление вручную",
-    s.crash_reports || s.usage_stats ? "отчёты отправляются" : "отчёты выключены",
-  ];
-  return parts.join(", ");
+  const reports = s.crash_reports || s.usage_stats ? "отчёты отправляются" : "отчёты выключены";
+  // Linux: автообновления нет (только с паролем), в строке - одни отчёты.
+  if (isLinux) return reports.charAt(0).toUpperCase() + reports.slice(1);
+  return [s.auto_update ? "обновляется сама" : "обновление вручную", reports].join(", ");
 }
 
 /*
@@ -78,7 +78,7 @@ export function PrivacyCard({ top, footer }: { top?: ReactNode; footer?: ReactNo
             className="flex w-full items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-white/[0.03] focus-visible:bg-white/[0.04] focus-visible:outline-none"
           >
             <span className="min-w-0 flex-1">
-              <span className="block text-[13px] text-vb-fg">Автообновление и отчёты</span>
+              <span className="block text-[13px] text-vb-fg">{isLinux ? "Отчёты" : "Автообновление и отчёты"}</span>
               <span className={cn("block truncate text-[12px]", loadError ? "text-vb-loss" : "text-vb-silver-faint")}>
                 {loadError ? "Не получилось прочитать" : summary(state) || "Загружаю…"}
               </span>

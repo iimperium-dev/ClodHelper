@@ -543,9 +543,14 @@ pub fn set(domain: &str, server: Option<&str>) -> Result<BrowserPolicyStatus, St
 mod tests {
     use super::*;
 
+    /// Linux: политик браузеров нет - домена нет ни у кого.
+    fn want(domain: &'static str) -> Option<&'static str> {
+        (!cfg!(target_os = "linux")).then_some(domain)
+    }
+
     #[test]
     fn domains_and_parse() {
-        assert_eq!(policy_domain("/Applications/Google Chrome.app"), Some("com.google.Chrome"));
+        assert_eq!(policy_domain("/Applications/Google Chrome.app"), want("com.google.Chrome"));
         assert_eq!(policy_domain("/Applications/Telegram.app"), None);
         let ok = r#"{"ok":true,"status":{"configured":true,"managed":true,"conflict":null,"auto_restore":true,"server":"127.0.0.1:8890","notice":null},"error":null}"#;
         assert!(parse(ok).unwrap().configured);
@@ -555,13 +560,13 @@ mod tests {
     #[test]
     fn windows_browsers_by_exe() {
         let d = policy_domain;
-        assert_eq!(d("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"), Some("com.google.Chrome"));
-        assert_eq!(d("C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"), Some("com.microsoft.Edge"));
+        assert_eq!(d("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"), want("com.google.Chrome"));
+        assert_eq!(d("C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"), want("com.microsoft.Edge"));
         assert_eq!(
             d("C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe"),
-            Some("com.brave.Browser")
+            want("com.brave.Browser")
         );
-        assert_eq!(d("C:\\Users\\u\\AppData\\Local\\Chromium\\Application\\CHROME.EXE"), Some("org.chromium.Chromium"));
+        assert_eq!(d("C:\\Users\\u\\AppData\\Local\\Chromium\\Application\\CHROME.EXE"), want("org.chromium.Chromium"));
         assert_eq!(d("C:\\Program Files\\Mozilla Firefox\\firefox.exe"), None);
         assert_eq!(d("D:\\Telegram Desktop\\Telegram.exe"), None);
     }

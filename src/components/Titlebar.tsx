@@ -1,6 +1,6 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Minus, Square, X } from "lucide-react";
-import { isWindows } from "../lib/platform";
+import { isLinux, isWindows } from "../lib/platform";
 import { NotificationBell } from "./NotificationBell";
 
 /*
@@ -16,10 +16,13 @@ import { NotificationBell } from "./NotificationBell";
   только drag-областью той же высоты.
 
   Linux: у окна родная рамка (tauri.linux.conf.json): кнопки и
-  перетаскивание - её, здесь только колокольчик, как на macOS.
+  перетаскивание - её, здесь только колокольчик, как на macOS. Без
+  колокольчика (мастер) полосы нет совсем: пустая была бы лишней.
 */
 export function Titlebar({ bell = true }: { bell?: boolean }) {
   const win = getCurrentWindow();
+
+  if (isLinux && !bell) return null;
 
   if (!isWindows) {
     return (

@@ -5,7 +5,7 @@ import { appsLaunch, appsRelaunch, checkProxy, claudeReach, proxiesPing, shimTes
 import { isRestartOffer } from "../lib/launch";
 import { causeOf } from "../lib/proxyCause";
 import { hostPort, loadGeoCache, saveGeoCache } from "../lib/proxyGeo";
-import { poolOnly, proxyStatesOf } from "../lib/status";
+import { poolOnly, proxyStatesOf, useStatus } from "../lib/status";
 import { Button } from "../components/Button";
 import { CountryFlag } from "../components/CountryFlag";
 import { PrivacySwitches } from "../components/PrivacySwitches";
@@ -52,6 +52,13 @@ const GENERIC_CAUSE =
 export function StepDone({ result, proxyUrl, privacy, onPrivacy, onFinish, onBack }: Props) {
   const [test, setTest] = useState<ShimTestResult>(result.test);
   const [rechecking, setRechecking] = useState(false);
+  // Общий статус окна прочитан ещё до мастера: без полного обновления
+  // «Обзор» после «Готово» показал бы «Мост не запустится сам», пока окно
+  // не спрячут и не покажут.
+  const { refresh } = useStatus();
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
   // Каждая проверка заново ищет причину и заново спрашивает сайт Claude.
   const [attempt, setAttempt] = useState(0);
   const ok = test.ok;

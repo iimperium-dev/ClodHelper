@@ -1461,6 +1461,8 @@ mod tests {
         }
     }
 
+    /// Linux: политик браузеров нет (policy_domain всегда None).
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn browsers_are_the_ones_policies_know() {
         for app in ["Google Chrome.app", "brave.exe", "msedge.exe", "Chromium.app"] {

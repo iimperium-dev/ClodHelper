@@ -379,6 +379,23 @@ test("linux: нет защиты от утечек и очистки Claude", as
   expect(errors).toEqual([]);
 });
 
+test("linux: в мастере нет «Сначала очистка», в настройках нет автообновления", async ({ page }) => {
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  await page.setViewportSize({ width: 700, height: 580 });
+  await page.goto("/mock.html?still&fresh&platform=linux");
+  await expect(page.getByText("Вставьте прокси").first()).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByRole("button", { name: /Свой за 15 минут/ })).toBeVisible();
+  await expect(page.getByRole("button", { name: /Сначала очистка/ })).toHaveCount(0);
+  await page.goto("/mock.html?still&platform=linux");
+  await expect(page.getByText("Мост активен").first()).toBeVisible({ timeout: 20_000 });
+  await go(page, "Настройки");
+  await page.getByRole("button", { name: /^Отчёты/ }).click();
+  await expect(page.getByRole("switch", { name: "Отправлять отчёты об ошибках" })).toBeVisible();
+  await expect(page.getByRole("switch", { name: "Обновлять автоматически" })).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
 test("windows: Claude - обычная строка с «Подключить», без отдельной панели", async ({ page }) => {
   await page.addInitScript(() => {
     (window as unknown as { __mockOverrides: unknown }).__mockOverrides = {

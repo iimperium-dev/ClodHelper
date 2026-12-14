@@ -852,8 +852,9 @@ fn setup_deep_link(app: &tauri::AppHandle) {
     // Схему в реестр пишет установщик; здесь - починка, если запись стёрли
     // или программу перенесли. Отладочная сборка запись не трогает, чтобы не
     // перехватить ссылки у установленной программы (CLOD_DEEPLINK_REGISTER=1
-    // - зарегистрировать и её). На macOS схема живёт в Info.plist.
-    #[cfg(not(target_os = "macos"))]
+    // - зарегистрировать и её). На macOS схема живёт в Info.plist, на Linux
+    // - в ярлыке из пакета .deb (MimeType и %u, src-tauri/linux).
+    #[cfg(windows)]
     if !cfg!(debug_assertions) || std::env::var("CLOD_DEEPLINK_REGISTER").is_ok_and(|v| v == "1") {
         if let Err(e) = dl.register_all() {
             tracing::warn!("deep-link: регистрация схемы: {e}");

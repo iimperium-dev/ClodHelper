@@ -903,6 +903,11 @@ pub fn launch_proxy_url(p: &AppProfile) -> String {
 
 /// Профиль - Chromium-браузер (Chrome, Edge, Brave, Chromium).
 pub fn is_chromium_browser(p: &AppProfile) -> bool {
+    // Linux: политик браузеров нет, домена политики нет ни у кого - браузер
+    // узнаём по имени программы (google-chrome, chromium, brave…).
+    #[cfg(target_os = "linux")]
+    return p.exe_path.as_deref().is_some_and(crate::browser_ext::is_chromium_browser);
+    #[cfg(not(target_os = "linux"))]
     p.exe_path.as_deref().and_then(crate::browser_policy::policy_domain).is_some()
 }
 
@@ -3009,8 +3014,14 @@ mod native_lookup_tests {
 
         let path = std::env::join_paths([b.clone(), root.join("missing"), a.clone(), b.clone()]).unwrap();
         let hits = which_in(&path, "node.exe");
-        assert_eq!(hits.len(), 2, "повторы PATH не дублируются: {hits:?}");
-        assert!(hits[0].starts_with(&*b.to_string_lossy()), "порядок PATH");
+        if cfg!(target_os = "linux") {
+            // Регистр в имени важен: NODE.EXE - другой файл.
+            assert_eq!(hits.len(), 1, "повторы PATH не дублируются: {hits:?}");
+            assert!(hits[0].starts_with(&*a.to_string_lossy()), "{hits:?}");
+        } else {
+            assert_eq!(hits.len(), 2, "повторы PATH не дублируются: {hits:?}");
+            assert!(hits[0].starts_with(&*b.to_string_lossy()), "порядок PATH");
+        }
         assert!(which_in(&path, "node.txt").is_empty(), "только .exe");
         let _ = std::fs::remove_dir_all(&root);
     }

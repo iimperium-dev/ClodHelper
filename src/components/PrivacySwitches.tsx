@@ -1,5 +1,6 @@
 import { Toggle } from "./Toggle";
 import { cn } from "../lib/cn";
+import { isLinux } from "../lib/platform";
 import type { PrivacyKey } from "../lib/types";
 
 export const PRIVACY_ITEMS: { key: PrivacyKey; title: string; hint: string }[] = [
@@ -39,7 +40,8 @@ interface Props {
   кликабельна (label), пояснение связано через aria-describedby.
 */
 export function PrivacySwitches({ values, onChange, keys, idPrefix = "privacy", dense, toggleSize = "md", className }: Props) {
-  const items = PRIVACY_ITEMS.filter((i) => !keys || keys.includes(i.key));
+  // Linux: пакет ставится только с паролем, тихого обновления нет - и переключателя тоже.
+  const items = PRIVACY_ITEMS.filter((i) => (!keys || keys.includes(i.key)) && !(isLinux && i.key === "auto_update"));
   return (
     <ul className={cn("divide-y divide-vb-border/60", className)}>
       {items.map((i) => {

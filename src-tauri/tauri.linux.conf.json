@@ -25,7 +25,8 @@
     "linux": {
       "deb": {
         "section": "net",
-        "depends": ["libayatana-appindicator3-1", "pkexec | policykit-1", "zenity"]
+        "depends": ["pkexec | policykit-1", "zenity", "xdg-utils"],
+        "desktopTemplate": "linux/clod-helper.desktop"
       }
     }
   }

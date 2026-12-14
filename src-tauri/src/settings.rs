@@ -1235,7 +1235,9 @@ pub fn auto_update_state(s: &Settings) -> AutoUpdateState {
     let configured = s.proxy_url.is_some() || !s.proxies.is_empty();
     AutoUpdateState {
         enabled: s.auto_update == Some(true),
-        offer: s.auto_update.is_none() && configured,
+        // Linux: пакет ставится только с паролем, тихого обновления нет -
+        // и предлагать нечего (auto_update::handles_silently).
+        offer: !cfg!(target_os = "linux") && s.auto_update.is_none() && configured,
     }
 }
 
@@ -1519,7 +1521,8 @@ mod tests {
         let fresh = Settings::default();
         assert_eq!(auto_update_state(&fresh), AutoUpdateState { enabled: false, offer: false }, "до мастера не предлагаем");
         let old = Settings { proxy_url: Some("http://1.2.3.4:80".into()), ..Settings::default() };
-        assert_eq!(auto_update_state(&old), AutoUpdateState { enabled: false, offer: true });
+        let offer = !cfg!(target_os = "linux");
+        assert_eq!(auto_update_state(&old), AutoUpdateState { enabled: false, offer });
         let declined = Settings { auto_update: Some(false), ..old.clone() };
         assert_eq!(auto_update_state(&declined), AutoUpdateState { enabled: false, offer: false });
         let on = Settings { auto_update: Some(true), ..old };
@@ -1540,7 +1543,8 @@ mod tests {
         let off = Settings { crash_reports: Some(false), usage_stats: Some(false), ..old };
         assert!(!crash_reports_on(&off) && !usage_stats_on(&off));
         let p = privacy_state(&off);
-        assert!(!p.crash_reports && !p.usage_stats && !p.auto_update && p.offer);
+        assert!(!p.crash_reports && !p.usage_stats && !p.auto_update);
+        assert_eq!(p.offer, !cfg!(target_os = "linux"), "Linux: тихого обновления нет - и предложения");
     }
 
     #[test]

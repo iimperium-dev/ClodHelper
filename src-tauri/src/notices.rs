@@ -29,7 +29,7 @@ pub struct Notice {
     /// Подпись кнопки со ссылкой; нет - «Подробнее».
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_label: Option<String>,
-    /// "windows" / "macos"; пусто - всем.
+    /// "windows" / "macos" / "linux"; пусто - всем.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub platforms: Vec<String>,
     /// Только для версий в диапазоне (включительно).
@@ -226,7 +226,7 @@ pub fn is_setup_media(key: &str) -> bool {
 /// сервер мог отдать только баннеры мастера (сервер, который его не знает,
 /// отдаёт всё, и лишнее отбрасывается здесь).
 fn setup_query(current: &str) -> String {
-    let os = if cfg!(target_os = "windows") { "windows" } else { "macos" };
+    let os = crate::telemetry::os_name();
     format!("/v1/notices?v={current}&os={os}&place=setup")
 }
 
@@ -291,7 +291,7 @@ pub struct NoticeItem {
 
 /// Подходит ли запись этой установке: платформа, версия, безопасная ссылка.
 fn applies(n: &Notice, current: &str) -> bool {
-    let os = if cfg!(target_os = "windows") { "windows" } else { "macos" };
+    let os = crate::telemetry::os_name();
     if !n.platforms.is_empty() && !n.platforms.iter().any(|p| p.eq_ignore_ascii_case(os)) {
         return false;
     }
@@ -451,7 +451,7 @@ async fn fetch_server(current: &str, au: bool) -> Result<Vec<Notice>, String> {
 
 /// Запрос рассылок сервера: версия, система и режим автообновления (au=1|0).
 fn server_notices_query(current: &str, au: bool) -> String {
-    let os = if cfg!(target_os = "windows") { "windows" } else { "macos" };
+    let os = crate::telemetry::os_name();
     format!("/v1/notices?v={current}&os={os}&au={}", u8::from(au))
 }
 
@@ -592,8 +592,14 @@ mod tests {
         ]}"#;
         let v = parse(text, "0.8.3").unwrap();
         let ids: Vec<&str> = v.iter().map(|n| n.id.as_str()).collect();
-        let os_specific = if cfg!(target_os = "windows") { "win" } else { "mac" };
-        assert_eq!(ids, vec!["b", os_specific, "a"], "новые сверху");
+        let expected = if cfg!(target_os = "windows") {
+            vec!["b", "win", "a"]
+        } else if cfg!(target_os = "macos") {
+            vec!["b", "mac", "a"]
+        } else {
+            vec!["b", "a"]
+        };
+        assert_eq!(ids, expected, "новые сверху");
         assert_eq!(v.iter().find(|n| n.id == "a").unwrap().link, None, "не-https ссылку выкидываем");
         assert_eq!(v[0].link.as_deref(), Some("https://t.me/x"));
         assert!(parse("{}", "0.8.3").unwrap().is_empty());
