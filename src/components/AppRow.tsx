@@ -22,6 +22,8 @@ export interface RowStatus {
   text: string;
   /** Длинная, но важная подпись (что идёт мимо прокси) - в две строки, не обрезается. */
   wrap?: boolean;
+  /** Тихая вторая строка под статусом (оговорка, не тревога). */
+  note?: string;
 }
 
 /** Действие строки (главная кнопка или пункт меню «…»). */
@@ -162,6 +164,11 @@ export function AppRow({
                 {sub.tone === "warn" && <AlertCircle className={cn("h-3 w-3 shrink-0", sub.wrap && "mt-[3px]")} />}
                 <span className={sub.wrap ? "min-w-0" : "truncate"}>{sub.text}</span>
               </div>
+              {sub.note && (
+                <div className="mt-px truncate text-[11.5px] text-vb-silver-faint" data-testid="row-note">
+                  {sub.note}
+                </div>
+              )}
             </div>
 
             {editing ? (

@@ -22,6 +22,8 @@ pub const POLICY_KEY: &str = r"SOFTWARE\Policies\Microsoft\Edge\WebView2\Additio
 const PARENT_KEY: &str = r"SOFTWARE\Policies\Microsoft\Edge\WebView2";
 /// Запись владения: имя - как у значения политики, данные - что записали.
 pub const OWNER_KEY: &str = r"SOFTWARE\ClodHelper\WebView2Args";
+/// Ключ Clod Helper в HKLM: пустой после снятия - убираем и его.
+const OWNER_PARENT: &str = r"SOFTWARE\ClodHelper";
 
 /// Переменные движка. Заданная (у пользователя или в системе) может
 /// подменить движок или его аргументы - настройка тогда не сработает.
@@ -36,9 +38,26 @@ pub const ENV_VARS: [&str; 5] = [
 /// Входы моста, которые может указывать наша настройка.
 const BRIDGE_PORTS: std::ops::RangeInclusive<u16> = 8887..=8899;
 
-/// Чужое значение под тем же именем.
-pub const FOREIGN_TEXT: &str =
-    "Другая программа уже задала настройки для таких приложений. Прокси не включится";
+/// Чужое значение под тем же именем (ответ процесса с правами: имени
+/// программы он не знает).
+pub const FOREIGN_TEXT: &str = "Другая программа уже задала свою настройку. Clod Helper её не трогает";
+
+/// Чужая настройка этой программы.
+pub fn foreign_text(name: &str) -> String {
+    format!("Другая программа уже задала {name} свою настройку. Clod Helper её не трогает, поэтому прокси не включится")
+}
+
+/// Задана переменная движка Windows - она главнее настройки.
+pub fn env_text(name: &str) -> String {
+    format!("В Windows задана настройка, которая перебивает прокси для {name}. Clod Helper её не трогает")
+}
+
+pub fn conflict_text(name: &str, conflict: Option<Conflict>) -> String {
+    match conflict {
+        Some(Conflict::Env) => env_text(name),
+        _ => foreign_text(name),
+    }
+}
 /// Отказ в окне прав.
 pub const DENIED_TEXT: &str = "Разрешение не дано";
 
@@ -146,7 +165,7 @@ pub fn apply(store: &dyn RegStore, set: &[(String, String)], remove: &[String]) 
         }
     }
     if !remove.is_empty() {
-        for key in [POLICY_KEY, PARENT_KEY, OWNER_KEY] {
+        for key in [POLICY_KEY, PARENT_KEY, OWNER_KEY, OWNER_PARENT] {
             let _ = store.remove_key_if_empty(key);
         }
     }
@@ -185,6 +204,15 @@ mod os {
         status_in(&crate::win::HiveStore::machine(), env_conflict(), name, port)
     }
 
+    /// Наше значение под этим именем стоит (на любой вход моста).
+    pub fn has_ours(name: &str) -> bool {
+        let store = crate::win::HiveStore::machine();
+        match store.read(POLICY_KEY, name) {
+            RegValue::Str(v) => is_ours(&store, name, &v),
+            _ => false,
+        }
+    }
+
     /// Имена наших значений в политике (для «Вернуть как было» и проверки
     /// при запуске).
     pub fn our_names() -> Vec<String> {
@@ -195,6 +223,9 @@ mod os {
         key.enum_values()
             .flatten()
             .map(|(name, _)| name)
+            // Имя не нашей формы («*», с пробелом) снять нельзя: «Вернуть
+            // как было» спотыкалась бы о него всегда.
+            .filter(|name| valid_name(name))
             .filter(|name| match store.read(POLICY_KEY, name) {
                 RegValue::Str(v) => is_ours(&store, name, &v),
                 _ => false,
@@ -206,6 +237,10 @@ mod os {
     pub fn set(set: Vec<(String, String)>, remove: Vec<String>) -> Result<(), String> {
         if set.iter().any(|(n, a)| !valid_name(n) || parse_args(a).is_none()) || remove.iter().any(|n| !valid_name(n)) {
             return Err("Некорректная настройка прокси".into());
+        }
+        if !set.is_empty() {
+            // Значение в HKLM - для всех пользователей этого компьютера.
+            tracing::info!("настройка прокси программ из магазина (для всех пользователей ПК): {:?}", set);
         }
         let request = crate::elevate::Request::WebView2Args { set, remove };
         let outcome = crate::elevate::run("webview2-args", &request)?;
@@ -220,11 +255,16 @@ mod os {
 }
 
 #[cfg(target_os = "windows")]
-pub use os::{our_names, set, status};
+pub use os::{has_ours, our_names, set, status};
 
 #[cfg(not(target_os = "windows"))]
 pub fn status(_name: &str, _port: u16) -> (State, Option<Conflict>) {
     (State::NeedsApply, None)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn has_ours(_name: &str) -> bool {
+    false
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -287,6 +327,7 @@ mod tests {
         assert_eq!(r.read(OWNER_KEY, WA), RegValue::Absent);
         let w = r.writes.borrow();
         assert!(w.contains(&format!("prune:{POLICY_KEY}")) && w.contains(&format!("prune:{PARENT_KEY}")));
+        assert!(w.contains(&format!("prune:{OWNER_PARENT}")), "пустой ключ Clod Helper тоже уходит");
     }
 
     #[test]
@@ -363,6 +404,21 @@ mod tests {
         *r.fail_write.borrow_mut() = format!("{OWNER_KEY}|{WA}");
         assert!(apply(&r, &[(WA.into(), args_for(8889))], &[]).is_err());
         assert_eq!(r.read(POLICY_KEY, WA), RegValue::Absent, "без записи владения значение не пишется");
+    }
+
+    #[test]
+    fn conflict_texts_name_the_program() {
+        assert_eq!(
+            conflict_text("WhatsApp", Some(Conflict::Foreign)),
+            "Другая программа уже задала WhatsApp свою настройку. Clod Helper её не трогает, поэтому прокси не включится"
+        );
+        assert_eq!(
+            conflict_text("WhatsApp", Some(Conflict::Env)),
+            "В Windows задана настройка, которая перебивает прокси для WhatsApp. Clod Helper её не трогает"
+        );
+        for t in [foreign_text("X"), env_text("X"), FOREIGN_TEXT.to_string()] {
+            assert!(!t.contains('\u{2014}') && !t.contains('\u{2013}'), "{t}");
+        }
     }
 
     #[test]

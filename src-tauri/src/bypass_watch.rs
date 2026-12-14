@@ -94,6 +94,13 @@ pub fn toast_text(names: &[String], restart: bool) -> (String, &'static str) {
     (title, sub)
 }
 
+/// Клик по уведомлению только открывает Clod Helper, без перезапуска:
+/// браузер (вкладки), окно на движке Edge из магазина (в нём может идти
+/// звонок, а без настройки Windows перезапуск не поможет).
+fn opens_window(p: &AppProfile) -> bool {
+    crate::apps::is_chromium_browser(p) || crate::store_apps::opens_window_instead(p)
+}
+
 /// Есть ли что проверять: подключённое приложение, кроме браузеров «только
 /// сайты» (их не проверяем вовсе, см. browser_direct_by_design).
 fn any_to_check(profiles: &[AppProfile]) -> bool {
@@ -126,9 +133,7 @@ pub fn check(app: &AppHandle, watch: &mut Watch) {
         .filter_map(|id| s.app_profiles.iter().find(|p| &p.id == id).map(|p| p.name.clone()))
         .collect();
     tracing::info!("мимо моста после открытия не через программу: {}", ids.join(", "));
-    let restart = !ids
-        .iter()
-        .any(|id| s.app_profiles.iter().any(|p| &p.id == id && crate::apps::is_chromium_browser(p)));
+    let restart = !ids.iter().any(|id| s.app_profiles.iter().any(|p| &p.id == id && opens_window(p)));
     let (title, sub) = toast_text(&names, restart);
     let id = format!("{TOAST_PREFIX}{}", ids.join(","));
     crate::update_notify::show_toast_text(app, &id, &title, sub);
@@ -147,9 +152,9 @@ pub fn relaunch_from_toast(app: &AppHandle, id: &str) {
     let app = app.clone();
     std::thread::spawn(move || {
         let profiles = crate::settings::load_with_presets().app_profiles;
-        // Среди названных есть браузер: не закрываем его с вкладками, а
-        // открываем Clod Helper - там статус и кнопка «Перезапустить».
-        if ids.iter().any(|id| profiles.iter().any(|p| &p.id == id && crate::apps::is_chromium_browser(p))) {
+        // Среди названных есть браузер или окно на движке Edge: не закрываем
+        // его, а открываем Clod Helper - там статус и кнопка.
+        if ids.iter().any(|id| profiles.iter().any(|p| &p.id == id && opens_window(p))) {
             crate::show_main_window(&app);
             return;
         }
@@ -265,6 +270,19 @@ mod tests {
         assert!(browser_direct_by_design(&chrome), "только сайты: прямые соединения - норма");
         chrome.full_proxy = Some(true);
         assert!(!browser_direct_by_design(&chrome), "весь трафик: мимо моста - повод сказать");
+    }
+
+    /// WhatsApp из магазина: уведомление не закрывает его (звонок), а
+    /// открывает Clod Helper.
+    #[test]
+    fn store_window_is_never_closed_from_the_toast() {
+        let mut wa = profile("custom-3", true);
+        wa.builtin = false;
+        wa.kind = crate::apps::LaunchKind::Msix;
+        wa.exe_path = None;
+        wa.app_id = Some("Nope.NotInstalled_abcdefghijklm!App".into());
+        assert!(opens_window(&wa), "способ неизвестен - не закрываем");
+        assert!(!opens_window(&profile("codex", true)));
     }
 
     #[test]

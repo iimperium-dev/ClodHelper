@@ -56,18 +56,28 @@ pub fn store_domains(s: &Settings) -> Vec<&'static str> {
     v
 }
 
-/// Назначения «сервис → прокси» доменами: домен → индекс пула.
+/// Назначения «сервис → прокси» доменами: домен → индекс пула. Группа
+/// программы из магазина - только пока её строка в списке: иначе её адреса
+/// мост не трогает.
 pub fn assignment_domains(s: &Settings) -> BTreeMap<String, usize> {
     let pool_len = settings::effective_proxies(s).len();
+    let listed = store_domains(s);
     let mut out = BTreeMap::new();
     for (group, idx) in &s.proxy_assignments {
         if *idx >= pool_len {
             continue;
         }
-        let domains = crate::tasks::SERVICE_GROUPS
-            .iter()
-            .find(|(g, _)| g == group)
-            .map_or_else(|| crate::store_apps::group_domains(group), |(_, d)| *d);
+        let domains: &[&str] = match crate::tasks::SERVICE_GROUPS.iter().find(|(g, _)| g == group) {
+            Some((_, d)) => d,
+            None => {
+                let d = crate::store_apps::group_domains(group);
+                if d.iter().any(|x| listed.contains(x)) {
+                    d
+                } else {
+                    &[]
+                }
+            }
+        };
         for d in domains {
             out.insert((*d).to_string(), *idx);
         }

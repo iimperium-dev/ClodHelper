@@ -25,6 +25,8 @@ import {
   appsList,
   appsRelaunch,
   appsRemove,
+  appsStoreOrphans,
+  appsStoreOrphansClear,
   appsStoreRouteApply,
   appsTraffic,
   claudeProxyDisable,
@@ -38,6 +40,7 @@ import type {
   AppProfileStatus,
   AppTraffic,
   ClaudeProxyStatus,
+  StoreOrphan,
   StoreRow,
   TelegramStatus,
 } from "../lib/types";
@@ -61,6 +64,9 @@ const TELEGRAM_ID = "telegram";
 const RESTART_CLAUDE = isMac
   ? "Перезапустите Claude Desktop (Cmd+Q и открыть снова)."
   : "Перезапустите Claude Desktop (закройте его через значок в трее и откройте снова).";
+
+/** «Перезапустить WhatsApp?»: что будет. */
+const STORE_RESTART_NOTE = "Закроется и откроется снова. Идущий звонок прервётся";
 
 /** Общая часть статуса: что показывают живые соединения процесса. */
 function trafficStatus(t: AppTraffic | undefined, idle: string): RowStatus {
@@ -181,6 +187,30 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
   const load = useCallback(async () => {
     setApps(await appsList().catch(() => []));
   }, []);
+
+  // Наша настройка Windows осталась без строки (или без моста): программа
+  // ходит в мост, а снять настройку из её строки уже нельзя.
+  const [orphans, setOrphans] = useState<StoreOrphan[]>([]);
+  const [orphanBusy, setOrphanBusy] = useState(false);
+  const [orphanError, setOrphanError] = useState<string | null>(null);
+  const loadOrphans = useCallback(() => {
+    if (isMac) return;
+    appsStoreOrphans()
+      .then((o) => setOrphans(o ?? []))
+      .catch(() => {});
+  }, []);
+  useEffect(loadOrphans, [loadOrphans]);
+  const clearOrphans = async () => {
+    setOrphanBusy(true);
+    setOrphanError(null);
+    try {
+      setOrphans((await appsStoreOrphansClear(orphans.map((o) => o.id))) ?? []);
+    } catch (e) {
+      setOrphanError(String(e).replace(/^Error:\s*/i, ""));
+    } finally {
+      setOrphanBusy(false);
+    }
+  };
 
   // Настоящие иконки программ - и своих, и встроенных (у приложений Store -
   // логотип из пакета); если иконку не достать - первая буква имени.
@@ -462,7 +492,8 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
     if (s.route !== "webview" || s.state === "missing") return null;
     const running = !!t?.running;
     if (s.state === "conflict") {
-      return { status: { tone: "warn", text: "Мешает настройка другой программы" }, action: null, menu };
+      const text = s.conflict === "env" ? "Мешает настройка Windows" : "Мешает настройка другой программы";
+      return { status: { tone: "warn", text }, action: null, menu };
     }
     if (s.forbidden) {
       return {
@@ -493,7 +524,7 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
               askRestart(app.id);
               return null;
             }
-            return `Готово. ${app.name} пойдёт через прокси при любом запуске`;
+            return "Готово";
           },
         },
         menu,
@@ -501,35 +532,30 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
     }
     // Настройка стоит. Мост стоит - программе некуда идти.
     if (pause.paused) {
-      return {
-        status: { tone: running ? "warn" : "muted", text: `Пока прокси на паузе, ${app.name} без связи`, wrap: true },
-        action: null,
-        menu,
-      };
+      return { status: { tone: running ? "warn" : "muted", text: `На паузе ${app.name} без связи` }, action: null, menu };
     }
     if (bridgeDown) {
-      return {
-        status: { tone: running ? "warn" : "muted", text: `Мост остановлен, ${app.name} без связи`, wrap: true },
-        action: null,
-        menu,
-      };
+      return { status: { tone: running ? "warn" : "muted", text: `Мост стоит, ${app.name} без связи` }, action: null, menu };
     }
-    if (!running) return { status: { tone: "ok", text: "Через прокси при любом запуске" }, action: null, menu };
+    const idle = "Настроен · откроется через мост";
+    if (!running) return { status: { tone: "muted", text: idle }, action: null, menu };
     const restart: RowAction = { label: "Перезапустить", run: () => askRestart(app.id) };
     // Открыт до настройки: всё идёт напрямую.
     if (t && t.via_bridge === 0 && t.direct > 0) {
-      return { status: { tone: "warn", text: "Открыт без прокси" }, action: restart, menu };
+      return { status: { tone: "warn", text: "Открыт до настройки - идёт мимо моста", wrap: true }, action: restart, menu };
     }
     if (t && t.via_bridge > 0) {
       return {
-        status: s.calls_direct
-          ? { tone: "ok", text: "Сообщения через прокси. Звонки могут идти напрямую", wrap: true }
-          : { tone: "ok", text: trafficText(t).text ?? "Через мост" },
+        status: {
+          tone: "ok",
+          text: trafficText(t).text ?? "Через мост",
+          note: s.calls_direct ? "Звонки могут идти напрямую" : undefined,
+        },
         action: null,
         menu,
       };
     }
-    return { status: trafficStatus(t, "Через прокси при любом запуске"), action: null, menu };
+    return { status: trafficStatus(t, idle), action: null, menu };
   };
 
   // «Перезапустить» у программы из магазина - в два клика: закроется окно,
@@ -537,9 +563,9 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
   const [restartAsk, setRestartAsk] = useState<{ id: string; name: string; busy: boolean; error: string | null } | null>(
     null,
   );
-  const askRestart = (id: string) => {
+  const askRestart = (id: string, name?: string) => {
     const app = apps?.find((a) => a.id === id);
-    setRestartAsk({ id, name: app?.name ?? "", busy: false, error: null });
+    setRestartAsk({ id, name: name ?? app?.name ?? "", busy: false, error: null });
   };
   const confirmRestart = async () => {
     const ask = restartAsk;
@@ -559,6 +585,7 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
       setApps(await appsRemove(id));
       // Telegram и Claude теряют и защиту от утечек - перечитать их статус.
       void loadSetup();
+      loadOrphans();
     } catch (e) {
       void load();
       throw e;
@@ -583,7 +610,7 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
     // Вопрос - сразу; что ещё снимется, дописываем, когда узнаем (статус
     // защиты может идти секунду: он проверяет соединение).
     setRemoveAsk({ id, name: app.name, note: null, busy: false, error: null });
-    const note = await removeNote(id, app.installed, app.store);
+    const note = await removeNote(id, app.installed, app.store, app.name, !!traffic[id]?.running);
     if (seq !== askSeq.current || !note) return;
     setRemoveAsk((r) => (r?.id === id ? { ...r, note } : r));
   };
@@ -613,7 +640,7 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
       <ConfirmRow
         icon={icon}
         text={`Перезапустить ${restartAsk.name}?`}
-        note="Окно закроется и сразу откроется через прокси"
+        note={STORE_RESTART_NOTE}
         wrap
         calm
         confirmLabel="Перезапустить"
@@ -719,10 +746,17 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
             const list = await appsAddCustom(name, path);
             setApps(list);
             setAdding(false);
-            void loadTraffic();
             // Новая строка (или вернувшаяся из убранных) - подсветить.
             const fresh = list.find((a) => isChosen(a) && !before.has(a.id));
             if (fresh) setAdded({ id: fresh.id, n: -Date.now() });
+            const now = await appsTraffic().catch(() => [] as AppTraffic[]);
+            setTraffic(Object.fromEntries(now.map((t) => [t.id, t])));
+            fastTicks.current = FAST_TICKS;
+            // Окно на движке Edge уже открыто: настройка Windows подхватится
+            // только после перезапуска - спрашиваем сразу.
+            if (fresh?.store?.route === "webview" && fresh.store.state === "ready" && now.some((t) => t.id === fresh.id && t.running)) {
+              askRestart(fresh.id, fresh.name);
+            }
           }}
           onClose={() => setAdding(false)}
         />
@@ -745,6 +779,26 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
           >
             <X className="h-3.5 w-3.5" aria-hidden />
           </button>
+        </div>
+      )}
+
+      {orphans.length > 0 && (
+        <div
+          role="alert"
+          data-testid="store-orphans"
+          className="mt-4 flex items-start gap-2.5 rounded-xl border border-vb-warn/30 bg-vb-warn/[0.06] px-3.5 py-2.5 text-[13px] leading-snug text-vb-silver"
+        >
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-vb-warn" aria-hidden />
+          <span className="min-w-0 flex-1">
+            {orphans.some((o) => !o.bridge)
+              ? `${orphanNames(orphans)} без связи: настройка ведёт в мост, а моста нет`
+              : `Осталась настройка прокси для ${orphanNames(orphans)}, а в списке ${orphans.length > 1 ? "их" : "его"} нет`}
+            {orphanError && <span className="mt-1 block text-[12px] text-vb-loss">{orphanError}</span>}
+          </span>
+          <Button size="sm" variant="secondary" onClick={() => void clearOrphans()} disabled={orphanBusy}>
+            {orphanBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+            Снять настройку
+          </Button>
         </div>
       )}
 
@@ -826,6 +880,19 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
               await removeApp(app.id);
               setSettingsId(null);
             }}
+            running={!!(app && traffic[app.id]?.running)}
+            onStoreGrant={
+              app?.store?.route === "webview" && (app.store.state === "needs_apply" || app.store.state === "stale")
+                ? async () => {
+                    setGranting(app.id);
+                    try {
+                      setApps(await after(appsStoreRouteApply(app.id)));
+                    } finally {
+                      setGranting(null);
+                    }
+                  }
+                : undefined
+            }
             onRelaunch={() =>
               app ? after(appsRelaunch(app.id)).then(() => clearPending(app.id)) : Promise.resolve()
             }
@@ -846,6 +913,11 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
       })()}
     </motion.div>
   );
+}
+
+/** «WhatsApp», «WhatsApp и Slack». */
+function orphanNames(list: StoreOrphan[]): string {
+  return list.map((o) => o.name).join(" и ");
 }
 
 /** Переключатель вида - сегмент в духе iOS: подложка перетекает пружиной. */

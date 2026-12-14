@@ -232,7 +232,18 @@ export interface StoreRow {
   blocked: number[];
   /** Выбранный сейчас прокси не пускает программу. */
   forbidden: boolean;
+  /** Наша настройка Windows стоит (снять её - окно прав). */
+  ours: boolean;
   why?: "container" | "no_method";
+}
+
+/** Наша настройка Windows без своей строки (mirror store_apps::Orphan). */
+export interface StoreOrphan {
+  /** AppID программы. */
+  id: string;
+  name: string;
+  /** Мост на месте (иначе программа без связи). */
+  bridge: boolean;
 }
 
 export type ShortcutTarget = "desktop" | "start_menu";

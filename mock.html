@@ -179,18 +179,23 @@
   Ярлыки «<приложение> (proxy)» на стенде есть всегда.
   window.__restoreRuns - вызовы restore_run. Запуск моста (shim_start, мастер) снимает отметку.
   Программы из магазина Windows (1.1.0f): с ?platform=win поиск «Своя программа» находит WhatsApp (спросит
-  разрешение Windows; находится и по «вацап», «ватсап», «вотсап»), Калькулятор (тихая строка «пока нельзя»)
-  и Slack (магазинная программа на Electron, добавляется сразу). Без ?platform=win (Mac) WhatsApp находится
-  тихой строкой «На Mac эту программу пока нельзя пустить через прокси». WhatsApp, добавленный поиском, -
-  строка «Нужно разрешение Windows» с «Разрешить» (apps_store_route_apply, окно прав - 0,6 с), он открыт
-  без прокси, поэтому после разрешения строка спрашивает «Перезапустить WhatsApp?».
-  ?wa=ask|ready|direct|closed|conflict|forbidden (с ?platform=win) - WhatsApp уже в списке (custom-2):
-  ждёт разрешения и открыт напрямую / настроен и идёт через мост / настроен, но открыт до настройки
-  («Открыт без прокси» и «Перезапустить» с вопросом) / настроен и закрыт / чужая настройка Windows /
-  первый прокси не пускает WhatsApp (403 PROXY_TARGET_FORBIDDEN): «Выбрать другой» открывает настройки.
+  разрешение Windows; находится и по «вацап», «ватсап», «вотсап»), Калькулятор и Камеру (тихие строки
+  «пока нельзя»: только на запрос от трёх букв с начала имени, внизу, не больше двух) и Slack (магазинная
+  программа на Electron, добавляется сразу). Без ?platform=win (Mac) WhatsApp находится тихой строкой
+  «Пока нельзя пустить через прокси». Клик по WhatsApp в поиске сразу спрашивает разрешение Windows (окно
+  прав - 0,6 с): отказ - ничего не добавлено, согласие - строка готова, а раз он открыт без прокси -
+  сразу вопрос «Перезапустить WhatsApp?».
+  ?wa=ask|ready|direct|closed|conflict|envconflict|forbidden (с ?platform=win) - WhatsApp уже в списке
+  (custom-2): ждёт разрешения и открыт напрямую / настроен и идёт через мост / настроен, но открыт до
+  настройки («Открыт до настройки - идёт мимо моста» и «Перезапустить» с вопросом) / настроен и закрыт /
+  чужая настройка / переменная движка Windows / первый прокси не пускает WhatsApp (403
+  PROXY_TARGET_FORBIDDEN): «Выбрать другой» открывает настройки.
   ?storeforbidden - так же не пускает первый прокси у WhatsApp, добавленного поиском. ?storefail - отказ в
-  окне прав («Разрешение не дано»); ?storehold - окно прав ждёт window.__storeRelease(). window.__storeApplied - вызовы apps_store_route_apply,
-  window.__storeAdded - AppID, добавленные поиском.
+  окне прав («Разрешение не дано»); ?storeconflict - у WhatsApp, добавляемого поиском, чужая настройка;
+  ?storehold - окно прав ждёт window.__storeRelease(). window.__storeApplied - вызовы apps_store_route_apply,
+  window.__storeAdded - AppID, добавленные поиском. ?waorphan[=nobridge] - наша настройка WhatsApp осталась
+  без строки (или без моста): плашка «Снять настройку» (apps_store_orphans_clear, окно прав).
+  window.__storeProbed - вызовы apps_store_probe.
   Используется тестами tests/ui (Playwright).
 -->
 <script>
@@ -359,6 +364,8 @@
     ? [
         { name: "WhatsApp", path: WA_AUMID, store: "ask", icon: ICO("#8ef0a8", "#1fa855"), aliases: WA_ALIASES },
         { name: "Калькулятор", path: "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", store: "no", why: "container", icon: ICO("#a9b4c0", "#4a5563") },
+        { name: "Камера", path: "Microsoft.WindowsCamera_8wekyb3d8bbwe!App", store: "no", why: "container", icon: ICO("#9aa6b4", "#3f4a58") },
+        { name: "Блокнот", path: "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App", store: "no", why: "no_method", icon: ICO("#c7cdd4", "#59636e") },
         { name: "Slack", path: "91750D7E.Slack_8she8kybcnzg4!Slack", store: "ok", icon: ICO("#f6c77a", "#6b2f7f") },
       ]
     : [{ name: "WhatsApp", path: "/Applications/WhatsApp.app", store: "no", why: "mac", icon: ICO("#8ef0a8", "#1fa855"), aliases: WA_ALIASES }];
@@ -367,16 +374,25 @@
     "91750D7E.Slack_8she8kybcnzg4!Slack": { route: "exe", calls_direct: false, exe: "slack.exe" },
   };
   for (const f of STORE_FOUND) APP_ICONS[f.path] = f.icon;
-  const storeRow = (over) => ({ route: "webview", state: "needs_apply", calls_direct: true, group: "whatsapp", blocked: [], forbidden: false, ...over });
+  const storeRow = (over) => ({ route: "webview", state: "needs_apply", calls_direct: true, group: "whatsapp", blocked: [], forbidden: false, ours: false, ...over });
   const waMode = win ? params.get("wa") : null;
   const WA_BLOCKED = params.has("storeforbidden") || waMode === "forbidden" ? [0] : [];
+  // Тексты отказа - как webview2_route::foreign_text / env_text.
+  const foreignText = (name) => `Другая программа уже задала ${name} свою настройку. Clod Helper её не трогает, поэтому прокси не включится`;
+  const envText = (name) => `В Windows задана настройка, которая перебивает прокси для ${name}. Clod Helper её не трогает`;
   if (waMode) {
-    const state = waMode === "ask" ? "needs_apply" : waMode === "conflict" ? "conflict" : "ready";
+    const conflict = waMode === "conflict" ? "foreign" : waMode === "envconflict" ? "env" : null;
+    const state = waMode === "ask" ? "needs_apply" : conflict ? "conflict" : "ready";
     apps.push(app("custom-2", "WhatsApp", "msix", false, WA_AUMID, {
       process_names: ["WhatsApp.Root.exe"],
-      store: storeRow({ state, blocked: WA_BLOCKED, ...(waMode === "conflict" ? { conflict: "foreign" } : {}) }),
+      store: storeRow({ state, blocked: WA_BLOCKED, ours: state === "ready", ...(conflict ? { conflict } : {}) }),
     }));
   }
+  // ?waorphan - наша настройка WhatsApp без строки (=nobridge - и без моста).
+  let storeOrphans = win && params.has("waorphan")
+    ? [{ id: WA_AUMID, name: "WhatsApp", bridge: params.get("waorphan") !== "nobridge" }]
+    : [];
+  window.__storeProbed = [];
   // Как store_apps::next_custom_id: наибольший номер + 1 (убранные не дают повторов).
   const nextCustomId = () =>
     `custom-${Math.max(0, ...apps.map((a) => Number(/^custom-(\d+)$/.exec(a.id)?.[1] ?? 0))) + 1}`;
@@ -580,7 +596,7 @@
   // ?wa=... - соединения WhatsApp: открыт напрямую (до настройки, чужая настройка), через мост, закрыт.
   if (waMode) {
     const t = { id: "custom-2", running: waMode !== "closed", via_bridge: 0, direct: 0, proxy_extension: null };
-    if (waMode === "ask" || waMode === "direct" || waMode === "conflict") t.direct = 7;
+    if (waMode === "ask" || waMode === "direct" || waMode === "conflict" || waMode === "envconflict") t.direct = 7;
     if (waMode === "ready") t.via_bridge = 5;
     R.apps_traffic.push(t);
   }
@@ -1084,6 +1100,11 @@
       if (cmd === "clear_global_proxy_env") return (R.global_proxy_env = { present: false, points_to_bridge: false, values: [] });
       if (cmd === "bridge_set_route_mode") { health.mode = args.mode; return null; }
       if (cmd === "browser_policy_status") return args.id === "custom-1" ? structuredClone(R.browser_policy_status) : null;
+      if (cmd === "apps_remove" && apps.find((x) => x.id === args.id)?.store?.ours) {
+        // Своя настройка Windows снимается окном прав; отказ - строка остаётся.
+        await wait(params.has("still") ? 60 : 600);
+        if (params.has("storefail")) throw "Разрешение не дано";
+      }
       if (cmd === "apps_remove") {
         // Как бэкенд: убранные Telegram и Claude теряют и защиту от утечек.
         const guard = { telegram: "telegram", "claude-desktop": "claude" }[args.id];
@@ -1104,8 +1125,15 @@
         const back = apps.filter((a) => a.hidden && a.name.toLowerCase().includes(q)).map((a) => ({ name: a.name, path: a.location }));
         // Программы из магазина: по имени и по русским названиям (от 3 букв), как store_apps::alias_needles.
         const alias = (f) => q.length >= 3 && (f.aliases || []).some((a) => a.startsWith(q) || q.startsWith(a));
-        const store = STORE_FOUND.filter((f) => f.name.toLowerCase().includes(q) || alias(f)).map(({ aliases, ...f }) => f);
-        return [...back, ...R.apps_search.filter((f) => f.name.toLowerCase().includes(q)), ...store];
+        const starts = (f) => f.name.toLowerCase().split(/[ .\-_]/).some((w) => w.startsWith(q)) || alias(f);
+        const hit = (f) => f.name.toLowerCase().includes(q) || alias(f);
+        const strip = ({ aliases, ...f }) => f;
+        // Как apps::pick_found: что можно добавить - наверху; «пока нельзя» - внизу, не больше двух
+        // и только на запрос от трёх букв с начала имени или слова.
+        const ok = STORE_FOUND.filter((f) => f.store !== "no" && hit(f)).map(strip);
+        const muted = q.length >= 3 ? STORE_FOUND.filter((f) => f.store === "no" && starts(f)).slice(0, 2).map(strip) : [];
+        const top = [...back, ...R.apps_search.filter((f) => f.name.toLowerCase().includes(q)), ...ok];
+        return [...top.slice(0, 6 - muted.length), ...muted];
       }
       // Программа из магазина ведёт окно через прокси: одно окно прав Windows.
       // ?storefail - отказ в окне прав.
@@ -1116,11 +1144,27 @@
         else await wait(params.has("still") ? 300 : 600);
         const a = apps.find((x) => x.id === args.id);
         if (!a || !a.store) throw "Нет такой программы";
-        if (a.store.state === "conflict") throw "Другая программа уже задала настройки для таких приложений. Прокси не включится";
+        if (a.store.state === "conflict") throw a.store.conflict === "env" ? envText(a.name) : foreignText(a.name);
         if (params.has("storefail")) throw "Разрешение не дано";
         a.store.state = "ready";
+        a.store.ours = true;
         return structuredClone(shownApps(apps));
       }
+      // Проверка прокси после смены в настройках: выбор не меняется, только пометки.
+      if (cmd === "apps_store_probe") {
+        window.__storeProbed.push(args.id);
+        await wait(params.has("still") ? 30 : 200);
+        return structuredClone(shownApps(apps));
+      }
+      if (cmd === "apps_store_orphans") return structuredClone(storeOrphans);
+      if (cmd === "apps_store_orphans_clear") {
+        await wait(params.has("still") ? 60 : 600);
+        if (params.has("storefail")) throw "Разрешение не дано";
+        storeOrphans = storeOrphans.filter((o) => !args.ids.includes(o.id));
+        return structuredClone(storeOrphans);
+      }
+      // Кто без моста без связи: строки из магазина с нашей настройкой.
+      if (cmd === "apps_store_bridge_only") return apps.filter((a) => !a.hidden && a.store?.ours).map((a) => a.name);
       if (cmd === "apps_add_custom") {
         // Программа из магазина (AppID): строка msix со своим способом. «Пока нельзя» - отказ.
         const found = STORE_FOUND.find((f) => f.path === args.exePath);
@@ -1128,15 +1172,22 @@
           throw found.why === "mac" ? "На Mac эту программу пока нельзя пустить через прокси" : "Эту программу пока нельзя пустить через прокси";
         }
         if (found && !apps.some((x) => x.location === found.path)) {
-          window.__storeAdded.push(found.path);
           const route = STORE_ROUTE[found.path];
-          const id = nextCustomId();
           const webview = route.route === "webview";
+          // Окно на движке Edge: сначала окно прав Windows, строка - только после согласия.
+          if (webview) {
+            if (params.has("storehold")) await new Promise((r) => (window.__storeRelease = r));
+            else await wait(params.has("still") ? 60 : 600);
+            if (params.has("storeconflict")) throw foreignText(found.name);
+            if (params.has("storefail")) throw "Разрешение не дано";
+          }
+          window.__storeAdded.push(found.path);
+          const id = nextCustomId();
           apps.push(app(id, found.name, "msix", false, found.path, {
             process_names: [route.exe],
-            store: storeRow({ route: route.route, calls_direct: route.calls_direct, group: route.group, state: webview ? "needs_apply" : "ready", blocked: route.group ? WA_BLOCKED : [] }),
+            store: storeRow({ route: route.route, calls_direct: route.calls_direct, group: route.group, state: "ready", ours: webview, blocked: route.group ? WA_BLOCKED : [] }),
           }));
-          // WhatsApp открыт - напрямую, пока Windows не разрешила настройку.
+          // WhatsApp уже открыт - напрямую, пока его не перезапустили.
           if (webview) R.apps_traffic.push({ id, running: !params.has("noapps"), via_bridge: 0, direct: 7, proxy_extension: null });
           return structuredClone(shownApps(apps));
         }
@@ -1207,6 +1258,7 @@
         (window.__relaunched ||= []).push(args.id);
         if (params.has("relaunchfail")) throw "Claude Desktop не закрылся - закройте его и нажмите «Открыть»";
         const sa = apps.find((x) => x.id === args.id);
+        if (sa?.store?.route === "webview" && sa.store.state === "conflict") throw sa.store.conflict === "env" ? envText(sa.name) : foreignText(sa.name);
         if (sa?.store?.route === "webview" && sa.store.state !== "ready") throw `Нужно разрешение Windows: нажмите «Разрешить» в строке ${sa.name}`;
         if (args.id === "claude-desktop") window.__claudeRelaunched = true;
         // Перезапущена через мост: соединения идут через него, напрямую - ни одного.

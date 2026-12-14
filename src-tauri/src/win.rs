@@ -358,9 +358,10 @@ const PACKAGE_REPOSITORY: &str =
 /// них нет, а при той же версии такой пакет шёл первым по алфавиту.
 pub fn store_packages(name: &str) -> Vec<StorePackage> {
     let prefix = format!("{name}_");
-    let mut found: Vec<(Vec<u32>, StorePackage)> = all_store_packages()
+    // Отбор по имени - до чтения ключа: открывается только ключ этой
+    // программы, а не все сотни пакетов (запуск, иконки, статусы).
+    let mut found: Vec<(Vec<u32>, StorePackage)> = packages_where(|full| full.starts_with(&prefix))
         .into_iter()
-        .filter(|p| p.full_name.starts_with(&prefix))
         .filter_map(|p| {
             let id = crate::store_apps::PackageId::parse(&p.full_name)?;
             id.resource.is_empty().then_some((id.version, p))
@@ -372,11 +373,17 @@ pub fn store_packages(name: &str) -> Vec<StorePackage> {
 
 /// Все пакеты из репозитория пользователя (имя и папка), без отбора.
 pub fn all_store_packages() -> Vec<StorePackage> {
+    packages_where(|_| true)
+}
+
+/// Пакеты репозитория пользователя, чьё полное имя подходит.
+fn packages_where(keep: impl Fn(&str) -> bool) -> Vec<StorePackage> {
     let Ok(repo) = open(&hkcu(), PACKAGE_REPOSITORY) else {
         return Vec::new();
     };
     repo.enum_keys()
         .flatten()
+        .filter(|full_name| keep(full_name))
         .filter_map(|full_name| {
             let root: String = repo.open_subkey(&full_name).ok()?.get_value("PackageRootFolder").ok()?;
             Some(StorePackage { full_name, root: PathBuf::from(root) })

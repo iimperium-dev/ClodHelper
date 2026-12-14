@@ -30,10 +30,18 @@ export async function removeConsequences(id: string): Promise<string | null> {
   сама программа никуда не денется (из списка уходит только строка).
   null - сказать нечего (программы на компьютере и так нет).
 */
-export async function removeNote(id: string, installed: boolean, store?: StoreRow): Promise<string | null> {
-  // Программа из магазина с настройкой Windows: её снимает одно окно прав.
-  if (store?.route === "webview" && (store.state === "ready" || store.state === "stale")) {
-    return "Windows спросит разрешение, чтобы убрать настройку прокси";
+export async function removeNote(
+  id: string,
+  installed: boolean,
+  store?: StoreRow,
+  name?: string,
+  running?: boolean,
+): Promise<string | null> {
+  // Программа из магазина с нашей настройкой Windows: её снимает одно окно
+  // прав. Открытая программа держит прежнее соединение до перезапуска.
+  if (store?.ours) {
+    const restart = running && name ? `. ${name} потом перезапустите` : "";
+    return `Windows спросит разрешение, чтобы убрать настройку прокси${restart}`;
   }
   return (await removeConsequences(id)) ?? (installed ? "Программа останется на компьютере" : null);
 }

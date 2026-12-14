@@ -72,6 +72,10 @@ use tauri::{
     Manager, WindowEvent,
 };
 
+/// Флаг установщика при удалении (src-tauri/windows/hooks.nsh).
+#[cfg(target_os = "windows")]
+const STORE_APPS_CLEANUP_FLAG: &str = "--store-apps-cleanup";
+
 /// Служебные CLI-режимы, которые отрабатывают и выходят без GUI
 /// (LaunchAgent переменных прокси; на Windows - операция с правами
 /// администратора и ярлык Claude Desktop). None - обычный запуск приложения.
@@ -84,6 +88,11 @@ pub fn cli_mode() -> Option<i32> {
         }
         if let Some(code) = claude_desktop::launch_cli(&args) {
             return Some(code);
+        }
+        // Удаление Clod Helper (хук установщика): снять настройки прокси
+        // программ из магазина, пока мост ещё на месте.
+        if args.iter().any(|a| a == STORE_APPS_CLEANUP_FLAG) {
+            return Some(store_apps::uninstall_cleanup());
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -230,6 +239,10 @@ pub fn run() {
             commands::apps_list,
             commands::apps_add_custom,
             commands::apps_store_route_apply,
+            commands::apps_store_probe,
+            commands::apps_store_orphans,
+            commands::apps_store_orphans_clear,
+            commands::apps_store_bridge_only,
             commands::apps_remove,
             commands::apps_launch,
             commands::apps_create_shortcut,

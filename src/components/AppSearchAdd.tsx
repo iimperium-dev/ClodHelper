@@ -28,20 +28,20 @@ const pathKey = (p: string) => (isMac ? p : p.replace(/\//g, "\\").toLowerCase()
 
 /** Подпись под найденной программой: папка, магазин Windows и что будет. */
 function subtitle(r: FoundApp): string {
-  if (r.why === "mac") return "На Mac эту программу пока нельзя пустить через прокси";
+  if (r.why === "mac") return "Пока нельзя пустить через прокси";
   const store = /^[^\\/]+![^\\/]+$/.test(r.path);
   if (!store) return r.path.replace(/[\\/][^\\/]+$/, "") || "/";
-  if (r.store === "no") return "Microsoft Store. Пока нельзя пустить через прокси";
-  if (r.store === "ask") return "Microsoft Store. Спросит разрешение Windows";
+  if (r.store === "no") return "Microsoft Store · пока нельзя через прокси";
+  if (r.store === "ask") return "Microsoft Store · спросит разрешение Windows";
   return "Microsoft Store";
 }
 
-/** Подсказка у программы, которую пока нельзя добавить. */
+/** Почему программу пока нельзя добавить: спокойной строкой по клику. */
 function whyHint(r: FoundApp): string | undefined {
   if (r.store !== "no") return undefined;
-  if (r.why === "container") return "Эта программа закрыта от прокси на компьютере. Пустить её через прокси пока нельзя";
+  if (r.why === "container") return "Windows не даёт этой программе подключиться к мосту";
   if (r.why === "mac") return "На Mac эту программу пока нельзя пустить через прокси";
-  return "Пока не умею вести эту программу через прокси";
+  return "Для этой программы пока нет способа";
 }
 
 export function AppSearchAdd({ existing, onAdd, onClose }: Props) {
@@ -51,6 +51,10 @@ export function AppSearchAdd({ existing, onAdd, onClose }: Props) {
   const [active, setActive] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** Программа из магазина ждёт окна прав Windows. */
+  const [asking, setAsking] = useState(false);
+  /** Почему выбранную программу пока нельзя добавить (тихая строка). */
+  const [reason, setReason] = useState<string | null>(null);
   const [icons, setIcons] = useState<Record<string, string>>({});
   const seq = useRef(0);
   // Список приложений перерисовывается от опросов статуса - в зависимости
@@ -83,22 +87,37 @@ export function AppSearchAdd({ existing, onAdd, onClose }: Props) {
       const found = await appsSearch(q).catch(() => [] as FoundApp[]);
       if (id !== seq.current) return; // ответ на устаревший запрос
       setResults(found.filter((f) => !known.current.has(pathKey(f.path))));
+      setReason(null);
       setActive(0);
       setSearching(false);
     }, 140);
     return () => window.clearTimeout(t);
   }, [query]);
 
-  const add = async (name: string, path: string) => {
+  const add = async (name: string, path: string, ask = false) => {
     setBusy(true);
     setError(null);
+    setReason(null);
+    // Окно на движке Edge: строка появится только после разрешения Windows.
+    setAsking(ask);
     try {
       await onAdd(name, path);
     } catch (e) {
-      setError(String(e));
+      setError(String(e).replace(/^Error:\s*/i, ""));
     } finally {
       setBusy(false);
+      setAsking(false);
     }
+  };
+
+  /** Выбор подсказки: добавить или сказать, почему пока нельзя. */
+  const pick = (r: FoundApp) => {
+    if (r.store === "no") {
+      setError(null);
+      setReason(whyHint(r) ?? null);
+      return;
+    }
+    void add(r.name, r.path, r.store === "ask");
   };
 
   const pickManually = async () => {
@@ -131,8 +150,7 @@ export function AppSearchAdd({ existing, onAdd, onClose }: Props) {
     } else if (e.key === "Enter") {
       e.preventDefault();
       const r = results[active];
-      // Программу, которую пока нельзя пустить через прокси, не добавляем.
-      if (r && r.store !== "no") void add(r.name, r.path);
+      if (r && !busy) pick(r);
     }
   };
 
@@ -194,14 +212,14 @@ export function AppSearchAdd({ existing, onAdd, onClose }: Props) {
                     <button
                       type="button"
                       onMouseEnter={() => setActive(i)}
-                      onClick={() => !off && add(r.name, r.path)}
+                      onClick={() => pick(r)}
                       disabled={busy}
                       title={whyHint(r)}
                       data-store={r.store}
                       className={cn(
                         "flex w-full items-center gap-3 px-3 py-2 text-left transition-colors",
                         off
-                          ? "cursor-default"
+                          ? "cursor-default hover:bg-vb-surface-2/30"
                           : i === active
                             ? "bg-vb-surface-2"
                             : "hover:bg-vb-surface-2/60",
@@ -236,6 +254,16 @@ export function AppSearchAdd({ existing, onAdd, onClose }: Props) {
           </motion.ul>
         )}
       </AnimatePresence>
+      {asking && !error && (
+        <p className="border-t border-vb-border/70 px-4 py-2 text-[12px] text-vb-silver-dim" data-testid="search-asking">
+          Сейчас Windows спросит разрешение…
+        </p>
+      )}
+      {reason && !error && (
+        <p className="border-t border-vb-border/70 px-4 py-2 text-[12px] text-vb-silver-dim" data-testid="search-reason">
+          {reason}
+        </p>
+      )}
       {error && <p className="border-t border-vb-border/70 px-4 py-2 text-[12px] text-vb-loss">{error}</p>}
     </div>
   );

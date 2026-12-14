@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { claudeProxyStatus, leakGuardStatus, telegramStatus } from "./api";
+import { appsStoreBridgeOnly, claudeProxyStatus, leakGuardStatus, telegramStatus } from "./api";
 import type { LeakGuardStatus, TelegramStatus } from "./types";
 
 /*
@@ -7,8 +7,9 @@ import type { LeakGuardStatus, TelegramStatus } from "./types";
   только переменные прокси, и остальные программы идут напрямую. Но Claude
   Desktop держит фиксированный прокси моста (политика), защита от утечек
   закрывает прямой выход к Claude и Telegram, даже через VPN, а в самом
-  Telegram, подключённом к мосту, прописан вход моста. Без моста у них связи
-  нет, и обещать им «напрямую» нельзя.
+  Telegram, подключённом к мосту, прописан вход моста. Программы из магазина
+  с настройкой Windows (WhatsApp) тоже ходят только в мост. Без моста у них
+  связи нет, и обещать им «напрямую» нельзя.
 */
 
 /**
@@ -20,8 +21,14 @@ export type CutOff = string[] | null | undefined;
 
 /**
  * tgViaBridge - в Telegram прописан вход моста (он шёл через мост), см. telegramViaBridge.
+ * store - программы из магазина с настройкой Windows (apps_store_bridge_only).
  */
-export function cutOffWithoutBridge(policyConfigured: boolean, guard: LeakGuardStatus | null, tgViaBridge = false): string[] {
+export function cutOffWithoutBridge(
+  policyConfigured: boolean,
+  guard: LeakGuardStatus | null,
+  tgViaBridge = false,
+  store: string[] = [],
+): string[] {
   const guarded = (service: string) => !!guard?.enabled && guard.services.split(",").includes(service);
   const out: string[] = [];
   // Защита закрывает Claude целиком (и терминал, и браузер), политика - только Claude Desktop.
@@ -30,6 +37,7 @@ export function cutOffWithoutBridge(policyConfigured: boolean, guard: LeakGuardS
   if (guarded("claude") && guard?.verified !== false) out.push("Claude");
   else if (policyConfigured) out.push("Claude Desktop");
   if (guarded("telegram") || tgViaBridge) out.push("Telegram");
+  for (const name of store) if (!out.includes(name)) out.push(name);
   return out;
 }
 
@@ -47,7 +55,9 @@ export function telegramViaBridge(tg: TelegramStatus | null): boolean {
   return tgSeenViaBridge;
 }
 
-const names = (cut: string[]) => cut.join(" и ");
+/** «Claude», «Claude и Telegram», «Claude, Telegram и WhatsApp». */
+const names = (cut: string[]) =>
+  cut.length > 2 ? `${cut.slice(0, -1).join(", ")} и ${cut[cut.length - 1]}` : cut.join(" и ");
 /** Неразрывный пробел: «без связи» не разрывается переносом. */
 const NBSP = "\u00a0";
 
@@ -105,12 +115,14 @@ export function loadCutOff(): Promise<string[] | null> {
       claudeProxyStatus().catch(() => null),
       leakGuardStatus().catch(() => null),
       telegramStatus().catch(() => null),
+      appsStoreBridgeOnly().catch(() => [] as string[]),
     ])
-      .then(([claude, guard, tg]) => {
+      .then(([claude, guard, tg, store]) => {
         const tgBridge = telegramViaBridge(tg);
         // Про Claude не узнали ничего - подписи прежние, без догадок: назвать
         // один Telegram значило бы пообещать Claude «напрямую».
-        const cut = !claude && !guard ? null : cutOffWithoutBridge(claude?.policy.configured ?? false, guard, tgBridge);
+        const cut =
+          !claude && !guard ? null : cutOffWithoutBridge(claude?.policy.configured ?? false, guard, tgBridge, store ?? []);
         cached = { at: Date.now(), cut };
         return cut;
       })

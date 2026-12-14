@@ -13,8 +13,8 @@ import { removeNote } from "../lib/removeApp";
 import type { RowAction, RowStatus } from "./AppRow";
 import {
   appsCreateShortcut,
-  appsList,
   appsSettingsSet,
+  appsStoreProbe,
   leakGuardSet,
   leakGuardStatus,
   browserPolicySet,
@@ -145,14 +145,16 @@ function ProxyChoice({
           <span className={cn("truncate text-[13px]", selected ? "font-semibold text-vb-fg" : "text-vb-fg")}>
             {title}
           </span>
-          {refused ? (
-            <span className="shrink-0 text-[11px] text-vb-warn">не пускает</span>
-          ) : (
-            hint && <span className="truncate text-[11px] text-vb-silver-faint">{hint}</span>
-          )}
+          {!refused && hint && <span className="truncate text-[11px] text-vb-silver-faint">{hint}</span>}
           {badge && (
             <span className="shrink-0 text-[11px] text-vb-emerald/80">{badge}</span>
           )}
+          {refused && badge && (
+            <span aria-hidden="true" className="shrink-0 text-[11px] text-vb-silver-faint">
+              ·
+            </span>
+          )}
+          {refused && <span className="shrink-0 text-[11px] text-vb-warn">не пускает</span>}
         </span>
         {url && (
           <span className="mt-1 flex min-w-0 items-center gap-1.5 whitespace-nowrap text-[11px] leading-none text-vb-silver-faint">
@@ -203,6 +205,10 @@ interface Props {
   needsRestart?: boolean;
   /** Новый прокси сохранён (приложению с флагом запуска нужен перезапуск). */
   onProxySaved?: (appId: string) => void;
+  /** Программа сейчас открыта. */
+  running?: boolean;
+  /** Окно на движке Edge ждёт разрешения Windows: «Разрешить» (окно прав). */
+  onStoreGrant?: () => Promise<void>;
 }
 
 /*
@@ -225,6 +231,8 @@ export function AppSettingsModal({
   actions = [],
   needsRestart = false,
   onProxySaved,
+  running = false,
+  onStoreGrant,
 }: Props) {
   /** Выбранный, но ещё не сохранённый прокси (null - изменений нет). */
   const [draft, setDraft] = useState<number | null>(null);
@@ -324,8 +332,32 @@ export function AppSettingsModal({
     askFor.current = appId;
     setRemoveError(null);
     setRemoveAsk({ note: null });
-    const note = await removeNote(appId, app?.installed ?? true, app?.store);
+    const note = await removeNote(appId, app?.installed ?? true, app?.store, app?.name, running);
     if (askFor.current === appId && note) setRemoveAsk((r) => (r ? { note } : r));
+  };
+
+  // «Перезапустить WhatsApp» - тоже в два клика: в окне может идти звонок.
+  const [restartAsk, setRestartAsk] = useState(false);
+  const [restartBusy, setRestartBusy] = useState(false);
+  const [restartError, setRestartError] = useState<string | null>(null);
+  useEffect(() => {
+    setRestartAsk(false);
+    setRestartBusy(false);
+    setRestartError(null);
+  }, [appId]);
+  const confirmRestart = async () => {
+    if (restartBusy) return;
+    setRestartBusy(true);
+    setRestartError(null);
+    try {
+      await onRelaunch();
+      setRestartAsk(false);
+      setNote("Перезапущено");
+    } catch (e) {
+      setRestartError(String(e).replace(/^Error:\s*/i, ""));
+    } finally {
+      setRestartBusy(false);
+    }
   };
   const confirmRemove = async () => {
     if (removing.current) return;
@@ -344,9 +376,17 @@ export function AppSettingsModal({
 
   // Программа из магазина со своей группой адресов (WhatsApp) - как сервис.
   const group = app ? (app.store?.group ?? GROUP_OF[app.id]) : undefined;
-  const current = !app ? -1 : group ? (assign[group] ?? -1) : (app.proxy ?? -1);
+  // У неё прокси всегда выбран явно: «Авто» взял бы самый быстрый, а он
+  // может её не пускать. Назначения ещё нет - основной.
+  const storeGroup = !!app?.store?.group;
+  const current = !app ? -1 : group ? (assign[group] ?? (storeGroup ? 0 : -1)) : (app.proxy ?? -1);
   // Окно на движке Edge (магазин): прокси - настройкой Windows, не флагом запуска.
   const webview = app?.store?.route === "webview";
+  const storeState = app?.store?.state;
+  /** Окно на движке Edge с готовой настройкой: открытое - можно перезапустить. */
+  const storeRestart = webview && storeState === "ready" && !app?.store?.forbidden && running;
+  /** Перезапускать «через мост» нечего: окно на движке Edge или программа, которую пока нельзя пустить. */
+  const noBridgeRelaunch = webview || app?.store?.route === "none";
   const launchable = app ? !group && !webview : false; // VS Code и свои: флаг --proxy-server
   /** Прокси, что не пускают программу (проверено соединением). */
   const blocked = new Set(app?.store?.blocked ?? []);
@@ -451,8 +491,9 @@ export function AppSettingsModal({
         await proxyAssignmentsSet(next);
         setAssign(next);
         setDraft(null);
-        // Программа из магазина: строка заново узнаёт, пускает ли её новый прокси.
-        return app.store ? await appsList() : null;
+        // Программа из магазина: проверить новый прокси (если ещё не
+        // проверяли) - строка узнаёт, пускает ли он её.
+        return app.store ? await appsStoreProbe(app.id) : null;
       }, "Сохранено - мост перезапущен");
     } else {
       void run(async () => {
@@ -476,7 +517,9 @@ export function AppSettingsModal({
     pool.filter((u) => hostOnly(u) === hostOnly(url)).length > 1 ? hostPort(url) : hostOnly(url);
   const options = [
     // «Авто» = основной прокси пула (при его падении мост уходит на запасные)
-    { v: -1, title: "Авто", hint: "основной, при сбое - запасной", badge: undefined as string | undefined, url: pool[0] },
+    ...(storeGroup
+      ? []
+      : [{ v: -1, title: "Авто", hint: "основной, при сбое - запасной" as string | undefined, badge: undefined as string | undefined, url: pool[0] }]),
     ...pool.map((url, i) => ({
       v: i,
       title: labels[url] || `Прокси ${i + 1}`,
@@ -557,7 +600,7 @@ export function AppSettingsModal({
                   {options.map((o, k) => (
                     <div key={o.v}>
                       {/* «Авто» отделён от конкретных прокси подписью */}
-                      {k === 1 && (
+                      {k === 1 && !storeGroup && (
                         <div className="px-3.5 pb-0.5 pt-2 text-[10px] font-medium uppercase tracking-wide text-vb-silver-faint">
                           Или закрепить за прокси
                         </div>
@@ -568,7 +611,7 @@ export function AppSettingsModal({
                         badge={o.badge}
                         url={o.url}
                         shown={o.url ? shownOf(o.url) : undefined}
-                        refused={blocked.has(o.v < 0 ? 0 : o.v)}
+                        refused={o.v >= 0 && blocked.has(o.v)}
                         geo={o.url ? geo[hostPort(o.url)] : undefined}
                         live={o.url ? liveOf(o.url) : undefined}
                         selected={o.v === selectedV}
@@ -581,19 +624,19 @@ export function AppSettingsModal({
                 </div>
                 {app.store?.forbidden && (
                   <p className="px-3.5 pb-2.5 pt-1 text-[11px] leading-snug text-vb-warn" data-testid="store-forbidden">
-                    Этот прокси не пускает {app.name}. Выберите другой
+                    Выберите прокси, который пускает {app.name}
                   </p>
                 )}
-                {app.store?.calls_direct && app.store.state !== "unsupported" && (
+                {app.store?.calls_direct && storeState === "ready" && !app.store.forbidden && (
                   <p className="px-3.5 pb-2.5 pt-1 text-[11px] leading-snug text-vb-silver-faint">
                     Сообщения через прокси. Звонки могут идти напрямую
                   </p>
                 )}
-                {app.store?.state === "conflict" && (
-                  <p className="px-3.5 pb-2.5 pt-1 text-[11px] leading-snug text-vb-warn">
-                    {app.store.conflict === "env"
-                      ? "В Windows задана настройка для таких приложений. Прокси не включится, пока она есть"
-                      : "Другая программа уже задала настройки для таких приложений. Прокси не включится"}
+                {storeState === "conflict" && (
+                  <p className="px-3.5 pb-2.5 pt-1 text-[11px] leading-snug text-vb-warn" data-testid="store-conflict">
+                    {app.store?.conflict === "env"
+                      ? `В Windows задана настройка, которая перебивает прокси для ${app.name}. Clod Helper её не трогает`
+                      : `Другая программа уже задала ${app.name} свою настройку. Clod Helper её не трогает, поэтому прокси не включится`}
                   </p>
                 )}
               </Section>
@@ -801,7 +844,33 @@ export function AppSettingsModal({
                     />
                   </>
                 )}
-                {app.installed && (
+                {app.installed && onStoreGrant && (
+                  <ActionRow label="Разрешить" onClick={() => void run(onStoreGrant, "Готово")} />
+                )}
+                {app.installed && storeRestart && (
+                  <InPlaceConfirm
+                    ask={
+                      restartAsk && (
+                        <ConfirmRow
+                          text={`Перезапустить ${app.name}?`}
+                          // Окно узкое: «закроется и откроется» уже в слове «перезапустить».
+                          note="Идущий звонок прервётся"
+                          wrap
+                          calm
+                          confirmLabel="Перезапустить"
+                          busy={restartBusy}
+                          error={restartError}
+                          onConfirm={() => void confirmRestart()}
+                          onCancel={() => !restartBusy && setRestartAsk(false)}
+                          className="bg-vb-surface-2/50 px-3.5 py-2.5"
+                        />
+                      )
+                    }
+                  >
+                    <ActionRow label={`Перезапустить ${app.name}`} onClick={() => setRestartAsk(true)} />
+                  </InPlaceConfirm>
+                )}
+                {app.installed && !noBridgeRelaunch && (
                   <ActionRow label="Перезапустить через мост" onClick={() => void run(onRelaunch, "Перезапущено")} />
                 )}
                 {actions

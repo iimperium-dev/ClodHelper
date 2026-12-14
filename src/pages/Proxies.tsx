@@ -411,7 +411,14 @@ export function Proxies() {
     const names = SERVICES.filter((s) => s.id !== "telegram" && assignments[s.id] === i).map((s) => s.name);
     // Claude без назначения в «весь трафик» и Claude Desktop - на основном.
     if (i === 0 && assignments.anthropic === undefined) names.push("Claude");
-    for (const a of apps) if (!a.hidden && a.proxy === i) names.push(a.name);
+    for (const a of apps) {
+      if (a.hidden) continue;
+      // Программа из магазина со своей группой (WhatsApp) - по назначению
+      // группы, нет назначения - основной.
+      const group = a.store?.group;
+      const proxy = group ? (assignments[group] ?? 0) : a.proxy;
+      if (proxy === i) names.push(a.name);
+    }
     return [...new Set(names)];
   };
 
