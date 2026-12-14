@@ -24,6 +24,7 @@ import { openCheckSteps } from "../components/CheckSteps";
 import { WhoUsesProxy } from "../components/WhoUsesProxy";
 import { PauseMenu } from "../components/PauseMenu";
 import { pauseResumePhrase } from "../lib/pause";
+import { bridgeStoppedNote, useCutOff } from "../lib/pauseImpact";
 import { hostPort, loadGeoCache } from "../lib/proxyGeo";
 import { ACTION_LABEL, causeOf, isAuthReason, setProxyIntent, type CauseAction } from "../lib/proxyCause";
 import {
@@ -217,6 +218,10 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
   const closePauseMenu = useCallback(() => setPauseMenu(false), []);
   const pauseBtn = useRef<HTMLButtonElement | null>(null);
   const startBtn = useRef<HTMLButtonElement | null>(null);
+  // Claude и Telegram без моста без связи (политика, защита от утечек): «напрямую» им не обещаем.
+  // Спрашиваем, когда мост стоит или человек тянется к паузе: к открытию меню ответ уже есть.
+  const [nearPause, setNearPause] = useState(false);
+  const cutOff = useCutOff((!loading && !running) || nearPause || pauseMenu);
   /** После выбора в меню паузы фокус - на «Запустить» (кнопка паузы исчезает). */
   const [focusAfterPause, setFocusAfterPause] = useState(false);
   useEffect(() => {
@@ -456,9 +461,9 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
                     ? "Антивирус удалил файл моста"
                     : pauseAt !== null
                       ? pauseOverdue
-                        ? "Приложения идут без прокси - запустите мост"
+                        ? bridgeStoppedNote(cutOff, true)
                         : pauseResumePhrase(pauseAt, pause.now)
-                      : "Приложения идут напрямую"}
+                      : bridgeStoppedNote(cutOff)}
           </p>
         </div>
         {!loading &&
@@ -481,6 +486,10 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
                   ref={pauseBtn}
                   type="button"
                   onClick={() => setPauseMenu((v) => !v)}
+                  onPointerEnter={() => setNearPause(true)}
+                  onPointerLeave={() => setNearPause(false)}
+                  onFocus={() => setNearPause(true)}
+                  onBlur={() => setNearPause(false)}
                   disabled={busy !== null}
                   title="Поставить мост на паузу"
                   aria-label={busy === "stop" ? "Ставлю мост на паузу" : "Поставить мост на паузу"}
@@ -494,7 +503,7 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
                   {busy === "stop" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Pause className="h-4 w-4" />}
                 </button>
                 <AnimatePresence>
-                  {pauseMenu && <PauseMenu onPick={pauseBridge} onClose={closePauseMenu} anchorRef={pauseBtn} />}
+                  {pauseMenu && <PauseMenu onPick={pauseBridge} onClose={closePauseMenu} anchorRef={pauseBtn} cutOff={cutOff} />}
                 </AnimatePresence>
               </div>
             </div>

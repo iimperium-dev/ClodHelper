@@ -75,7 +75,8 @@ test("2.1 пока мост на паузе, приложения не «чер�
 test("2.2 пауза кончилась, мост не включился: заголовок, жёлтая подпись, «Запустить»", async ({ page }) => {
   await open(page, "paused=15&pauseover=1");
   await expect(page.getByRole("heading", { name: "Пауза кончилась" })).toBeVisible({ timeout: 20_000 });
-  const sub = page.getByText("Приложения идут без прокси - запустите мост");
+  // На стенде защита от утечек закрывает Claude: без моста он без связи.
+  const sub = page.getByText("Claude без связи - запустите мост");
   await expect(sub).toBeVisible();
   await expect(sub).toHaveClass(/text-vb-warn/);
   await expect(page.getByRole("button", { name: "Запустить" })).toBeVisible();
@@ -86,7 +87,7 @@ test("2.3-2.4 кнопка паузы и «+15 мин» называются п�
   await expect(page.getByRole("button", { name: "Поставить мост на паузу" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Перезапустить мост" })).toBeVisible();
   await page.getByRole("button", { name: "Поставить мост на паузу" }).click();
-  await expect(page.getByText("Приложения пойдут напрямую, без прокси")).toBeVisible();
+  await expect(page.getByText("Claude на паузе работать не будет")).toBeVisible();
   await page.getByRole("menuitem", { name: "На 15 минут" }).click();
   const plus = page.getByRole("button", { name: "+15 мин - продлить паузу" });
   await expect(plus).toBeVisible({ timeout: 5000 });

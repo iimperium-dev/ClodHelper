@@ -27,6 +27,7 @@ import {
   updateToastOpen,
 } from "../lib/api";
 import { formatUptime, useStatus } from "../lib/status";
+import { bridgeStoppedShort, stopBridgeQuestion, useCutOff } from "../lib/pauseImpact";
 import type { NoticeItem, ShimTestResult } from "../lib/types";
 import { cn } from "../lib/cn";
 import { TrayCause, useTrayProblem } from "../components/TrayCause";
@@ -59,6 +60,12 @@ export function TrayPopup() {
   const running = status?.running ?? false;
   const problem = useTrayProblem();
   const trayApps = useTrayApps();
+  // Кто без моста без связи (Claude, Telegram) - для вопроса перед остановкой и подписи.
+  // Спрашиваем, когда мост стоит или человек тянется к «Остановить»: к вопросу ответ уже есть.
+  const [nearStop, setNearStop] = useState(false);
+  const [confirmStop, setConfirmStop] = useState(false);
+  const cutOff = useCutOff((!loading && !running) || nearStop || confirmStop);
+  const stoppedCut = !loading && !running && busy !== "stop" ? bridgeStoppedShort(cutOff) : null;
   // Мост запустили или остановили (тут же, в окне, сам) - старая ошибка
   // уже не про то, что сейчас.
   useEffect(() => {
@@ -170,7 +177,7 @@ export function TrayPopup() {
 
   // Остановка моста - с вопросом прямо в трее: один случайный клик не должен
   // оставлять Claude без прокси. Отмена: Esc, уход из окна или 6 секунд.
-  const [confirmStop, setConfirmStop] = useState(false);
+  // (confirmStop объявлен выше: от него зависит, спрашивать ли, кто останется без связи.)
   const stopBtn = useRef<HTMLButtonElement | null>(null);
   const stopBox = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
@@ -238,7 +245,8 @@ export function TrayPopup() {
             <div className="truncate text-[14px] font-semibold leading-tight text-vb-fg">
               {loading ? "Проверяю…" : running ? (problem?.title ?? "Мост активен") : "Мост остановлен"}
             </div>
-            <div className="tnum truncate text-[11px] text-vb-silver-faint">
+            {/* Кто без моста без связи - целиком, переносом: обрезанное «Claude и Telegram без…» не читается. */}
+            <div className={cn("tnum text-[11px] text-vb-silver-faint", stoppedCut ? "leading-snug" : "truncate")}>
               {busy === "stop"
                 ? "Останавливаю…"
                 : running
@@ -250,7 +258,7 @@ export function TrayPopup() {
                         <span className={cn("whitespace-nowrap", problem.subName.length <= 15 ? "min-w-0 truncate" : "shrink-0")}>{problem.subTail}</span>
                       </span>
                     ) : problem?.subtitle ?? `работает ${formatUptime(health?.uptime_sec ?? status?.uptime_sec)}`)
-                  : loading ? "" : "приложения без прокси"}
+                  : loading ? "" : (stoppedCut ?? "приложения без прокси")}
             </div>
           </div>
           {running ? (
@@ -271,6 +279,10 @@ export function TrayPopup() {
                 ref={stopBtn}
                 type="button"
                 onClick={() => setConfirmStop((v) => !v)}
+                onPointerEnter={() => setNearStop(true)}
+                onPointerLeave={() => setNearStop(false)}
+                onFocus={() => setNearStop(true)}
+                onBlur={() => setNearStop(false)}
                 disabled={busy !== null}
                 aria-expanded={confirmStop}
                 className={cn(
@@ -310,7 +322,7 @@ export function TrayPopup() {
             >
               <div ref={stopBox} role="group" aria-label="Остановить мост?" data-testid="tray-stop-confirm" className="mx-4 mb-3 rounded-lg border border-vb-border bg-vb-surface px-3 py-2.5">
                 <p className="text-[12px] leading-snug text-vb-silver">
-                  Остановить мост? Claude и другие приложения останутся без прокси.
+                  {stopBridgeQuestion(cutOff)}
                 </p>
                 <div className="mt-2 flex gap-2">
                   <button

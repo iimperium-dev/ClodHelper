@@ -130,7 +130,7 @@ test("обзор: «Остановить мост» со спиннером и �
   await expect(page.getByRole("button", { name: "Ставлю мост на паузу" })).toBeVisible();
   await expect(page.getByText("Ставлю на паузу…")).toBeVisible();
   await expect(page.getByText("Мост на паузе")).toBeVisible({ timeout: 5000 });
-  await expect(page.getByText("Приложения идут напрямую")).toBeVisible();
+  await expect(page.getByText("Claude без связи")).toBeVisible();
   expect(errors).toEqual([]);
 });
 
@@ -198,7 +198,7 @@ test("трей: остановка моста со спиннером", async ({
   await page.getByRole("button", { name: "Остановить", exact: true }).click();
   await expect(page.getByRole("button", { name: "Останавливаю мост" })).toBeVisible();
   await expect(page.getByText("Мост остановлен")).toBeVisible({ timeout: 5000 });
-  await expect(page.getByText("приложения без прокси")).toBeVisible();
+  await expect(page.getByText("Claude без связи")).toBeVisible();
   expect(errors).toEqual([]);
 });
 

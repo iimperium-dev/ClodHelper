@@ -23,7 +23,7 @@ test("меню паузы открывается и закрывается Esc",
   await expect(page.getByText("Мост активен").first()).toBeVisible({ timeout: 20_000 });
   await pauseButton(page).click();
   await expect(page.getByRole("menu", { name: "Пауза моста" })).toBeVisible();
-  await expect(page.getByText("Приложения пойдут напрямую")).toBeVisible();
+  await expect(page.getByText("Остальное пойдёт напрямую")).toBeVisible();
   await expect(page.getByRole("menuitem")).toHaveCount(3);
   await page.keyboard.press("ArrowDown");
   await page.keyboard.press("Escape");
@@ -69,7 +69,7 @@ test("«Пока не включу»: без отсчёта и без «+15 ми
   await pauseButton(page).click();
   await page.getByRole("menuitem", { name: "Пока не включу" }).click();
   await expect(page.getByRole("heading", { name: "Мост на паузе" })).toBeVisible({ timeout: 5000 });
-  await expect(page.getByText("Приложения идут напрямую")).toBeVisible();
+  await expect(page.getByText("Claude без связи")).toBeVisible();
   await expect(page.getByText("Включится сам")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "+15 мин - продлить паузу" })).toHaveCount(0);
   expect(await page.evaluate(() => (window as unknown as Win).__pauseCalls)).toEqual([null]);
@@ -144,7 +144,7 @@ test("отсчёт идёт вместе со временем (часы стр�
 test("срок вышел, мост не поднялся: «Не включился сам», без «+15 мин»", async ({ page }) => {
   const errors = await open(page, "paused=15&pauseover=1");
   await expect(page.getByRole("heading", { name: "Пауза кончилась" })).toBeVisible({ timeout: 20_000 });
-  await expect(page.getByText("Приложения идут без прокси - запустите мост")).toBeVisible();
+  await expect(page.getByText("Claude без связи - запустите мост")).toBeVisible();
   await expect(page.getByRole("button", { name: "Запустить" })).toBeVisible();
   await expect(page.getByRole("button", { name: "+15 мин - продлить паузу" })).toHaveCount(0);
   expect(errors).toEqual([]);

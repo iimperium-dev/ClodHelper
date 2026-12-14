@@ -18,6 +18,7 @@ import {
 import { causeOf } from "./proxyCause";
 import { hostPort, loadGeoCache } from "./proxyGeo";
 import { pauseResumePhrase } from "./pause";
+import { loadCutOff, pauseStepNote } from "./pauseImpact";
 import { poolOnly, proxyStatesOf, type ProxyState } from "./status";
 import type { BridgeHealth } from "./types";
 
@@ -130,7 +131,9 @@ async function stepBridge(ctx: Ctx): Promise<Outcome> {
     const action: StepAction = { kind: "startBridge", label: "Запустить мост" };
     if (pause) {
       const when = pause.resume_at ? `${pauseResumePhrase(pause.resume_at)}.` : "Он ждёт, пока вы его включите.";
-      return bad("Мост на паузе", "мост на паузе", `Вы поставили мост на паузу, поэтому Claude идёт без прокси. ${when}`, action, "all");
+      // Политика Claude или защита от утечек: без моста Claude без связи, а не «без прокси».
+      const why = pauseStepNote(await loadCutOff().catch(() => null));
+      return bad("Мост на паузе", "мост на паузе", `${why} ${when}`, action, "all");
     }
     return bad("Мост остановлен", "мост остановлен", "Мост не запущен, поэтому приложения не могут выйти через прокси.", action, "all");
   }
