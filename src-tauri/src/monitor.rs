@@ -504,10 +504,17 @@ fn run(app: AppHandle, h: TrayHandles) {
         // и интернет у самого Mac есть: при отвалившемся Wi‑Fi прокси ни при чём.
         if upstream_bad_ticks == UPSTREAM_ALERT_TICKS && internet_ok() && nf_upstream.ready() {
             let pool = health.as_ref().map(|hh| hh.upstreams.len()).unwrap_or(1);
-            let bad = health.as_ref().and_then(|hh| hh.upstreams.iter().find(|u| !u.healthy)).map(|u| u.url.as_str());
-            let name = health_proxy_name(bad);
-            let (title, sub) = proxy_toast_text(false, pool, name.as_deref());
-            corner_toast(&app, "proxy-down", &title, &sub);
+            let bad: Vec<&str> = health
+                .as_ref()
+                .map(|hh| hh.upstreams.iter().filter(|u| !u.healthy).map(|u| u.url.as_str()).collect())
+                .unwrap_or_default();
+            let t = down_toast(&crate::settings::load(), &bad, pool, crate::auto_update::now_secs());
+            match t.renew.as_deref() {
+                Some(addr) => {
+                    let _ = crate::update_notify::show_toast_renew(&app, t.id, &t.title, &t.sub, addr);
+                }
+                None => corner_toast(&app, t.id, &t.title, &t.sub),
+            }
             upstream_alerted = true;
         }
         // Парное «отбой тревоги» - иначе пользователь не знает, кончилось ли.
@@ -579,6 +586,28 @@ fn pool_log_events(
 /// выглядел убого, а состояние и так видно в окне программы.
 fn corner_toast(app: &AppHandle, id: &str, title: &str, sub: &str) {
     let _ = crate::update_notify::show_toast_text(app, id, title, sub);
+}
+
+/// Уведомление о сбое прокси.
+struct DownToast {
+    id: &'static str,
+    title: String,
+    sub: String,
+    /// host:port для кнопки «Продлить» (срок купленного прокси вышел).
+    renew: Option<String>,
+}
+
+/// Какое уведомление показать о сбое прокси. `bad` - неработающие прокси
+/// (адреса из ответа моста). Если у купленного прокси из них вышел срок, дело
+/// не в связи: «Срок прокси закончился» с кнопкой «Продлить», а не «не отвечает».
+fn down_toast(s: &crate::settings::Settings, bad: &[&str], pool: usize, now: u64) -> DownToast {
+    let name = |u: &str| Some(conn_log::display_name(&s.proxy_labels, u)).filter(|n| !n.is_empty());
+    if let Some((url, addr)) = bad.iter().find_map(|u| crate::shop::expired_addr(s, u, now).map(|a| (*u, a))) {
+        let (title, sub) = crate::shop::expired_text(name(url).as_deref());
+        return DownToast { id: crate::shop::TOAST_EXPIRED, title, sub, renew: Some(addr) };
+    }
+    let (title, sub) = proxy_toast_text(false, pool, bad.first().and_then(|u| name(u)).as_deref());
+    DownToast { id: "proxy-down", title, sub, renew: None }
 }
 
 /// Тексты окна о прокси: заголовок и строка под ним (до ~70 знаков).
@@ -973,6 +1002,28 @@ mod tests {
         }
         let (t, s) = proxy_toast_text(true, 1, None);
         assert_eq!((t.as_str(), s.as_str()), ("Прокси снова работает", "Соединения идут как обычно"));
+    }
+
+    #[test]
+    fn expired_purchase_says_term_ended_not_down() {
+        let mut s = crate::settings::Settings::default();
+        let url = "http://buyer:pw@45.142.7.19:8000".to_string();
+        s.proxy_labels.insert(url.clone(), "Финляндия".into());
+        s.shop_proxies.insert(
+            url,
+            crate::settings::ShopMeta { key: "k".into(), expires_at: Some("2026-12-15T00:00:00Z".into()), ..Default::default() },
+        );
+        let end = crate::shop::iso_secs("2026-12-15T00:00:00Z").unwrap();
+        // Адреса - как их отдаёт мост: пароль скрыт.
+        let bad = ["http://u:****@10.0.0.9:8000", "http://buyer:****@45.142.7.19:8000"];
+        let t = super::down_toast(&s, &bad, 2, end + 60);
+        assert_eq!((t.id, t.title.as_str()), ("proxy-expired", "Срок прокси закончился"));
+        assert!(t.sub.starts_with("Прокси Финляндия "), "{}", t.sub);
+        assert_eq!(t.renew.as_deref(), Some("45.142.7.19:8000"));
+        // До срока - обычное «не отвечает» о первом неработающем.
+        let t = super::down_toast(&s, &bad, 2, end - 60);
+        assert_eq!((t.id, t.title.as_str(), t.renew), ("proxy-down", "Прокси не отвечает", None));
+        assert!(t.sub.starts_with("10.0.0.9:8000. "), "{}", t.sub);
     }
 
     #[test]

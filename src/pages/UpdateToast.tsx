@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import { Check, TriangleAlert, X } from "lucide-react";
 import { LogoTile } from "../components/LogoTile";
-import { ProxyDownActions, UpdateActions, type ToastNote } from "../components/ToastActions";
+import { ProxyDownActions, RenewActions, UpdateActions, type ToastNote } from "../components/ToastActions";
 import { noticeEvent, noticesList, updateLatest, updateToastClose, updateToastOpen } from "../lib/api";
 import { isMac } from "../lib/platform";
 import { cn } from "../lib/cn";
@@ -14,14 +14,18 @@ const BACK_LIFETIME_MS = 6_000;
 /** После удачной проверки в самом уведомлении. */
 const RECOVERED_MS = 3_000;
 const EASE = [0.22, 1, 0.36, 1] as const;
+/** Шаг отсчёта: полоска едет плавно (transition того же шага), React при этом не перерисовывается. */
+const TICK_MS = 200;
 
 /*
   Уведомление в углу экрана - как у Telegram: карточка с логотипом, въезжает
   сбоку, тает через 12 с (полоска внизу показывает остаток). Клик - главное
   окно (для обновления - с окном обновления). Виды: «update-X» (кнопки
   «Обновить» и «Напомнить завтра»), «proxy-down» (проверка прокси прямо тут),
-  «proxy-back» (без кнопок), «vpn-…» и рассылки. Окно прозрачное и не
-  забирает фокус (update_notify.rs), звук играет Rust.
+  «proxy-back» (без кнопок), «proxy-expiring» и «proxy-expired» (срок
+  купленного прокси, кнопка «Продлить»; host:port прокси - в «a»), «vpn-…» и
+  рассылки. Окно прозрачное и не забирает фокус (update_notify.rs), звук
+  играет Rust.
 */
 export function UpdateToast() {
   const q = new URLSearchParams(window.location.search);
@@ -29,9 +33,12 @@ export function UpdateToast() {
   const isUpdate = id === "" || id.startsWith("update-");
   const isDown = id === "proxy-down";
   const isBack = id === "proxy-back";
+  // Срок купленного прокси: скоро закончится или уже закончился (это сбой).
+  const isExpired = id === "proxy-expired";
+  const isRenew = isExpired || id === "proxy-expiring";
   // Тревожные (знак внимания, жёлтая полоска) и «всё хорошо» (галочка,
   // короче висят): прокси и мост делят одно окно в углу.
-  const isWarn = isDown || id === "proxy-slow" || id === "bridge-down";
+  const isWarn = isDown || isExpired || id === "proxy-slow" || id === "bridge-down";
   const isOk = isBack || id === "bridge-up";
   // Свои уведомления программы («vpn-…», «proxy-…», «bridge-…», «bypass-…»):
   // текст приходит в адресе. «bypass-…»: клик перезапускает приложения.
@@ -50,7 +57,11 @@ export function UpdateToast() {
   const life = useRef(isOk ? BACK_LIFETIME_MS : LIFETIME_MS);
   const left = useRef(life.current);
   const action = useRef<"open" | "close">("close");
-  const [, tick] = useState(0);
+  /** Полоска остатка: её ширину (scaleX) пишет отсчёт напрямую, без перерисовки React. */
+  const bar = useRef<HTMLSpanElement>(null);
+  const paintBar = () => {
+    if (bar.current) bar.current.style.transform = `scaleX(${Math.max(0, left.current / life.current)})`;
+  };
 
   useEffect(() => {
     if (isOwn) return;
@@ -93,11 +104,13 @@ export function UpdateToast() {
       const now = performance.now();
       left.current -= now - last;
       last = now;
-      tick((n) => n + 1);
+      paintBar();
       if (left.current <= 0) dismiss("close");
-    }, 100);
+    }, TICK_MS);
     return () => window.clearInterval(timer);
   }, [paused, shown]);
+  // Срок могли поменять кнопки (onBusy, onRecovered) - после любой перерисовки полоска по нему.
+  useLayoutEffect(() => paintBar());
 
   // Esc - закрыть.
   useEffect(() => {
@@ -106,8 +119,7 @@ export function UpdateToast() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const remaining = Math.max(0, left.current / life.current);
-  const hasActions = isUpdate || isDown;
+  const hasActions = isUpdate || isDown || isRenew;
   const tone = isWarn && !recovered ? "bg-vb-warn/70" : "bg-vb-emerald/70";
 
   const onBusy = (b: boolean) => {
@@ -160,7 +172,7 @@ export function UpdateToast() {
                   }
             }
             // Тень не больше отступа окна (16 px): иначе её режет край прозрачного окна.
-            className="group relative w-[340px] cursor-pointer select-none overflow-hidden rounded-2xl border border-vb-border bg-vb-surface/95 px-4 py-4 shadow-[0_4px_12px_rgba(0,0,0,0.35)] backdrop-blur-md transition-colors hover:border-vb-border-strong"
+            className="group relative w-[340px] cursor-pointer select-none overflow-hidden rounded-2xl border border-vb-border bg-vb-surface/95 px-4 py-4 shadow-[0_4px_12px_rgba(0,0,0,0.35)] transition-colors hover:border-vb-border-strong"
           >
             <div className="flex items-center gap-3">
               <ToastIcon down={isWarn && !recovered} check={isOk || recovered} />
@@ -173,7 +185,7 @@ export function UpdateToast() {
                   {note?.text ?? sub}
                 </div>
                 {/* Ошибка кнопок: область для чтения с экрана есть всегда, меняется только текст. */}
-                {isUpdate && (
+                {(isUpdate || isRenew) && (
                   <span role="status" className="sr-only">
                     {note?.tone === "error" ? note.text : ""}
                   </span>
@@ -183,6 +195,9 @@ export function UpdateToast() {
             {isUpdate && <UpdateActions onOpen={() => dismiss("open")} onLater={() => dismiss("close")} onNote={setNote} onBusy={onBusy} />}
             {isDown && (
               <ProxyDownActions onOpen={() => dismiss("open")} onBusy={onBusy} onRecovered={onRecovered} onNote={setNote} />
+            )}
+            {isRenew && (
+              <RenewActions addr={q.get("a") ?? ""} onOpen={() => dismiss("open")} onDone={() => dismiss("close")} onNote={setNote} onBusy={onBusy} />
             )}
             <button
               type="button"
@@ -197,11 +212,12 @@ export function UpdateToast() {
             >
               <X className="h-3.5 w-3.5" />
             </button>
-            {/* Остаток времени до автоскрытия */}
+            {/* Остаток времени до автоскрытия: scaleX без раскладки на каждом кадре (пишет paintBar). */}
             <span
+              ref={bar}
               aria-hidden
-              className={`absolute bottom-0 left-0 h-[2px] ${tone}`}
-              style={{ width: `${remaining * 100}%`, transition: "width 100ms linear" }}
+              className={`absolute inset-x-0 bottom-0 h-[2px] origin-left ${tone}`}
+              style={{ transition: `transform ${TICK_MS}ms linear` }}
             />
           </motion.div>
         )}

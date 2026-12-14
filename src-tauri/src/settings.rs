@@ -575,6 +575,9 @@ pub struct ShopMeta {
     /// Когда срок последний раз сверяли с магазином (секунды Unix).
     #[serde(default)]
     pub checked_at: Option<u64>,
+    /// Напоминание о сроке уже показали (см. shop::reminder_days).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reminded: Option<crate::shop::Reminded>,
 }
 
 /// Купленный прокси для пула.

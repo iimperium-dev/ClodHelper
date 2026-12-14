@@ -130,7 +130,7 @@ fn walk(src: &Path, name: &str, out: &mut Vec<(PathBuf, String, u64, Option<Syst
 }
 
 /// Сдвиг местного времени от UTC в секундах (ZIP и имя архива - по местному).
-fn utc_offset() -> i64 {
+pub(crate) fn utc_offset() -> i64 {
     // Раз в 10 минут: программа живёт в трее днями, а пояс меняется
     // (летнее время, поездка).
     static OFFSET: std::sync::Mutex<Option<(std::time::Instant, i64)>> = std::sync::Mutex::new(None);
@@ -184,8 +184,7 @@ fn local_secs(t: SystemTime) -> u64 {
 }
 
 /// (год, месяц, день) → дни от 1970-01-01 (Хиннант, «days_from_civil»).
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+pub(crate) fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
