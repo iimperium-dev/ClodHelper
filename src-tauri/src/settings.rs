@@ -6,6 +6,7 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -96,6 +97,11 @@ pub struct Settings {
     /// пользовался, уходят из списка «Приложений» в «Есть на компьютере».
     #[serde(default)]
     pub apps_choice_v: u8,
+    /// Переход на выбор программ отложил Telegram (`apps::UseFacts::telegram_later`):
+    /// окно прокси в нём когда-то показывали, а подключил ли его человек, не
+    /// видно. Решается при первом его запуске (`apps::settle_telegram_choice`).
+    #[serde(default)]
+    pub apps_choice_tg_pending: bool,
     /// Раскладка «Приложений»: вид и папки с порядком (UI хранит как есть,
     /// бэкенд не интерпретирует). None - умная раскладка по умолчанию.
     #[serde(default)]
@@ -916,43 +922,60 @@ pub fn load_with_presets() -> Settings {
     // настроек (опрос статусов, окна) не должны ждать детекта.
     let presets = crate::apps::builtin_presets();
     // Переход на выбор программ: следы использования (соединения, политика,
-    // ярлыки) - тоже до блокировки и только пока переход не сделан.
-    let facts = load_checked()
-        .ok()
-        .filter(|s| s.apps_choice_v < APPS_CHOICE_V && s.app_profiles.iter().any(|p| p.builtin && !p.hidden))
-        .map(|s| crate::apps::UseFacts::collect(&s));
+    // ярлыки) - тоже до блокировки и только пока переход не сделан. Сделан -
+    // второго чтения файла нет (настройки читают часто: опрос соединений,
+    // монитор).
+    let pending = !APPS_CHOICE_DONE.load(Ordering::Relaxed);
+    let facts = if pending {
+        load_checked()
+            .ok()
+            .filter(|s| s.apps_choice_v < APPS_CHOICE_V && s.app_profiles.iter().any(|p| p.builtin && !p.hidden))
+            .map(|s| crate::apps::UseFacts::collect(&s))
+    } else {
+        None
+    };
     let _g = SETTINGS_LOCK.lock().ok();
     // Нечитаемый файл: отдаём умолчания, но на диск ничего не пишем.
     let Ok(mut s) = load_checked() else { return Settings::default() };
     let mut changed = false;
+    let mut migrated = false;
     if s.apps_choice_v < APPS_CHOICE_V {
         match &facts {
-            Some(f) => changed |= migrate_apps_choice(&mut s, &|p| f.used(p)),
+            Some(f) => migrated = migrate_apps_choice(&mut s, f),
             // Прятать нечего (новый человек) - только флаг.
             None if !s.app_profiles.iter().any(|p| p.builtin && !p.hidden) => {
-                changed |= migrate_apps_choice(&mut s, &|_| true)
+                migrated = migrate_apps_choice(&mut s, &crate::apps::UseFacts::default())
             }
             // Следы не собраны (файл поменялся между чтениями) - в другой раз.
             None => {}
         }
+        changed |= migrated;
+    } else if pending {
+        APPS_CHOICE_DONE.store(true, Ordering::Relaxed);
     }
     changed |= merge_presets(&mut s.app_profiles, presets);
-    if changed {
-        let _ = save(&s);
+    if changed && save(&s).is_ok() && migrated {
+        APPS_CHOICE_DONE.store(true, Ordering::Relaxed);
     }
     s
 }
+
+/// Переход на выбор программ уже записан в настройки (флаг прочитан или
+/// сохранён): `load_with_presets` больше не читает файл дважды.
+static APPS_CHOICE_DONE: AtomicBool = AtomicBool::new(false);
 
 /// Текущая версия перехода на выбор программ (`Settings::apps_choice_v`).
 pub const APPS_CHOICE_V: u8 = 1;
 
 /// Один раз: до 1.1.0 найденные встроенные программы сами ложились в список
-/// «Приложений». Те, которыми человек не пользовался (`used` - см.
-/// apps::UseFacts), становятся невыбранными: уходят в «Есть на компьютере».
-/// Свои приложения, убранные и использованные строки - как были. Флаг
-/// ставится и при пустом списке: новые люди перехода не ждут.
-fn migrate_apps_choice(s: &mut Settings, used: &dyn Fn(&AppProfile) -> bool) -> bool {
-    crate::apps::hide_unchosen(&mut s.app_profiles, used);
+/// «Приложений». Те, которыми человек не пользовался (apps::UseFacts),
+/// становятся невыбранными: уходят в «Есть на компьютере». Свои приложения,
+/// убранные и использованные строки - как были. Telegram, которому окно
+/// прокси когда-то показывали, остаётся до его запуска (`apps_choice_tg_pending`).
+/// Флаг ставится и при пустом списке: новые люди перехода не ждут.
+fn migrate_apps_choice(s: &mut Settings, facts: &crate::apps::UseFacts) -> bool {
+    crate::apps::hide_unchosen(&mut s.app_profiles, &|p| facts.used(p));
+    s.apps_choice_tg_pending = s.app_profiles.iter().any(|p| p.builtin && !p.hidden && facts.telegram_later(p));
     s.apps_choice_v = APPS_CHOICE_V;
     true
 }
@@ -1869,8 +1892,9 @@ mod tests {
         };
         // Политики Claude нет, через мост сейчас идёт только Cursor.
         let facts = crate::apps::UseFacts { via_bridge: vec![crate::apps::CURSOR_ID.into()], ..Default::default() };
-        assert!(migrate_apps_choice(&mut s, &|p| facts.used(p)));
+        assert!(migrate_apps_choice(&mut s, &facts));
         assert_eq!(s.apps_choice_v, APPS_CHOICE_V);
+        assert!(!s.apps_choice_tg_pending, "окно прокси Telegram не показывали - ждать нечего");
         let chosen: Vec<&str> = s.app_profiles.iter().filter(|p| !p.hidden).map(|p| p.id.as_str()).collect();
         assert_eq!(chosen, ["codex", "antigravity", crate::apps::CURSOR_ID, "custom-1"]);
         // Кроме «убрано» ничего не меняется: включение и прокси на месте.
@@ -1881,7 +1905,8 @@ mod tests {
     }
 
     /// Следы использования: политика Claude, ярлык «(proxy)», защита от
-    /// утечек Telegram, закреплённый прокси сервиса, патч Antigravity.
+    /// утечек (Telegram, Codex, Claude), закреплённый прокси сервиса, патч
+    /// Antigravity, телеметрия Claude, своя папка в раскладке.
     #[test]
     fn upgrade_keeps_rows_with_traces_of_use() {
         use crate::apps::UseFacts;
@@ -1904,16 +1929,97 @@ mod tests {
         full.full_proxy = Some(true);
         assert!(none.used(&full), "«весь трафик» настраивал человек");
 
-        // Telegram: защита от утечек - подключён. Окно прокси показывали, а
-        // Telegram закрыт - не узнать, подключил ли: оставляем. Открыт и
-        // идёт мимо моста - не подключал.
+        // Защита от утечек: у Codex и Claude - своя; правила не прочитались -
+        // не знаем, оставляем всех, кому её ставят.
+        let codex = editor("codex", None, true);
+        assert!(!none.used(&codex));
+        assert!(UseFacts { guards: vec!["codex".into()], ..Default::default() }.used(&codex));
+        assert!(UseFacts { guards: vec!["claude".into()], ..Default::default() }.used(&claude));
+        assert!(!UseFacts { guards: vec!["claude".into()], ..Default::default() }.used(&codex));
+        let unknown = UseFacts { guards_unknown: true, ..Default::default() };
+        assert!(unknown.used(&codex) && unknown.used(&claude) && unknown.used(&tg_row(false)));
+        assert!(!unknown.used(&vscode), "VS Code защитой не закрывают");
+        // «Не отправлять телеметрию» меняли - Claude Desktop настраивали.
+        assert!(UseFacts { claude_telemetry_set: true, ..Default::default() }.used(&claude));
+        // Своя папка в раскладке - строку раскладывал человек.
+        assert!(UseFacts { own_folders: vec!["vscode".into()], ..Default::default() }.used(&vscode));
+
+        // Telegram: защита от утечек - подключён. Открыт и идёт мимо моста -
+        // не подключал. Окно прокси показывали, а Telegram закрыт - решим при
+        // его запуске (пока строка остаётся).
         let tg = tg_row(false);
         assert!(!none.used(&tg));
-        assert!(UseFacts { telegram_guard: true, ..Default::default() }.used(&tg));
-        assert!(UseFacts { telegram_prompted: true, ..Default::default() }.used(&tg));
+        assert!(UseFacts { guards: vec!["telegram".into()], ..Default::default() }.used(&tg));
+        let later = UseFacts { telegram_prompted: true, ..Default::default() };
+        assert!(later.used(&tg) && later.telegram_later(&tg));
+        assert!(!later.telegram_later(&vscode));
         let open = UseFacts { telegram_prompted: true, running: vec![crate::apps::TELEGRAM_ID.into()], ..Default::default() };
-        assert!(!open.used(&tg));
-        assert!(UseFacts { via_bridge: vec![crate::apps::TELEGRAM_ID.into()], ..open }.used(&tg));
+        assert!(!open.used(&tg) && !open.telegram_later(&tg));
+        let through = UseFacts { via_bridge: vec![crate::apps::TELEGRAM_ID.into()], ..open };
+        assert!(through.used(&tg) && !through.telegram_later(&tg), "идёт через мост - решено сразу");
+        let guarded = UseFacts { telegram_prompted: true, guards: vec!["telegram".into()], ..Default::default() };
+        assert!(guarded.used(&tg) && !guarded.telegram_later(&tg), "«Подключить» включает защиту - решено сразу");
+    }
+
+    /// Окно прокси Telegram показывали (в 1.0.0 - обычно автоподсказкой), он
+    /// закрыт: строка остаётся с отметкой «решить при запуске». Открыли - идёт
+    /// через мост: остаётся; мимо моста или через свой прокси: в «Есть на
+    /// компьютере». Пока соединений нет - ждём.
+    #[test]
+    fn upgrade_defers_prompted_telegram_until_it_runs() {
+        use crate::apps::{telegram_verdict, UseFacts};
+        use crate::traffic::AppTraffic;
+        let mut s = Settings { app_profiles: vec![tg_row(false)], telegram_prompted: true, ..Default::default() };
+        assert!(migrate_apps_choice(&mut s, &UseFacts { telegram_prompted: true, ..Default::default() }));
+        assert!(!s.app_profiles[0].hidden && s.apps_choice_tg_pending);
+
+        let tg = &s.app_profiles[0];
+        let t = |running: bool, via_bridge: u32, direct: u32, other: Option<&str>| AppTraffic {
+            id: crate::apps::TELEGRAM_ID.into(),
+            running,
+            via_bridge,
+            direct,
+            other_proxy: other.map(str::to_string),
+            ..Default::default()
+        };
+        assert_eq!(telegram_verdict(tg, None, false), None, "не открыт - ждём");
+        assert_eq!(telegram_verdict(tg, Some(&t(false, 0, 0, None)), false), None);
+        assert_eq!(telegram_verdict(tg, Some(&t(true, 0, 0, None)), false), None, "ещё не вышел в сеть");
+        assert_eq!(telegram_verdict(tg, Some(&t(true, 3, 0, None)), false), Some(false), "через мост - наш");
+        assert_eq!(telegram_verdict(tg, Some(&t(true, 0, 4, None)), false), Some(true), "напрямую - не выбирал");
+        assert_eq!(telegram_verdict(tg, Some(&t(true, 0, 0, Some("127.0.0.1:1442"))), false), Some(true), "свой прокси");
+        assert_eq!(telegram_verdict(tg, Some(&t(true, 0, 4, None)), true), Some(false), "защита - подключал");
+        let mut removed = tg.clone();
+        removed.hidden = true;
+        assert_eq!(telegram_verdict(&removed, None, false), Some(false), "убрал сам - решено");
+        let mut own_proxy = tg.clone();
+        own_proxy.proxy = Some(1);
+        assert_eq!(telegram_verdict(&own_proxy, Some(&t(true, 0, 4, None)), false), Some(false), "настраивал прокси строки");
+
+        // Не показывали - отметки нет, решено сразу.
+        let mut s = Settings { app_profiles: vec![tg_row(false)], ..Default::default() };
+        assert!(migrate_apps_choice(&mut s, &UseFacts::default()));
+        assert!(s.app_profiles[0].hidden && !s.apps_choice_tg_pending);
+        let old: Settings = serde_json::from_str(r#"{"apps_choice_v": 1}"#).unwrap();
+        assert!(!old.apps_choice_tg_pending, "поля нет - ждать нечего");
+    }
+
+    /// Своя папка в раскладке «Приложений» - след человека; умные папки
+    /// раскладываются сами и следом не считаются.
+    #[test]
+    fn own_layout_folders_are_traces() {
+        let layout = serde_json::json!({
+            "view": "grid",
+            "folders": [
+                { "id": "ai", "name": "AI", "apps": ["claude-desktop", "codex"] },
+                { "id": "f-1733", "name": "Работа", "apps": ["vscode", "telegram"] },
+                { "id": "other", "name": "Другое", "apps": ["custom-1"] }
+            ]
+        });
+        let s = Settings { apps_layout: Some(layout), ..Default::default() };
+        let facts = crate::apps::UseFacts { own_folders: crate::apps::own_folder_apps(s.apps_layout.as_ref()), ..Default::default() };
+        assert_eq!(facts.own_folders, ["vscode", "telegram"]);
+        assert!(crate::apps::own_folder_apps(None).is_empty());
     }
 
     /// Переход - один раз: флаг стоит, в настройках 1.0.0 его нет. Новые
@@ -1922,7 +2028,7 @@ mod tests {
     #[test]
     fn upgrade_runs_once() {
         let mut s = Settings::default();
-        assert!(migrate_apps_choice(&mut s, &|_| false));
+        assert!(migrate_apps_choice(&mut s, &crate::apps::UseFacts::default()));
         assert_eq!(s.apps_choice_v, APPS_CHOICE_V);
 
         let old: Settings = serde_json::from_str(r#"{"telegram_prompted": true}"#).unwrap();
@@ -1930,7 +2036,7 @@ mod tests {
         assert!(old.telegram_prompted, "поле старых версий читается как раньше");
 
         let mut s = Settings { app_profiles: vec![tg_row(false)], ..Default::default() };
-        assert!(migrate_apps_choice(&mut s, &|_| false));
+        assert!(migrate_apps_choice(&mut s, &crate::apps::UseFacts::default()));
         assert!(s.app_profiles[0].hidden);
         crate::apps::choose(&mut s.app_profiles, crate::apps::TELEGRAM_ID).unwrap();
         assert!(!s.app_profiles[0].hidden, "выбор человека");

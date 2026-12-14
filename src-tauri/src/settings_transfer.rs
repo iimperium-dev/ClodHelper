@@ -488,6 +488,15 @@ pub fn apply(s: &mut Settings, d: &Data, mode: Mode, exists: &dyn Fn(&str) -> bo
     // ─ Приложения ─
     if mode == Mode::Replace {
         s.app_profiles.retain(|p| p.builtin);
+        // Встроенных, которых нет в файле, человек там не выбирал: как у
+        // нового - найдены, но не выбраны, без своего прокси (номера прокси
+        // прежнего пула всё равно не про новый).
+        for p in s.app_profiles.iter_mut().filter(|p| !d.apps.iter().any(|a| a.builtin && a.id == p.id)) {
+            p.hidden = true;
+            p.enabled = false;
+            p.proxy = None;
+            p.full_proxy = None;
+        }
     }
     for a in &d.apps {
         let proxy = pool_index(&pool, a.proxy.as_ref());
@@ -746,6 +755,44 @@ mod tests {
         assert!(dst.privacy_notice_seen, "приватность не трогается");
         assert_eq!(r.added.proxies, 2);
         assert_eq!(r.skipped_apps, vec!["App custom-2".to_string()]);
+    }
+
+    /// В файл попадают только выбранные или настроенные встроенные: найденные,
+    /// но не выбранные, ложатся невыбранными сами. Выбранная в файле -
+    /// выбрана и здесь; «Заменить текущие» снимает выбор с тех, кого в файле нет.
+    #[test]
+    fn builtin_choice_travels_with_the_file() {
+        let mut src = source();
+        let mut found = app("antigravity", None, true);
+        (found.enabled, found.hidden) = (false, true);
+        let mut chosen = app("telegram", None, true);
+        chosen.enabled = false;
+        src.app_profiles.extend([found, chosen]);
+        let data = round_trip(&src, false);
+        let ids: Vec<&str> = data.apps.iter().filter(|a| a.builtin).map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["vscode", "telegram"], "найденная, но не выбранная - не в файле");
+
+        // «Добавить к текущим»: выбранная в файле становится выбранной, свой выбор остаётся.
+        let hidden = |id: &str| {
+            let mut p = app(id, None, true);
+            (p.enabled, p.hidden) = (false, true);
+            p
+        };
+        let mut mine = app("codex", None, true);
+        mine.enabled = false;
+        let mut dst = Settings { app_profiles: vec![hidden("telegram"), hidden("vscode"), mine.clone()], ..Default::default() };
+        apply(&mut dst, &data, Mode::Merge, &exists).unwrap();
+        let get = |s: &Settings, id: &str| s.app_profiles.iter().find(|p| p.id == id).cloned().unwrap();
+        assert!(!get(&dst, "telegram").hidden && !get(&dst, "vscode").hidden);
+        assert!(!get(&dst, "codex").hidden, "выбор на этом компьютере не снимается");
+
+        // «Заменить текущие»: кого нет в файле - не выбран, без своего прокси.
+        mine.proxy = Some(0);
+        let mut dst = Settings { app_profiles: vec![hidden("telegram"), mine], ..Default::default() };
+        apply(&mut dst, &data, Mode::Replace, &exists).unwrap();
+        let codex = get(&dst, "codex");
+        assert!(codex.hidden && !codex.enabled && codex.proxy.is_none());
+        assert!(!get(&dst, "telegram").hidden);
     }
 
     #[test]

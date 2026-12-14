@@ -222,13 +222,26 @@ pub fn unchoose(list: &mut Vec<AppProfile>, id: &str) {
 }
 
 /// Добавить найденную встроенную программу в список (`choose`), если она
-/// правда стоит на компьютере.
+/// правда стоит на компьютере. Та же программа уже в списке своей строкой
+/// (её когда-то добавили поиском) - вторая строка не нужна: ничего не меняем.
 pub fn add_builtin(list: &mut [AppProfile], id: &str) -> Result<(), String> {
-    let found = list.iter().find(|p| p.id == id && p.builtin).is_some_and(|p| profile_installed(p).0);
-    if !found {
-        return Err("Программа не найдена на компьютере".into());
+    let p = list
+        .iter()
+        .find(|p| p.id == id && p.builtin)
+        .filter(|p| profile_installed(p).0)
+        .ok_or_else(|| "Программа не найдена на компьютере".to_string())?;
+    if own_copy_chosen(list, p) {
+        return Ok(());
     }
     choose(list, id)
+}
+
+/// Среди выбранных своих приложений есть программа с тем же файлом, что у
+/// встроенной строки.
+fn own_copy_chosen(list: &[AppProfile], builtin: &AppProfile) -> bool {
+    let Some(file) = profile_file(builtin) else { return false };
+    list.iter()
+        .any(|o| !o.builtin && !o.hidden && o.exe_path.as_deref().is_some_and(|e| same_path(e, &file)))
 }
 
 /// Есть ли ярлык «<имя> (proxy)», который делает Clod Helper: на рабочем
@@ -262,14 +275,38 @@ pub struct UseFacts {
     pub shortcuts: Vec<String>,
     /// Политика прокси Claude Desktop стоит.
     pub claude_policy: bool,
-    /// Защита от утечек закрывает Telegram прямой выход («Подключить»).
-    pub telegram_guard: bool,
-    /// Окно прокси в Telegram уже показывали (кнопка или автоподсказка).
+    /// Сервисы, которым защита от утечек закрывает прямой выход («telegram»,
+    /// «codex», «claude»): её включают только действием человека.
+    pub guards: Vec<String>,
+    /// Правила защиты не прочитались - не знаем: строки с защитой оставляем.
+    pub guards_unknown: bool,
+    /// Окно прокси в Telegram уже показывали (кнопка или автоподсказка 1.0.0).
     pub telegram_prompted: bool,
     /// Включён патч региона Antigravity.
     pub antigravity_patch: bool,
+    /// Человек менял «Не отправлять телеметрию» в настройках Claude Desktop.
+    pub claude_telemetry_set: bool,
     /// Группы сервисов, за которыми человек закрепил прокси.
     pub assigned_groups: Vec<String>,
+    /// Строки, которые человек сам положил в свои папки «Приложений».
+    pub own_folders: Vec<String>,
+}
+
+/// Умные папки «Приложений» (src/lib/appLayout.ts): в них строки ложатся сами.
+const SMART_FOLDERS: &[&str] = &["ai", "browsers", "messengers", "dev", "other"];
+
+/// id строк из своих папок человека (не умных) в сохранённой раскладке.
+pub(crate) fn own_folder_apps(layout: Option<&serde_json::Value>) -> Vec<String> {
+    let Some(folders) = layout.and_then(|l| l.get("folders")).and_then(|f| f.as_array()) else {
+        return Vec::new();
+    };
+    folders
+        .iter()
+        .filter(|f| f.get("id").and_then(|id| id.as_str()).is_some_and(|id| !SMART_FOLDERS.contains(&id)))
+        .filter_map(|f| f.get("apps").and_then(|a| a.as_array()))
+        .flatten()
+        .filter_map(|id| id.as_str().map(str::to_string))
+        .collect()
 }
 
 impl UseFacts {
@@ -281,6 +318,7 @@ impl UseFacts {
         let ids = |f: &dyn Fn(&crate::traffic::AppTraffic) -> bool| {
             live.iter().filter(|t| f(t)).map(|t| t.id.clone()).collect::<Vec<_>>()
         };
+        let guards = crate::leak_guard::guarded_services();
         UseFacts {
             via_bridge: ids(&|t| t.via_bridge > 0),
             running: ids(&|t| t.running),
@@ -288,16 +326,20 @@ impl UseFacts {
             // Политику не прочитать - не знаем: оставляем строку.
             claude_policy: rows.iter().any(|p| p.id == crate::claude_desktop::PROFILE_ID)
                 && crate::claude_policy::status().map_or(true, |st| st.configured),
-            telegram_guard: crate::leak_guard::guards("telegram"),
+            guards_unknown: guards.is_err(),
+            guards: guards.unwrap_or_default(),
             telegram_prompted: s.telegram_prompted,
             antigravity_patch: crate::settings::antigravity_patch_on(s),
+            claude_telemetry_set: s.block_claude_telemetry.is_some(),
             assigned_groups: s.proxy_assignments.keys().cloned().collect(),
+            own_folders: own_folder_apps(s.apps_layout.as_ref()),
         }
     }
 
-    /// Человек пользовался этой встроенной строкой (или мы не уверены).
-    pub fn used(&self, p: &AppProfile) -> bool {
+    /// Явные следы того, что человек пользовался строкой.
+    fn traced(&self, p: &AppProfile) -> bool {
         let has = |list: &[String]| list.iter().any(|x| x == &p.id);
+        let guard = |svc: &str| self.guards_unknown || self.guards.iter().any(|g| g == svc);
         let group = match p.id.as_str() {
             crate::claude_desktop::PROFILE_ID => Some("anthropic"),
             "codex" => Some("openai"),
@@ -310,16 +352,83 @@ impl UseFacts {
             || p.full_proxy.is_some()
             || has(&self.via_bridge)
             || has(&self.shortcuts)
+            || has(&self.own_folders)
             || group.is_some_and(|g| self.assigned_groups.iter().any(|x| x == g))
             || match p.id.as_str() {
-                crate::claude_desktop::PROFILE_ID => self.claude_policy,
-                // Окно прокси показывали, а Telegram сейчас закрыт: подключил
-                // ли его человек, не узнать - оставляем.
-                TELEGRAM_ID => self.telegram_guard || (self.telegram_prompted && !has(&self.running)),
+                crate::claude_desktop::PROFILE_ID => {
+                    self.claude_policy || guard("claude") || self.claude_telemetry_set
+                }
+                // Защиту Codex (WebRTC) ставит только Windows - и только по действию.
+                "codex" => guard("codex"),
+                TELEGRAM_ID => guard("telegram"),
                 "antigravity" => self.antigravity_patch,
                 _ => false,
             }
     }
+
+    /// Telegram: окно прокси уже показывали, а других следов нет и сам он
+    /// закрыт. Окно в 1.0.0 чаще всего открывала автоподсказка, а не
+    /// человек: решаем при первом запуске Telegram (`telegram_verdict`), до
+    /// тех пор строка остаётся.
+    pub fn telegram_later(&self, p: &AppProfile) -> bool {
+        p.id == TELEGRAM_ID
+            && self.telegram_prompted
+            && !self.traced(p)
+            && !self.running.iter().any(|x| x == TELEGRAM_ID)
+    }
+
+    /// Человек пользовался этой встроенной строкой (или мы не уверены).
+    pub fn used(&self, p: &AppProfile) -> bool {
+        self.traced(p) || self.telegram_later(p)
+    }
+}
+
+/// Отложенное решение по Telegram (переход 1.1.0, `telegram_later`):
+/// Some(true) - убрать в «Есть на компьютере», Some(false) - оставить в
+/// списке, None - ждать (Telegram закрыт или ещё не вышел в сеть).
+pub fn telegram_verdict(row: &AppProfile, t: Option<&crate::traffic::AppTraffic>, guarded: bool) -> Option<bool> {
+    // Убрал сам, настроил или подключил («Не пускать мимо прокси») - решено.
+    if row.hidden || row.proxy.is_some() || row.full_proxy.is_some() || guarded {
+        return Some(false);
+    }
+    let t = t.filter(|t| t.running)?;
+    if t.via_bridge > 0 {
+        return Some(false);
+    }
+    // Открыт и ходит мимо моста - напрямую или через свой прокси: не наш.
+    (t.direct > 0 || t.other_proxy.is_some()).then_some(true)
+}
+
+/// Монитор, раз в минуту при живом мосте: отложенный Telegram решается,
+/// когда он открыт (`telegram_verdict`).
+pub fn settle_telegram_choice() {
+    let s = crate::settings::load();
+    if !s.apps_choice_tg_pending {
+        return;
+    }
+    let row = s.app_profiles.iter().find(|p| p.id == TELEGRAM_ID && p.builtin).cloned();
+    let verdict = match &row {
+        None => Some(false),
+        Some(row) => {
+            let t = crate::traffic::snapshot(std::slice::from_ref(row)).into_iter().find(|t| t.id == TELEGRAM_ID);
+            // Защиту проверяем, только когда она решает (Telegram открыт мимо моста).
+            let open_direct = t.as_ref().is_some_and(|t| t.running && t.via_bridge == 0);
+            let guarded = open_direct
+                && crate::leak_guard::guarded_services().map_or(true, |g| g.iter().any(|x| x == "telegram"));
+            telegram_verdict(row, t.as_ref(), guarded)
+        }
+    };
+    let Some(hide) = verdict else { return };
+    let _ = crate::settings::with_settings_strict(|s| {
+        s.apps_choice_tg_pending = false;
+        if hide {
+            if let Some(p) = s.app_profiles.iter_mut().find(|p| p.id == TELEGRAM_ID && p.builtin && !p.hidden) {
+                p.hidden = true;
+                p.enabled = false;
+            }
+        }
+        Ok(())
+    });
 }
 
 /// Один раз при обновлении: встроенные строки, которые сами легли в список и
@@ -2606,7 +2715,7 @@ mod search_tests {
             found(TELEGRAM_ID),
             found(crate::claude_desktop::PROFILE_ID),
             missing,
-            profile("custom-1", false, Some(here.clone())),
+            profile("custom-1", false, Some(gone.into())),
         ];
         add_builtin(&mut list, "test-editor").unwrap();
         assert!(!list[0].hidden && list[0].enabled);
@@ -2623,6 +2732,15 @@ mod search_tests {
         assert!(list[0].hidden && !list[0].enabled, "снова в «Есть на компьютере»");
         unchoose(&mut list, "custom-1");
         assert!(list.iter().all(|p| p.id != "custom-1"));
+
+        // Та же программа уже в списке своей строкой (добавили поиском):
+        // второй строки нет, встроенная остаётся найденной.
+        let mut list = vec![found("test-editor"), profile("custom-2", false, Some(here.clone()))];
+        add_builtin(&mut list, "test-editor").unwrap();
+        assert!(list[0].hidden && !list[0].enabled);
+        list[1].hidden = true;
+        add_builtin(&mut list, "test-editor").unwrap();
+        assert!(!list[0].hidden, "своя строка убрана - встроенная добавляется");
     }
 
     /// Переход 1.1.0: прячутся только встроенные видимые строки без следов.

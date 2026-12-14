@@ -153,7 +153,16 @@ pub fn detect() -> Option<Installation> {
             return installation.clone();
         }
     }
-    let installation = detect_fresh().ok().flatten();
+    let installation = match detect_fresh() {
+        Ok(found) => found,
+        // Проверка сама не прошла (скрипт macOS не ответил): прежняя находка,
+        // если её файл на месте. Разовый сбой не должен прятать выбранный
+        // Claude Desktop из «Приложений» и трея.
+        Err(_) => guard
+            .as_ref()
+            .and_then(|(_, i)| i.clone())
+            .filter(|i| PathBuf::from(&i.exe_path).exists()),
+    };
     *guard = Some((Instant::now(), installation.clone()));
     installation
 }

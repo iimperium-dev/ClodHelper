@@ -167,6 +167,17 @@ pub fn guards(service: &str) -> bool {
     status_raw().is_ok_and(|st| covers(&st, service))
 }
 
+/// Сервисы, которым защита закрывает прямой выход, - по правилам, без живой
+/// проверки. Err - правила не прочитались (тогда не знаем, закрыт ли кто).
+pub fn guarded_services() -> Result<Vec<String>, String> {
+    let st = status_raw()?;
+    Ok(if st.enabled {
+        st.services.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect()
+    } else {
+        Vec::new()
+    })
+}
+
 fn covers(st: &LeakGuardStatus, service: &str) -> bool {
     st.enabled && st.services.split(',').any(|s| s == service)
 }
