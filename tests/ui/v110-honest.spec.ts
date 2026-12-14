@@ -209,7 +209,7 @@ test("трей: вопрос перед остановкой и подпись �
   const errors = await open(page, "view=tray&guard=all", TRAY);
   await page.getByRole("button", { name: "Остановить мост" }).click();
   const q = page.getByTestId("tray-stop-confirm");
-  await expect(q).toContainText("Остановить мост? Claude и Telegram останутся без связи, остальное пойдёт напрямую.");
+  await expect(q).toContainText("Остановить мост? Claude и Telegram останутся без связи, остальное пойдёт напрямую");
   await q.getByRole("button", { name: "Остановить", exact: true }).click();
   await expect(page.getByText("Мост остановлен")).toBeVisible({ timeout: 5000 });
   const sub = page.getByText("Claude и Telegram без связи");

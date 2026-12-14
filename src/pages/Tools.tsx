@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import {
-  AlertTriangle,
   Archive,
   Check,
   ChevronDown,
@@ -21,6 +20,7 @@ import {
   UserRound,
 } from "lucide-react";
 import { Button } from "../components/Button";
+import { ConfirmRow, InPlaceConfirm } from "../components/ConfirmStrip";
 import { Toggle } from "../components/Toggle";
 import { LaunchNotice } from "../components/LaunchNotice";
 import { isRestartOffer } from "../lib/launch";
@@ -379,8 +379,8 @@ function WipeProgress({
 /*
   Очистка данных аккаунта Claude - чтобы следующий аккаунт вошёл как с
   нового компьютера. Карточка свёрнута: заголовок и ластик справа. Ластик -
-  подтверждение, затем полоса прогресса прямо в карточке. Нажатие на саму
-  карточку раскрывает настройки: что очищать (Desktop / Code) и три
+  заголовок становится вопросом, затем полоса прогресса прямо в карточке.
+  Нажатие на саму карточку раскрывает настройки: что очищать (Desktop / Code) и три
   раскрывающихся пункта - что удалится, что останется, чего очистка не
   меняет. При первом нажатии ластика подробности раскрываются сами.
 */
@@ -403,6 +403,8 @@ function ClaudeWipeCard({ onOpenApps }: { onOpenApps: () => void }) {
   const [launching, setLaunching] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
   const alive = useRef(true);
+  // Карточка целиком: нажатия в ней не снимают вопрос «Очистить?» (настройки рядом).
+  const sectionRef = useRef<HTMLElement>(null);
 
   const load = useCallback(async () => {
     try {
@@ -520,96 +522,94 @@ function ClaudeWipeCard({ onOpenApps }: { onOpenApps: () => void }) {
       : useExport
         ? " Локальные чаты сохранятся архивом в «Загрузки» и удалятся с компьютера."
         : " Локальные чаты и проекты удалятся безвозвратно.";
+    // Запущенный Claude Code иначе запишет данные аккаунта обратно - его тоже закроем.
+    const cli = closesCli
+      ? ` Claude Code ${isMac ? "в Терминале" : "в терминале"} или редакторе тоже закроется, несохранённый ответ в нём прервётся.`
+      : "";
     if (!useDesktop && !useCode) {
       const shut = scan?.desktop_running ? "Claude закроется. " : "";
-      return `${shut}${chats.trim()} Отменить это нельзя.`;
+      return `${shut}${chats.trim()}${cli} Отменить это нельзя.`;
     }
-    return `${close} из аккаунта ${what}.${chats} Отменить это нельзя.`;
+    return `${close} из аккаунта ${what}.${chats}${cli} Отменить это нельзя.`;
   })();
 
   return (
-    <motion.section variants={fadeInUp} className="surface-card overflow-hidden">
-      {/* ── Заголовок: по клику раскрывает настройки; справа - ластик ── */}
-      <div className="flex items-center gap-3 p-3.5">
-        <button
-          type="button"
-          onClick={() => setExpanded((v) => !v)}
-          aria-expanded={expanded}
-          className="group flex min-w-0 flex-1 items-center gap-3 rounded-lg text-left"
-        >
-          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-vb-border bg-vb-surface-2 text-vb-silver transition-colors group-hover:border-vb-border-strong">
-            <UserRound className="h-[18px] w-[18px]" strokeWidth={1.8} />
-          </span>
-          <span className="min-w-0 flex-1">
-            <span className="flex items-center gap-1.5">
-              <span className="text-[14px] font-semibold leading-tight text-vb-fg">Очистка локальных данных Claude</span>
-              <ChevronDown
-                className={cn(
-                  "h-3.5 w-3.5 text-vb-silver-faint transition-transform duration-300 group-hover:text-vb-silver",
-                  expanded && "rotate-180",
-                )}
-              />
+    <motion.section ref={sectionRef} variants={fadeInUp} className="surface-card overflow-hidden">
+      {/* ── Заголовок: по клику раскрывает настройки; справа - ластик.
+          Ластик спрашивает: заголовок сам становится вопросом, как
+          подтверждения в других разделах. Настройки ниже можно менять, не
+          снимая вопроса - последствие меняется вместе с ними. ── */}
+      <InPlaceConfirm
+        ask={
+          phase === "confirm" && (
+            <ConfirmRow
+              icon={
+                <span className="flex h-9 w-9 items-center justify-center rounded-xl border border-vb-border bg-vb-surface-2 text-vb-silver">
+                  <UserRound className="h-[18px] w-[18px]" strokeWidth={1.8} />
+                </span>
+              }
+              text="Очистить данные Claude?"
+              note={confirmText}
+              wrap
+              confirmLabel={`Очистить${total > 0 ? ` ${formatSize(total)}` : ""}`}
+              disabled={!canWipe}
+              keepWithin={sectionRef}
+              onConfirm={() => void run()}
+              onCancel={() => setPhase("idle")}
+              className="bg-vb-surface-2/50 p-3.5"
+            />
+          )
+        }
+      >
+        <div className="flex items-center gap-3 p-3.5">
+          <button
+            type="button"
+            onClick={() => setExpanded((v) => !v)}
+            aria-expanded={expanded}
+            className="group flex min-w-0 flex-1 items-center gap-3 rounded-lg text-left"
+          >
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-vb-border bg-vb-surface-2 text-vb-silver transition-colors group-hover:border-vb-border-strong">
+              <UserRound className="h-[18px] w-[18px]" strokeWidth={1.8} />
             </span>
-            <span className="mt-0.5 block truncate text-[12px] leading-snug text-vb-silver-faint">
-              {!scan
-                ? "Ищу данные Claude…"
-                : nothing
-                  ? "Уже чисто - следов прошлого аккаунта нет"
-                  : `Следующий аккаунт войдёт как с нового компьютера · ${formatSize(total)}`}
+            <span className="min-w-0 flex-1">
+              <span className="flex items-center gap-1.5">
+                <span className="text-[14px] font-semibold leading-tight text-vb-fg">Очистка локальных данных Claude</span>
+                <ChevronDown
+                  className={cn(
+                    "h-3.5 w-3.5 text-vb-silver-faint transition-transform duration-300 group-hover:text-vb-silver",
+                    expanded && "rotate-180",
+                  )}
+                />
+              </span>
+              <span className="mt-0.5 block truncate text-[12px] leading-snug text-vb-silver-faint">
+                {!scan
+                  ? "Ищу данные Claude…"
+                  : nothing
+                    ? "Уже чисто - следов прошлого аккаунта нет"
+                    : `Следующий аккаунт войдёт как с нового компьютера · ${formatSize(total)}`}
+              </span>
             </span>
-          </span>
-        </button>
-        <motion.button
-          type="button"
-          onClick={onEraser}
-          disabled={!canWipe || busy}
-          whileTap={{ scale: 0.92 }}
-          title="Очистить"
-          aria-label="Очистить локальные данные Claude"
-          className={cn(
-            "relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border transition-colors duration-200",
-            "disabled:cursor-not-allowed disabled:opacity-35",
-            phase === "confirm"
-              ? "border-vb-loss/60 bg-vb-loss/20 text-vb-loss"
-              : "border-vb-loss/30 bg-vb-loss/10 text-vb-loss hover:border-vb-loss/50 hover:bg-vb-loss/15",
-          )}
-        >
-          {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Eraser className="h-4 w-4" strokeWidth={2} />}
-        </motion.button>
-      </div>
+          </button>
+          <motion.button
+            type="button"
+            onClick={onEraser}
+            disabled={!canWipe || busy}
+            whileTap={{ scale: 0.92 }}
+            title="Очистить"
+            aria-label="Очистить локальные данные Claude"
+            className={cn(
+              "relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border transition-colors duration-200",
+              "disabled:cursor-not-allowed disabled:opacity-35",
+              "border-vb-loss/30 bg-vb-loss/10 text-vb-loss hover:border-vb-loss/50 hover:bg-vb-loss/15",
+            )}
+          >
+            {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Eraser className="h-4 w-4" strokeWidth={2} />}
+          </motion.button>
+        </div>
+      </InPlaceConfirm>
 
-      {/* ── Подтверждение / прогресс / результат - выезжают под заголовком ── */}
+      {/* ── Прогресс / результат - выезжают под заголовком ── */}
       <AnimatePresence initial={false} mode="wait">
-        {phase === "confirm" && (
-          <motion.div key="confirm" {...reveal} className="overflow-hidden">
-            <div className="mx-3.5 mb-3.5 rounded-xl border border-vb-loss/30 bg-vb-loss/[0.06] p-3">
-              <div className="flex gap-2.5">
-                <AlertTriangle className="mt-px h-4 w-4 shrink-0 text-vb-loss" />
-                <div className="min-w-0 flex-1">
-                  <div className="text-[13px] font-medium text-vb-fg">Точно очистить?</div>
-                  <p className="mt-0.5 text-[12px] leading-snug text-vb-silver">{confirmText}</p>
-                </div>
-              </div>
-              <div className="mt-3 flex gap-2 pl-[26px]">
-                <Button variant="danger" size="sm" onClick={() => void run()}>
-                  <Eraser className="h-3.5 w-3.5" />
-                  Да, очистить{total > 0 ? ` ${formatSize(total)}` : ""}
-                </Button>
-                <Button variant="ghost" size="sm" onClick={() => setPhase("idle")}>
-                  Отмена
-                </Button>
-              </div>
-              {closesCli && (
-                <p className="mt-2.5 flex gap-1.5 pl-[26px] text-[11.5px] leading-snug text-vb-warn">
-                  <AlertTriangle className="mt-px h-3.5 w-3.5 shrink-0" />
-                  Claude Code {isMac ? "в Терминале" : "в терминале"} или редакторе тоже закроется - иначе он
-                  запишет данные аккаунта обратно. Несохранённый ответ в нём прервётся.
-                </p>
-              )}
-            </div>
-          </motion.div>
-        )}
-
         {phase === "working" && (
           <motion.div key="working" {...reveal} className="overflow-hidden">
             <div className="mx-3.5 mb-3.5 rounded-xl border border-vb-border bg-vb-surface-2/50 p-3">

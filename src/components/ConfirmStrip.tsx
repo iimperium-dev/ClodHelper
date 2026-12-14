@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, type ReactNode } from "react";
+import { useEffect, useId, useRef, type ReactNode, type RefObject } from "react";
 import { motion, useReducedMotion } from "framer-motion";
 import { Loader2 } from "lucide-react";
 import { Button } from "./Button";
@@ -23,6 +23,9 @@ interface Props {
   disabled?: boolean;
   /** Действие не вышло - строка ошибки вместо последствия, вопрос остаётся. */
   error?: string | null;
+  /** Нажатие внутри этого блока - не «мимо»: рядом с вопросом настройки,
+      которые меняют его последствие (очистка данных в «Инструментах»). */
+  keepWithin?: RefObject<HTMLElement | null>;
   onConfirm: () => void;
   onCancel: () => void;
   className?: string;
@@ -46,6 +49,7 @@ export function ConfirmRow({
   busy,
   disabled,
   error,
+  keepWithin,
   onConfirm,
   onCancel,
   className,
@@ -57,8 +61,8 @@ export function ConfirmRow({
   const noteId = useId();
   const cancelRef = useRef<HTMLButtonElement>(null);
   const still = !!useReducedMotion();
-  const latest = useRef({ busy, onCancel, still });
-  latest.current = { busy, onCancel, still };
+  const latest = useRef({ busy, onCancel, still, keepWithin });
+  latest.current = { busy, onCancel, still, keepWithin };
 
   useEffect(() => {
     const node = ref.current;
@@ -71,6 +75,7 @@ export function ConfirmRow({
     });
     const outside = (e: PointerEvent) => {
       if (latest.current.busy) return;
+      if (latest.current.keepWithin?.current?.contains(e.target as Node)) return;
       if (ref.current && !ref.current.contains(e.target as Node)) latest.current.onCancel();
     };
     const esc = (e: KeyboardEvent) => {

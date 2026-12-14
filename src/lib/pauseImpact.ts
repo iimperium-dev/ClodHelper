@@ -77,12 +77,12 @@ export function bridgeStoppedShort(cut: CutOff): string | null {
   return cut?.length ? `${names(cut)} без${NBSP}связи` : null;
 }
 
-/** Вопрос в трее перед остановкой моста. */
-export function stopBridgeQuestion(cut: CutOff): string {
-  // Ещё спрашиваем: сам вопрос, подробности допишутся.
-  if (cut === undefined) return "Остановить мост?";
-  if (!cut?.length) return "Остановить мост? Claude и другие приложения останутся без прокси.";
-  return `Остановить мост? ${names(cut)} ${cut.length > 1 ? "останутся" : "останется"} без связи, остальное пойдёт напрямую.`;
+/** Вопрос в трее «Остановить мост?»: что будет - строкой под ним. */
+export function stopBridgeNote(cut: CutOff): string {
+  // Ещё спрашиваем: только вопрос, подробности допишутся.
+  if (cut === undefined) return "";
+  if (!cut?.length) return "Claude и другие приложения останутся без прокси";
+  return `${names(cut)} ${cut.length > 1 ? "останутся" : "останется"} без связи, остальное пойдёт напрямую`;
 }
 
 /** «Проверка по шагам», шаг «Мост на паузе»: почему Claude не открывается. */

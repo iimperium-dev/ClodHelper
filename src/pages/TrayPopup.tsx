@@ -27,7 +27,8 @@ import {
   updateToastOpen,
 } from "../lib/api";
 import { formatUptime, useStatus } from "../lib/status";
-import { bridgeStoppedShort, stopBridgeQuestion, useCutOff } from "../lib/pauseImpact";
+import { bridgeStoppedShort, stopBridgeNote, useCutOff } from "../lib/pauseImpact";
+import { Button } from "../components/Button";
 import type { NoticeItem, ShimTestResult } from "../lib/types";
 import { cn } from "../lib/cn";
 import { TrayCause, useTrayProblem } from "../components/TrayCause";
@@ -320,33 +321,36 @@ export function TrayPopup() {
               transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
               className="overflow-hidden"
             >
-              <div ref={stopBox} role="group" aria-label="Остановить мост?" data-testid="tray-stop-confirm" className="mx-4 mb-3 rounded-lg border border-vb-border bg-vb-surface px-3 py-2.5">
-                <p className="text-[12px] leading-snug text-vb-silver">
-                  {stopBridgeQuestion(cutOff)}
-                </p>
-                <div className="mt-2 flex gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (acting.current) return;
-                      setConfirmStop(false);
-                      void act("stop", shimStop);
-                    }}
-                    className="rounded-lg border border-vb-loss/40 bg-vb-loss/10 px-3 py-1.5 text-[12px] font-medium text-vb-loss transition-colors hover:bg-vb-loss/[0.16] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-vb-loss/50 active:scale-[0.97]"
-                  >
-                    Остановить
-                  </button>
-                  <button
-                    type="button"
+              {/* Вид - как вопрос в строке в главном окне (ConfirmRow): вопрос,
+                  под ним что будет, «Отмена» и спокойная кнопка с красным
+                  текстом. В строку статуса он не помещается - трей узкий. */}
+              <div ref={stopBox} role="group" aria-label="Остановить мост?" data-testid="tray-stop-confirm" className="mx-4 mb-3 rounded-lg bg-vb-surface-2/50 px-3 py-2.5">
+                <p className="text-[14px] font-semibold leading-snug text-vb-fg">Остановить мост?</p>{" "}
+                {/* Строка есть всегда: пока узнаём, кто без связи, вопрос не скачет. */}
+                <p className="mt-px text-[12px] leading-snug text-vb-silver-faint">{stopBridgeNote(cutOff) || " "}</p>
+                <div className="mt-2 flex justify-end gap-1.5">
+                  <Button
+                    variant="ghost"
+                    size="sm"
                     autoFocus
                     onClick={() => {
                       setConfirmStop(false);
                       stopBtn.current?.focus();
                     }}
-                    className="rounded-lg border border-vb-border bg-vb-surface-2 px-3 py-1.5 text-[12px] font-medium text-vb-fg transition-colors hover:border-vb-border-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-vb-emerald/50 active:scale-[0.97]"
                   >
                     Отмена
-                  </button>
+                  </Button>
+                  <Button
+                    variant="secondary-danger"
+                    size="sm"
+                    onClick={() => {
+                      if (acting.current) return;
+                      setConfirmStop(false);
+                      void act("stop", shimStop);
+                    }}
+                  >
+                    Остановить
+                  </Button>
                 </div>
               </div>
             </motion.div>
