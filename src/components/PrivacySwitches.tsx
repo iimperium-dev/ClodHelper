@@ -2,12 +2,14 @@ import { Toggle } from "./Toggle";
 import { cn } from "../lib/cn";
 import type { PrivacyKey } from "../lib/types";
 
-export const PRIVACY_ITEMS: { key: PrivacyKey; title: string; hint: string }[] = [
+export const PRIVACY_ITEMS: { key: PrivacyKey; title: string; hint: string; denseHint?: string }[] = [
   {
     key: "auto_update",
     title: "Обновлять автоматически",
     // Как в auto_update::decide: окно закрыто или свёрнуто, 10 минут без мыши и клавиатуры, мост затих.
     hint: "Когда окно закрыто или свёрнуто, компьютер простаивает и мост не занят",
+    // Мастер: пояснение в строке с заголовком - полное перенеслось бы, и «Готово» на 700x580 прокручивалось бы.
+    denseHint: "Когда окно закрыто, компьютер простаивает и мост не занят",
   },
   {
     key: "crash_reports",
@@ -52,7 +54,7 @@ export function PrivacySwitches({ values, onChange, keys, idPrefix = "privacy", 
             <label htmlFor={id} className={cn("min-w-0 flex-1 cursor-pointer", dense && "flex flex-wrap items-baseline gap-x-2")}>
               <span className={cn("text-[13px] text-vb-fg", !dense && "block")}>{i.title}</span>
               <span id={`${id}-hint`} className={cn("text-[12px] leading-snug text-vb-silver-faint", !dense && "block")}>
-                {i.hint}
+                {(dense && i.denseHint) || i.hint}
               </span>
             </label>
             <Toggle size={toggleSize} id={id} describedBy={`${id}-hint`} checked={values[i.key]} onChange={(on) => onChange(i.key, on)} />
