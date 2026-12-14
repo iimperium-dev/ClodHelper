@@ -259,6 +259,8 @@ fn run(app: AppHandle, h: TrayHandles) {
     let mut vpn_present = open.vpn_on;
     let mut all_down_ticks: u32 = 0;
     let mut net_logged_down = open.net_down;
+    // Статистика долгого сбоя: когда и с каким итогом проверяли интернет.
+    let mut outage_inet: Option<(Instant, bool)> = None;
     let mut bridge_logged_down = open.bridge_down;
     // Сколько тиков подряд не отвечает каждый прокси (ключ - адрес из healthz).
     let mut proxy_bad_ticks: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
@@ -471,9 +473,18 @@ fn run(app: AppHandle, h: TrayHandles) {
             net_logged_down = false;
         }
         // Статистика: подтверждённый сбой (как в журнале) копится за сутки -
-        // флаг «долгий сбой».
+        // флаг «долгий сбой». Только пока есть интернет (проверка раз в
+        // минуту): без сети прокси ни при чём. Сбой мог остаться открытым с
+        // прошлого запуска - первая проверка сразу.
         if net_logged_down && all_down {
-            crate::telemetry::note_outage(TICK.as_secs());
+            if outage_inet.is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(60)) {
+                outage_inet = Some((Instant::now(), internet()));
+            }
+            if outage_inet.is_some_and(|(_, ok)| ok) {
+                crate::telemetry::note_outage(TICK);
+            }
+        } else if !net_logged_down {
+            outage_inet = None;
         }
         if pool_names.len() > 1 {
             for (url, healthy) in &pool_names {

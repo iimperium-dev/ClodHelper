@@ -17,7 +17,7 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -429,8 +429,9 @@ pub struct PingCfg {
     /// Политика прокси Claude Desktop настроена на мост (claude_policy):
     /// так его подключает мастер.
     pub cdp: bool,
-    /// Долгий сбой: за сутки ни один прокси не отвечал дольше часа (отмечен
-    /// сегодня или вчера и ещё не отправлен, см. `note_outage`).
+    /// Долгий сбой с прошлой отметки: за сутки ни один прокси не отвечал в
+    /// сумме час и больше. Уходит один раз, если сбою не больше недели (см.
+    /// `note_outage`, `outage_due`).
     pub out: bool,
     /// Сколько прокси в списке (пул и резервы): 0, 1, 2 или 3 - «три и больше».
     pub np: u8,
@@ -455,10 +456,20 @@ fn proxy_bucket(n: usize) -> u8 {
     n.min(3) as u8
 }
 
-/// Долгий сбой, о котором ещё не сообщали: отмечен сегодня или вчера. Старше
-/// не шлём: флаг про последние сутки, а не про прошлую неделю.
+/// Сколько дней долгий сбой ждёт отметки. Старше не шлём: это уже не про
+/// «недавно».
+const OUTAGE_MAX_AGE_DAYS: i64 = 7;
+
+/// Долгий сбой, о котором ещё не сообщали: отмечен не раньше дня последней
+/// принятой отметки (пинг дня часто уходит раньше, чем сбой наберёт час) и не
+/// старше недели. Флаг значит «с прошлой отметки»: если на следующий день
+/// компьютер был выключен, сбой всё равно дойдёт.
 fn outage_due(st: &TelemetryState, now: &Stamp) -> bool {
-    st.outage_day.as_deref().and_then(parse_day).is_some_and(|d| (0..=1).contains(&(now.days - d)))
+    let Some(d) = st.outage_day.as_deref().and_then(parse_day) else {
+        return false;
+    };
+    let since_last = st.last_day.as_deref().and_then(parse_day).is_none_or(|l| d >= l);
+    since_last && (0..=OUTAGE_MAX_AGE_DAYS).contains(&(now.days - d))
 }
 
 /// Собрать `cfg` по настройкам и `sys` (системное, его нет в настройках).
@@ -604,43 +615,75 @@ pub fn note_used() {
 
 /// Сколько за сутки (UTC) может не отвечать ни один прокси, прежде чем сбой
 /// считается долгим.
-const LONG_OUTAGE_SECS: u64 = 3600;
+const LONG_OUTAGE_MS: u64 = 3600 * 1000;
 
-/// Время сбоя за текущие сутки. Живёт в памяти: перезапуск программы
-/// начинает счёт заново, а сон компьютера не считается.
+/// Шаг записи счёта сбоя в настройки: столько сбоя можно потерять при
+/// перезапуске программы.
+const OUTAGE_SAVE_MS: u64 = 10 * 60 * 1000;
+
+/// Счёт сбоя за сутки. Продолжается с записанного в настройки
+/// (`TelemetryState::outage_acc`), так что перезапуск не обнуляет его.
 #[derive(Debug, PartialEq, Eq)]
 struct OutageAcc {
     day: String,
-    secs: u64,
-    /// День долгого сбоя уже записан в настройки.
-    written: bool,
+    /// Сбой за сутки, мс.
+    ms: u64,
+    /// Сколько из него уже записано в настройки.
+    saved_ms: u64,
 }
 
 impl OutageAcc {
-    const fn new() -> OutageAcc {
-        OutageAcc { day: String::new(), secs: 0, written: false }
+    /// Счёт за сутки `day`: записанный, если он за те же сутки, иначе с нуля.
+    fn resume(day: &str, saved: Option<&(String, u64)>) -> OutageAcc {
+        let ms = saved.filter(|(d, _)| d == day).map_or(0, |(_, ms)| *ms);
+        OutageAcc { day: day.to_string(), ms, saved_ms: ms }
     }
 
-    /// Прибавить `secs` сбоя за день `day`. true - сбой только что стал
-    /// долгим (или прошлая запись не удалась): пора записать день.
-    fn add(&mut self, day: &str, secs: u64) -> bool {
-        if self.day != day {
-            *self = OutageAcc { day: day.to_string(), secs: 0, written: false };
-        }
-        self.secs = self.secs.saturating_add(secs);
-        !self.written && self.secs >= LONG_OUTAGE_SECS
+    /// Прибавить `ms` сбоя. Что записать в настройки: None - пока ничего,
+    /// Some(false) - только счёт (раз в OUTAGE_SAVE_MS), Some(true) - сбой
+    /// стал долгим, ещё и день сбоя. Записанный долгий сбой второй раз день
+    /// не отмечает (в том числе после перезапуска). Запись не удалась
+    /// (`saved_ms` не сдвинулся) - то же самое на следующем тике.
+    fn add(&mut self, ms: u64) -> Option<bool> {
+        self.ms = self.ms.saturating_add(ms);
+        let long = self.saved_ms < LONG_OUTAGE_MS && self.ms >= LONG_OUTAGE_MS;
+        (long || self.ms - self.saved_ms >= OUTAGE_SAVE_MS).then_some(long)
     }
 }
 
-/// Монитор: ни один прокси не отвечает (сбой подтверждён, интернет был), и
-/// прошло ещё `secs`. Набрался за сутки час - день пишется в настройки один
-/// раз и уходит в ближайший пинг флагом `out`.
-pub fn note_outage(secs: u64) {
-    static ACC: Mutex<OutageAcc> = Mutex::new(OutageAcc::new());
-    let day = Stamp::now().day;
+/// Сколько сбоя прибавить за тик: реальное время с прошлого тика сбоя (тик
+/// дольше `tick` из-за опроса моста). Прошлого тика нет или прошло больше
+/// двух тиков (новый сбой, сон компьютера) - один обычный тик.
+fn outage_tick_ms(last: Option<Instant>, now: Instant, tick: Duration) -> u64 {
+    let dt = last.and_then(|t| now.checked_duration_since(t)).filter(|d| *d <= tick * 2).unwrap_or(tick);
+    u64::try_from(dt.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Монитор: ни один прокси не отвечает (сбой подтверждён, интернет есть), и
+/// прошёл ещё тик. Набрался за сутки час - день пишется в настройки один раз
+/// и уходит в ближайшую отметку флагом `out`.
+pub fn note_outage(tick: Duration) {
+    static ACC: Mutex<(Option<Instant>, Option<OutageAcc>)> = Mutex::new((None, None));
     let Ok(mut g) = ACC.lock() else { return };
-    if g.add(&day, secs) && settings::update_telemetry(|t| t.outage_day = Some(day.clone())).is_ok() {
-        g.written = true;
+    let (last, acc) = &mut *g;
+    let now = Instant::now();
+    let ms = outage_tick_ms(last.replace(now), now, tick);
+    let day = Stamp::now().day;
+    if acc.as_ref().is_none_or(|a| a.day != day) {
+        // Первый сбой после запуска или новые сутки.
+        *acc = Some(OutageAcc::resume(&day, settings::load().telemetry.outage_acc.as_ref()));
+    }
+    let Some(a) = acc.as_mut() else { return };
+    let Some(long) = a.add(ms) else { return };
+    let (day, total) = (a.day.clone(), a.ms);
+    let res = settings::update_telemetry(|t| {
+        t.outage_acc = Some((day.clone(), total));
+        if long {
+            t.outage_day = Some(day.clone());
+        }
+    });
+    if res.is_ok() {
+        a.saved_ms = total;
     }
 }
 
@@ -707,13 +750,23 @@ async fn ping_if_due() {
         return;
     }
     // Чтение файла, реестра и сетевых адаптеров (задача моста, политика,
-    // VPN) - не в потоке async-задачи.
-    let Ok(Some((s, sys))) = tokio::task::spawn_blocking(|| load_if_stats_on().map(|s| (s, sys_flags()))).await else {
+    // VPN) - не в потоке async-задачи. Систему опрашиваем, только если
+    // отметки за сегодня ещё нет.
+    let day = now.day.clone();
+    let Ok(Some((s, sys))) = tokio::task::spawn_blocking(move || {
+        let s = load_if_stats_on()?;
+        let sys = (s.telemetry.last_day.as_deref() != Some(&day)).then(sys_flags);
+        Some((s, sys))
+    })
+    .await
+    else {
         return;
     };
-    if s.telemetry.last_day.as_deref() == Some(&now.day) {
+    let Some(sys) = sys else {
+        // Отметка за сегодня уже принята (программу перезапустили).
+        mark_sent_today(&now.day);
         return;
-    }
+    };
     let planned_how = s.telemetry.pending_how.clone();
     let planned_outage = s.telemetry.outage_day.clone();
     let mut p = plan_ping(&s.telemetry, &now, env!("CARGO_PKG_VERSION"), s.auto_update == Some(true));
@@ -1310,61 +1363,104 @@ mod tests {
     }
 
     #[test]
-    fn outage_reported_once_today_or_yesterday() {
+    fn outage_reported_once_since_last_ping() {
         let now = at(2026, 11, 20);
         let sys = SysFlags::default();
-        let with = |day: Option<&str>| settings::Settings {
-            telemetry: TelemetryState { outage_day: day.map(str::to_string), ..st() },
+        let with = |day: Option<&str>, last: Option<&str>| settings::Settings {
+            telemetry: TelemetryState { outage_day: day.map(str::to_string), last_day: last.map(str::to_string), ..st() },
             ..settings::Settings::default()
         };
-        assert!(!ping_cfg(&with(None), sys, &now).out);
-        assert!(ping_cfg(&with(Some("2026-11-20")), sys, &now).out, "сегодня");
-        assert!(ping_cfg(&with(Some("2026-11-19")), sys, &now).out, "вчера: пинг дня ушёл раньше сбоя");
-        assert!(!ping_cfg(&with(Some("2026-11-18")), sys, &now).out, "позавчера - уже не про последние сутки");
-        assert!(!ping_cfg(&with(Some("2026-11-21")), sys, &now).out, "день из будущего не в счёт");
-        assert!(!ping_cfg(&with(Some("мусор")), sys, &now).out);
+        let out = |day, last| ping_cfg(&with(day, last), sys, &now).out;
+        assert!(!out(None, Some("2026-11-19")));
+        assert!(out(Some("2026-11-20"), Some("2026-11-19")), "сегодня");
+        assert!(out(Some("2026-11-19"), Some("2026-11-19")), "вчера: пинг дня ушёл раньше сбоя");
+        assert!(out(Some("2026-11-18"), Some("2026-11-18")), "назавтра компьютер был выключен - сбой не теряется");
+        assert!(out(Some("2026-11-13"), None), "неделя - ещё шлём");
+        assert!(!out(Some("2026-11-12"), None), "старше недели - уже не про «недавно»");
+        assert!(!out(Some("2026-11-18"), Some("2026-11-19")), "раньше прошлой отметки - уже ушёл с ней");
+        assert!(!out(Some("2026-11-21"), Some("2026-11-19")), "день из будущего не в счёт");
+        assert!(!out(Some("мусор"), None));
 
+        // Сервер не ответил (commit не было) - флаг ждёт следующей отметки.
+        let s = with(Some("2026-11-20"), Some("2026-11-19"));
+        let p = plan_ping(&s.telemetry, &now, "1.1.0", false);
+        assert!(ping_cfg(&s, sys, &at(2026, 11, 21)).out);
         // После ответа сервера отметка стирается: следующий день без флага.
-        let mut s = with(Some("2026-11-20")).telemetry;
-        let p = plan_ping(&s, &now, "1.1.0", false);
-        commit_ping(&mut s, &p, &now);
-        assert_eq!(s.outage_day, None);
-        // Пока шёл запрос, монитор отметил новый сбой - его не затираем.
-        let mut s = with(Some("2026-11-19")).telemetry;
-        let planned = s.outage_day.clone();
-        s.outage_day = Some("2026-11-20".into());
-        commit_ping_planned(&mut s, &p, &now, &None, &planned);
-        assert_eq!(s.outage_day.as_deref(), Some("2026-11-20"));
+        let mut t = s.telemetry.clone();
+        commit_ping(&mut t, &p, &now);
+        assert_eq!(t.outage_day, None);
+        // Пока шёл запрос, монитор отметил новый сбой - его не затираем, он
+        // уйдёт со следующей отметкой.
+        let mut t = with(Some("2026-11-19"), Some("2026-11-19")).telemetry;
+        let planned = t.outage_day.clone();
+        t.outage_day = Some("2026-11-20".into());
+        commit_ping_planned(&mut t, &p, &now, &None, &planned);
+        assert_eq!(t.outage_day.as_deref(), Some("2026-11-20"));
+        let next = settings::Settings { telemetry: t, ..settings::Settings::default() };
+        assert!(ping_cfg(&next, sys, &at(2026, 11, 21)).out);
         // Устаревшая отметка тоже стирается, хотя флаг с ней не ушёл.
-        let mut s = with(Some("2026-11-01")).telemetry;
-        commit_ping(&mut s, &p, &now);
-        assert_eq!(s.outage_day, None);
-        // Без ответа сервера ничего не меняется.
-        let s = with(Some("2026-11-20")).telemetry;
-        let _ = plan_ping(&s, &now, "1.1.0", false);
-        assert_eq!(s.outage_day.as_deref(), Some("2026-11-20"));
+        let mut t = with(Some("2026-11-01"), None).telemetry;
+        commit_ping(&mut t, &p, &now);
+        assert_eq!(t.outage_day, None);
     }
 
     #[test]
     fn outage_becomes_long_after_an_hour_per_day() {
-        let mut a = OutageAcc::new();
-        // 5 секунд за тик, как у монитора: час - это 720 тиков.
-        let ticks = (LONG_OUTAGE_SECS / 5) as usize;
-        assert!((1..ticks).all(|_| !a.add("2026-11-20", 5)), "меньше часа - не долгий");
-        assert!(a.add("2026-11-20", 5), "ровно час - долгий");
-        // Запись не удалась - пробуем на следующем тике.
-        assert!(a.add("2026-11-20", 5));
-        a.written = true;
-        assert!(!a.add("2026-11-20", 5), "день уже записан - второй раз не пишем");
-        // Новые сутки - счёт с нуля.
-        assert!(!a.add("2026-11-21", 5));
-        assert_eq!((a.day.as_str(), a.secs, a.written), ("2026-11-21", 5, false));
-        // Короткие сбои за день складываются.
-        let mut b = OutageAcc::new();
-        assert!(!b.add("2026-11-22", 1800));
-        assert!(!b.add("2026-11-22", 1799));
-        assert!(b.add("2026-11-22", 1));
-        assert!(!OutageAcc::new().add("2026-11-22", 0));
+        const TICK_MS: u64 = 5000;
+        // Монитор: тики сбоя, каждая запись в настройки удаётся. Что писали:
+        // false - только счёт, true - ещё и день долгого сбоя.
+        let run = |a: &mut OutageAcc, ticks: usize| -> Vec<bool> {
+            (0..ticks)
+                .filter_map(|_| {
+                    let w = a.add(TICK_MS);
+                    if w.is_some() {
+                        a.saved_ms = a.ms;
+                    }
+                    w
+                })
+                .collect()
+        };
+        // Час - 720 тиков по 5 секунд, счёт пишется каждые 10 минут.
+        let mut a = OutageAcc::resume("2026-11-20", None);
+        assert_eq!(run(&mut a, 719), vec![false; 5], "меньше часа - не долгий");
+        assert_eq!(run(&mut a, 1), vec![true], "ровно час - долгий");
+        assert_eq!(run(&mut a, 120), vec![false], "дальше только счёт");
+
+        // Перезапуск после долгого сбоя: счёт продолжается, день второй раз
+        // не отмечается.
+        let saved = ("2026-11-20".to_string(), a.saved_ms);
+        let mut b = OutageAcc::resume("2026-11-20", Some(&saved));
+        assert_eq!(b.ms, saved.1);
+        assert_eq!(run(&mut b, 720), vec![false; 6]);
+        // Счёт за другие сутки не продолжается.
+        assert_eq!(OutageAcc::resume("2026-11-21", Some(&saved)).ms, 0);
+
+        // 45 минут сбоя, перезапуск (записано 40), ещё 20 минут: за сутки час.
+        let mut c = OutageAcc::resume("2026-11-21", None);
+        run(&mut c, 540);
+        let saved = ("2026-11-21".to_string(), c.saved_ms);
+        assert_eq!(saved.1, 40 * 60 * 1000);
+        let mut c = OutageAcc::resume("2026-11-21", Some(&saved));
+        assert_eq!(run(&mut c, 240), vec![false, true]);
+
+        // Запись не удалась (saved_ms не сдвинулся) - снова на следующем тике.
+        let mut d = OutageAcc::resume("2026-11-22", Some(&("2026-11-22".into(), LONG_OUTAGE_MS - 1)));
+        assert_eq!(d.add(1), Some(true));
+        assert_eq!(d.add(1), Some(true));
+        d.saved_ms = d.ms;
+        assert_eq!(d.add(1), None);
+    }
+
+    #[test]
+    fn outage_tick_counts_real_time_but_not_sleep() {
+        let tick = Duration::from_secs(5);
+        let t0 = Instant::now();
+        let after = |ms| t0 + Duration::from_millis(ms);
+        assert_eq!(outage_tick_ms(None, t0, tick), 5000, "первый тик сбоя");
+        assert_eq!(outage_tick_ms(Some(t0), after(5300), tick), 5300, "тик дольше из-за опроса моста");
+        assert_eq!(outage_tick_ms(Some(t0), after(10_000), tick), 10_000);
+        assert_eq!(outage_tick_ms(Some(t0), after(600_000), tick), 5000, "сон компьютера или новый сбой");
+        assert_eq!(outage_tick_ms(Some(after(1000)), t0, tick), 5000, "часы назад не идут");
     }
 
     #[test]
