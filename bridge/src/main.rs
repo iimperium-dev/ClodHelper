@@ -2013,7 +2013,8 @@ fn pac_fallback(query: &str) -> String {
 }
 
 /// Сети сервисов для PAC: IPv4 - парой «адрес, маска» для isInNet, IPv6 -
-/// строкой «адрес/длина» (так их принимает isInNetEx и читает расширение).
+/// строкой «адрес/длина» (так их принимает isInNetEx; расширение сможет брать
+/// их отсюда).
 fn pac_nets() -> (Vec<(String, String)>, Vec<String>) {
     let mut v4 = Vec::new();
     let mut v6 = Vec::new();
@@ -2037,8 +2038,11 @@ const PAC_HOST_NORMALIZE: &str = "host = host.toLowerCase().replace(/^\\[|\\]$/g
 
 /// Свой компьютер и имена без точки - всегда напрямую. 127.* - только адрес
 /// целиком: имя вида «127.example.com» - обычный сайт, его решает список.
-const PAC_LOCAL: &str =
-    "if (isPlainHostName(host) || host === \"localhost\" || /^127\\.\\d+\\.\\d+\\.\\d+$/.test(host)) return \"DIRECT\";";
+/// Адрес IPv6 - не «имя без точки» ни в каком движке: в Chrome и Firefox
+/// isPlainHostName для адресов и так даёт false, а движки попроще смотрят только
+/// на точки и отпустили бы IPv6 напрямую. Поэтому «::1» - отдельной проверкой.
+const PAC_LOCAL: &str = "if ((isPlainHostName(host) && host.indexOf(\":\") < 0) || host === \"localhost\" || \
+     host === \"::1\" || /^127\\.\\d+\\.\\d+\\.\\d+$/.test(host)) return \"DIRECT\";";
 
 /// Адрес IPv6 в сети вида «2607:6bc0::/48». Своя проверка, а не isInNetEx:
 /// эту функцию знают не все движки PAC. Не адрес - false.
@@ -2073,8 +2077,8 @@ fn pac_js_with(state: &State, all: bool, fallback: &str) -> String {
     domains.dedup();
     // Сети сервисов (Telegram и Anthropic ходят и по IP) - только для адресов
     // без имени: isInNet с именем хоста резолвил бы DNS на каждом запросе.
-    // IPv6 проверяется до PAC_LOCAL: адрес без точек isPlainHostName считает
-    // «именем без домена». IPv6 вне этих сетей - напрямую, как и раньше.
+    // IPv6-сети - своей функцией in6. IPv6 вне этих сетей, кроме «::1», идёт
+    // туда же, куда сайты не из списка (так было и раньше в Chrome и Firefox).
     let (nets, nets6) = pac_nets();
     format!(
         "var D = {d};\nvar N = {n};\nvar N6 = {n6};\n{PAC_IN6}function FindProxyForURL(url, host) {{\n  {norm}\n  \
@@ -4369,16 +4373,19 @@ mod tests {
         use std::io::Write;
         use std::process::{Command, Stdio};
         // Стандартные функции PAC, как в браузерах. DNS не нужен: в isInNet
-        // сценарий моста передаёт только адреса.
-        const PAC_STD: &str = "function isPlainHostName(h) { return h.indexOf('.') < 0; }\n\
-             function dnsDomainIs(h, d) { return h.length >= d.length && h.substring(h.length - d.length) === d; }\n\
+        // сценарий моста передаёт только адреса. isPlainHostName - как в Chrome
+        // и Firefox: адрес IPv6 (без точек, но с двоеточием) - не имя без домена.
+        const PAC_STD: &str = "function dnsDomainIs(h, d) { return h.length >= d.length && h.substring(h.length - d.length) === d; }\n\
              function isInNet(ip, net, mask) {\n  \
              var n = function (a) { return a.split('.').reduce(function (s, x) { return s * 256 + +x; }, 0); };\n  \
              var m = n(mask);\n  return ((n(ip) & m) >>> 0) === ((n(net) & m) >>> 0);\n}\n";
-        let run = |pac: String, cases: &[(&str, &str)]| -> Option<Vec<String>> {
+        const PLAIN_CHROME: &str = "function isPlainHostName(h) { return h.indexOf('.') < 0 && h.indexOf(':') < 0; }\n";
+        // Движок попроще смотрит только на точки и IPv6 считает именем без домена.
+        const PLAIN_DOTS: &str = "function isPlainHostName(h) { return h.indexOf('.') < 0; }\n";
+        let run = |plain: &str, pac: String, cases: &[(&str, &str)]| -> Option<Vec<String>> {
             let hosts: Vec<&str> = cases.iter().map(|c| c.0).collect();
             let script = format!(
-                "{PAC_STD}{pac}\nconsole.log(JSON.stringify({}.map(function (h) {{ return FindProxyForURL('http://' + h + '/', h); }})));\n",
+                "{plain}{PAC_STD}{pac}\nconsole.log(JSON.stringify({}.map(function (h) {{ return FindProxyForURL('http://' + h + '/', h); }})));\n",
                 serde_json::to_string(&hosts).unwrap()
             );
             let mut child =
@@ -4405,25 +4412,36 @@ mod tests {
             ("[2607:6bc0::10]", p),
             ("2001:b28:f23d:f001::a", p),
             ("2a0a:f280:1::1", p),
-            ("2607:6bc1::1", "DIRECT"),
+            ("2607:6bc1::1", fb),
+            ("fe80::1", fb),
             ("::1", "DIRECT"),
+            ("[::1]", "DIRECT"),
             ("localhost.", "DIRECT"),
             ("127.0.0.1", "DIRECT"),
             ("intranet", "DIRECT"),
         ];
-        let Some(got) = run(pac_js_with(&st, false, fb), cases) else {
-            eprintln!("node не найден - проверка PAC в движке JS пропущена");
-            return;
-        };
-        for ((host, want), got) in cases.iter().zip(&got) {
-            assert_eq!(got, want, "{host}");
-        }
-        assert_eq!(got.len(), cases.len());
         // «Подсмотреть»: всё в мост, кроме своего компьютера.
-        let all: &[(&str, &str)] = &[("example.org", p), ("localhost.", "DIRECT"), ("127.0.0.1", "DIRECT"), ("::1", "DIRECT")];
-        let got = run(pac_js_with(&st, true, fb), all).unwrap();
-        for ((host, want), got) in all.iter().zip(&got) {
-            assert_eq!(got, want, "{host}");
+        let all: &[(&str, &str)] = &[
+            ("example.org", p),
+            ("2607:6bc1::1", p),
+            ("localhost.", "DIRECT"),
+            ("127.0.0.1", "DIRECT"),
+            ("::1", "DIRECT"),
+            ("[::1]", "DIRECT"),
+            ("intranet", "DIRECT"),
+        ];
+        // Решения не зависят от того, как движок понимает isPlainHostName.
+        for plain in [PLAIN_CHROME, PLAIN_DOTS] {
+            for (pac, cases) in [(pac_js_with(&st, false, fb), cases), (pac_js_with(&st, true, fb), all)] {
+                let Some(got) = run(plain, pac, cases) else {
+                    eprintln!("node не найден - проверка PAC в движке JS пропущена");
+                    return;
+                };
+                assert_eq!(got.len(), cases.len());
+                for ((host, want), got) in cases.iter().zip(&got) {
+                    assert_eq!(got, want, "{host} ({plain})");
+                }
+            }
         }
     }
 
