@@ -97,6 +97,11 @@ export interface ProxyState {
   backupOf?: number;
   /** Прокси пула не работает, но его подменяет этот резерв (индекс). */
   coveredBy?: number;
+  /** Соединение замирает на первых килобайтах: мост считает прокси живым и
+      на резерв не переходит. */
+  stalled?: boolean;
+  /** Ваш IP напрямую - для совета «добавьте IP у продавца». */
+  homeIp?: string;
   /** Человек скрыл предупреждение о поломке этого прокси (знает причину,
       например, не оплатил). Проверки идут как раньше, но «Обзор», сайдбар
       и мигание орба его не считают. Заработает - метка снимется сама. */
@@ -144,10 +149,18 @@ export function proxyStatesOf(
     // недоступны из страны пользователя или через конкретный прокси).
     const u = health?.upstreams[i];
     const bridgeProves = !!u && u.healthy && u.ok > 0 && (u.fail_streak ?? 0) === 0 && q?.state !== "down";
+    // Замирание мост не видит: подключения открываются, а данные встают.
+    const stalled = p?.stalled === true;
     // Настоящий запрос через прокси не прошёл (или порт закрыт) - не работает,
     // какой бы красивый ни был TCP-пинг.
-    if (p && (p.alive === false || p.ms === null) && !bridgeProves) {
-      return { ...base, state: "down" as const, reason: p.error ?? "Прокси не отвечает" };
+    if (p && (p.alive === false || p.ms === null) && (!bridgeProves || stalled)) {
+      return {
+        ...base,
+        state: "down" as const,
+        reason: p.error ?? "Прокси не отвечает",
+        ...(stalled ? { stalled: true } : {}),
+        ...(p.home_ip ? { homeIp: p.home_ip } : {}),
+      };
     }
     if (p?.alive === true) {
       if (q && q.state !== "ok") {
@@ -171,9 +184,9 @@ export function proxyStatesOf(
     return { ...base, state: q || bridgeProves ? ("ok" as const) : ("unknown" as const) };
   });
   // Упавший прокси с живым резервом: трафик идёт через резерв (мост так
-  // и делает - первый живой по порядку).
+  // и делает - первый живой по порядку). Замирающий - нет: мост его не бросает.
   states.forEach((s, i) => {
-    if (s.backupOf !== undefined || s.state !== "down") return;
+    if (s.backupOf !== undefined || s.state !== "down" || s.stalled) return;
     const j = states.findIndex((b) => b.backupOf === i && (b.state === "ok" || b.state === "slow"));
     if (j >= 0) s.coveredBy = j;
   });
@@ -213,8 +226,10 @@ interface StatusContextValue {
   pause: PauseInfo;
   /** Принудительное обновление после действий (start/stop/toggle). */
   refresh: () => Promise<void>;
-  /** Пингануть пул сейчас (после изменения пула / по кнопке). */
-  refreshPoolPing: () => Promise<void>;
+  /** Пингануть пул сейчас (после изменения пула / по кнопке). deep - ещё и
+      проверка на замирание (качает 128 КБ через прокси): только по действию
+      человека («Проверить», «Проверить снова»). */
+  refreshPoolPing: (deep?: boolean) => Promise<void>;
   /** Оптимистичная подмена env-статуса (после set/clear). */
   setEnv: (v: GlobalProxyEnv) => void;
   /** Файл моста пропал (антивирус): восстановлен / удаляется снова / нет копии. */
@@ -329,21 +344,24 @@ export function StatusProvider({ children }: { children: ReactNode }) {
       трей-попап не проверяет пул параллельно с главным окном. */
   const pingWanted = useRef(false);
   // Проверка идёт до ~10 с (настоящий запрос через каждый прокси): вызовы,
-  // пришедшие пока она идёт, ждут её же, а не запускают ещё одну.
-  const inflight = useRef<Promise<void> | null>(null);
-  const refreshPoolPing = useCallback(() => {
+  // пришедшие пока она идёт, ждут её же, а не запускают ещё одну. Полную
+  // (deep) обычная не заменяет: она идёт следом.
+  const inflight = useRef<{ run: Promise<void>; deep: boolean } | null>(null);
+  const refreshPoolPing = useCallback((deep?: boolean) => {
     pingWanted.current = false;
-    if (!inflight.current) {
-      inflight.current = runPoolPing().finally(() => {
-        inflight.current = null;
-      });
-    }
-    return inflight.current;
+    const full = deep === true;
+    const cur = inflight.current;
+    if (cur && (cur.deep || !full)) return cur.run;
+    const run: Promise<void> = (cur ? cur.run.then(() => runPoolPing(full)) : runPoolPing(full)).finally(() => {
+      if (inflight.current?.run === run) inflight.current = null;
+    });
+    inflight.current = { run, deep: full };
+    return run;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  const runPoolPing = async () => {
+  const runPoolPing = async (deep = false) => {
     try {
-      const list = await proxiesPing();
+      const list = await proxiesPing(deep);
       setPoolPing(list);
       // После проверки: заработавший прокси Rust уже снял со скрытых.
       proxyAlertsMutedGet().then(setMutedUrls, () => {});

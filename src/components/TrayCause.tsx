@@ -3,7 +3,7 @@ import { AnimatePresence, motion } from "framer-motion";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Check, Loader2 } from "lucide-react";
 import { emitProxyIntent, proxyAssignmentsGet, proxyLabelsGet } from "../lib/api";
-import { ACTION_LABEL, causeOf, isAuthReason, type CauseAction, type ProxyCause } from "../lib/proxyCause";
+import { ACTION_LABEL, causeOf, isAuthReason, isIpOnly, isStallReason, type CauseAction, type ProxyCause } from "../lib/proxyCause";
 import { hostPort, loadGeoCache } from "../lib/proxyGeo";
 import { poolOnly, useStatus, type ProxyState } from "../lib/status";
 import { cn } from "../lib/cn";
@@ -60,6 +60,8 @@ function countryOf(g?: { country_code?: string; country_name?: string }): string
 /** Что с прокси, двумя-тремя словами для подписи под заголовком. */
 function whatOf(p: ProxyState, ru: boolean): string {
   if (ru) return "Claude не откроется";
+  if (isIpOnly(p)) return "нет доступа с вашего IP";
+  if (isStallReason(p.reason)) return "соединение замирает";
   if (isAuthReason(p.reason)) return "неверный пароль";
   if (/Мост не может/.test(p.reason ?? "")) return "мост не подключается";
   return p.state === "down" ? "не отвечает" : "сбоит";
@@ -287,7 +289,8 @@ export function TrayCause({
         await new Promise((r) => window.setTimeout(r, 1500));
         if (g !== gen.current) return;
       }
-      await Promise.all([refreshPoolPing(), refresh()]);
+      // По кнопке - полная проверка: заодно видно, не замирает ли соединение.
+      await Promise.all([refreshPoolPing(true), refresh()]);
       await settle(action, before, g);
     } catch (e) {
       if (g === gen.current) {

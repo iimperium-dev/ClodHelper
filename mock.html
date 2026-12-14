@@ -93,6 +93,11 @@
   ?netcmdfail, ?reachcmdfail, ?pingfail - сами команды internet_check, claude_reach, proxies_ping отвечают ошибкой
   (как в программе, где их ещё нет): шаг «Не удалось проверить», остальные идут дальше; ?startfail - shim_start падает.
   ?vpn=wg&bypass=ok|blocked - мост ходит к прокси мимо VPN (ok) или VPN его не пускает (blocked).
+  ?stall - соединение через основной прокси замирает: находит только полная проверка (proxies_ping
+  с deep: «Проверить», «Проверить снова», «Проверка по шагам»), дальше итог помнится; window.__pingDeep -
+  флаги deep всех вызовов proxies_ping. ?reachproxy - к сайту Claude не пустил сам прокси (claude_reach).
+  ?cause=stall|ipdenied|denied - второй прокси замирает / пускает только с разрешённого IP / отказал (403);
+  ?pin2 - Claude закреплён за вторым прокси (тогда причина видна и на шаге прокси «Проверки по шагам»).
   Перенос настроек («Настройки»): окна выбора файла подменены (plugin:dialog|save и |open для
   .clodhelper); settings_export / settings_import_preview / settings_import отвечают из подставного
   файла (3 прокси, 4 сайта, 6 приложений, компьютер DESKTOP-4K7M2); загрузка реально добавляет
@@ -189,10 +194,16 @@
       .map((a) => [a.location, ICO(...(APP_ICO[a.id] || ["#8aa0b4", "#4a5a6a"]))]),
   );
   // ?cause - почему не работает второй прокси (строки - как у proxies_ping и моста).
+  // stall - соединение замирает (итог полной проверки, программа его помнит); ipdenied - прокси
+  // пускает только с разрешённого IP (с вашим IP напрямую); denied - прокси с логином отказал (403).
+  const STALL = "Соединение с сервером замирает: сеть этого хостинга ограничена";
   const CAUSES = {
+    stall: { ms: 131, alive: false, stalled: true, error: STALL },
+    ipdenied: { ms: 131, alive: false, error: "Прокси пускает только с разрешённого IP", home_ip: "203.0.113.5" },
+    denied: { ms: 131, alive: false, error: "Прокси отказал в доступе (403)" },
     auth: { ms: 131, alive: false, error: "Прокси не принял логин или пароль" },
-    silent: { ms: 131, alive: false, error: "Порт открыт, но прокси молчит. Скорее всего, ваш провайдер блокирует IP этого сервера: попросите у хостинга новый IP" },
-    closed: { ms: null, alive: null, error: "Прокси не отвечает - порт закрыт или сервер выключен" },
+    silent: { ms: 131, alive: false, error: "Порт открыт, но прокси молчит: сервер завис или ваш провайдер не пропускает к нему данные" },
+    closed: { ms: null, alive: null, error: "Прокси не отвечает - порт закрыт, сервер выключен или провайдер не пускает к нему" },
     "5xx": { ms: 131, alive: false, error: "Прокси ответил ошибкой 502" },
   };
   const cause = params.get("cause");
@@ -290,6 +301,9 @@
       ? { ok: false, ms: null, error: "Claude недоступен в вашем регионе: сайт отказал через этот прокси (403)." }
       : params.has("claudeblock")
       ? { ok: false, ms: null, error: "Сайт Claude через прокси не открывается: он отвечает отказом (403). Возможно, этот прокси блокируют." }
+      // ?reachproxy - к сайту Claude не пустил сам прокси (403 на CONNECT), а не сайт.
+      : params.has("reachproxy")
+      ? { ok: false, ms: null, error: "Прокси не пустил мост к сайту Claude. Сам Claude тут ни при чём: проверьте оплату и доступ в кабинете продавца прокси" }
       : { ok: true, ms: 640, error: null },
     vpn_status: VPN[params.get("vpn")] || { active: false, name: null, sota: false },
     apps_list: apps,
@@ -361,6 +375,8 @@
     R.update_check = null;
     R.update_latest = null;
   }
+  // ?pin2 - Claude закреплён за вторым прокси (с ?cause=... - причина на шаге прокси «Проверки по шагам»).
+  if (params.has("pin2")) R.proxy_assignments_get = { anthropic: 1 };
   // ?rupin - Claude закреплён за вторым прокси, и именно он в России (первый - не в России).
   if (params.has("rupin")) {
     R.proxy_assignments_get = { anthropic: 1 };
@@ -936,6 +952,17 @@
         return null;
       }
       if (cmd === "update_toast_open") { (window.__toastOpened ||= []).push(args.id); return null; }
+      // Полная проверка пула (deep) - только по действию человека; window.__pingDeep - флаг каждого вызова.
+      if (cmd === "proxies_ping") (window.__pingDeep ||= []).push(!!(args && args.deep));
+      // ?stall - соединение через основной прокси замирает: мост считает его живым, видно только
+      // полной проверке; дальше программа помнит итог и в обычных проверках.
+      if (cmd === "proxies_ping" && params.has("stall") && !window.__heal) {
+        if (args && args.deep) window.__stallSeen = true;
+        if (window.__stallSeen) {
+          await wait(300);
+          return R.proxies_ping.map((x, i) => (i === 0 ? { ...x, alive: false, stalled: true, error: STALL } : x));
+        }
+      }
       if (cmd === "proxies_ping" && params.has("pingslow")) await wait(600);
       if (cmd === "proxies_ping" && window.__heal) health.upstreams.forEach((u) => { u.healthy = true; u.fail_streak = 0; });
       if (cmd === "proxies_ping" && window.__heal) return R.proxies_ping.map((x) => ({ ...x, ms: 74, alive: true, error: undefined }));

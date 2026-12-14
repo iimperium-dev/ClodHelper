@@ -334,10 +334,11 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
     setActionError(null);
     try {
       // Заодно - свежий пинг: рядом с выходным IP должна стоять актуальная цифра.
+      // Полный: человек сам нажал «Проверить» - смотрим и не замирает ли соединение.
       const [t, r] = await Promise.all([
         shimTest(),
         privacyCheck().catch(() => null),
-        refreshPoolPing(),
+        refreshPoolPing(true),
       ]);
       setTestResult(t);
       setReport(r);
@@ -362,7 +363,8 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
         await shimRestart();
         await refresh();
       }
-      await refreshPoolPing();
+      // Разбор причины по кнопке - полная проверка, с замиранием.
+      await refreshPoolPing(true);
     } catch (e) {
       setActionError(String(e));
     } finally {
@@ -403,6 +405,7 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
   // реальный выходной IP.
   const allMode = health?.mode === "all";
   // Сам прокси пула (по индексу моста) или резерв, который его подменяет.
+  // Замирающий прокси мост не бросает (подключения открываются): выход - через него.
   const viaCover = (i: number) => proxies[i]?.coveredBy ?? i;
   const poolIdx = proxies.map((p, i) => (p.backupOf === undefined ? i : -1)).filter((i) => i >= 0);
   const exitIndex: number | null = !poolIdx.length
@@ -411,7 +414,7 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
       ? viaCover(health.strict_upstream_index)
       : allMode
         ? viaCover(0)
-        : viaCover(poolIdx.find((i) => isUsable(proxies[i].state)) ?? 0);
+        : viaCover(poolIdx.find((i) => isUsable(proxies[i].state) || proxies[i].stalled) ?? 0);
   const exitProxy = exitIndex !== null ? proxies[exitIndex] : undefined;
   const exitIp =
     report?.exit?.ip ?? (testResult?.ok && testResult.external_ip ? testResult.external_ip : exitProxy?.host ?? null);
@@ -687,7 +690,7 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
                           </span>
                           <span className={cn("ml-auto shrink-0", p.state === "down" && !ru ? "text-vb-loss/80" : "text-vb-warn/80")}>
                             {p.backupOf !== undefined ? "резерв " : ""}
-                            {ru ? "в России" : p.state === "down" ? "не отвечает" : "сбоит"}
+                            {ru ? "в России" : p.stalled ? "замирает" : p.state === "down" ? "не отвечает" : "сбоит"}
                           </span>
                           <ChevronDown
                             className={cn(

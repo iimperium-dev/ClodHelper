@@ -15,7 +15,7 @@ import {
   shimStatus,
   vpnStatus,
 } from "./api";
-import { causeOf } from "./proxyCause";
+import { causeOf, isIpOnly } from "./proxyCause";
 import { hostPort, loadGeoCache } from "./proxyGeo";
 import { pauseResumePhrase } from "./pause";
 import { poolOnly, proxyStatesOf, type ProxyState } from "./status";
@@ -160,7 +160,8 @@ async function stepProxy(ctx: Ctx): Promise<Outcome> {
     ctx.proxyBad = true;
     return bad("Прокси не добавлен", "нет прокси", "В программе нет ни одного прокси. Добавьте прокси в разделе «Прокси».", open, "proxy");
   }
-  const ping = await proxiesPing().catch(() => null);
+  // Полная проверка: человек ищет причину - смотрим и не замирает ли соединение.
+  const ping = await proxiesPing(true).catch(() => null);
   if (!ping) return unknown();
   const states = proxyStatesOf(ping, ctx.health, []);
   const pool = poolOnly(states);
@@ -174,6 +175,17 @@ async function stepProxy(ctx: Ctx): Promise<Outcome> {
   ctx.exit = via;
   if (carrier.state === "down" && carrier.coveredBy === undefined) {
     ctx.proxyBad = true;
+    // Маленький запрос прошёл, большой встал: дело в сети до сервера, а не в
+    // VPN, и Claude проверять дальше незачем - через этот прокси он не откроется.
+    if (carrier.stalled) {
+      return bad(
+        "Соединение замирает",
+        "соединение с прокси замирает",
+        causeOf(carrier, { canAddSpare: false }).text,
+        ctx.poolCount > 1 ? open : { kind: "addProxy", label: "Добавить прокси" },
+        "proxy",
+      );
+    }
     ctx.unreachable = true;
     const c = causeOf(carrier, { canAddSpare: false });
     // Голое «Прокси не отвечает» ничего не объясняет - говорим, что делать.
@@ -186,6 +198,8 @@ async function stepProxy(ctx: Ctx): Promise<Outcome> {
     if (spares.length > 0 && spares.every((s) => s.state === "down")) {
       text += " Запасные прокси тоже не отвечают.";
     }
+    // Отвечает, но не пускает с этого адреса: «не отвечает» было бы неправдой.
+    if (isIpOnly(carrier)) return bad("Не пускает с вашего IP", "прокси не пускает с вашего IP", text, open, "proxy");
     return bad("Не отвечает", "прокси не отвечает", text, open, "proxy");
   }
   if (carrier.state === "down") return done("Основной не отвечает, Claude идёт через запасной");
@@ -240,8 +254,12 @@ async function stepReach(ctx: Ctx): Promise<Outcome> {
   }
   if (r.ok) return done(r.ms != null ? `Открывается за ${r.ms} мс` : "Открывается");
   ctx.unreachable = true;
-  // Отказ с кодом (403, 451) человеку ни о чём не говорит: объясняем и советуем другой прокси.
-  const refused = /40[13]|451|отказ/i.test(r.error ?? "");
+  const err = r.error ?? "";
+  // Отказал сам прокси или мост не открыл туннель: сайт Claude тут ни при
+  // чём, причина - как её сказала программа.
+  const byProxy = /^(Прокси|Мост)/.test(err);
+  // Отказ сайта с кодом (403, 451) человеку ни о чём не говорит: объясняем и советуем другой прокси.
+  const refused = !byProxy && /40[13]|451|отказ/i.test(err);
   const another =
     ctx.poolCount > 1
       ? "У вас есть другой прокси: откройте «Прокси» и сделайте его основным."
@@ -256,8 +274,8 @@ async function stepReach(ctx: Ctx): Promise<Outcome> {
   }
   return bad(
     "Не открывается",
-    "Claude не открывается через прокси",
-    r.error,
+    /^Прокси/.test(err) ? "прокси не пускает к Claude" : "Claude не открывается через прокси",
+    err,
     { kind: "openProxies", label: "Открыть прокси" },
   );
 }

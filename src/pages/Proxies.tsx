@@ -184,15 +184,16 @@ export function Proxies() {
   }, [load]);
 
   // Гео автоматом для записей без кэша - флаг виден всегда, не только
-  // после ручной проверки.
+  // после ручной проверки. deep - нажали «Проверить снова»: ещё и не
+  // замирает ли соединение (это трафик, поэтому не автоматом).
   const geoCheck = useCallback(
-    async (url: string) => {
+    async (url: string, deep = false) => {
       const key = hostPort(url);
       setGeoBusy((b) => ({ ...b, [key]: true }));
       try {
         // Заодно - настоящая проверка всего пула: состояние (точка, пинг,
         // «не работает») обновляется вместе с гео, а не через 5 минут.
-        const [r] = await Promise.all([checkProxy(url), refreshPoolPing()]);
+        const [r] = await Promise.all([checkProxy(url), refreshPoolPing(deep)]);
         if (!r) return; // нет ответа - не роняем страницу, просто без флага
         // Прокси не ответил - страна от этого не поменялась: флаг из кэша
         // оставляем, а «не работает» покажет состояние прокси.
@@ -404,6 +405,7 @@ export function Proxies() {
       ms: st?.ms,
       live: st?.state ?? "unknown",
       reason: st?.reason,
+      homeIp: st?.homeIp,
       coverHost: cover?.host,
       speed: speed[key],
       speedBusy: !!speedBusy[key],
@@ -420,7 +422,7 @@ export function Proxies() {
     busy,
     toggle: toggleExpanded,
     speed: (url) => void speedCheck(url),
-    recheck: (url) => void geoCheck(url),
+    recheck: (url) => void geoCheck(url, true),
     askDelete,
     remove: (i) => void handleRemove(i),
     cancelDelete: () => setConfirmDel(null),
@@ -445,7 +447,7 @@ export function Proxies() {
         states={proxies}
         geo={geo}
         geoBusy={geoBusy}
-        onRecheck={(u) => void geoCheck(u)}
+        onRecheck={(u) => void geoCheck(u, true)}
         onGeo={rememberGeo}
         users={usersOf(row.i)}
         existing={[...(pool ?? []), ...Object.values(backups).flat()]}
