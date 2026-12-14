@@ -192,8 +192,22 @@ pub const SERVICE_GROUPS: &[(&str, &[&str])] = &[
             "openrouter.ai",
             "perplexity.ai",
             "githubcopilot.com",
+            // Cursor (с 30.11.2026 - Grok Build): API, агент и вход - на
+            // *.cursor.sh, кабинет и загрузки - cursor.com. Новые адреса входа
+            // переезжают на x.ai (выше), grok.com и accounts.spacexsi.com.
+            // Магазин расширений и CDN (cursorapi.com, cursor-cdn.com) -
+            // напрямую, как обновления у остальных редакторов.
             "cursor.sh",
             "cursor.com",
+            "grok.com",
+            "accounts.spacexsi.com",
+            // Windsurf (с 02.06.2026 - Devin Desktop): сервер и модели -
+            // codeium.com, codeiumdata.com и windsurf.com, вход и агент - devin.ai.
+            // Из списка адресов в документации Devin Desktop (FAQ, раздел о сети).
+            "windsurf.com",
+            "codeium.com",
+            "codeiumdata.com",
+            "devin.ai",
         ],
     ),
     // Telegram ходит по IP дата-центров через SOCKS-вход моста: тот берёт
@@ -1373,6 +1387,19 @@ mod block_tests {
             assert!(claude.contains(&d), "{d}");
             // ...но не блокируем: без антифрода вход в Claude выглядит подозрительно.
             assert!(!block_domains(&s).contains(&d), "{d}");
+        }
+    }
+
+    #[test]
+    fn ai_editors_go_with_other_ai() {
+        let (_, other) = SERVICE_GROUPS.iter().find(|(g, _)| *g == "other_ai").unwrap();
+        for d in ["cursor.sh", "cursor.com", "windsurf.com", "codeium.com", "codeiumdata.com", "devin.ai"] {
+            assert!(other.contains(&d), "{d}");
+        }
+        // Каждый адрес - ровно в одной группе: иначе назначение прокси двоится.
+        let all: Vec<&str> = SERVICE_GROUPS.iter().flat_map(|(_, d)| d.iter().copied()).collect();
+        for d in other.iter() {
+            assert_eq!(all.iter().filter(|x| *x == d).count(), 1, "{d}");
         }
     }
 }

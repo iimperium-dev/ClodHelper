@@ -101,8 +101,17 @@ const DEFAULT_PROXY_DOMAINS: &[&str] = &[
     "openrouter.ai",
     "perplexity.ai",
     "githubcopilot.com",
+    // Cursor (Grok Build): API и вход - *.cursor.sh, новые адреса входа -
+    // x.ai, grok.com, accounts.spacexsi.com.
     "cursor.sh",
     "cursor.com",
+    "grok.com",
+    "accounts.spacexsi.com",
+    // Windsurf (Devin Desktop): сервер, модели и вход.
+    "windsurf.com",
+    "codeium.com",
+    "codeiumdata.com",
+    "devin.ai",
 ];
 
 // ─── Конфигурация ────────────────────────────────────────────────
@@ -3183,6 +3192,33 @@ mod tests {
             assert!(decide(&state, host) == Route::Upstream, "{host}");
         }
         for host in ["epicgames.com", "fortnite.com", "unrealengine.com"] {
+            assert!(decide(&state, host) == Route::Direct, "{host}");
+        }
+    }
+
+    /// Редакторы с AI: модели и вход Cursor и Windsurf (Devin Desktop) идут
+    /// через прокси и без rules-файла; магазин расширений Cursor - напрямую.
+    #[test]
+    fn smart_builtin_list_covers_ai_editors() {
+        let mut state = test_state(RoutingPolicy::Rules, Vec::new());
+        state.mode = Mode::Smart;
+        state.direct_domains.clear();
+        state.proxy_domains = DEFAULT_PROXY_DOMAINS.iter().map(|s| s.to_string()).collect();
+        for host in [
+            "api2.cursor.sh",
+            "repo42.cursor.sh",
+            "authenticator.cursor.sh",
+            "accounts.x.ai",
+            "accounts.spacexsi.com",
+            "cli-chat-proxy.grok.com",
+            "server.codeium.com",
+            "windsurf-stable.codeiumdata.com",
+            "windsurf.com",
+            "static.devin.ai",
+        ] {
+            assert!(decide(&state, host) == Route::Upstream, "{host}");
+        }
+        for host in ["marketplace.cursorapi.com", "spacexsi.com"] {
             assert!(decide(&state, host) == Route::Direct, "{host}");
         }
     }
