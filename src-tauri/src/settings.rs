@@ -233,6 +233,11 @@ pub struct Settings {
     /// возвращает их, а не стирает настройку пользователя насовсем.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_proxy_env: Option<std::collections::HashMap<String, String>>,
+    /// Прокси-переменные поставили мы: от включения до выключения. Так наши
+    /// NO_PROXY и NODE_USE_ENV_PROXY не сходят за чужие, даже если другая
+    /// программа стёрла HTTP(S)_PROXY (env_proxy::foreign_values).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub proxy_env_ours: bool,
     /// Переменные прокси сняты кнопкой «Остановить мост»: вернуть их, когда
     /// мост снова запустится (кнопкой, автозапуском или после перезагрузки).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -929,6 +934,18 @@ fn merge_presets(profiles: &mut Vec<AppProfile>, presets: Vec<AppProfile>) -> bo
                 }
                 continue;
             }
+            // Windsurf обновлением стал Devin Desktop (вместо Windsurf.exe - Devin.exe):
+            // имя строки и путь - по найденной программе, иначе строка так и
+            // звалась бы «Windsurf» и вела бы к пропавшему файлу. Путь у
+            // встроенных только из поиска, имя человек не меняет.
+            if preset.id == crate::apps::WINDSURF_ID && preset.exe_path.is_some()
+                && (existing.exe_path != preset.exe_path || existing.name != preset.name)
+            {
+                existing.exe_path = preset.exe_path;
+                existing.name = preset.name;
+                changed = true;
+                continue;
+            }
             // Профиль уже есть - обновим только автодетект-поля (путь/AppID могли
             // появиться если приложение поставили позже), сохранив enabled.
             if existing.exe_path.is_none() && preset.exe_path.is_some() {
@@ -940,11 +957,34 @@ fn merge_presets(profiles: &mut Vec<AppProfile>, presets: Vec<AppProfile>) -> bo
                 changed = true;
             }
         } else {
+            // Cursor, Windsurf - только когда программа стоит на компьютере.
+            if preset.exe_path.is_none() && preset.app_id.is_none()
+                && crate::apps::SEED_WHEN_FOUND.contains(&preset.id.as_str())
+            {
+                continue;
+            }
+            let mut preset = preset;
+            // Человек уже добавил эту программу как свою (до встроенной):
+            // вторая строка с тем же файлом не нужна. Встроенная ложится
+            // убранной - его строка и её настройки остаются как были.
+            if same_program_added(profiles, &preset) {
+                preset.hidden = true;
+            }
             profiles.push(preset);
             changed = true;
         }
     }
     changed
+}
+
+/// Среди своих приложений уже есть программа с тем же файлом, что у пресета.
+fn same_program_added(profiles: &[AppProfile], preset: &AppProfile) -> bool {
+    let Some(exe) = preset.exe_path.as_deref() else { return false };
+    let norm = |s: &str| s.trim_end_matches(['/', '\\']).to_string();
+    profiles.iter().any(|p| {
+        !p.builtin
+            && p.exe_path.as_deref().is_some_and(|e| crate::apps::same_path(&norm(e), &norm(exe)))
+    })
 }
 
 /// Заменить список профилей целиком (UI прислал новое состояние enabled/добавил своё).
@@ -985,6 +1025,23 @@ pub fn set_saved_proxy_env(
 ) -> Result<Settings, String> {
     with_settings(|s| {
         s.saved_proxy_env = value;
+        Ok(())
+    })
+}
+
+/// Добавить чужие env-переменные к снимку, не перезаписывая уже сохранённые.
+pub fn add_saved_proxy_env(
+    foreign: std::collections::HashMap<String, String>,
+) -> Result<Settings, String> {
+    with_settings(|s| {
+        crate::env_proxy::merge_saved(&mut s.saved_proxy_env, foreign);
+        Ok(())
+    })
+}
+
+pub fn set_proxy_env_ours(v: bool) -> Result<Settings, String> {
+    with_settings(|s| {
+        s.proxy_env_ours = v;
         Ok(())
     })
 }
@@ -1518,6 +1575,80 @@ mod tests {
         assert!(!profiles[2].enabled);
         assert!(!merge_presets(&mut profiles, presets));
         assert_eq!(profiles.len(), 3);
+    }
+
+    fn editor(id: &str, exe_path: Option<&str>, builtin: bool) -> AppProfile {
+        AppProfile {
+            id: id.into(),
+            name: id.into(),
+            kind: if builtin { LaunchKind::ExeFlag } else { LaunchKind::Custom },
+            exe_path: exe_path.map(str::to_owned),
+            app_id: None,
+            process_names: vec!["Cursor.exe".into()],
+            enabled: !builtin,
+            builtin,
+            hidden: false,
+            proxy: None,
+            full_proxy: None,
+        }
+    }
+
+    #[test]
+    fn cursor_and_windsurf_appear_only_when_installed() {
+        let mut profiles = Vec::new();
+        let missing = vec![
+            editor(crate::apps::CURSOR_ID, None, true),
+            editor(crate::apps::WINDSURF_ID, None, true),
+        ];
+        assert!(!merge_presets(&mut profiles, missing), "не стоят - строк «Не установлен» нет");
+        assert!(profiles.is_empty());
+
+        let cursor = r"C:\Users\Иван\AppData\Local\Programs\cursor\Cursor.exe";
+        assert!(merge_presets(&mut profiles, vec![editor(crate::apps::CURSOR_ID, Some(cursor), true)]));
+        assert_eq!(profiles.len(), 1);
+        assert!(!profiles[0].hidden);
+        // Удалили программу: строка остаётся, как у остальных встроенных.
+        assert!(!merge_presets(&mut profiles, vec![editor(crate::apps::CURSOR_ID, None, true)]));
+        assert_eq!(profiles.len(), 1);
+    }
+
+    #[test]
+    fn preset_does_not_duplicate_own_app_with_same_file() {
+        let own = editor("custom-1", Some(r"C:\Users\u\AppData\Local\Programs\cursor\Cursor.exe"), false);
+        let mut profiles = vec![own.clone()];
+        // Регистр важен только на Windows - здесь отличается лишь хвостом.
+        let preset = editor(crate::apps::CURSOR_ID, Some(r"C:\Users\u\AppData\Local\Programs\cursor\Cursor.exe\"), true);
+        assert!(merge_presets(&mut profiles, vec![preset.clone()]));
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(serde_json::to_value(&profiles[0]).unwrap(), serde_json::to_value(&own).unwrap());
+        assert!(profiles[1].hidden, "встроенная ложится убранной, своя строка остаётся");
+        assert!(!merge_presets(&mut profiles, vec![preset]));
+
+        // Другой файл - обычная видимая строка.
+        let mut profiles = vec![own];
+        let other = editor(crate::apps::WINDSURF_ID, Some(r"C:\Users\u\AppData\Local\Programs\Windsurf\Devin.exe"), true);
+        assert!(merge_presets(&mut profiles, vec![other]));
+        assert!(!profiles[1].hidden);
+    }
+
+    #[test]
+    fn windsurf_row_follows_rename_to_devin() {
+        let old = r"C:\Users\u\AppData\Local\Programs\Windsurf\Windsurf.exe";
+        let new = r"C:\Users\u\AppData\Local\Programs\Windsurf\Devin.exe";
+        let mut saved = editor(crate::apps::WINDSURF_ID, Some(old), true);
+        saved.name = "Windsurf".into();
+        saved.enabled = true;
+        let mut profiles = vec![saved];
+        let mut preset = editor(crate::apps::WINDSURF_ID, Some(new), true);
+        preset.name = "Devin Desktop".into();
+        assert!(merge_presets(&mut profiles, vec![preset.clone()]));
+        assert_eq!(profiles[0].name, "Devin Desktop");
+        assert_eq!(profiles[0].exe_path.as_deref(), Some(new));
+        assert!(profiles[0].enabled, "выбор человека остаётся");
+        assert!(!merge_presets(&mut profiles, vec![preset]), "второй раз менять нечего");
+        // Программу не нашли - строку не трогаем.
+        assert!(!merge_presets(&mut profiles, vec![editor(crate::apps::WINDSURF_ID, None, true)]));
+        assert_eq!(profiles[0].name, "Devin Desktop");
     }
 
     #[test]

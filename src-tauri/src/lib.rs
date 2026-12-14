@@ -383,8 +383,13 @@ pub fn run() {
 
             // macOS: агент переменных старого формата (`/bin/sh -c`, виден в
             // «Объектах входа» как безымянный «sh») → `clod-helper --apply-env`.
-            #[cfg(not(target_os = "windows"))]
-            std::thread::spawn(env_proxy::migrate_legacy_agent);
+            // Затем: переменные на мосту без NODE_USE_ENV_PROXY (поставлены
+            // версией до неё) - дописать, иначе Node-программы ходят напрямую.
+            std::thread::spawn(|| {
+                #[cfg(not(target_os = "windows"))]
+                env_proxy::migrate_legacy_agent();
+                env_proxy::ensure_node_flag();
+            });
 
             // Автозапуск плагина («Clod Helper.plist») → SMAppService.
             std::thread::spawn(autostart::migrate_legacy);

@@ -40,6 +40,9 @@ fn traffic_names(p: &AppProfile) -> Vec<String> {
         // На Mac Codex живёт внутри ChatGPT.app.
         "codex" => vec!["ChatGPT".into(), "Codex".into()],
         "telegram" => vec!["Telegram".into()],
+        "cursor" => vec!["Cursor".into()],
+        // Windsurf после переименования - Devin (Devin.exe, Devin.app).
+        "windsurf" => vec!["Devin".into(), "Windsurf".into()],
         _ => {
             // Своё приложение: имя бандла («WebStorm.app» → «WebStorm»).
             // Своё приложение: имя бандла/файла («WebStorm.app» → «WebStorm»,
@@ -64,6 +67,15 @@ fn matches(command: &str, names: &[String]) -> bool {
         let n = n.to_ascii_lowercase();
         c == n || c.strip_prefix(n.as_str()).is_some_and(|rest| rest.starts_with(' ') || rest.starts_with('('))
     })
+}
+
+/// macOS: Devin CLI (~/.local/bin/devin) - процесс «devin», а Devin Desktop -
+/// «Devin» и «Devin Helper (…)». Сравнение по имени без учёта регистра
+/// приписало бы CLI строке Windsurf, поэтому его отсеиваем заранее, с учётом
+/// регистра. На Windows - по пути (apps::is_devin_cli).
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn is_devin_cli_command(command: &str) -> bool {
+    command == "devin"
 }
 
 /// Разобрать `lsof -Fcn`: «c<команда>» задаёт процесс, «n<лок>-><удал>» -
@@ -265,6 +277,7 @@ fn snapshot_uncached(profiles: &[AppProfile]) -> Vec<AppTraffic> {
             String::from_utf8_lossy(&o.stdout)
                 .lines()
                 .map(|l| l.trim().to_string())
+                .filter(|c| !is_devin_cli_command(c))
                 .collect()
         })
         .unwrap_or_default();
@@ -274,7 +287,9 @@ fn snapshot_uncached(profiles: &[AppProfile]) -> Vec<AppTraffic> {
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default();
-    let mut t = summarize(profiles, &running, &parse_lsof(&out));
+    let conns: Vec<(String, String)> =
+        parse_lsof(&out).into_iter().filter(|(c, _)| !is_devin_cli_command(c)).collect();
+    let mut t = summarize(profiles, &running, &conns);
     mark_proxy_extensions(&mut t, profiles);
     t
 }
@@ -329,6 +344,8 @@ pub fn snapshot(profiles: &[AppProfile]) -> Vec<AppTraffic> {
 fn process_names() -> std::collections::HashMap<u32, String> {
     crate::apps::running_processes()
         .iter()
+        // Devin CLI (devin.exe) - не Devin Desktop, хоть имя то же.
+        .filter(|p| !p.exe.as_deref().is_some_and(crate::apps::is_devin_cli))
         .map(|p| (p.pid, p.name.clone()))
         .collect()
 }
@@ -443,6 +460,38 @@ mod tests {
         // Чужой локальный прокси отмечается только у Telegram.
         assert_eq!(t[1].other_proxy, None);
         assert_eq!(t[2].other_proxy, None);
+    }
+
+    #[test]
+    fn windsurf_is_recognized_after_rename_to_devin() {
+        // В профиле остался прежний путь, а запущен уже Devin.exe.
+        let profiles = vec![
+            profile("windsurf", Some(r"C:\Users\u\AppData\Local\Programs\Windsurf\Windsurf.exe")),
+            profile("cursor", Some(r"C:\Users\u\AppData\Local\Programs\cursor\Cursor.exe")),
+        ];
+        let conns = vec![
+            ("Devin.exe".to_string(), "127.0.0.1:8889".to_string()),
+            ("Cursor.exe".to_string(), "104.18.19.125:443".to_string()),
+        ];
+        let running = vec!["Devin.exe".to_string(), "Cursor.exe".to_string()];
+        let t = summarize(&profiles, &running, &conns);
+        assert_eq!((t[0].running, t[0].via_bridge, t[0].direct), (true, 1, 0));
+        assert_eq!((t[1].running, t[1].via_bridge, t[1].direct), (true, 0, 1));
+    }
+
+    #[test]
+    fn devin_cli_is_not_devin_desktop() {
+        use std::path::Path;
+        // Windows: CLI - devin.exe в %LOCALAPPDATA%\devin\bin, отсеивается по пути.
+        assert!(crate::apps::is_devin_cli(Path::new(r"C:\Users\u\AppData\Local\devin\bin\devin.exe")));
+        assert!(crate::apps::is_devin_cli(Path::new(r"C:\Users\u\AppData\Local\Devin\BIN\Devin.EXE")));
+        assert!(!crate::apps::is_devin_cli(Path::new(r"C:\Users\u\AppData\Local\Programs\Devin\Devin.exe")));
+        assert!(!crate::apps::is_devin_cli(Path::new(r"C:\Users\u\AppData\Local\Programs\Windsurf\Devin.exe")));
+        // macOS: CLI - «devin», Devin Desktop - «Devin» и его помощники.
+        assert!(is_devin_cli_command("devin"));
+        for app in ["Devin", "Devin Helper (Renderer)", "Windsurf"] {
+            assert!(!is_devin_cli_command(app), "{app}");
+        }
     }
 
     #[test]

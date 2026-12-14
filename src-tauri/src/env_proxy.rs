@@ -22,8 +22,24 @@
 //!
 //! На macOS имена регистрозависимы, а curl читает только `http_proxy` в
 //! нижнем регистре - поэтому пишем оба варианта.
+//!
+//! Рядом с адресом моста ставим NODE_USE_ENV_PROXY=1: встроенный fetch в
+//! Node 22.21+ и 24+ (и http/https с 22.21 и 24.5) без неё HTTP(S)_PROXY не
+//! читает и ходит напрямую (nodejs.org, «Enterprise network configuration»).
+//! Так мимо моста шли AI-инструменты на Node, которые прокси сами не
+//! настраивают. Ставится и снимается вместе с остальными.
 
 use serde::Serialize;
+
+/// Прокси-переменные с адресом моста: по значению видно, наши ли они.
+const PROXY_KEYS: [&str; 2] = ["HTTP_PROXY", "HTTPS_PROXY"];
+/// Включает в Node чтение прокси-переменных.
+pub const NODE_KEY: &str = "NODE_USE_ENV_PROXY";
+const NODE_VALUE: &str = "1";
+/// Все переменные, которые программа ставит и снимает. NO_PROXY и
+/// NODE_USE_ENV_PROXY адреса не содержат - их «наши или чужие» решает
+/// foreign_values по прокси-переменным рядом.
+const MANAGED_KEYS: [&str; 4] = ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", NODE_KEY];
 
 /// Текущее состояние глобальных прокси-переменных.
 #[derive(Debug, Clone, Serialize)]
@@ -39,11 +55,9 @@ pub struct GlobalProxyEnv {
     pub values: Vec<(String, String)>,
 }
 
-const READ_KEYS: [&str; 2] = ["HTTP_PROXY", "HTTPS_PROXY"];
-
 /// Прочитать User-scope прокси-переменные.
 pub fn read() -> GlobalProxyEnv {
-    let values = backend::read_values(&READ_KEYS);
+    let values = backend::read_values(&PROXY_KEYS);
     let bridge_needle = format!("127.0.0.1:{}", crate::shim::LISTEN_PORT);
     let has_http = values
         .iter()
@@ -64,8 +78,8 @@ pub fn read() -> GlobalProxyEnv {
 ///
 /// HTTP_PROXY/HTTPS_PROXY = URL моста; NO_PROXY мержится с существующим
 /// значением пользователя (его домены-исключения сохраняем, локальные адреса
-/// гарантируем). В Windows имена переменных окружения регистронезависимы:
-/// `HTTP_PROXY` и `http_proxy` - одна и та же запись. Поэтому после записи
+/// гарантируем); NODE_USE_ENV_PROXY=1. В Windows имена переменных окружения
+/// регистронезависимы: `HTTP_PROXY` и `http_proxy` - одна и та же запись. Поэтому после записи
 /// UPPERCASE нельзя отдельно «удалять lowercase»: это удалит только что
 /// записанное значение и тумблер мгновенно вернётся в состояние «выключен».
 ///
@@ -76,35 +90,127 @@ pub fn set(proxy_url: &str) -> Result<(), String> {
     // перезаписью: «выключить» обязано вернуть их, а не стереть насовсем -
     // иначе у пользователя «после вашей проги сломался интернет для CLI».
     let bridge_needle = format!("127.0.0.1:{}", crate::shim::LISTEN_PORT);
-    let mut foreign = std::collections::HashMap::new();
-    for key in ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"] {
-        if let Some(v) = backend::read_user_env(key) {
-            if !v.contains(&bridge_needle) {
-                foreign.insert(key.to_string(), v);
-            }
-        }
-    }
+    let current: Vec<(&str, Option<String>)> =
+        MANAGED_KEYS.iter().map(|k| (*k, backend::read_user_env(k))).collect();
+    let ours = crate::settings::load().proxy_env_ours;
+    let foreign = foreign_values(&current, &bridge_needle, ours);
     if !foreign.is_empty() {
-        let _ = crate::settings::set_saved_proxy_env(Some(foreign));
+        let _ = crate::settings::add_saved_proxy_env(foreign);
     }
-    backend::enable(proxy_url, &merged_no_proxy())
+    backend::enable(proxy_url, &merged_no_proxy())?;
+    let _ = crate::settings::set_proxy_env_ours(true);
+    Ok(())
+}
+
+/// Чужие значения, которые «выключить» должно вернуть. Прокси-переменные -
+/// по адресу: не мост, значит чужие. NO_PROXY и NODE_USE_ENV_PROXY по
+/// значению от наших не отличить. Наши они, если переменные ставили мы
+/// (`ours_set`: флаг в настройках от включения до выключения) или хоть одна
+/// прокси-переменная ещё на мосту. Флаг нужен, когда другая программа стёрла
+/// обе прокси-переменные (SOTA VPN): без него наш NO_PROXY и наш
+/// NODE_USE_ENV_PROXY=1 сошли бы за чужие и после «выключить» остались бы в
+/// системе. NO_PROXY без адресов этого компьютера - не наш: свой мы всегда
+/// пишем с ними.
+fn foreign_values(
+    current: &[(&str, Option<String>)],
+    bridge_needle: &str,
+    ours_set: bool,
+) -> std::collections::HashMap<String, String> {
+    let ours_present = ours_set
+        || current.iter().any(|(k, v)| {
+            PROXY_KEYS.contains(k) && v.as_deref().is_some_and(|v| v.contains(bridge_needle))
+        });
+    current
+        .iter()
+        .filter_map(|(k, v)| {
+            let v = v.as_ref()?;
+            let foreign = if PROXY_KEYS.contains(k) {
+                !v.contains(bridge_needle)
+            } else if *k == "NO_PROXY" {
+                !ours_present || !covers_this_computer(v)
+            } else {
+                !ours_present
+            };
+            foreign.then(|| (k.to_string(), v.clone()))
+        })
+        .collect()
+}
+
+/// Влить чужие значения в сохранённые. Уже сохранённое не трогаем: это
+/// значения до нашего первого включения, а повторное включение не должно
+/// их терять.
+pub fn merge_saved(
+    saved: &mut Option<std::collections::HashMap<String, String>>,
+    foreign: std::collections::HashMap<String, String>,
+) {
+    let saved = saved.get_or_insert_with(Default::default);
+    for (k, v) in foreign {
+        saved.entry(k).or_insert(v);
+    }
+}
+
+/// Переменные на мосту, а NODE_USE_ENV_PROXY нет (поставлены версией до
+/// неё): дописать при запуске, иначе Node-инструменты так и ходили бы
+/// напрямую до следующего включения. Фоном, ошибки - в журнал.
+pub fn ensure_node_flag() {
+    if !read().points_to_bridge {
+        return;
+    }
+    // Настройки не читаются - не гадаем, чьи переменные: до следующего запуска.
+    let Ok(settings) = crate::settings::load_checked() else { return };
+    let node = backend::read_user_env(NODE_KEY);
+    if !settings.proxy_env_ours {
+        // Переменные поставила версия до флага «наши» (1.0). Она
+        // NODE_USE_ENV_PROXY не писала: если он есть, он человека - вернуть
+        // его при выключении, а не удалить.
+        if let Some(v) = node.clone() {
+            let _ = crate::settings::add_saved_proxy_env([(NODE_KEY.to_string(), v)].into());
+        }
+        let _ = crate::settings::set_proxy_env_ours(true);
+    }
+    if node.is_some() {
+        return;
+    }
+    match set(&format!("http://127.0.0.1:{}", crate::shim::LISTEN_PORT)) {
+        Ok(()) => tracing::info!("переменные прокси: добавлена {NODE_KEY}"),
+        Err(e) => tracing::warn!("{NODE_KEY} не добавлена: {e}"),
+    }
+}
+
+/// Стоит ли NODE_USE_ENV_PROXY (для диагностики).
+pub fn node_flag_set() -> bool {
+    backend::read_user_env(NODE_KEY).is_some()
 }
 
 /// Существующий NO_PROXY пользователя + обязательные локальные адреса.
 fn merged_no_proxy() -> String {
-    const REQUIRED: &[&str] = &["localhost", "127.0.0.1", "::1"];
-    let existing = backend::read_user_env("NO_PROXY").unwrap_or_default();
+    merge_no_proxy(&backend::read_user_env("NO_PROXY").unwrap_or_default())
+}
+
+/// Локальные адреса - всегда напрямую: с NODE_USE_ENV_PROXY Node-программы
+/// иначе понесли бы в мост и запросы к своим локальным серверам.
+fn merge_no_proxy(existing: &str) -> String {
     let mut parts: Vec<String> = existing
         .split(',')
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    for r in REQUIRED {
+    for r in THIS_COMPUTER {
         if !parts.iter().any(|p| p.eq_ignore_ascii_case(r)) {
             parts.push((*r).to_string());
         }
     }
     parts.join(",")
+}
+
+/// Адреса этого компьютера: наш NO_PROXY всегда с ними.
+const THIS_COMPUTER: &[&str] = &["localhost", "127.0.0.1", "::1"];
+
+/// В NO_PROXY есть все адреса этого компьютера (так пишет merge_no_proxy).
+fn covers_this_computer(no_proxy: &str) -> bool {
+    THIS_COMPUTER
+        .iter()
+        .all(|r| no_proxy.split(',').any(|p| p.trim().eq_ignore_ascii_case(r)))
 }
 
 /// Удалить все глобальные HTTP(S)_PROXY из User-scope.
@@ -117,6 +223,7 @@ pub fn clear() -> Result<(), String> {
     let saved = crate::settings::load().saved_proxy_env.unwrap_or_default();
     backend::disable(&saved)?;
     let _ = crate::settings::set_saved_proxy_env(None);
+    let _ = crate::settings::set_proxy_env_ours(false);
     Ok(())
 }
 
@@ -169,6 +276,7 @@ mod backend {
                 ("HTTP_PROXY", Some(proxy_url)),
                 ("HTTPS_PROXY", Some(proxy_url)),
                 ("NO_PROXY", Some(no_proxy)),
+                (super::NODE_KEY, Some(super::NODE_VALUE)),
             ],
             "Не удалось записать переменные",
         )
@@ -177,7 +285,7 @@ mod backend {
     /// Возвращает сохранённые чужие значения, остальные наши переменные
     /// удаляет из HKCU\Environment, и рассылает WM_SETTINGCHANGE.
     pub fn disable(saved: &std::collections::HashMap<String, String>) -> Result<(), String> {
-        let changes: Vec<(&str, Option<&str>)> = ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"]
+        let changes: Vec<(&str, Option<&str>)> = super::MANAGED_KEYS
             .into_iter()
             .map(|key| (key, saved.get(key).map(String::as_str)))
             .collect();
@@ -222,8 +330,19 @@ mod backend {
     const ENV_AGENT: &str = "ru.iimperium.clodhelper.env";
     const ZSH_BEGIN: &str = "# >>> clod-helper proxy >>>";
     const ZSH_END: &str = "# <<< clod-helper proxy <<<";
-    const KEYS: [&str; 3] = ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"];
+    const KEYS: [&str; 4] = super::MANAGED_KEYS;
     pub const APPLY_ENV_FLAG: &str = "--apply-env";
+
+    /// Имена переменной на macOS: прокси-переменные - в обоих регистрах
+    /// (curl читает только `http_proxy`), NODE_USE_ENV_PROXY Node читает
+    /// только так.
+    pub(super) fn names(key: &str) -> Vec<String> {
+        if key == super::NODE_KEY {
+            vec![key.to_string()]
+        } else {
+            vec![key.to_string(), key.to_lowercase()]
+        }
+    }
 
     /// `clod-helper --apply-env K=V …` (из LaunchAgent при входе в систему):
     /// выставить переменные через launchctl и выйти, не поднимая GUI.
@@ -281,9 +400,10 @@ mod backend {
             ("HTTP_PROXY", proxy_url),
             ("HTTPS_PROXY", proxy_url),
             ("NO_PROXY", no_proxy),
+            (super::NODE_KEY, super::NODE_VALUE),
         ];
         for (key, value) in pairs {
-            for name in [key.to_string(), key.to_lowercase()] {
+            for name in names(key) {
                 let (ok, out) = macos::launchctl(&["setenv", &name, value]);
                 if !ok {
                     return Err(format!("launchctl setenv {name}: {}", out.trim()));
@@ -299,8 +419,7 @@ mod backend {
         program_arguments.extend(
             pairs
                 .iter()
-                .flat_map(|(k, v)| [(k.to_string(), *v), (k.to_lowercase(), *v)])
-                .map(|(k, v)| format!("{k}={v}")),
+                .flat_map(|(k, v)| names(k).into_iter().map(move |name| format!("{name}={v}"))),
         );
         let plist = agent_plist().ok_or_else(|| "Не нашёл домашнюю папку".to_string())?;
         macos::write_agent_plist(
@@ -317,7 +436,8 @@ mod backend {
             .iter()
             .map(|(k, v)| {
                 let q = macos::sh_quote(v);
-                format!("export {k}={q} {}={q}\n", k.to_lowercase())
+                let assigns: Vec<String> = names(k).iter().map(|name| format!("{name}={q}")).collect();
+                format!("export {}\n", assigns.join(" "))
             })
             .collect();
         write_zsh_block(Some(&exports))
@@ -331,7 +451,7 @@ mod backend {
                 .map_err(|e| format!("Не удалось удалить {}: {e}", plist.display()))?;
         }
         for key in KEYS {
-            for name in [key.to_string(), key.to_lowercase()] {
+            for name in names(key) {
                 let (ok, out) = match saved.get(key) {
                     Some(v) => macos::launchctl(&["setenv", &name, v]),
                     None => macos::launchctl(&["unsetenv", &name]),
@@ -375,9 +495,153 @@ mod backend {
 #[cfg(not(target_os = "windows"))]
 pub use backend::{apply_env_cli, migrate_legacy_agent};
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NEEDLE: &str = "127.0.0.1:8889";
+    const BRIDGE: &str = "http://127.0.0.1:8889";
+
+    fn env(pairs: &[(&'static str, Option<&str>)]) -> Vec<(&'static str, Option<String>)> {
+        pairs.iter().map(|(k, v)| (*k, v.map(String::from))).collect()
+    }
+
+    #[test]
+    fn node_flag_is_managed_with_the_proxy_vars() {
+        assert!(MANAGED_KEYS.contains(&NODE_KEY));
+        assert!(MANAGED_KEYS.contains(&"NO_PROXY"));
+        assert_eq!(NODE_KEY, "NODE_USE_ENV_PROXY");
+        assert_eq!(NODE_VALUE, "1");
+    }
+
+    #[test]
+    fn no_proxy_always_covers_this_computer() {
+        assert_eq!(merge_no_proxy(""), "localhost,127.0.0.1,::1");
+        // Свои исключения пользователя сохраняются, дублей нет.
+        assert_eq!(merge_no_proxy(" .corp.local , LOCALHOST,"), ".corp.local,LOCALHOST,127.0.0.1,::1");
+        assert_eq!(merge_no_proxy("localhost,127.0.0.1,::1"), "localhost,127.0.0.1,::1");
+    }
+
+    #[test]
+    fn first_enable_saves_everything_foreign() {
+        // Корпоративный прокси и свой NODE_USE_ENV_PROXY - вернуть при выключении.
+        let current = env(&[
+            ("HTTP_PROXY", Some("http://corp:3128")),
+            ("HTTPS_PROXY", Some("http://corp:3128")),
+            ("NO_PROXY", Some(".corp.local")),
+            (NODE_KEY, Some("1")),
+        ]);
+        let saved = foreign_values(&current, NEEDLE, false);
+        assert_eq!(saved.len(), 4);
+        assert_eq!(saved.get("NO_PROXY").map(String::as_str), Some(".corp.local"));
+        assert_eq!(saved.get(NODE_KEY).map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn nothing_set_nothing_saved() {
+        let current = env(&[("HTTP_PROXY", None), ("HTTPS_PROXY", None), ("NO_PROXY", None), (NODE_KEY, None)]);
+        assert!(foreign_values(&current, NEEDLE, false).is_empty());
+    }
+
+    #[test]
+    fn repeated_enable_keeps_our_own_values_out() {
+        // Уже на мосту: наш NO_PROXY и NODE_USE_ENV_PROXY не чужие - иначе они
+        // затёрли бы сохранённые настоящие чужие и остались бы после «выключить».
+        let current = env(&[
+            ("HTTP_PROXY", Some(BRIDGE)),
+            ("HTTPS_PROXY", Some(BRIDGE)),
+            ("NO_PROXY", Some("localhost,127.0.0.1,::1")),
+            (NODE_KEY, Some("1")),
+        ]);
+        assert!(foreign_values(&current, NEEDLE, false).is_empty());
+    }
+
+    #[test]
+    fn half_wiped_set_is_still_ours() {
+        // Чужая программа стёрла HTTPS_PROXY (VPN-клиент): остаток - наш.
+        let current = env(&[
+            ("HTTP_PROXY", Some(BRIDGE)),
+            ("HTTPS_PROXY", None),
+            ("NO_PROXY", Some("localhost,127.0.0.1,::1")),
+            (NODE_KEY, Some("1")),
+        ]);
+        assert!(foreign_values(&current, NEEDLE, false).is_empty());
+        // А чужой адрес рядом с нашим - чужой.
+        let current = env(&[("HTTP_PROXY", Some(BRIDGE)), ("HTTPS_PROXY", Some("http://corp:3128"))]);
+        let saved = foreign_values(&current, NEEDLE, false);
+        assert_eq!(saved.get("HTTPS_PROXY").map(String::as_str), Some("http://corp:3128"));
+        assert_eq!(saved.len(), 1);
+    }
+
+    #[test]
+    fn fully_wiped_set_is_still_ours_while_flag_is_set() {
+        // SOTA VPN стёр обе прокси-переменные, человек снова включает: наш
+        // NO_PROXY и наш NODE_USE_ENV_PROXY не чужие, сохранённое не трогаем.
+        let current = env(&[
+            ("HTTP_PROXY", None),
+            ("HTTPS_PROXY", None),
+            ("NO_PROXY", Some("sota.com,localhost,127.0.0.1,::1")),
+            (NODE_KEY, Some("1")),
+        ]);
+        assert!(foreign_values(&current, NEEDLE, true).is_empty());
+        let mut saved = Some([("HTTP_PROXY".to_string(), "http://corp:3128".to_string())].into());
+        merge_saved(&mut saved, foreign_values(&current, NEEDLE, true));
+        assert_eq!(saved, Some([("HTTP_PROXY".to_string(), "http://corp:3128".to_string())].into()));
+        // Без флага (так было раньше) они сошли бы за чужие.
+        assert_eq!(foreign_values(&current, NEEDLE, false).len(), 2);
+    }
+
+    #[test]
+    fn no_proxy_without_this_computer_is_not_ours() {
+        // Флаг стоит, но NO_PROXY уже переписан другой программой: наш всегда
+        // с адресами этого компьютера, этот - чужой, его надо вернуть.
+        let current = env(&[("HTTP_PROXY", None), ("HTTPS_PROXY", None), ("NO_PROXY", Some(".corp.local"))]);
+        let saved = foreign_values(&current, NEEDLE, true);
+        assert_eq!(saved.get("NO_PROXY").map(String::as_str), Some(".corp.local"));
+        assert!(covers_this_computer(" LOCALHOST , 127.0.0.1,::1,.corp"));
+        assert!(!covers_this_computer("localhost,127.0.0.1"));
+    }
+
+    #[test]
+    fn new_foreign_values_are_added_not_replacing_saved() {
+        // Сохранённое при первом включении не теряется: новые чужие только
+        // добавляются, а уже сохранённые значения не перезаписываются.
+        let mut saved = Some(
+            [
+                ("HTTP_PROXY".to_string(), "http://corp:3128".to_string()),
+                ("NO_PROXY".to_string(), ".corp.local".to_string()),
+            ]
+            .into(),
+        );
+        merge_saved(
+            &mut saved,
+            [
+                ("NO_PROXY".to_string(), ".corp.local,localhost,127.0.0.1,::1".to_string()),
+                (NODE_KEY.to_string(), "1".to_string()),
+            ]
+            .into(),
+        );
+        let saved = saved.unwrap();
+        assert_eq!(saved.len(), 3);
+        assert_eq!(saved["HTTP_PROXY"], "http://corp:3128");
+        assert_eq!(saved["NO_PROXY"], ".corp.local");
+        assert_eq!(saved[NODE_KEY], "1");
+        // Пусто было - просто сохраняем.
+        let mut none = None;
+        merge_saved(&mut none, [(NODE_KEY.to_string(), "1".to_string())].into());
+        assert_eq!(none.map(|m| m.len()), Some(1));
+    }
+}
+
 #[cfg(all(test, not(target_os = "windows")))]
 mod apply_env_tests {
     use super::apply_env_cli;
+
+    #[test]
+    fn node_flag_only_in_upper_case() {
+        assert_eq!(super::backend::names("NODE_USE_ENV_PROXY"), ["NODE_USE_ENV_PROXY"]);
+        assert_eq!(super::backend::names("HTTPS_PROXY"), ["HTTPS_PROXY", "https_proxy"]);
+    }
 
     #[test]
     fn not_our_flag_means_normal_launch() {
