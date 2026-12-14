@@ -272,6 +272,15 @@ mod tests {
         let quiet = [profile("codex", false), hidden, profile("telegram", true), profile("vscode", true)];
         assert!(!any_to_check(&quiet), "выключенные, убранные и SKIP - поиск программ не нужен");
         assert!(any_to_check(&[profile("codex", false), profile("custom-1", true)]));
+        // Подключён только браузер «только сайты» - его не проверяем,
+        // значит и поиск программ не нужен. Весь трафик - уже нужен.
+        let mut chrome = profile("custom-chrome", true);
+        chrome.exe_path = Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe".into());
+        chrome.full_proxy = Some(false);
+        chrome.proxy = None;
+        assert!(!any_to_check(&[chrome.clone()]), "браузер «только сайты» - нечего проверять");
+        chrome.full_proxy = Some(true);
+        assert!(any_to_check(&[chrome]));
     }
 
     /// check() смотрит сохранённые профили до поиска программ: встроенный

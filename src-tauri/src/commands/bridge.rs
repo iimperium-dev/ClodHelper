@@ -435,8 +435,9 @@ pub async fn telemetry_report(text: String, contact: Option<String>, nonce: Opti
     crate::telemetry::send_report(text, contact, nonce).await
 }
 
-/// Фирменный звук уведомления.
-#[tauri::command]
+/// Фирменный звук уведомления. На macOS пишет файл звука и запускает
+/// afplay - не в главном потоке.
+#[tauri::command(async)]
 pub fn play_chime() {
     crate::sound::chime();
 }

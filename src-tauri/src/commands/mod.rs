@@ -7,6 +7,15 @@
 //! ссылку или программу, - #[tauri::command(async)]: тело то же, но идёт в
 //! пуле потоков. В главном потоке они подвешивали окно и меню значка на
 //! медленном диске или под антивирусом. Проверка - тест ниже.
+//!
+//! Цена: в пуле вызовы идут без очереди. Записи настроек ждут друг друга
+//! на блокировке, но порядок среди ждущих не гарантирован. Если щёлкнуть
+//! переключатель несколько раз, пока идёт одна медленная запись, в
+//! настройках может остаться не последний выбор. Случай редкий, приняли
+//! сознательно.
+//!
+//! ui_log остаётся синхронным: строки журнала интерфейса должны идти по
+//! порядку, а пишутся они редко (ошибки и самовосстановление окна).
 
 mod setup;
 mod control;
@@ -38,11 +47,15 @@ pub(crate) use windows::*;
 
 #[cfg(test)]
 mod tests {
-    /// Синхронные команды не трогают settings.json, не запускают программы
-    /// и не открывают ссылки: всё это - в #[tauri::command(async)].
+    /// Синхронные команды не трогают settings.json и другие файлы, не
+    /// запускают программы и не открывают ссылки: всё это - в
+    /// #[tauri::command(async)]. Смотрится только тело команды, не то, что
+    /// она вызывает.
     #[test]
     fn sync_commands_stay_off_main_thread_work() {
-        const HEAVY: &[&str] = &["settings::", "Command::new", "open_url"];
+        const HEAVY: &[&str] = &["settings::", "Command::new", "open_url", "std::fs::", "sound::"];
+        // Исключения с причиной - в комментарии к модулю.
+        const ALLOWED: &[&str] = &["fn ui_log("];
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands");
         let mut found = Vec::new();
         let mut checked = 0;
@@ -55,7 +68,7 @@ mod tests {
                     continue;
                 }
                 let Some(sig) = lines.by_ref().find(|l| l.contains("fn ")) else { break };
-                if sig.contains("async fn") {
+                if sig.contains("async fn") || ALLOWED.iter().any(|a| sig.contains(a)) {
                     continue;
                 }
                 checked += 1;
