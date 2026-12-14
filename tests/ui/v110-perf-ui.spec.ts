@@ -5,13 +5,16 @@ import { expect, test, type Page } from "@playwright/test";
   - Бесконечные петли (дыхание орба, волны и свечение окна обновления) - CSS:
     петля framer-motion после снятия элемента крутилась дальше вхолостую, и
     окно без фокуса просило кадры всё чаще.
+  - Снег: не чаще 30 кадров в секунду, холст и спрайты живут между циклами
+    «активно - простой», плотность холста не выше 1.5.
+  - Кристалл поворачивается шагами: раскладка не на каждом кадре монитора.
 */
 
 test.use({ deviceScaleFactor: 2 });
 
-type Win = { __focus: boolean; __setFocus: (f: boolean) => void; __raf: number };
+type Win = { __focus: boolean; __setFocus: (f: boolean) => void; __raf: number; __canvases: number; __canvasSizes: number };
 
-/** Фокус окна под управлением теста и счётчик запросов кадров. */
+/** Фокус окна под управлением теста, счётчики запросов кадров и холстов. */
 async function instrument(page: Page) {
   await page.addInitScript(() => {
     const w = window as unknown as Win;
@@ -27,6 +30,24 @@ async function instrument(page: Page) {
       w.__raf++;
       return raf(cb);
     };
+    w.__canvases = 0;
+    const create = document.createElement.bind(document);
+    document.createElement = ((tag: string, opts?: ElementCreationOptions) => {
+      if (tag.toLowerCase() === "canvas") w.__canvases++;
+      return create(tag, opts);
+    }) as typeof document.createElement;
+    // Присвоение размера холсту заново выделяет его буфер.
+    w.__canvasSizes = 0;
+    for (const prop of ["width", "height"] as const) {
+      const d = Object.getOwnPropertyDescriptor(HTMLCanvasElement.prototype, prop)!;
+      Object.defineProperty(HTMLCanvasElement.prototype, prop, {
+        ...d,
+        set(v: number) {
+          w.__canvasSizes++;
+          d.set!.call(this, v);
+        },
+      });
+    }
   });
 }
 
@@ -129,5 +150,68 @@ test("окно обновления при «уменьшить движение
   await expect(dialog.getByText("Обновляю до 0.7.0")).toBeVisible();
   expect(await cssAnimations(page, "update-glow-fade")).toEqual([]);
   await expect(dialog.locator(".update-glow")).toHaveCSS("opacity", "0.75");
+  expect(errors).toEqual([]);
+});
+
+test("снег: не чаще 30 кадров в секунду, холст не пересоздаётся, в покое кадров нет", async ({ page }) => {
+  const errors = await open(page, "winter&still");
+  const canvas = page.getByTestId("snowfall");
+  await expect(canvas).toBeVisible();
+
+  // Плотность холста не выше 1.5 (окно в масштабе 200%).
+  const size = await canvas.evaluate((el) => {
+    const c = el as HTMLCanvasElement;
+    return { w: c.width, h: c.height, cw: c.clientWidth, ch: c.clientHeight };
+  });
+  expect(size.w).toBe(Math.round(size.cw * 1.5));
+  expect(size.h).toBe(Math.round(size.ch * 1.5));
+
+  // Петля идёт, но кадры просит не на каждом кадре монитора (было 60 в секунду).
+  await page.mouse.move(300, 300);
+  const frames = await framesDuring(page, 2000);
+  expect(frames).toBeGreaterThan(10);
+  expect(frames).toBeLessThanOrEqual(75);
+
+  // Циклы «активно - простой» только останавливают и запускают петлю.
+  const before = await page.evaluate(() => {
+    const w = window as unknown as Win;
+    return { canvases: w.__canvases, sizes: w.__canvasSizes };
+  });
+  for (let i = 0; i < 5; i++) {
+    await setFocus(page, false);
+    await page.waitForTimeout(80);
+    await setFocus(page, true);
+    await page.waitForTimeout(80);
+  }
+  const after = await page.evaluate(() => {
+    const w = window as unknown as Win;
+    return { canvases: w.__canvases, sizes: w.__canvasSizes };
+  });
+  expect(after).toEqual(before);
+  expect(await framesDuring(page, 500)).toBeGreaterThan(0);
+
+  await expectAsleepWithoutFrames(page);
+  expect(errors).toEqual([]);
+});
+
+test("кристалл поворачивается шагами: раскладка не на каждом кадре", async ({ page }) => {
+  const errors = await open(page, "winter&still");
+  const crystal = page.getByTestId("winter-crystal").locator(".winter-crystal");
+  await expect(crystal).toHaveCSS("animation-timing-function", /^steps\(2880/);
+  expect(await cssAnimations(page, "winter-crystal")).toEqual([{ duration: 360_000, iterations: Infinity }]);
+
+  // Снег и поллинг не мешают счёту: снег прячем, мышь двигаем (окно активно).
+  await page.addStyleTag({ content: "[data-testid=snowfall]{display:none}" });
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Performance.enable");
+  const layouts = async () =>
+    (await cdp.send("Performance.getMetrics")).metrics.find((m) => m.name === "LayoutCount")?.value ?? 0;
+  await page.mouse.move(300, 300);
+  const a = await layouts();
+  await page.waitForTimeout(2000);
+  const n = (await layouts()) - a;
+  // Плавный поворот давал раскладку на каждом кадре (около 120 за 2 с при 60 Гц),
+  // шагами - 8 в секунду.
+  expect(n).toBeLessThanOrEqual(40);
   expect(errors).toEqual([]);
 });

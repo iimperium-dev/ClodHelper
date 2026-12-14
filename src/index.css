@@ -426,10 +426,15 @@ html[data-season="winter"] .surface-card {
     0 18px 40px -24px oklch(0% 0 0 / 0.6);
 }
 
-/* Кристалл-гравюра: полный оборот за 6 минут, только transform. */
+/* Кристалл-гравюра: полный оборот за 6 минут, только transform.
+   Поворот элемента внутри SVG браузер не отдаёт компоновщику: каждое
+   изменение - раскладка и перерисовка. Плавный поворот делал это на каждом
+   кадре монитора (60-200 в секунду), шагами - 8 раз в секунду. Шаг - 1/8
+   градуса: кончик луча сдвигается на полпикселя, глазу это то же плавное
+   вращение. Крупнее шаг уже виден: при 1 градусе кончик прыгает на 4 px. */
 .winter-crystal {
   transform-origin: 0 0;
-  animation: winter-crystal 360s linear infinite;
+  animation: winter-crystal 360s steps(2880) infinite;
 }
 @keyframes winter-crystal {
   to { transform: rotate(360deg); }
