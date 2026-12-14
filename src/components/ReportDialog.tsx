@@ -33,6 +33,32 @@ const SLOW_AFTER_MS = 8000;
 const TEXT_MAX = 2000;
 const TEXT_WARN_AT = 1600;
 
+/**
+ * Отчёт текстом - переслать самому (Telegram, почта), если отправка не прошла.
+ * Берётся тело из «Посмотреть, что уйдёт»: адреса и пароли уже вырезаны.
+ * Служебный номер отчёта не нужен: по нему ничего не найти. null - тело не
+ * разобрать: лучше ничего, чем текст без очистки.
+ */
+function reportAsText(preview: string): string | null {
+  let b: { v?: unknown; os?: unknown; text?: unknown; diag?: unknown; contact?: unknown };
+  try {
+    b = JSON.parse(preview);
+  } catch {
+    return null;
+  }
+  if (!b || typeof b.text !== "string") return null;
+  const os = b.os === "windows" ? "Windows" : b.os === "macos" ? "macOS" : typeof b.os === "string" ? b.os : "";
+  const head = ["Clod Helper", typeof b.v === "string" ? b.v : ""].filter(Boolean).join(" ");
+  return [
+    os ? `${head}, ${os}` : head,
+    "",
+    "Что случилось:",
+    b.text,
+    ...(typeof b.contact === "string" && b.contact ? ["", `Как связаться: ${b.contact}`] : []),
+    ...(typeof b.diag === "string" && b.diag ? ["", "Состояние программы:", b.diag] : []),
+  ].join("\n");
+}
+
 const FIELD =
   "w-full rounded-lg border border-vb-border bg-vb-bg px-3 py-2 text-[13px] text-vb-fg placeholder:text-vb-silver-faint " +
   "focus-visible:border-vb-emerald/60 focus-visible:outline-none disabled:opacity-60";
@@ -53,6 +79,9 @@ export function ReportDialog({ open, onClose, returnFocusTo, initialText }: Prop
   const [preview, setPreview] = useState<string | null>(null);
   const [previewBusy, setPreviewBusy] = useState(false);
   const [slow, setSlow] = useState(false);
+  // «Скопировать отчёт» после ошибки отправки.
+  const [copied, setCopied] = useState<null | "busy" | "done" | "fail">(null);
+  const copiedTimer = useRef(0);
   const nonce = useRef("");
   const sending = useRef(false);
   const backdropDown = useRef(false);
@@ -70,6 +99,7 @@ export function ReportDialog({ open, onClose, returnFocusTo, initialText }: Prop
       setError("");
       setPreview(null);
       setSlow(false);
+      setCopied(null);
       nonce.current = makeNonce();
       sending.current = false;
       const t = window.setTimeout(() => textRef.current?.focus(), 60);
@@ -84,7 +114,11 @@ export function ReportDialog({ open, onClose, returnFocusTo, initialText }: Prop
 
   useEffect(() => {
     if (phase === "done") doneRef.current?.focus();
-    if (phase === "error") dialogRef.current?.querySelector<HTMLElement>("[data-retry]")?.focus();
+    // Лимит на сегодня: «Повторить» нет - фокус на «Скопировать отчёт».
+    if (phase === "error") {
+      const box = dialogRef.current;
+      (box?.querySelector<HTMLElement>("[data-retry]") ?? box?.querySelector<HTMLElement>("[data-copy]"))?.focus();
+    }
   }, [phase]);
 
   useEffect(() => {
@@ -131,6 +165,27 @@ export function ReportDialog({ open, onClose, returnFocusTo, initialText }: Prop
       setSlow(false);
       sending.current = false;
     }
+  };
+
+  useEffect(() => () => window.clearTimeout(copiedTimer.current), []);
+
+  /** Отправить не вышло: очищенный отчёт - в буфер обмена, переслать самому. */
+  const copyReport = async () => {
+    if (copied === "busy") return;
+    window.clearTimeout(copiedTimer.current);
+    setCopied("busy");
+    let ok = false;
+    try {
+      const body = reportAsText(await telemetryReportPreview(text.trim(), contact.trim() || null, nonce.current));
+      if (body !== null) {
+        await navigator.clipboard.writeText(body);
+        ok = true;
+      }
+    } catch {
+      /* буфер обмена недоступен - скажем ниже */
+    }
+    setCopied(ok ? "done" : "fail");
+    copiedTimer.current = window.setTimeout(() => setCopied(null), ok ? 2000 : 4000);
   };
 
   const togglePreview = async () => {
@@ -258,9 +313,25 @@ export function ReportDialog({ open, onClose, returnFocusTo, initialText }: Prop
                   </pre>
                 )}
                 {phase === "error" && (
-                  <p role="alert" className="mt-3 text-[12px] leading-snug text-vb-loss">
-                    {error}
-                  </p>
+                  <>
+                    <p role="alert" className="mt-3 text-[12px] leading-snug text-vb-loss">
+                      {error}
+                    </p>
+                    {/* Запасной путь: отчёт текстом, чтобы прислать его самому (Telegram, почта). */}
+                    <button
+                      type="button"
+                      data-copy
+                      disabled={copied === "busy"}
+                      onClick={() => void copyReport()}
+                      className="mt-1.5 inline-flex items-center gap-1.5 self-start rounded text-[12px] text-vb-silver-dim underline decoration-vb-border-strong underline-offset-2 transition-colors hover:text-vb-silver disabled:opacity-60"
+                    >
+                      {copied === "done" && <Check className="h-3.5 w-3.5 text-vb-emerald" strokeWidth={3} aria-hidden />}
+                      {copied === "done" ? "Скопировано" : copied === "fail" ? "Не получилось скопировать" : "Скопировать отчёт"}
+                    </button>
+                    <span role="status" className="sr-only">
+                      {copied === "done" ? "Отчёт скопирован" : copied === "fail" ? "Не получилось скопировать отчёт" : ""}
+                    </span>
+                  </>
                 )}
                 {locked && slow && (
                   <p className="mt-3 text-[12px] leading-snug text-vb-silver-faint">

@@ -6,6 +6,7 @@ import { expect, test, type Page } from "@playwright/test";
     закрывает прямой выход к Claude и Telegram. Им «напрямую» не обещаем.
     Стенд по умолчанию: политика Claude стоит, защита закрывает Claude;
     ?guard=off|tg|all, ?nopolicy, ?cutfail - другие сочетания.
+  - Отчёт о проблеме: отправка не прошла - «Скопировать отчёт».
 */
 
 async function open(page: Page, query = "", size = { width: 800, height: 600 }) {
@@ -198,5 +199,95 @@ test("проверка по шагам: мост на паузе, Claude под 
 test("проверка по шагам: мост на паузе, ничего не настроено - прежняя причина", async ({ page }) => {
   const { errors, bridge } = await runChecks(page, "paused=15&guard=off&nopolicy");
   await expect(bridge).toContainText("Вы поставили мост на паузу, поэтому Claude идёт без прокси.");
+  expect(errors).toEqual([]);
+});
+
+// ── Отчёт о проблеме ─────────────────────────────────────────────────
+
+/** Буфер обмена стенда: что скопировали. */
+async function stubClipboard(page: Page, fail = false) {
+  await page.addInitScript((fail) => {
+    const w = window as unknown as { __copied: string[] };
+    w.__copied = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async (t: string) => {
+          if (fail) throw new Error("нет доступа к буферу");
+          w.__copied.push(t);
+        },
+        readText: async () => "",
+      },
+    });
+  }, fail);
+}
+const copied = (page: Page) => page.evaluate(() => (window as unknown as { __copied: string[] }).__copied);
+
+async function failedReport(page: Page, query: string) {
+  const errors = await open(page, query, { width: 700, height: 580 });
+  await expect(page.getByText("Мост активен").first()).toBeVisible({ timeout: 20_000 });
+  await page.getByRole("tab", { name: "Настройки" }).click();
+  await page.getByRole("button", { name: "Сообщить о проблеме" }).click();
+  const dialog = page.getByRole("dialog", { name: "Сообщить о проблеме" });
+  await dialog.getByLabel("Что случилось").fill("Claude не открывается с утра");
+  await dialog.getByLabel(/Как с вами связаться/).fill("@me_in_tg");
+  await dialog.getByRole("button", { name: "Отправить" }).click();
+  await expect(dialog.getByRole("alert")).toBeVisible({ timeout: 5000 });
+  return { errors, dialog };
+}
+
+test("отчёт: отправка не прошла - «Скопировать отчёт» кладёт очищенный текст без номера", async ({ page }) => {
+  await stubClipboard(page);
+  const { errors, dialog } = await failedReport(page, "reportfail");
+  // Главное действие по-прежнему «Повторить», копирование - запасной путь рядом с ошибкой.
+  await expect(dialog.getByRole("button", { name: "Повторить" })).toBeFocused();
+  await dialog.getByRole("button", { name: "Скопировать отчёт" }).click();
+  await expect(dialog.getByRole("button", { name: "Скопировано" })).toBeVisible();
+  await expect(dialog.getByRole("status")).toHaveText("Отчёт скопирован");
+  const [text] = await copied(page);
+  expect(text).toContain("Clod Helper 0.9.1, Windows");
+  expect(text).toContain("Что случилось:\nClaude не открывается с утра");
+  expect(text).toContain("Как связаться: @me_in_tg");
+  expect(text).toContain("Состояние программы:\nВерсия: 0.9.1\nПрокси: <proxy>");
+  // Номер обращения не показываем: по нему ничего не найти.
+  const [nonce] = await page.evaluate(() => (window as unknown as { __reportNonces: string[] }).__reportNonces);
+  expect(text).not.toContain(nonce);
+  expect(text).not.toContain("nonce");
+  expect(text).not.toContain("{");
+  // Надпись возвращается.
+  await expect(dialog.getByRole("button", { name: "Скопировать отчёт" })).toBeVisible({ timeout: 4000 });
+  // «Повторить» на месте.
+  await expect(dialog.getByRole("button", { name: "Повторить" })).toBeEnabled();
+  expect(errors).toEqual([]);
+});
+
+test("отчёт: лимит на сегодня - «Повторить» нет, фокус на «Скопировать отчёт»", async ({ page }) => {
+  await stubClipboard(page);
+  const { errors, dialog } = await failedReport(page, "reportlimit");
+  await expect(dialog.getByRole("button", { name: "Повторить" })).toHaveCount(0);
+  const copy = dialog.getByRole("button", { name: "Скопировать отчёт" });
+  await expect(copy).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(dialog.getByRole("button", { name: "Скопировано" })).toBeVisible();
+  expect(await copied(page)).toHaveLength(1);
+  expect(errors).toEqual([]);
+});
+
+test("отчёт: буфер обмена недоступен - честно говорим", async ({ page }) => {
+  await stubClipboard(page, true);
+  const { errors, dialog } = await failedReport(page, "reportfail");
+  await dialog.getByRole("button", { name: "Скопировать отчёт" }).click();
+  await expect(dialog.getByRole("button", { name: "Не получилось скопировать" })).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test("отчёт: пока отправка не падала, «Скопировать отчёт» нет", async ({ page }) => {
+  const errors = await open(page, "", { width: 700, height: 580 });
+  await expect(page.getByText("Мост активен").first()).toBeVisible({ timeout: 20_000 });
+  await page.getByRole("tab", { name: "Настройки" }).click();
+  await page.getByRole("button", { name: "Сообщить о проблеме" }).click();
+  const dialog = page.getByRole("dialog", { name: "Сообщить о проблеме" });
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Скопировать отчёт" })).toHaveCount(0);
   expect(errors).toEqual([]);
 });
