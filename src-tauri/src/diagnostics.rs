@@ -446,7 +446,8 @@ fn build(redact: bool) -> String {
         if !env.present {
             "нет".to_string()
         } else if env.points_to_bridge {
-            "на мост".to_string()
+            // Без NODE_USE_ENV_PROXY Node-программы (fetch) переменные не читают.
+            if crate::env_proxy::node_flag_set() { "на мост" } else { "на мост, без NODE_USE_ENV_PROXY" }.to_string()
         } else {
             env.values
                 .iter()

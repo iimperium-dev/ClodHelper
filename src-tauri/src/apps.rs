@@ -1048,6 +1048,9 @@ fn launch_exe(p: &AppProfile, extra: &[&str]) -> Result<(), String> {
             cmd.env("https_proxy", &proxy);
             // NO_PROXY: локалхост и служебные - не гонять через мост.
             cmd.env("NO_PROXY", "localhost,127.0.0.1,::1");
+            // fetch в Node (агенты в терминале, расширения) без неё
+            // прокси-переменные не читает.
+            cmd.env(crate::env_proxy::NODE_KEY, "1");
             // macOS: программа не из бандла (CLI и т.п.) - с полным PATH шелла,
             // чтобы её дочерние node/git находились.
             #[cfg(not(target_os = "windows"))]
@@ -1208,6 +1211,7 @@ fn launch_msix(p: &AppProfile) -> Result<(), String> {
                 cmd.env("http_proxy", &proxy);
                 cmd.env("https_proxy", &proxy);
                 cmd.env("NO_PROXY", "localhost,127.0.0.1,::1");
+                cmd.env(crate::env_proxy::NODE_KEY, "1");
                 apply_no_window(&mut cmd);
                 cmd
             },
