@@ -6,7 +6,8 @@ export const PRIVACY_ITEMS: { key: PrivacyKey; title: string; hint: string }[] =
   {
     key: "auto_update",
     title: "Обновлять автоматически",
-    hint: "Когда программа свёрнута и вы не за компьютером",
+    // Как в auto_update::decide: окно закрыто или свёрнуто, 10 минут без мыши и клавиатуры, мост затих.
+    hint: "Когда окно закрыто или свёрнуто, компьютер простаивает и мост не занят",
   },
   {
     key: "crash_reports",

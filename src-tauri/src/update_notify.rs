@@ -319,8 +319,18 @@ pub fn close_toast(app: &AppHandle) {
     }
 }
 
+/// Событие главному окну «открыть раздел «Прокси»» (src/lib/api.ts, TRAY_PROXY_INTENT).
+const PROXY_INTENT_EVENT: &str = "tray:proxy-intent";
+
+/// Клик по уведомлению о сроке купленного прокси (напоминание и «срок
+/// закончился») ведёт в раздел «Прокси».
+fn opens_proxies(id: &str) -> bool {
+    id == crate::shop::TOAST_EXPIRING || id == crate::shop::TOAST_EXPIRED
+}
+
 /// Клик по уведомлению: главное окно и в нём - окно обновления (для
-/// «update-…») или колокольчик с этой рассылкой. Кликнутое - прочитано.
+/// «update-…»), раздел «Прокси» (срок прокси) или колокольчик с этой
+/// рассылкой. Кликнутое - прочитано.
 pub fn open_from_toast(app: &AppHandle, id: &str) {
     close_toast(app);
     // Приложение открыто мимо прокси: перезапуск через мост, окно не нужно.
@@ -337,9 +347,14 @@ pub fn open_from_toast(app: &AppHandle, id: &str) {
         }
         return;
     }
+    // Срок купленного прокси: раздел «Прокси» - там срок и «Продлить». Та же
+    // просьба, что у кнопки «Открыть прокси» в трее (App.tsx, useTrayProxyIntent).
+    if opens_proxies(id) {
+        let _ = app.emit_to("main", PROXY_INTENT_EVENT, serde_json::json!({ "kind": "open" }));
+        return;
+    }
     // Мост встал/поднялся: своего колокольчика нет - просто главное окно.
-    // Срок купленного прокси - тоже: срок и «Продлить» видны в самой программе.
-    if id.starts_with("bridge-") || id == crate::shop::TOAST_EXPIRING || id == crate::shop::TOAST_EXPIRED {
+    if id.starts_with("bridge-") {
         return;
     }
     // Сбой прокси: колокольчик на вкладке «Связь» (так он читает этот id).
@@ -372,6 +387,15 @@ mod tests {
         assert!(is_own("bypass-codex,custom-1"));
         assert!(!is_own("update-0.9.5"));
         assert!(!is_own("news-1"));
+    }
+
+    #[test]
+    fn expiry_toasts_open_proxies() {
+        assert!(opens_proxies(crate::shop::TOAST_EXPIRING));
+        assert!(opens_proxies(crate::shop::TOAST_EXPIRED));
+        for other in ["proxy-down", "proxy-back", "proxy-slow", "bridge-down", "vpn-blocked", "update-1.1.0", "news-1"] {
+            assert!(!opens_proxies(other), "{other}");
+        }
     }
 
     #[test]

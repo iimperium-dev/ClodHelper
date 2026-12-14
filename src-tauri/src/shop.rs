@@ -346,16 +346,23 @@ const CHECK_EVERY: u64 = 24 * 3600;
 /// через сутки и напомнила зря.
 const REMIND_FRESH: u64 = 3600;
 
+/// Напоминания о сроке сейчас не показываем: «Не беспокоить» или программа
+/// отключена («Вернуть как было», `off`). Отключённая программа ничего не
+/// просит - напоминание придёт после «Включить снова», если срок ещё близко.
+fn reminders_silent(s: &settings::Settings, now: u64, off: bool) -> bool {
+    off || settings::notices_quiet(s, now)
+}
+
 /// Ключи, срок которых пора сверить с магазином: раз в сутки; перед
-/// напоминанием, если сверяли дольше часа назад (в тихом режиме напоминание
-/// всё равно не покажем - магазин зря не дёргаем); и один раз сразу после
-/// даты окончания: продлили в последний день - узнаем об этом в течение часа,
-/// а не до суток спустя (всё это время сбой прокси звался бы «Срок прокси
-/// закончился»).
-pub fn keys_due(s: &settings::Settings, now: u64) -> Vec<String> {
+/// напоминанием, если сверяли дольше часа назад (в тихом режиме и пока
+/// программа отключена напоминание всё равно не покажем - магазин зря не
+/// дёргаем); и один раз сразу после даты окончания: продлили в последний
+/// день - узнаем об этом в течение часа, а не до суток спустя (всё это время
+/// сбой прокси звался бы «Срок прокси закончился»).
+pub fn keys_due(s: &settings::Settings, now: u64, off: bool) -> Vec<String> {
     let older = |m: &ShopMeta, gap: u64| m.checked_at.is_none_or(|t| now.saturating_sub(t) >= gap);
-    let quiet = settings::notices_quiet(s, now);
-    let before_reminder = |m: &ShopMeta| !quiet && reminder_days(m, now).is_some() && older(m, REMIND_FRESH);
+    let silent = reminders_silent(s, now, off);
+    let before_reminder = |m: &ShopMeta| !silent && reminder_days(m, now).is_some() && older(m, REMIND_FRESH);
     let just_ended = |m: &ShopMeta| {
         m.expires_at.as_deref().and_then(iso_secs).is_some_and(|end| end <= now && m.checked_at.is_none_or(|t| t < end))
     };
@@ -401,7 +408,7 @@ pub fn spawn_expiry_check(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(90)).await;
         loop {
-            let due = keys_due(&settings::load(), unix_now());
+            let due = keys_due(&settings::load(), unix_now(), crate::restore::is_off());
             for key in due {
                 let Ok((status, body)) = fetch(&key).await else { continue };
                 let _ = settings::with_settings_strict(|s| {
@@ -629,12 +636,22 @@ pub fn expired_text(name: Option<&str>) -> (String, String) {
     ("Срок прокси закончился".to_string(), sub)
 }
 
+/// Напоминание, которое пора показать прямо сейчас. Программа отключена -
+/// ничего: и не показываем, и не отмечаем показанным.
+pub fn reminder_now(s: &settings::Settings, now: u64, off: bool) -> Option<Reminder> {
+    if off {
+        return None;
+    }
+    next_reminder(s, now)
+}
+
 /// Напомнить о сроке, если пора. Показали - запомнить, чтобы не повторять.
-/// «Не беспокоить» или окно не создалось - попробуем через час.
+/// «Не беспокоить», программа отключена или окно не создалось - попробуем
+/// через час.
 fn remind(app: &AppHandle) {
     let now = unix_now();
     let s = settings::load();
-    let Some(r) = next_reminder(&s, now) else { return };
+    let Some(r) = reminder_now(&s, now, crate::restore::is_off()) else { return };
     let names: Vec<String> = r.urls.iter().map(|u| crate::conn_log::display_name(&s.proxy_labels, u)).collect();
     let date = date_ru(r.end, now, crate::claude_chats_export::utc_offset());
     let (title, sub) = reminder_text(r.days, &date, &names);
@@ -780,11 +797,11 @@ mod tests {
     #[test]
     fn expiry_is_checked_once_a_day_per_key() {
         let s = shop_settings();
-        assert!(keys_due(&s, 1_000 + 3600).is_empty());
-        assert_eq!(keys_due(&s, 1_000 + CHECK_EVERY), vec![KEY.to_string()]);
+        assert!(keys_due(&s, 1_000 + 3600, false).is_empty());
+        assert_eq!(keys_due(&s, 1_000 + CHECK_EVERY, false), vec![KEY.to_string()]);
         let mut never = s.clone();
         never.shop_proxies.values_mut().for_each(|m| m.checked_at = None);
-        assert_eq!(keys_due(&never, 0), vec![KEY.to_string()]);
+        assert_eq!(keys_due(&never, 0, false), vec![KEY.to_string()]);
     }
 
     #[test]
@@ -934,6 +951,26 @@ mod tests {
     }
 
     #[test]
+    fn switched_off_program_does_not_remind() {
+        let mut s = settings::Settings::default();
+        let mut m = meta("2026-12-22T00:00:00Z");
+        let now = END - 2 * DAY;
+        m.checked_at = Some(now - 2 * 3600);
+        s.shop_proxies.insert("http://u:p@10.0.0.1:8000".into(), m);
+        // Программа отключена («Вернуть как было»): напоминания нет и
+        // магазин перед ним не спрашиваем.
+        assert_eq!(reminder_now(&s, now, true), None);
+        assert!(keys_due(&s, now, true).is_empty());
+        // Срок сверяется как обычно, раз в сутки.
+        s.shop_proxies.values_mut().for_each(|m| m.checked_at = Some(now - CHECK_EVERY));
+        assert_eq!(keys_due(&s, now, true), vec![KEY.to_string()]);
+        // Показанным не отмечено: включили снова - напоминание придёт.
+        assert!(s.shop_proxies.values().all(|m| m.reminded.is_none()));
+        let r = reminder_now(&s, now, false).expect("включена - напоминаем");
+        assert_eq!((r.days, r.end), (3, END));
+    }
+
+    #[test]
     fn term_is_rechecked_right_before_a_reminder() {
         let mut s = settings::Settings::default();
         let mut m = meta("2026-12-22T00:00:00Z");
@@ -941,26 +978,26 @@ mod tests {
         m.checked_at = Some(now - 2 * 3600);
         s.shop_proxies.insert("http://u:p@10.0.0.1:8000".into(), m);
         // Пора напоминать, а сверяли два часа назад: вдруг уже продлили.
-        assert_eq!(keys_due(&s, now), vec![KEY.to_string()]);
+        assert_eq!(keys_due(&s, now, false), vec![KEY.to_string()]);
         // Сверяли только что - магазин не дёргаем.
         s.shop_proxies.values_mut().for_each(|m| m.checked_at = Some(now - 60));
-        assert!(keys_due(&s, now).is_empty());
+        assert!(keys_due(&s, now, false).is_empty());
         // «Не беспокоить»: напоминание всё равно не покажем - магазин каждый
         // час не спрашиваем, хватит сверки раз в сутки.
         s.shop_proxies.values_mut().for_each(|m| m.checked_at = Some(now - 2 * 3600));
         s.notices_quiet_until = Some(u64::MAX);
-        assert!(keys_due(&s, now).is_empty());
+        assert!(keys_due(&s, now, false).is_empty());
         s.shop_proxies.values_mut().for_each(|m| m.checked_at = Some(now - CHECK_EVERY));
-        assert_eq!(keys_due(&s, now), vec![KEY.to_string()]);
+        assert_eq!(keys_due(&s, now, false), vec![KEY.to_string()]);
         // Тихий режим закончился - снова сверяем перед напоминанием.
         s.notices_quiet_until = Some(now);
         s.shop_proxies.values_mut().for_each(|m| m.checked_at = Some(now - 2 * 3600));
-        assert_eq!(keys_due(&s, now), vec![KEY.to_string()]);
+        assert_eq!(keys_due(&s, now, false), vec![KEY.to_string()]);
         // Уже напомнили - обычная сверка раз в сутки.
         s.shop_proxies.values_mut().for_each(|m| {
             m.reminded = Some(Reminded { expires_at: "2026-12-22T00:00:00Z".into(), days: 3 });
         });
-        assert!(keys_due(&s, now).is_empty());
+        assert!(keys_due(&s, now, false).is_empty());
     }
 
     #[test]
@@ -971,18 +1008,18 @@ mod tests {
         m.checked_at = Some(END - 20 * 3600);
         m.reminded = Some(Reminded { expires_at: "2026-12-22T00:00:00Z".into(), days: 1 });
         s.shop_proxies.insert("http://u:p@10.0.0.1:8000".into(), m);
-        assert!(keys_due(&s, END - 60).is_empty(), "до даты - ждём обычной сверки");
+        assert!(keys_due(&s, END - 60, false).is_empty(), "до даты - ждём обычной сверки");
         // Дата прошла, а сверяли до неё: спросить магазин сразу, не через сутки.
-        assert_eq!(keys_due(&s, END), vec![KEY.to_string()]);
-        assert_eq!(keys_due(&s, END + 3600), vec![KEY.to_string()]);
+        assert_eq!(keys_due(&s, END, false), vec![KEY.to_string()]);
+        assert_eq!(keys_due(&s, END + 3600, false), vec![KEY.to_string()]);
         // Сверили после даты - дальше раз в сутки, даже если магазин срок не сдвинул.
         apply_check(&mut s, KEY, 410, "", END + 3600);
-        assert!(keys_due(&s, END + 2 * 3600).is_empty());
+        assert!(keys_due(&s, END + 2 * 3600, false).is_empty());
         // Продлили: новый срок, о старом забыли.
         let body = r#"{"proxies":[{"url":"http://u:p@10.0.0.1:8000","expires_at":"2027-01-22T00:00:00Z"}]}"#;
         s.shop_proxies.values_mut().for_each(|m| m.checked_at = Some(END - 20 * 3600));
         apply_check(&mut s, KEY, 200, body, END + 600);
-        assert!(keys_due(&s, END + 2 * 3600).is_empty());
+        assert!(keys_due(&s, END + 2 * 3600, false).is_empty());
         assert!(!is_expired(&s.shop_proxies["http://u:p@10.0.0.1:8000"], END + 2 * 3600));
     }
 

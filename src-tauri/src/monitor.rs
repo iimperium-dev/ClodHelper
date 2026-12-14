@@ -657,23 +657,26 @@ fn proxy_toast_text(back: bool, pool: usize, name: Option<&str>) -> (String, Str
     (title.to_string(), sub)
 }
 
+/// Подсказка значка, когда мост не слушает. `off` - программа отключена
+/// («Вернуть как было»): мост держится остановленным тем же флагом, что
+/// после «Остановить», но человек отключал программу, а не мост.
+fn down_tooltip(off: bool, manually_stopped: bool) -> &'static str {
+    if off {
+        "Clod Helper отключён"
+    } else if manually_stopped {
+        "Clod Helper - мост остановлен вручную"
+    } else {
+        "Clod Helper - мост не работает!"
+    }
+}
+
 fn describe(
     state: BridgeState,
     health: &Option<Health>,
     latency: Option<u128>,
 ) -> String {
     match state {
-        BridgeState::Down => {
-            // «Вернуть как было» держит мост остановленным тем же флагом, что
-            // «Остановить», но человек отключал программу, а не мост.
-            if crate::restore::is_off() {
-                "Clod Helper отключён".into()
-            } else if shim::manually_stopped() {
-                "Clod Helper - мост остановлен вручную".into()
-            } else {
-                "Clod Helper - мост не работает!".into()
-            }
-        }
+        BridgeState::Down => down_tooltip(crate::restore::is_off(), shim::manually_stopped()).into(),
         _ => match health {
             Some(hh) => {
                 let mode = if hh.mode == "smart" { "smart" } else { "весь трафик" };
@@ -917,6 +920,15 @@ fn measure_connect_ms(addr: &str) -> Option<u128> {
 #[cfg(test)]
 mod tests {
     use super::{win_tray_file, begin_latency_probe, end_latency_probe, BridgeState, extra_poll_due, merge_listener, proxy_toast_text, vpn_toast_due, vpn_toast_text, BypassHealth, HIDDEN_EXTRA_EVERY_TICKS};
+
+    #[test]
+    fn switched_off_tray_tooltip_says_program_is_off() {
+        // Отключили программу: не «мост остановлен вручную», хотя флаг тот же.
+        assert_eq!(super::down_tooltip(true, true), "Clod Helper отключён");
+        assert_eq!(super::down_tooltip(true, false), "Clod Helper отключён");
+        assert_eq!(super::down_tooltip(false, true), "Clod Helper - мост остановлен вручную");
+        assert_eq!(super::down_tooltip(false, false), "Clod Helper - мост не работает!");
+    }
 
     #[test]
     fn latency_counts_only_for_the_same_proxy() {
