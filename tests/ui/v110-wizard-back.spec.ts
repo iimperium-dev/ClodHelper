@@ -132,7 +132,7 @@ test("«Включить снова» после мастера: в поле п�
   await expect(page.getByRole("checkbox", { name: /как запасн/ })).toHaveCount(0);
 });
 
-test("«Заменить пароль»: вставили список - берётся первый, без совета про остальные", async ({ page }) => {
+test("«Заменить пароль»: вставили список - берётся первый, без подсказки про список", async ({ page }) => {
   await page.goto("/mock.html?still&platform=win&cause=auth");
   const issue = page.getByTestId("proxy-issue").first();
   await expect(issue).toContainText("не отвечает", { timeout: 30_000 });
@@ -141,6 +141,6 @@ test("«Заменить пароль»: вставили список - бер�
   const card = page.getByTestId("proxy-replace");
   await expect(card).toBeVisible();
   await card.getByRole("textbox").fill("93.1.2.3:1080:u:newpass 5.6.7.8:8000:u2:p2");
-  await expect(card.getByText("Возьму первый из списка")).toBeVisible();
-  await expect(card.getByText(/вставьте отдельно|вставьте по одному/)).toHaveCount(0);
+  await expect(card.getByText(/^93\.1\.2\.3:1080$/)).toBeVisible();
+  await expect(card.getByText(/из списка|вставьте отдельно|вставьте по одному/)).toHaveCount(0);
 });

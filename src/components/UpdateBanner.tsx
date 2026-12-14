@@ -76,6 +76,9 @@ export function UpdateBanner({ compact, embedded }: { compact?: boolean; embedde
   };
 
   if (compact && !info) return null;
+  // Поставится само: условия - как в auto_update::decide (окно скрыто, 10 минут
+  // без мыши и клавиатуры, мост затих). Текст целиком, без обрезки.
+  const silent = !!info && !info.manual_only && auto && !!info.handles_silently;
 
   return (
     <AnimatePresence>
@@ -95,12 +98,17 @@ export function UpdateBanner({ compact, embedded }: { compact?: boolean; embedde
             <div className="text-[13px] font-medium text-vb-fg">
               {info ? `Доступна версия ${info.version}` : embedded ? "Версия программы" : "Обновления"}
             </div>
-            <div className={cn("text-[12px]", error && !info ? "text-vb-warn" : "truncate text-vb-silver-faint")}>
+            <div
+              className={cn(
+                "text-[12px]",
+                silent ? "leading-snug text-vb-silver-faint" : error && !info ? "text-vb-warn" : "truncate text-vb-silver-faint",
+              )}
+            >
               {info
                 ? info.manual_only
                   ? "Поставьте вручную со страницы релиза"
-                  : auto && info.handles_silently
-                    ? "Поставится само, когда программа свёрнута и вы отойдёте от компьютера"
+                  : silent
+                    ? "Поставится само, когда окно закрыто, компьютер простаивает и мост не занят"
                     : "Посмотрите, что нового, - обновление в один клик"
                 : busy
                   ? "Проверяю…"

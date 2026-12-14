@@ -201,7 +201,7 @@ export function UpdateDialog() {
                         data-testid="update-auto-note"
                         className="mx-5 mt-3 text-[12px] leading-snug text-vb-silver-faint"
                       >
-                        Поставится само, когда программа свёрнута и вы отойдёте от компьютера.
+                        Поставится само, когда окно закрыто, компьютер простаивает и мост не занят.
                       </p>
                     )
                   )}

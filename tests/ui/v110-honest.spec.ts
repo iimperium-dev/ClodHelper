@@ -399,7 +399,7 @@ test("предложение автообновления: когда стави
   const dialog = page.getByRole("dialog", { name: "Автообновление. Включить?" });
   await expect(dialog).toBeVisible({ timeout: 20_000 });
   await expect(
-    dialog.getByText("Ставится само, когда вы отошли от компьютера и мост не занят. Если занят, ждёт до 2 часов"),
+    dialog.getByText("Ставится само, когда окно закрыто, компьютер простаивает и мост не занят. Если мост занят, ждёт до 2 часов"),
   ).toBeVisible();
   await expect(dialog.getByText("когда программа свёрнута")).toHaveCount(0);
   // Окно целиком помещается без прокрутки.

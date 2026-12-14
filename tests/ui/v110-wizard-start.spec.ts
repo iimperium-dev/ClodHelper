@@ -412,16 +412,18 @@ test("мастер: вставка списка из буфера (перево�
   await expect(page.getByText("Finland")).toBeVisible();
 });
 
-test("страница «Прокси»: вставили список - честно говорит, что добавит только первый", async ({ page }) => {
+test("страница «Прокси»: вставили список - предлагает добавить и остальные", async ({ page }) => {
   await page.goto("/mock.html?still&platform=win");
   await expect(page.getByText("Мост активен").first()).toBeVisible({ timeout: 20_000 });
   await page.getByRole("tab", { name: "Прокси" }).click();
   await page.getByRole("button", { name: "Добавить" }).click();
   const field = page.getByLabel("Адрес прокси");
   await field.fill("185.12.34.56:8000:u:p");
-  await expect(page.getByText(/добавлю первый/)).toHaveCount(0);
+  await expect(page.getByRole("checkbox", { name: /из списка/ })).toHaveCount(0);
   await field.fill("185.12.34.56:8000:u:p 185.12.34.57:8000:u:p");
-  await expect(page.getByText("Из двух прокси добавлю первый, второй вставьте отдельно")).toBeVisible();
+  await expect(page.getByRole("checkbox", { name: /Добавить ещё один из списка/ })).toBeChecked();
   await field.fill("185.12.34.56:8000:u:p 185.12.34.57:8000:u:p 185.12.34.58:8000:u:p");
-  await expect(page.getByText("Из списка добавлю первый, остальные 2 вставьте по одному")).toBeVisible();
+  await expect(page.getByRole("checkbox", { name: /Добавить ещё 2 из списка/ })).toBeChecked();
+  // Совета «вставьте по одному» больше нет: остальные добавит сама форма.
+  await expect(page.getByText(/добавлю первый/)).toHaveCount(0);
 });

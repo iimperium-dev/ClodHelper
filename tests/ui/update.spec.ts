@@ -11,12 +11,12 @@ async function open(page: Page, query: string) {
   return errors;
 }
 
-test("обновление: автообновление включено - честный текст про свёрнутую программу", async ({ page }) => {
+test("обновление: автообновление включено - честный текст: окно закрыто, компьютер простаивает, мост не занят", async ({ page }) => {
   const errors = await open(page, "still");
-  await expect(page.getByText("Поставится само, когда программа свёрнута и вы отойдёте от компьютера")).toBeVisible();
+  await expect(page.getByText("Поставится само, когда окно закрыто, компьютер простаивает и мост не занят")).toBeVisible();
   await page.getByRole("button", { name: "Обновить", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Обновление Clod Helper" });
-  await expect(dialog.getByTestId("update-auto-note")).toContainText("Поставится само, когда программа свёрнута и вы отойдёте от компьютера");
+  await expect(dialog.getByTestId("update-auto-note")).toContainText("Поставится само, когда окно закрыто, компьютер простаивает и мост не занят");
   expect(errors).toEqual([]);
 });
 

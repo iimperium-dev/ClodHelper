@@ -28,7 +28,9 @@ export function useProxyInput() {
     },
     toggleSwap: () => setSwapped((v) => !v),
     parsed,
-    /** Вставили список: сколько прокси в нём после первого (добавится только первый). */
+    /** Вставили список: остальные прокси из него по порядку (после первого). */
+    rest: base?.rest ?? [],
+    /** Вставили список: сколько прокси в нём после первого. */
     more: base?.rest?.length ?? 0,
     /** Есть второй вариант разбора - пользователь должен выбрать. */
     ambiguous: !!base?.alt,
@@ -51,13 +53,15 @@ export function ProxyInputField({
   onEnter,
   compact,
   shopKeys,
-  replace,
+  listHint = true,
 }: {
   input: ProxyInputState;
   /** Узнавать ключ из магазина (пул: да, резервы: нет). */
   shopKeys?: boolean;
-  /** Форма замены: вставили список - берётся первый, остальные не нужны. */
-  replace?: boolean;
+  /** Вставили список - подсказать, что добавится только первый. false - со
+      списком разбирается сама форма: замена берёт первый, пул предлагает
+      «Добавить ещё». */
+  listHint?: boolean;
   autoFocus?: boolean;
   onEnter?: () => void;
   /** Внутри строки прокси - поменьше. */
@@ -226,13 +230,11 @@ export function ProxyInputField({
                     </motion.button>
                   )}
                 </div>
-                {input.more > 0 && (
+                {listHint && input.more > 0 && (
                   <p className="mt-2 text-[12px] text-vb-silver-dim">
-                    {replace
-                      ? "Возьму первый из списка"
-                      : input.more === 1
-                        ? "Из двух прокси добавлю первый, второй вставьте отдельно"
-                        : `Из списка добавлю первый, остальные ${input.more} вставьте по одному`}
+                    {input.more === 1
+                      ? "Из двух прокси добавлю первый, второй вставьте отдельно"
+                      : `Из списка добавлю первый, остальные ${input.more} вставьте по одному`}
                   </p>
                 )}
               </>

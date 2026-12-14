@@ -21,6 +21,8 @@ import {
   shopRenew,
 } from "../lib/api";
 import { takeProxyIntent } from "../lib/proxyCause";
+import type { ParsedProxy } from "../lib/proxyParse";
+import { backupsOf, withBackups } from "../lib/wizardProxy";
 import { ProxyInputField, useProxyInput } from "../components/ProxyInput";
 import { ProxyBackups } from "../components/ProxyBackups";
 import { BridgeFileNotice } from "../components/BridgeFileNotice";
@@ -31,7 +33,7 @@ import {
   type SpeedEntry,
 } from "../components/ProxyPoolViews";
 import { useStatus } from "../lib/status";
-import { expiryShort, isExpired, openShopKey, POOL_CHANGED_EVENT, type ShopInfo } from "../lib/shopClaim";
+import { expiryShort, hostPortOf, isExpired, openShopKey, POOL_CHANGED_EVENT, type ShopInfo } from "../lib/shopClaim";
 import type { AppProfileStatus, ProxyCheckResult, ServiceGroup } from "../lib/types";
 import { fadeInUp, staggerContainer } from "../lib/motion";
 import { hostOnly, hostPort, loadGeoCache, saveGeoCache } from "../lib/proxyGeo";
@@ -81,6 +83,19 @@ function saveSpeedCache(cache: Record<string, SpeedEntry>) {
   }
 }
 
+/**
+ * Вставили список в «Новый прокси»: какие ещё прокси из него можно добавить
+ * в пул вместе с первым. Тот же отбор, что у запасных в мастере (без логина
+ * и пароля, сомнительные и повторы - нет), плюс без тех, что уже в пуле, и
+ * не больше свободных мест (первый тоже займёт место, если его ещё нет).
+ * overflow - подходящих больше, чем мест.
+ */
+function moreFromList(first: ParsedProxy, rest: ParsedProxy[], pool: string[]): { urls: string[]; overflow: boolean } {
+  const fresh = backupsOf(first, rest).filter((p) => !pool.some((u) => hostPortOf(u) === hostPortOf(p.url)));
+  const room = Math.max(0, MAX_POOL - pool.length - (pool.includes(first.url) ? 0 : 1));
+  return { urls: fresh.slice(0, room).map((p) => p.url), overflow: fresh.length > room };
+}
+
 /*
   Прокси: пул до 5 адресов с тэгами, живым пингом и постоянным гео (флаг +
   страна из кэша), умное добавление любого формата с эскалацией, назначения
@@ -109,6 +124,12 @@ export function Proxies() {
     if (!adding) setAddFirst(false);
   }, [adding]);
   const addInput = useProxyInput();
+  // Вставили список: остальные из него - тоже в пул (по умолчанию да, как в мастере).
+  const [addMore, setAddMore] = useState(true);
+  const more =
+    addInput.parsed && pool && !addInput.shopKey
+      ? moreFromList(addInput.parsed, addInput.rest, pool)
+      : { urls: [], overflow: false };
   // Замена прокси (новый логин или пароль): URL заменяемого.
   const [replacing, setReplacing] = useState<string | null>(intent?.kind === "replace" ? intent.url : null);
   const replaceInput = useProxyInput();
@@ -269,21 +290,29 @@ export function Proxies() {
     // Ключ из магазина - то же окно покупки, что по ссылке со страницы оплаты.
     if (addInput.shopKey) {
       openShopKey(addInput.shopKey);
-      addInput.reset();
-      setAdding(false);
+      closeAdd();
       return;
     }
     const parsed = addInput.parsed;
     if (!parsed || !pool) return;
-    if (pool.includes(parsed.url)) {
+    const extra = addMore ? more.urls : [];
+    // Первый уже в пуле: из списка - только остальные (вставили письмо продавца заново).
+    const known = pool.includes(parsed.url);
+    if (known && !extra.length) {
       setError("Этот прокси уже в пуле");
       return;
     }
+    const next = known ? pool : addFirst ? [parsed.url, ...pool] : [...pool, parsed.url];
     // Ввод чистим только при успехе - иначе пользователь перенабирает строку.
-    if (await applyPool(addFirst ? [parsed.url, ...pool] : [...pool, parsed.url], "add")) {
-      addInput.reset();
-      setAdding(false);
+    if (await applyPool(withBackups(next, extra), "add")) {
+      closeAdd();
     }
+  };
+
+  const closeAdd = () => {
+    setAdding(false);
+    addInput.reset();
+    setAddMore(true);
   };
 
   /** Заменить прокси на тот же с новым логином или паролем: имя, резервы и
@@ -507,18 +536,35 @@ export function Proxies() {
                   Станет основным: через него пойдёт всё, у чего нет своего прокси.
                 </p>
               )}
-              <ProxyInputField input={addInput} autoFocus shopKeys onEnter={() => void handleAdd()} />
+              <ProxyInputField input={addInput} autoFocus shopKeys listHint={false} onEnter={() => void handleAdd()} />
+
+              {/* Вставили список: остальные - тоже в пул, как запасные в мастере. */}
+              {more.urls.length > 0 ? (
+                <label className="mt-3 flex cursor-pointer items-start gap-2.5 rounded-lg px-1 py-1 text-[13px] text-vb-silver">
+                  <input
+                    type="checkbox"
+                    checked={addMore}
+                    onChange={(e) => setAddMore(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--color-vb-emerald)]"
+                  />
+                  <span className="min-w-0">
+                    {more.urls.length === 1 ? "Добавить ещё один из списка" : `Добавить ещё ${more.urls.length} из списка`}
+                    <span className="block truncate font-mono text-[12px] leading-snug text-vb-silver-dim">
+                      {more.urls.map(hostPortOf).join(", ")}
+                    </span>
+                    {more.overflow && (
+                      <span className="block text-[12px] leading-snug text-vb-silver-dim">Всего в программе до {MAX_POOL} прокси</span>
+                    )}
+                  </span>
+                </label>
+              ) : (
+                more.overflow && (
+                  <p className="mt-2 text-[12px] text-vb-silver-dim">Добавлю только первый: всего в программе до {MAX_POOL} прокси</p>
+                )
+              )}
 
               <div className="mt-4 flex items-center justify-end gap-2">
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => {
-                    setAdding(false);
-                    addInput.reset();
-                  }}
-                  disabled={busy === "add"}
-                >
+                <Button variant="ghost" size="sm" onClick={closeAdd} disabled={busy === "add"}>
                   Отмена
                 </Button>
                 <Button
@@ -552,7 +598,7 @@ export function Proxies() {
                 Для <span className="font-mono">{hostOnly(replacing)}</span>. Вставьте строку прокси от продавца целиком.
                 Имя, резервы и закреплённые программы останутся.
               </p>
-              <ProxyInputField input={replaceInput} autoFocus replace onEnter={() => void handleReplace()} />
+              <ProxyInputField input={replaceInput} autoFocus listHint={false} onEnter={() => void handleReplace()} />
               <div className="mt-4 flex items-center justify-end gap-2">
                 <Button
                   variant="ghost"

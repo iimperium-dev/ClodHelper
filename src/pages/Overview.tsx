@@ -54,6 +54,7 @@ import {
   openWindowsSecurity,
 } from "../lib/api";
 import { isExpired } from "../lib/shopClaim";
+import { useSwitchedOff } from "../lib/restore";
 import { formatUptime, isUsable, useStatus, type ProxyState } from "../lib/status";
 import type { AppProfileStatus, PrivacyReport, ShimTestResult, SiteEntry } from "../lib/types";
 import { fadeInUp, staggerContainer } from "../lib/motion";
@@ -201,6 +202,10 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
     setAlertMuted,
     pause,
   } = useStatus();
+  // Программа отключена («Вернуть как было»): мосту и не нужно запускаться
+  // самому, «Мост не запустится сам · Исправить» тут лишнее. Пока не знаем - молчим.
+  const switchedOff = useSwitchedOff();
+  const taskMissing = task !== null && !task.registered && switchedOff?.off === false;
 
   const [busy, setBusy] = useState<"start" | "stop" | "restart" | "extend" | "test" | null>(null);
   const [testResult, setTestResult] = useState<ShimTestResult | null>(null);
@@ -911,7 +916,7 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
       )}
 
       {/* ── Требует внимания (только когда есть что сделать) ── */}
-      {(bridgeOutdated || (running && oldBridge) || (task !== null && !task.registered)) && (
+      {(bridgeOutdated || (running && oldBridge) || taskMissing) && (
         <motion.section variants={fadeInUp} className="mt-3 space-y-2">
           {(bridgeOutdated || (running && oldBridge)) && (
             <div className="flex items-center justify-between gap-3 rounded-lg border border-vb-border bg-vb-surface-2/60 px-4 py-2.5">
@@ -924,7 +929,7 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
               </Button>
             </div>
           )}
-          {task !== null && !task.registered && (
+          {taskMissing && (
             <div className="flex items-center justify-between gap-3 rounded-lg border border-vb-warn/30 bg-vb-warn/[0.05] px-4 py-2.5">
               <p className="text-[12px] text-vb-warn">Мост не запустится сам после перезагрузки</p>
               <Button variant="secondary" size="sm" onClick={handleTaskRegister} disabled={taskBusy}>

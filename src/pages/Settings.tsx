@@ -10,6 +10,7 @@ import { Button } from "../components/Button";
 import { UpdateBanner } from "../components/UpdateBanner";
 import { SettingsTransfer } from "../components/SettingsTransfer";
 import { RestoreCard } from "../components/RestoreCard";
+import { useSwitchedOff } from "../lib/restore";
 import { useStatus } from "../lib/status";
 import { autostartGet, autostartSet, bridgeTaskRegister, openLoginItems, openWindowsSecurity } from "../lib/api";
 import { fadeInUp, staggerContainer } from "../lib/motion";
@@ -30,6 +31,10 @@ const HELP_ROW =
 */
 export function Settings() {
   const { health, task, refresh } = useStatus();
+  // Программа отключена («Вернуть как было»): «нет» у «Мост запускается сам» -
+  // так и задумано, без предупреждения и «Исправить». Пока не знаем - тоже.
+  const switchedOff = useSwitchedOff();
+  const taskWarn = task !== null && !task.registered && switchedOff?.off === false;
 
   const [autostart, setAutostart] = useState<boolean | null>(null);
   /** macOS: объект входа добавлен, но ждёт разрешения в Системных настройках. */
@@ -143,10 +148,15 @@ export function Settings() {
                 <div className="text-[12px] text-vb-silver-faint">Вместе с {isMac ? "macOS" : "Windows"}, даже без значка</div>
               </div>
               <span className="flex items-center gap-2">
-                <span className={cn("text-[12px]", task?.registered ? "text-vb-emerald" : "text-vb-warn")}>
+                <span
+                  className={cn(
+                    "text-[12px]",
+                    task?.registered ? "text-vb-emerald" : taskWarn ? "text-vb-warn" : "text-vb-silver-faint",
+                  )}
+                >
                   {task === null ? "-" : task.registered ? "да" : "нет"}
                 </span>
-                {task !== null && !task.registered && (
+                {taskWarn && (
                   <Button variant="secondary" size="sm" onClick={handleTaskRegister} disabled={taskBusy}>
                     {taskBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                     Исправить
