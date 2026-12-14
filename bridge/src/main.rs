@@ -3314,6 +3314,24 @@ mod tests {
         }
     }
 
+    /// Новые адреса AI-редакторов и имена с точкой в конце работают вместе:
+    /// адреса попадают в список PAC сайтов («Во всех браузерах»), а имя вида
+    /// «API2.Cursor.sh.» мост ведёт через прокси, как и без точки.
+    #[test]
+    fn ai_editor_names_reach_pac_and_survive_trailing_dot() {
+        let mut state = test_state(RoutingPolicy::Rules, Vec::new());
+        state.direct_domains.clear();
+        state.proxy_domains = DEFAULT_PROXY_DOMAINS.iter().map(|s| s.to_string()).collect();
+        let pac = pac_js_with(&state, false, "DIRECT");
+        for d in ["cursor.sh", "grok.com", "accounts.spacexsi.com", "windsurf.com", "codeium.com", "codeiumdata.com", "devin.ai"] {
+            assert!(pac.contains(&format!("\"{d}\"")), "{d} нет в списке PAC");
+        }
+        for host in ["API2.Cursor.sh.", "windsurf.com.", "Server.Codeium.com.", "static.devin.ai."] {
+            assert!(decide(&state, &normalize_host(host)) == Route::Upstream, "{host}");
+        }
+        assert!(decide(&state, &normalize_host("marketplace.cursorapi.com.")) == Route::Direct);
+    }
+
     #[test]
     fn reloaded_json_rules_cannot_downgrade_strict_listener() {
         let path = std::env::temp_dir().join(format!(
