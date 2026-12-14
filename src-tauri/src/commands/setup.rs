@@ -48,6 +48,16 @@ pub async fn claude_proxy_status() -> Result<crate::claude_proxy::ClaudeProxySta
 
 #[tauri::command]
 pub async fn claude_proxy_enable(app: AppHandle) -> Result<crate::claude_proxy::ClaudeProxyStatus, String> {
+    enable_claude(app, true).await
+}
+
+/// Подключить Claude Desktop к мосту. `with_env` - заодно включить
+/// переменные прокси для терминала, если их нет («Приложения»). Мастер
+/// включает только выбранное человеком, поэтому зовёт без них.
+pub(crate) async fn enable_claude(
+    app: AppHandle,
+    with_env: bool,
+) -> Result<crate::claude_proxy::ClaudeProxyStatus, String> {
     let policy = tokio::task::spawn_blocking(crate::claude_policy::status)
         .await.map_err(|e| e.to_string())??;
     if let Some(conflict) = policy.conflict {
@@ -69,8 +79,8 @@ pub async fn claude_proxy_enable(app: AppHandle) -> Result<crate::claude_proxy::
     // Claude Code вне приложения (Терминал, VS Code) настройку Claude Desktop
     // не видит - ему нужны системные переменные прокси. Включаем вместе с
     // Claude; чужой прокси не трогаем. Через прокси идёт только AI (умный режим).
-    let _ = tokio::task::spawn_blocking(|| {
-        if !crate::env_proxy::read().present {
+    let _ = tokio::task::spawn_blocking(move || {
+        if with_env && !crate::env_proxy::read().present {
             crate::env_proxy::set(&format!("http://127.0.0.1:{}", crate::shim::LISTEN_PORT))?;
         }
         Ok::<(), String>(())

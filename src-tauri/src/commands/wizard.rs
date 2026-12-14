@@ -25,17 +25,6 @@ use super::*;
 pub struct WizardInstallResult {
     /// Реальная проверка соединения через мост (не «зелёный pill по флагу»).
     pub test: shim::ShimTestResult,
-    /// Включилось ли системное проксирование (env). false - не фатально,
-    /// режим включается в «Приложениях» → Claude Desktop → ⚙.
-    pub env_on: bool,
-    /// Claude Desktop: "ok" - подключён к мосту, "err" - не вышло (отказ в
-    /// окне системы, чужая политика), "absent" - не установлен.
-    pub claude: &'static str,
-    /// Почему Claude Desktop не подключился - для «Готово».
-    pub claude_error: Option<String>,
-    /// Claude Desktop был открыт во время подключения: настройка прокси
-    /// подхватится только после перезапуска.
-    pub claude_running: bool,
 }
 
 /// Какие приложения уже стоят: мастер предлагает поставить недостающие и
@@ -252,6 +241,50 @@ mod tests {
         assert_eq!(browser_plan(&BrowserFacts { selected: true, on: true, ..facts(clean) }).state, "on");
     }
 
+    /// Выбор на шаге мастера: «только в выбранных» включает выбранные
+    /// браузеры без политики; браузеры с чужой политикой не трогает; режим
+    /// работает, когда у всех выбранных политика уже стоит.
+    #[test]
+    fn browser_choice_from_wizard_step() {
+        assert_eq!(BrowserChoice::from_args(None, None), None);
+        assert_eq!(BrowserChoice::from_args(Some("x".into()), None), None);
+        assert_eq!(BrowserChoice::from_args(Some("all".into()), Some(vec!["a".into()])), Some(BrowserChoice::default()));
+        let pick = BrowserChoice::from_args(Some("selected".into()), Some(vec!["chrome".into(), "edge".into()])).unwrap();
+        assert!(pick.selected);
+        let scope = [("chrome", "off"), ("edge", "conflict"), ("brave", "off"), ("yandex", "pac")];
+        // Edge с чужой политикой не в счёт, Brave не выбран.
+        assert_eq!(selected_state(&scope, &[], Some(&pick)), (false, vec!["chrome".to_string()]));
+        // Уже с политикой - включено, включать некого.
+        let on = [("chrome", "pac"), ("edge", "conflict")];
+        assert_eq!(selected_state(&on, &[], Some(&pick)), (true, Vec::new()));
+        // Выбраны только браузеры, которые не включить, - включать некого.
+        let only_edge = BrowserChoice { selected: true, browsers: vec!["edge".into()] };
+        let (now, chosen) = selected_state(&scope, &[], Some(&only_edge));
+        assert!(!now && chosen.is_empty());
+        let clean = crate::system_pac::ProxyConf { flags: 1, ..Default::default() };
+        let plan = browser_plan(&BrowserFacts { selected: true, on: now, chosen, ..facts(clean) });
+        assert_eq!((plan.state, plan.note.as_deref()), ("blocked", Some(SCOPE_EMPTY)));
+        // Без выбора - как раньше: запомненные браузеры и хоть одна политика.
+        let saved = vec!["brave".to_string()];
+        assert_eq!(selected_state(&scope, &saved, None), (true, vec!["brave".to_string()]));
+    }
+
+    /// Программа на шаге мастера: включается только выбранная, Claude
+    /// Desktop и Telegram - своими командами, неизвестный id - ошибка.
+    #[test]
+    fn app_on_marks_only_the_chosen_program() {
+        let mut list = crate::apps::builtin_presets();
+        assert!(list.iter().all(|p| !p.enabled));
+        let cursor = list.iter().position(|p| p.id == "cursor").expect("Cursor есть среди встроенных");
+        list[cursor].hidden = true;
+        mark_app_on(&mut list, "cursor").unwrap();
+        assert!(list[cursor].enabled && !list[cursor].hidden, "выбранную программу вернули в список и включили");
+        assert_eq!(list.iter().filter(|p| p.enabled).count(), 1, "остальные не тронуты");
+        for id in ["claude-desktop", "telegram", "nope"] {
+            assert!(mark_app_on(&mut list, id).is_err(), "{id}");
+        }
+    }
+
     /// Тексты «Готово» - одной строкой, без точки в конце (как строки рядом).
     #[test]
     fn browser_texts_fit_one_line() {
@@ -295,7 +328,8 @@ pub(crate) async fn connect_claude(app: &AppHandle) -> Result<(), String> {
     if configured {
         return Ok(());
     }
-    claude_proxy_enable(app.clone()).await.map(|_| ()).map_err(|e| {
+    // Терминал мастер не включает вместе с Claude Desktop: он - своя строка выбора.
+    enable_claude(app.clone(), false).await.map(|_| ()).map_err(|e| {
         tracing::warn!("мастер: Claude Desktop не подключился: {e}");
         claude_error_text(&e)
     })
@@ -408,9 +442,8 @@ fn task_error_text(raw: &str) -> String {
     "Мост не запустился. Нажмите «Повторить». Не поможет - перезагрузите компьютер или сообщите о проблеме.".into()
 }
 
-/// Установка для нового мастера: мост из ресурсов → настройки + задача
-/// автозапуска + старт → системное проксирование → пресеты приложений →
-/// честная проверка соединения. Прогресс - события "wizard:step"
+/// Установка для нового мастера: мост из ресурсов, настройки и задача
+/// автозапуска и старт, пресеты приложений, честная проверка соединения. Прогресс - события "wizard:step"
 /// ("<фаза>:start|ok|err"). Легаси PS-скрипты (python-мост, npm, режимы
 /// установки) в этом пути не участвуют - всё делают существующие Rust-пути.
 #[tauri::command]
@@ -478,55 +511,22 @@ pub async fn wizard_install(
     }
     step("task", "ok");
 
-    // 3) Системное проксирование - главный выключатель новой модели.
-    //    Неудача не фатальна: режим есть в настройках Claude Desktop.
-    step("env", "start");
-    let env_on = tokio::task::spawn_blocking(|| {
-        env_proxy::set(&format!("http://127.0.0.1:{}", shim::LISTEN_PORT)).is_ok()
-    })
-    .await
-    .unwrap_or(false);
-    step("env", if env_on { "ok" } else { "err" });
+    // Терминал (переменные прокси), Claude Desktop, браузер, Telegram и
+    // программы установка сама не включает: что пустить через прокси,
+    // человек выбирает на следующем шаге мастера.
 
-    // Браузер мастер сам не включает: на «Готово» он спрашивает
-    // (wizard_browser, wizard_browser_enable).
-
-    // 4) Пресеты профилей приложений - чтобы раздел «Приложения» был готов.
+    // 3) Пресеты профилей приложений - чтобы раздел «Приложения» был готов.
     step("presets", "start");
     let _ = tokio::task::spawn_blocking(settings::load_with_presets).await;
     step("presets", "ok");
 
-    // 5) Claude Desktop: штатный прокси Claude - одна системная просьба
-    //    (Windows - окно разрешения, macOS - пароль) прямо в мастере, а не
-    //    поиск кнопки потом. Отмена или конфликт не фатальны: в «Приложениях»
-    //    будет «Подключить». Нет Claude Desktop - следующий шаг мастера
-    //    предложит его поставить.
-    let has_claude = tokio::task::spawn_blocking(|| crate::claude_desktop::detect_now().is_some())
-        .await
-        .unwrap_or(false);
-    let (claude, claude_error, claude_running) = if has_claude {
-        step("claude", "start");
-        let r = connect_claude(&app).await;
-        step("claude", if r.is_ok() { "ok" } else { "err" });
-        let running = tokio::task::spawn_blocking(crate::claude_desktop::running).await.unwrap_or(false);
-        (if r.is_ok() { "ok" } else { "err" }, r.err(), running)
-    } else {
-        step("claude", "skip");
-        ("absent", None, false)
-    };
-
-    // Telegram мастер не трогает: подключается по выбору пользователя кнопкой
-    // в «Приложениях». Раньше мастер сам включал Telegram защиту от утечек
-    // (закрывая прямой выход) - и тот оставался без связи, если человек не
-    // нажал «Подключить» в окне Telegram или прокси ему был не нужен.
-
-    // 6) Честная проверка: реальный запрос через мост, не зелёный pill.
+    // 4) Честная проверка: реальный запрос через мост, не зелёный pill.
     step("test", "start");
     tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
     let test = shim::test().await;
     step("test", if test.ok { "ok" } else { "err" });
 
-    Ok(WizardInstallResult { test, env_on, claude, claude_error, claude_running })
+    Ok(WizardInstallResult { test })
 }
 
 // ─── «Готово»: сайты claude.ai и chatgpt.com в браузере ─────────
@@ -625,15 +625,54 @@ fn chosen_browsers(scope: &[(&str, &str)], saved: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn browser_facts() -> BrowserFacts {
+/// Выбор человека на шаге мастера «Что пустить через прокси»: режим и, для
+/// «только в выбранных», какие браузеры (домены политики из «Сайтов»).
+#[derive(Debug, Clone, Default, PartialEq)]
+struct BrowserChoice {
+    selected: bool,
+    browsers: Vec<String>,
+}
+
+impl BrowserChoice {
+    fn from_args(mode: Option<String>, browsers: Option<Vec<String>>) -> Option<Self> {
+        match mode.as_deref() {
+            Some("all") => Some(Self { selected: false, browsers: Vec::new() }),
+            Some("selected") => Some(Self { selected: true, browsers: browsers.unwrap_or_default() }),
+            _ => None,
+        }
+    }
+}
+
+/// Выбранный режим уже работает и кого включить. `scope` - (домен,
+/// состояние) из «Сайтов». Без выбора человека - как в «Сайтах»: хоть один
+/// браузер с политикой PAC, включить - запомненные. С выбором - все
+/// выбранные (с политикой или без), включить - выбранные без политики.
+/// Браузеры с чужой политикой или «Всегда через мост» не трогаем.
+fn selected_state(scope: &[(&str, &str)], saved: &[String], choice: Option<&BrowserChoice>) -> (bool, Vec<String>) {
+    let Some(choice) = choice else {
+        return (scope.iter().any(|(_, st)| *st == "pac"), chosen_browsers(scope, saved));
+    };
+    let wanted: Vec<(&str, &str)> = scope
+        .iter()
+        .copied()
+        .filter(|(d, st)| (*st == "pac" || *st == "off") && choice.browsers.iter().any(|b| b == d))
+        .collect();
+    let on = !wanted.is_empty() && wanted.iter().all(|(_, st)| *st == "pac");
+    (on, wanted.iter().filter(|(_, st)| *st == "off").map(|(d, _)| d.to_string()).collect())
+}
+
+fn browser_facts(choice: Option<&BrowserChoice>) -> BrowserFacts {
     let s = settings::load();
     let conf = crate::system_pac::read();
-    let (on, chosen) = if s.sites_scope_selected {
+    let selected = choice.map_or(s.sites_scope_selected, |c| c.selected);
+    let (on, chosen) = if selected {
         let scope = super::scope_browsers();
         let pairs: Vec<(&str, &str)> = scope.iter().map(|b| (b.domain, b.state)).collect();
-        (pairs.iter().any(|(_, st)| *st == "pac"), chosen_browsers(&pairs, &s.sites_scope_saved))
+        selected_state(&pairs, &s.sites_scope_saved, choice)
     } else {
-        (conf.as_ref().is_ok_and(|c| c.is_ours()), Vec::new())
+        // «Во всех браузерах», а в «Сайтах» выбран режим «только в выбранных»:
+        // наш сценарий в системе от прошлого раза - ещё не этот режим.
+        (!s.sites_scope_selected && conf.as_ref().is_ok_and(|c| c.is_ours()), Vec::new())
     };
     #[cfg(target_os = "macos")]
     let other_service = if on { Ok(false) } else { mac_any_service_foreign() };
@@ -645,25 +684,31 @@ fn browser_facts() -> BrowserFacts {
     if let Err(e) = other_service.as_ref() {
         tracing::warn!("мастер: настройки прокси сетей macOS не читаются: {e}");
     }
-    BrowserFacts { selected: s.sites_scope_selected, on, chosen, conf, switched_off: crate::restore::is_off(), other_service }
+    BrowserFacts { selected, on, chosen, conf, switched_off: crate::restore::is_off(), other_service }
 }
 
 /// «Готово»: идут ли сайты claude.ai и chatgpt.com в браузере через мост и
 /// можно ли включить это кнопкой.
 #[tauri::command]
 pub async fn wizard_browser() -> WizardBrowser {
-    tokio::task::spawn_blocking(|| browser_plan(&browser_facts())).await.unwrap_or(WizardBrowser {
+    tokio::task::spawn_blocking(|| browser_plan(&browser_facts(None))).await.unwrap_or(WizardBrowser {
         state: "blocked",
         mode: "all",
         note: Some(BROWSER_LATER.into()),
     })
 }
 
-/// «Включить» на «Готово». Ok - новое состояние (в том числе «нельзя», если
-/// система изменилась после показа кнопки), Err - не вышло, можно повторить.
+/// Включить сайты в браузере. Ok - новое состояние (в том числе «нельзя»,
+/// если система изменилась после показа), Err - не вышло, можно повторить.
+/// `mode` - выбор на шаге мастера: "all" - «Во всех браузерах», "selected" -
+/// только в `browsers` (домены из «Сайтов»). Без него - режим из «Сайтов».
 #[tauri::command]
-pub async fn wizard_browser_enable() -> Result<WizardBrowser, String> {
-    tokio::task::spawn_blocking(enable_browser)
+pub async fn wizard_browser_enable(
+    mode: Option<String>,
+    browsers: Option<Vec<String>>,
+) -> Result<WizardBrowser, String> {
+    let choice = BrowserChoice::from_args(mode, browsers);
+    tokio::task::spawn_blocking(move || enable_browser(choice.as_ref()))
         .await
         .map_err(|e| {
             tracing::warn!("мастер: включение браузера оборвалось: {e}");
@@ -671,8 +716,8 @@ pub async fn wizard_browser_enable() -> Result<WizardBrowser, String> {
         })?
 }
 
-fn enable_browser() -> Result<WizardBrowser, String> {
-    let facts = browser_facts();
+fn enable_browser(choice: Option<&BrowserChoice>) -> Result<WizardBrowser, String> {
+    let facts = browser_facts(choice);
     let plan = browser_plan(&facts);
     if plan.state != "offer" {
         return Ok(plan);
@@ -687,8 +732,19 @@ fn enable_browser() -> Result<WizardBrowser, String> {
         }
         std::thread::sleep(std::time::Duration::from_millis(300));
     }
+    let saved_selected = settings::load().sites_scope_selected;
     let done = if facts.selected {
-        super::scope_apply(true, &facts.chosen).map(|_| ())
+        // Браузеры, что уже идут через мост, остаются: мастер ничего не выключает.
+        let mut keep: Vec<String> = super::scope_browsers()
+            .iter()
+            .filter(|b| b.state == "pac")
+            .map(|b| b.domain.to_string())
+            .collect();
+        keep.extend(facts.chosen.iter().cloned());
+        super::scope_apply(true, &keep).map(|_| ())
+    } else if saved_selected {
+        // В «Сайтах» был режим «только в выбранных» - переключаем, как там.
+        super::scope_apply(false, &[]).map(|_| ())
     } else {
         crate::system_pac::enable().map(|_| ())
     };
@@ -696,7 +752,7 @@ fn enable_browser() -> Result<WizardBrowser, String> {
         tracing::warn!("мастер: браузер не подключился: {e}");
         return Err(browser_error_text(&e).into());
     }
-    let after = browser_plan(&browser_facts());
+    let after = browser_plan(&browser_facts(choice));
     if after.state == "on" {
         Ok(after)
     } else {
@@ -790,4 +846,30 @@ pub async fn wizard_connect_claude(app: AppHandle) -> Result<WizardClaudeConnect
     let r = connect_claude(&app).await;
     let running = tokio::task::spawn_blocking(crate::claude_desktop::running).await.unwrap_or(false);
     Ok(WizardClaudeConnect { ok: r.is_ok(), running, error: r.err() })
+}
+
+/// Шаг мастера «Что пустить через прокси»: программа включена - Clod Helper
+/// следит, чтобы она шла через прокси (bypass_watch подскажет, если её
+/// открыли мимо), и считает её подключённой. Перезапуск открытой программы
+/// через мост - отдельно (apps_relaunch). Claude Desktop и Telegram
+/// подключаются своими командами (wizard_connect_claude, telegram_setup).
+fn mark_app_on(list: &mut [AppProfile], id: &str) -> Result<(), String> {
+    if id == crate::claude_desktop::PROFILE_ID || id == "telegram" {
+        return Err(format!("{id} подключается своей командой"));
+    }
+    let p = list.iter_mut().find(|p| p.id == id).ok_or_else(|| "Программа не найдена".to_string())?;
+    p.enabled = true;
+    p.hidden = false;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn wizard_app_on(id: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let mut s = settings::load_with_presets();
+        mark_app_on(&mut s.app_profiles, &id)?;
+        settings::set_profiles(s.app_profiles).map(|_| ())
+    })
+    .await
+    .map_err(|e| format!("Внутренняя ошибка: {e}"))?
 }
