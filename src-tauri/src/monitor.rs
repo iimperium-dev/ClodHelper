@@ -365,8 +365,13 @@ fn run(app: AppHandle, h: TrayHandles) {
             }
         }
 
+        // Программу отключили («Вернуть как было»), а мост всё же поднялся
+        // (задачу автозапуска снять не вышло): сами ничего не подключаем.
+        let switched_off = (tick % LATENCY_EVERY_TICKS == 6 || tick % BYPASS_EVERY_TICKS == 4)
+            && crate::restore::is_off();
+
         // Telegram мимо моста → один раз сами открываем его окно прокси.
-        if tick % LATENCY_EVERY_TICKS == 6 && listening {
+        if tick % LATENCY_EVERY_TICKS == 6 && listening && !switched_off {
             crate::telegram::auto_prompt_once();
         }
 
@@ -374,7 +379,7 @@ fn run(app: AppHandle, h: TrayHandles) {
         // сама открыла его после перезагрузки) - уведомление с перезапуском.
         // Первая проверка через ~20 с после старта, дальше раз в ~30 с; только
         // при живом мосте: перезапускать через неготовый мост бессмысленно.
-        if tick % BYPASS_EVERY_TICKS == 4 && health.is_some() {
+        if tick % BYPASS_EVERY_TICKS == 4 && health.is_some() && !switched_off {
             crate::bypass_watch::check(&app, &mut bypass);
         }
 

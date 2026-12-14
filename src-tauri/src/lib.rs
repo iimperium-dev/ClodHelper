@@ -397,14 +397,20 @@ pub fn run() {
             // «Объектах входа» как безымянный «sh») → `clod-helper --apply-env`.
             // Затем: переменные на мосту без NODE_USE_ENV_PROXY (поставлены
             // версией до неё) - дописать, иначе Node-программы ходят напрямую.
-            std::thread::spawn(|| {
-                #[cfg(not(target_os = "windows"))]
-                env_proxy::migrate_legacy_agent();
-                env_proxy::ensure_node_flag();
-            });
+            // Обе записи включают переменные: отключённую программу не трогаем.
+            if !restore::is_off() {
+                std::thread::spawn(|| {
+                    #[cfg(not(target_os = "windows"))]
+                    env_proxy::migrate_legacy_agent();
+                    env_proxy::ensure_node_flag();
+                });
+            }
 
-            // Автозапуск плагина («Clod Helper.plist») → SMAppService.
-            std::thread::spawn(autostart::migrate_legacy);
+            // Автозапуск плагина («Clod Helper.plist») → SMAppService. Тоже
+            // включение: после «Вернуть как было» его нет.
+            if !restore::is_off() {
+                std::thread::spawn(autostart::migrate_legacy);
+            }
 
             // «Сайты во всех браузерах»: снять зависшую запись «Подсмотреть»
             // (окно закрыли посреди неё) и освежить метку PAC.

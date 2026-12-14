@@ -194,14 +194,16 @@ mod tests {
     fn browser_left_alone_when_system_has_foreign_proxy() {
         use crate::system_pac::ProxyConf;
         let clean = ProxyConf { flags: 1 | 8, ..Default::default() };
-        assert!(browser_plan(&clean, false).is_ok(), "автоопределение Windows - не чужая настройка");
+        assert!(browser_plan(&clean, false, false).is_ok(), "автоопределение Windows - не чужая настройка");
         let ours = ProxyConf::ours(crate::system_pac::PAC_BASE);
-        assert!(browser_plan(&ours, false).is_ok());
+        assert!(browser_plan(&ours, false, false).is_ok());
         let manual = ProxyConf { flags: 1 | 2, server: Some("127.0.0.1:2080".into()), ..Default::default() };
-        assert!(browser_plan(&manual, false).unwrap_err().contains("другой прокси"));
+        assert!(browser_plan(&manual, false, false).unwrap_err().contains("другой прокси"));
         let corp = ProxyConf { flags: 1 | 4, pac_url: Some("http://corp/wpad.dat".into()), ..Default::default() };
-        assert!(browser_plan(&corp, false).unwrap_err().contains("«Сайтах»"));
-        assert!(browser_plan(&clean, true).is_err(), "режим «только в выбранных» не трогаем");
+        assert!(browser_plan(&corp, false, false).unwrap_err().contains("«Сайтах»"));
+        assert!(browser_plan(&clean, true, false).is_err(), "режим «только в выбранных» не трогаем");
+        // Отключённую программу («Вернуть как было») мастер сам не включает.
+        assert_eq!(browser_plan(&clean, false, true), Err(BROWSER_LATER));
     }
 
     /// macOS: своя настройка у любой сетевой службы - по выводу networksetup.
@@ -466,7 +468,12 @@ const BROWSER_LATER: &str = "Браузер не подключился. Вкл�
 /// (VPN, программа обхода блокировок, настройка компании) мастер не
 /// заменяет сам: это решение человека, а сценарий компании после замены не
 /// работал бы как запасной путь. Режим «только в выбранных» тоже не трогаем.
-fn browser_plan(conf: &crate::system_pac::ProxyConf, selected_only: bool) -> Result<(), &'static str> {
+/// Программа отключена («Вернуть как было») - тоже нет: снимает отметку
+/// только запуск моста, а без него сценарий настройки браузеру некому отдать.
+fn browser_plan(conf: &crate::system_pac::ProxyConf, selected_only: bool, switched_off: bool) -> Result<(), &'static str> {
+    if switched_off {
+        return Err(BROWSER_LATER);
+    }
     if selected_only {
         return Err("Браузеры настроены раньше в «Сайтах», мастер их не трогал.");
     }
@@ -541,7 +548,7 @@ fn connect_browser() -> (&'static str, Option<String>) {
             return ("skip", Some(BROWSER_LATER.into()));
         }
     };
-    if let Err(why) = browser_plan(&conf, settings::load().sites_scope_selected) {
+    if let Err(why) = browser_plan(&conf, settings::load().sites_scope_selected, crate::restore::is_off()) {
         return ("skip", Some(why.into()));
     }
     #[cfg(target_os = "macos")]

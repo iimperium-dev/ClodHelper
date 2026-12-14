@@ -568,7 +568,9 @@ impl Host for System {
         let pac = crate::system_pac::status();
         f.note(Part::SystemPac, Ok(pac.supported && (pac.enabled || pac.active)));
         let settings = crate::settings::load();
-        f.note(Part::Env, Ok(env_on_bridge() || settings.env_paused));
+        // proxy_env_ours: переменные ставили мы, даже если другая программа
+        // стёрла HTTP(S)_PROXY, а наши NO_PROXY и NODE_USE_ENV_PROXY остались.
+        f.note(Part::Env, Ok(env_on_bridge() || settings.env_paused || settings.proxy_env_ours));
         f.note(Part::Autostart, crate::autostart::get(&self.app).map(|s| s.enabled));
         f.note(Part::Bridge, Ok(crate::bridge_pause::active() || crate::shim::port_alive() || crate::shim::status().running));
         f.note(Part::Task, Ok(crate::tasks::is_registered() || legacy_autostart().is_some()));
@@ -591,7 +593,7 @@ impl Host for System {
         match part {
             Part::SystemPac => crate::system_pac::disable().map(|_| ()),
             Part::Env => {
-                if env_on_bridge() {
+                if env_on_bridge() || crate::settings::load().proxy_env_ours {
                     crate::env_proxy::clear()?;
                 }
                 // Прокси в настройках VS Code от старых версий - молча, как
@@ -1230,6 +1232,36 @@ mod tests {
             mac::parse(out),
             [(Part::LeakGuard, "Нужны права администратора.".to_string()), (Part::Browsers, "A; B".to_string())]
         );
+    }
+
+    /// Разовые дела при старте программы, которые сами что-то включают в
+    /// системе (задача и мост, переменные прокси, автозапуск), в lib.rs стоят
+    /// под проверкой отметки: отключённую программу включает только человек.
+    #[test]
+    fn startup_switch_ons_wait_for_the_person_when_off() {
+        let lib = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs");
+        let text = std::fs::read_to_string(lib).unwrap().replace("\r\n", "\n");
+        let lines: Vec<&str> = text.lines().collect();
+        let indent = |l: &str| l.len() - l.trim_start().len();
+        for job in [
+            "tasks::migrate_from_startup_vbs",
+            "commands::auto_update_bridge",
+            "env_proxy::migrate_legacy_agent",
+            "env_proxy::ensure_node_flag",
+            "autostart::migrate_legacy",
+        ] {
+            let at = lines.iter().position(|l| l.contains(job)).unwrap_or_else(|| panic!("{job}: нет в lib.rs"));
+            // Блоки, внутри которых стоит вызов, - снизу вверх.
+            let mut level = indent(lines[at]);
+            let guarded = lines[..at].iter().rev().any(|l| {
+                if l.trim().is_empty() || indent(l) >= level || !l.trim_end().ends_with('{') {
+                    return false;
+                }
+                level = indent(l);
+                l.contains("restore::is_off()")
+            });
+            assert!(guarded, "{job}: в lib.rs без проверки restore::is_off()");
+        }
     }
 
     #[test]
