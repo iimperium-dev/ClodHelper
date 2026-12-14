@@ -40,6 +40,9 @@ fn traffic_names(p: &AppProfile) -> Vec<String> {
         // На Mac Codex живёт внутри ChatGPT.app.
         "codex" => vec!["ChatGPT".into(), "Codex".into()],
         "telegram" => vec!["Telegram".into()],
+        "cursor" => vec!["Cursor".into()],
+        // Windsurf после переименования - Devin (Devin.exe, Devin.app).
+        "windsurf" => vec!["Devin".into(), "Windsurf".into()],
         _ => {
             // Своё приложение: имя бандла («WebStorm.app» → «WebStorm»).
             // Своё приложение: имя бандла/файла («WebStorm.app» → «WebStorm»,
@@ -443,6 +446,23 @@ mod tests {
         // Чужой локальный прокси отмечается только у Telegram.
         assert_eq!(t[1].other_proxy, None);
         assert_eq!(t[2].other_proxy, None);
+    }
+
+    #[test]
+    fn windsurf_is_recognized_after_rename_to_devin() {
+        // В профиле остался прежний путь, а запущен уже Devin.exe.
+        let profiles = vec![
+            profile("windsurf", Some(r"C:\Users\u\AppData\Local\Programs\Windsurf\Windsurf.exe")),
+            profile("cursor", Some(r"C:\Users\u\AppData\Local\Programs\cursor\Cursor.exe")),
+        ];
+        let conns = vec![
+            ("Devin.exe".to_string(), "127.0.0.1:8889".to_string()),
+            ("Cursor.exe".to_string(), "104.18.19.125:443".to_string()),
+        ];
+        let running = vec!["Devin.exe".to_string(), "Cursor.exe".to_string()];
+        let t = summarize(&profiles, &running, &conns);
+        assert_eq!((t[0].running, t[0].via_bridge, t[0].direct), (true, 1, 0));
+        assert_eq!((t[1].running, t[1].via_bridge, t[1].direct), (true, 0, 1));
     }
 
     #[test]

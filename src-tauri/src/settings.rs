@@ -931,11 +931,34 @@ fn merge_presets(profiles: &mut Vec<AppProfile>, presets: Vec<AppProfile>) -> bo
                 changed = true;
             }
         } else {
+            // Cursor, Windsurf - только когда программа стоит на компьютере.
+            if preset.exe_path.is_none() && preset.app_id.is_none()
+                && crate::apps::SEED_WHEN_FOUND.contains(&preset.id.as_str())
+            {
+                continue;
+            }
+            let mut preset = preset;
+            // Человек уже добавил эту программу как свою (до встроенной):
+            // вторая строка с тем же файлом не нужна. Встроенная ложится
+            // убранной - его строка и её настройки остаются как были.
+            if same_program_added(profiles, &preset) {
+                preset.hidden = true;
+            }
             profiles.push(preset);
             changed = true;
         }
     }
     changed
+}
+
+/// Среди своих приложений уже есть программа с тем же файлом, что у пресета.
+fn same_program_added(profiles: &[AppProfile], preset: &AppProfile) -> bool {
+    let Some(exe) = preset.exe_path.as_deref() else { return false };
+    let norm = |s: &str| s.trim_end_matches(['/', '\\']).to_string();
+    profiles.iter().any(|p| {
+        !p.builtin
+            && p.exe_path.as_deref().is_some_and(|e| crate::apps::same_path(&norm(e), &norm(exe)))
+    })
 }
 
 /// Заменить список профилей целиком (UI прислал новое состояние enabled/добавил своё).
@@ -1509,6 +1532,60 @@ mod tests {
         assert!(!profiles[2].enabled);
         assert!(!merge_presets(&mut profiles, presets));
         assert_eq!(profiles.len(), 3);
+    }
+
+    fn editor(id: &str, exe_path: Option<&str>, builtin: bool) -> AppProfile {
+        AppProfile {
+            id: id.into(),
+            name: id.into(),
+            kind: if builtin { LaunchKind::ExeFlag } else { LaunchKind::Custom },
+            exe_path: exe_path.map(str::to_owned),
+            app_id: None,
+            process_names: vec!["Cursor.exe".into()],
+            enabled: !builtin,
+            builtin,
+            hidden: false,
+            proxy: None,
+            full_proxy: None,
+        }
+    }
+
+    #[test]
+    fn cursor_and_windsurf_appear_only_when_installed() {
+        let mut profiles = Vec::new();
+        let missing = vec![
+            editor(crate::apps::CURSOR_ID, None, true),
+            editor(crate::apps::WINDSURF_ID, None, true),
+        ];
+        assert!(!merge_presets(&mut profiles, missing), "не стоят - строк «Не установлен» нет");
+        assert!(profiles.is_empty());
+
+        let cursor = r"C:\Users\Иван\AppData\Local\Programs\cursor\Cursor.exe";
+        assert!(merge_presets(&mut profiles, vec![editor(crate::apps::CURSOR_ID, Some(cursor), true)]));
+        assert_eq!(profiles.len(), 1);
+        assert!(!profiles[0].hidden);
+        // Удалили программу: строка остаётся, как у остальных встроенных.
+        assert!(!merge_presets(&mut profiles, vec![editor(crate::apps::CURSOR_ID, None, true)]));
+        assert_eq!(profiles.len(), 1);
+    }
+
+    #[test]
+    fn preset_does_not_duplicate_own_app_with_same_file() {
+        let own = editor("custom-1", Some(r"C:\Users\u\AppData\Local\Programs\cursor\Cursor.exe"), false);
+        let mut profiles = vec![own.clone()];
+        // Регистр важен только на Windows - здесь отличается лишь хвостом.
+        let preset = editor(crate::apps::CURSOR_ID, Some(r"C:\Users\u\AppData\Local\Programs\cursor\Cursor.exe\"), true);
+        assert!(merge_presets(&mut profiles, vec![preset.clone()]));
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(serde_json::to_value(&profiles[0]).unwrap(), serde_json::to_value(&own).unwrap());
+        assert!(profiles[1].hidden, "встроенная ложится убранной, своя строка остаётся");
+        assert!(!merge_presets(&mut profiles, vec![preset]));
+
+        // Другой файл - обычная видимая строка.
+        let mut profiles = vec![own];
+        let other = editor(crate::apps::WINDSURF_ID, Some(r"C:\Users\u\AppData\Local\Programs\Windsurf\Devin.exe"), true);
+        assert!(merge_presets(&mut profiles, vec![other]));
+        assert!(!profiles[1].hidden);
     }
 
     #[test]

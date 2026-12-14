@@ -145,6 +145,12 @@ pub fn builtin_presets() -> Vec<AppProfile> {
             proxy: None,
             full_proxy: None,
         },
+        editor_preset(CURSOR_ID, "Cursor", find_cursor_exe(), &["Cursor", "node", "git"]),
+        {
+            let exe = find_windsurf_exe();
+            let name = windsurf_name(exe.as_deref());
+            editor_preset(WINDSURF_ID, name, exe, &["Devin", "Windsurf", "node", "git"])
+        },
         // Telegram не понимает --proxy-server и HTTP-прокси: он ходит через
         // SOCKS-вход моста, настраивается в самом Telegram (telegram.rs),
         // а «Открыть» просто запускает его.
@@ -169,6 +175,131 @@ pub fn builtin_presets() -> Vec<AppProfile> {
 pub const TELEGRAM_ID: &str = "telegram";
 /// Бывший профиль «Терминал» (сборки до 0.7.0): убирается из настроек.
 pub const OBSOLETE_IDS: &[&str] = &["terminal"];
+/// Cursor. С 30.11.2026 называется Grok Build, но программа та же: файл
+/// Cursor.exe (Cursor.app), папка установки и запись установщика прежние.
+pub const CURSOR_ID: &str = "cursor";
+/// Windsurf. С 02.06.2026 называется Devin Desktop: обновление переименовало
+/// программу в Devin.exe (Devin.app), запись установщика - «Devin».
+pub const WINDSURF_ID: &str = "windsurf";
+/// Встроенные, которые попадают в список, только когда программа найдена:
+/// у кого её нет, лишняя строка «Не установлен» не появляется. Поставят
+/// позже - строка появится при следующем чтении настроек.
+pub const SEED_WHEN_FOUND: &[&str] = &[CURSOR_ID, WINDSURF_ID];
+
+/// Редактор на основе VS Code (Cursor, Windsurf): запуск как у VS Code -
+/// с флагом прокси на общий умный вход. Через прокси идут адреса сервиса
+/// (группа «Остальные AI»), обновления и расширения - напрямую.
+fn editor_preset(id: &str, name: &str, exe: Option<PathBuf>, process_names: &[&str]) -> AppProfile {
+    AppProfile {
+        id: id.into(),
+        name: name.into(),
+        kind: LaunchKind::ExeFlag,
+        exe_path: exe.map(|p| p.to_string_lossy().to_string()),
+        app_id: None,
+        process_names: process_names.iter().map(|n| n.to_string()).collect(),
+        enabled: false,
+        builtin: true,
+        hidden: false,
+        proxy: None,
+        full_proxy: None,
+    }
+}
+
+/// Имя строки Windsurf - как программа называется у человека: прежняя
+/// установка - «Windsurf», новая или обновлённая - «Devin Desktop».
+fn windsurf_name(exe: Option<&Path>) -> &'static str {
+    // Разбор без учёта ОС: «C:\…\Windsurf.exe», «/Applications/Windsurf.app».
+    let path = exe.map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let leaf = path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("");
+    if leaf == "windsurf.exe" || leaf == "windsurf.app" {
+        "Windsurf"
+    } else {
+        "Devin Desktop"
+    }
+}
+
+/// Cursor на macOS - обычный бандл.
+#[cfg(not(target_os = "windows"))]
+pub fn find_cursor_exe() -> Option<PathBuf> {
+    crate::macos::find_app(&["Cursor.app"])
+}
+
+/// Windsurf на macOS: после переименования - Devin.app.
+#[cfg(not(target_os = "windows"))]
+pub fn find_windsurf_exe() -> Option<PathBuf> {
+    crate::macos::find_app(&["Devin.app", "Windsurf.app"])
+}
+
+/// Cursor на Windows: установка для пользователя
+/// (%LOCALAPPDATA%\Programs\cursor) или для всех (Program Files\cursor);
+/// иначе - по записи установщика («Cursor (User)», «Cursor»).
+#[cfg(target_os = "windows")]
+pub fn find_cursor_exe() -> Option<PathBuf> {
+    cached_detect(CURSOR_ID, || {
+        find_in_program_dirs(&["cursor\\Cursor.exe"])
+            .or_else(|| installer_entry_exe(&["Cursor"], &["cursor.exe"]))
+    })
+}
+
+/// Windsurf на Windows: Devin.exe новых установок и обновлённых, Windsurf.exe
+/// прежних; запись установщика - «Devin» или «Windsurf».
+#[cfg(target_os = "windows")]
+pub fn find_windsurf_exe() -> Option<PathBuf> {
+    cached_detect(WINDSURF_ID, || {
+        find_in_program_dirs(&["Devin\\Devin.exe", "Windsurf\\Devin.exe", "Windsurf\\Windsurf.exe"])
+            .or_else(|| installer_entry_exe(&["Devin", "Windsurf"], &["devin.exe", "windsurf.exe"]))
+    })
+}
+
+/// Первый существующий файл из `rel` в папках установки программ: для
+/// пользователя, затем для всех.
+#[cfg(target_os = "windows")]
+fn find_in_program_dirs(rel: &[&str]) -> Option<PathBuf> {
+    let bases: Vec<PathBuf> = [
+        std::env::var("LOCALAPPDATA").ok().map(|l| PathBuf::from(l).join("Programs")),
+        std::env::var("PROGRAMFILES").ok().map(PathBuf::from),
+        std::env::var("ProgramFiles(x86)").ok().map(PathBuf::from),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    bases.iter().flat_map(|b| rel.iter().map(move |r| b.join(r))).find(|p| p.is_file())
+}
+
+/// Exe из записи установщика в «Приложениях и возможностях»: имя записи
+/// начинается с одного из `names`, а значок указывает на один из `exes`.
+/// Так находится установка в свою папку.
+#[cfg(target_os = "windows")]
+fn installer_entry_exe(names: &[&str], exes: &[&str]) -> Option<PathBuf> {
+    crate::win::uninstall_entries()
+        .into_iter()
+        .filter(|(name, _)| names.iter().any(|n| name.starts_with(n)))
+        .filter_map(|(_, icon)| icon_exe(&icon).map(PathBuf::from))
+        .find(|p| {
+            let file = p.file_name().map(|f| f.to_string_lossy().to_lowercase()).unwrap_or_default();
+            exes.contains(&file.as_str()) && p.is_file()
+        })
+}
+
+/// Детект с кэшем на 30 с: встроенные пресеты ищутся при каждом чтении
+/// настроек, а перебор записей установщиков - не бесплатный.
+#[cfg(target_os = "windows")]
+fn cached_detect(id: &'static str, detect: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static CACHE: Mutex<Option<HashMap<&'static str, (Instant, Option<PathBuf>)>>> = Mutex::new(None);
+    if let Some((t, found)) = CACHE.lock().ok().and_then(|c| c.as_ref().and_then(|m| m.get(id).cloned())) {
+        if t.elapsed() < Duration::from_secs(30) {
+            return found;
+        }
+    }
+    let found = detect();
+    if let Ok(mut c) = CACHE.lock() {
+        c.get_or_insert_with(HashMap::new).insert(id, (Instant::now(), found.clone()));
+    }
+    found
+}
 
 /// На Mac Codex поставляется внутри десктопного ChatGPT.app.
 #[cfg(not(target_os = "windows"))]
@@ -265,6 +396,23 @@ pub fn builtin_presets() -> Vec<AppProfile> {
             hidden: false,
             proxy: None,
             full_proxy: None,
+        },
+        // Как у VS Code: сам редактор + сетевые дети агента в его терминале.
+        editor_preset(
+            CURSOR_ID,
+            "Cursor",
+            find_cursor_exe(),
+            &["Cursor.exe", "node.exe", "git.exe", "python.exe"],
+        ),
+        {
+            let exe = find_windsurf_exe();
+            let name = windsurf_name(exe.as_deref());
+            editor_preset(
+                WINDSURF_ID,
+                name,
+                exe,
+                &["Devin.exe", "Windsurf.exe", "node.exe", "git.exe", "python.exe"],
+            )
         },
         // Telegram Desktop: ходит через SOCKS-вход моста (настройка - в его
         // окне прокси по ссылке tg://socks), «Открыть» - без параметров.
@@ -529,6 +677,9 @@ fn profile_installed(p: &AppProfile) -> (bool, Option<String>) {
                 .or_else(|| match p.id.as_str() {
                     "vscode" => find_vscode_exe().map(|x| x.to_string_lossy().to_string()),
                     "antigravity" => find_antigravity_exe().map(|x| x.to_string_lossy().to_string()),
+                    // Сохранённый Windsurf.exe пропадает после переименования в Devin.exe.
+                    CURSOR_ID => find_cursor_exe().map(|x| x.to_string_lossy().to_string()),
+                    WINDSURF_ID => find_windsurf_exe().map(|x| x.to_string_lossy().to_string()),
                     #[cfg(not(target_os = "windows"))]
                     "codex" => find_codex_app().map(|x| x.to_string_lossy().to_string()),
                     _ => None,
@@ -798,12 +949,6 @@ pub fn relaunch(p: &AppProfile) -> Result<(), String> {
 #[cfg(target_os = "windows")]
 pub fn relaunch(p: &AppProfile) -> Result<(), String> {
     use std::time::{Duration, Instant};
-    let Some(image) = p.process_names.first().map(|n| {
-        let n = n.to_lowercase();
-        if n.ends_with(".exe") { n } else { format!("{n}.exe") }
-    }) else {
-        return launch(p);
-    };
     // Claude Desktop из Store: в профиле - AppID, путь к exe - из детекта.
     let exe = if p.id == crate::claude_desktop::PROFILE_ID {
         crate::claude_desktop::detect().map(|i| i.exe_path)
@@ -811,6 +956,21 @@ pub fn relaunch(p: &AppProfile) -> Result<(), String> {
         profile_installed(p).1
     }
     .filter(|l| l.to_lowercase().ends_with(".exe") && l.contains('\\'));
+    // Имя образа - по найденному exe (программу могли переименовать:
+    // Windsurf.exe → Devin.exe), иначе первое из имён процессов профиля.
+    let image = exe
+        .as_deref()
+        .and_then(|e| Path::new(e).file_name())
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .or_else(|| {
+            p.process_names.first().map(|n| {
+                let n = n.to_lowercase();
+                if n.ends_with(".exe") { n } else { format!("{n}.exe") }
+            })
+        });
+    let Some(image) = image else {
+        return launch(p);
+    };
     // Claude Desktop - по правилам лаунчера: и прежняя версия из Store.
     let claude = p.id == crate::claude_desktop::PROFILE_ID;
     let pids = || {
@@ -1561,9 +1721,10 @@ pub fn resolve_process_paths(enabled_profiles: &[AppProfile]) -> Vec<String> {
                     }
                 }
                 _ => {
-                    // Кастомный профиль: если у него есть exe_path - блокируем его.
-                    if let Some(ep) = &prof.exe_path {
-                        push(ep.clone());
+                    // Свой профиль и прочие встроенные - их exe: сохранённый
+                    // путь, а если его уже нет (Windsurf.exe → Devin.exe) - найденный.
+                    if let Some(ep) = profile_file(prof) {
+                        push(ep);
                     }
                 }
             }
@@ -2112,6 +2273,36 @@ mod search_tests {
         let (_, domains) = group.expect("группа antigravity есть в SERVICE_GROUPS");
         assert!(domains.contains(&"cloudcode-pa.googleapis.com"));
         assert!(domains.contains(&"aicode.googleapis.com"));
+    }
+
+    #[test]
+    fn cursor_and_windsurf_launch_like_vscode() {
+        let presets = builtin_presets();
+        for id in [CURSOR_ID, WINDSURF_ID] {
+            let p = presets.iter().find(|p| p.id == id).expect("пресет есть в списке");
+            assert!(p.builtin && !p.enabled && !p.hidden);
+            assert_eq!(p.kind, LaunchKind::ExeFlag, "запуск с флагом прокси, как у VS Code");
+            // Редактор - только адреса сервиса через прокси, своей группы полного прокси нет.
+            assert!(!full_proxy_of(p));
+            assert_eq!(service_group_of(p), None);
+            assert!(p.process_names.iter().any(|n| n.starts_with("node")), "агент в терминале - node");
+            assert!(SEED_WHEN_FOUND.contains(&id));
+        }
+        let cursor = presets.iter().find(|p| p.id == CURSOR_ID).unwrap();
+        assert_eq!(cursor.name, "Cursor");
+        let windsurf = presets.iter().find(|p| p.id == WINDSURF_ID).unwrap();
+        // Оба имени процесса: прежний Windsurf и переименованный Devin.
+        let names: Vec<String> = windsurf.process_names.iter().map(|n| n.to_lowercase()).collect();
+        assert!(names.iter().any(|n| n.starts_with("devin")) && names.iter().any(|n| n.starts_with("windsurf")));
+    }
+
+    #[test]
+    fn windsurf_row_named_as_installed() {
+        assert_eq!(windsurf_name(Some(Path::new(r"C:\Programs\Windsurf\Windsurf.exe"))), "Windsurf");
+        assert_eq!(windsurf_name(Some(Path::new("/Applications/Windsurf.app"))), "Windsurf");
+        assert_eq!(windsurf_name(Some(Path::new(r"C:\Programs\Windsurf\Devin.exe"))), "Devin Desktop");
+        assert_eq!(windsurf_name(Some(Path::new("/Applications/Devin.app"))), "Devin Desktop");
+        assert_eq!(windsurf_name(None), "Devin Desktop");
     }
 
     #[test]

@@ -63,6 +63,7 @@
   Трей, причина: ?rupin - Claude закреплён за вторым прокси (не за первым), и он в России: карточка «в России» должна быть.
   Трей, быстрый запуск: ряд значков берётся из apps_list (по умолчанию 6 приложений, в ряду 3 + «Ещё 3»);
   клик - apps_launch (window.__launched), ?claudedirect - вопрос «Перезапустить». Окно трея 332x460.
+  ?aitools - в «Приложениях» ещё Cursor и Devin Desktop (бывший Windsurf), папка AI.
   ?longnames - имена «Telegram Desktop» и «Yandex Browser»; ?launchslow - запуск идёт 0,7 с; window.__mockApps - список
   apps_list (можно дописать); window.__emit("tauri://focus"|"tauri://blur") - окно трея показали / спрятали.
   Уведомление в углу (?view=toast&n=...): n=update-0.9.5 - обновление с кнопками «Обновить» и «Напомнить завтра» (update_snooze пишет в
@@ -139,6 +140,18 @@
       ];
   // ?longnames - два приложения с именами не из таблицы коротких: «Telegram Desktop», «Yandex Browser».
   if (params.has("longnames")) { apps[1].name = "Telegram Desktop"; apps[2].name = "Yandex Browser"; }
+  // ?aitools - стоят ещё Cursor и Windsurf (после переименования - Devin Desktop): встроенные строки.
+  if (params.has("aitools")) {
+    apps.splice(4, 0, ...(win
+      ? [
+          app("cursor", "Cursor", "exe_flag", true, "C:\\Users\\u\\AppData\\Local\\Programs\\cursor\\Cursor.exe"),
+          app("windsurf", "Devin Desktop", "exe_flag", true, "C:\\Users\\u\\AppData\\Local\\Programs\\Devin\\Devin.exe"),
+        ]
+      : [
+          app("cursor", "Cursor", "exe_flag", true, "/Applications/Cursor.app"),
+          app("windsurf", "Devin Desktop", "exe_flag", true, "/Applications/Devin.app"),
+        ]));
+  }
   window.__mockApps = apps; // тест может дописать приложение и прислать tauri://focus
   const health = {
     status: "ok", version: "1.8.0", uptime_sec: 28000, listen: "127.0.0.1:8889", mode: "smart",
