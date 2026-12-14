@@ -79,11 +79,11 @@ pub fn collect() -> ProxyUsage {
     let s = crate::settings::load_with_presets();
     let claude_desktop = crate::claude_policy::status().is_ok_and(|p| p.configured);
     let claude_desktop_installed = crate::claude_desktop::detect().is_some();
-    let profiles: Vec<_> = s
-        .app_profiles
-        .iter()
+    // Встроенная строка программы, которой нет на компьютере, не в счёт:
+    // через прокси она ничего не ведёт (apps::shown_profiles).
+    let profiles: Vec<_> = crate::apps::shown_profiles(s.app_profiles.clone())
+        .into_iter()
         .filter(|p| !p.hidden && p.id != crate::claude_desktop::PROFILE_ID)
-        .cloned()
         .collect();
     // Флаг «включено» ставят не все пути: Codex открывают ярлыком «(proxy)»,
     // Telegram настраивают в нём самом. Поэтому считаем и ярлык, и живые
