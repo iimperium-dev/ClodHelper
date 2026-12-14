@@ -124,9 +124,69 @@ test("«Прокси»: мест нет - честно говорит, что д
   expect(errors).toEqual([]);
 });
 
+test("«Прокси»: из списка больше ничего не подошло - говорит почему, добавляет первый", async ({ page }) => {
+  const errors = await open(page);
+  const field = await addForm(page);
+  const note = page.getByText(/^Добавлю только первый/);
+  // Второй без логина и пароля - в пул не берём.
+  await field.fill("5.6.7.1:8000:a:b 5.6.7.2:8000");
+  await expect(note).toHaveText("Добавлю только первый: остальные из списка не подошли");
+  await expect(page.getByRole("checkbox", { name: /из списка/ })).toHaveCount(0);
+  // Второй уже в пуле (тот же адрес и порт).
+  await field.fill("5.6.7.1:8000:a:b 93.1.2.3:1080:u:p");
+  await expect(note).toHaveText("Добавлю только первый: остальные уже в пуле");
+  // Не список - подсказки нет.
+  await field.fill("5.6.7.1:8000:a:b");
+  await expect(note).toHaveCount(0);
+  // Первый сам уже в пуле - не «добавлю первый», а ошибка по «Добавить».
+  await field.fill("185.68.187.138:8000:u:p 5.6.7.2:8000");
+  await expect(note).toHaveCount(0);
+
+  await field.fill("5.6.7.1:8000:a:b 5.6.7.2:8000");
+  await page.getByRole("button", { name: "Добавить", exact: true }).last().click();
+  await expect(field).toHaveCount(0);
+  expect((await poolWrites(page)).at(-1)).toEqual([
+    "http://u:p@185.68.187.138:8000",
+    "socks5://u:p@93.1.2.3:1080",
+    "http://a:b@5.6.7.1:8000",
+  ]);
+  expect(errors).toEqual([]);
+});
+
+test("«Прокси»: «Станет основным», а первый из списка уже в пуле - ошибка, основной не подменяется", async ({ page }) => {
+  const errors = await open(page);
+  await expect(page.getByText("Мост активен").first()).toBeVisible({ timeout: 20_000 });
+  // Так «Обзор» и трей просят новый основной, когда соединение через основной замирает.
+  await page.evaluate(() => (window as unknown as W).__emit("tray:proxy-intent", { kind: "add", primary: true }));
+  await expect(page.getByText("Станет основным: через него пойдёт всё, у чего нет своего прокси.")).toBeVisible();
+  const field = page.getByLabel("Адрес прокси");
+  await field.fill("185.68.187.138:8000:u:p 5.6.7.2:8000:a:b");
+  // Добавить остальные без нового основного нельзя - галочку не предлагаем.
+  await expect(page.getByRole("checkbox", { name: /из списка/ })).toHaveCount(0);
+  await expect(page.getByText(/^Добавлю только первый/)).toHaveCount(0);
+  await page.getByRole("button", { name: "Добавить", exact: true }).last().click();
+  await expect(page.getByText("Этот прокси уже в пуле. Вставьте другой - он станет основным")).toBeVisible();
+  await expect(field).toBeVisible();
+  expect(await poolWrites(page)).toEqual([]);
+
+  // Новый первый - встаёт основным, остальные из списка - в конец.
+  await field.fill("5.6.7.1:8000:a:b 5.6.7.2:8000:a:b");
+  await expect(page.getByRole("checkbox", { name: /Добавить ещё один из списка/ })).toBeChecked();
+  await page.getByRole("button", { name: "Добавить", exact: true }).last().click();
+  await expect(field).toHaveCount(0);
+  await expect(page.getByText(/Этот прокси уже в пуле/)).toHaveCount(0);
+  expect((await poolWrites(page)).at(-1)).toEqual([
+    "http://a:b@5.6.7.1:8000",
+    "http://u:p@185.68.187.138:8000",
+    "socks5://u:p@93.1.2.3:1080",
+    "http://a:b@5.6.7.2:8000",
+  ]);
+  expect(errors).toEqual([]);
+});
+
 // ── Автообновление: честно и целиком ───────────────────────────────
 
-const AUTO = "Поставится само, когда окно закрыто, компьютер простаивает и мост не занят";
+const AUTO = "Поставится само, когда окно закрыто или свёрнуто, компьютер простаивает и мост не занят";
 
 test("автообновление: на «Обзоре» и в «Настройках» условие видно целиком, в окне - то же", async ({ page }) => {
   const errors = await open(page);
@@ -145,7 +205,7 @@ test("автообновление: на «Обзоре» и в «Настрой
   await expect(inSettings).toBeVisible();
   expect(await inSettings.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
   await card.getByRole("button", { name: "Автообновление и отчёты" }).click();
-  await expect(card.getByText("Когда окно закрыто, компьютер простаивает и мост не занят", { exact: true })).toBeVisible();
+  await expect(card.getByText("Когда окно закрыто или свёрнуто, компьютер простаивает и мост не занят", { exact: true })).toBeVisible();
   // Старых формулировок нигде нет.
   await expect(page.getByText(/программа свёрнута|отойдёте от компьютера|не за компьютером/)).toHaveCount(0);
   expect(errors).toEqual([]);

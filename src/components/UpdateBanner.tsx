@@ -76,7 +76,7 @@ export function UpdateBanner({ compact, embedded }: { compact?: boolean; embedde
   };
 
   if (compact && !info) return null;
-  // Поставится само: условия - как в auto_update::decide (окно скрыто, 10 минут
+  // Поставится само: условия - как в auto_update::decide (окно закрыто или свёрнуто, 10 минут
   // без мыши и клавиатуры, мост затих). Текст целиком, без обрезки.
   const silent = !!info && !info.manual_only && auto && !!info.handles_silently;
 
@@ -101,14 +101,14 @@ export function UpdateBanner({ compact, embedded }: { compact?: boolean; embedde
             <div
               className={cn(
                 "text-[12px]",
-                silent ? "leading-snug text-vb-silver-faint" : error && !info ? "text-vb-warn" : "truncate text-vb-silver-faint",
+                silent ? "text-pretty leading-snug text-vb-silver-faint" : error && !info ? "text-vb-warn" : "truncate text-vb-silver-faint",
               )}
             >
               {info
                 ? info.manual_only
                   ? "Поставьте вручную со страницы релиза"
                   : silent
-                    ? "Поставится само, когда окно закрыто, компьютер простаивает и мост не занят"
+                    ? "Поставится само, когда окно закрыто или свёрнуто, компьютер простаивает и мост не занят"
                     : "Посмотрите, что нового, - обновление в один клик"
                 : busy
                   ? "Проверяю…"

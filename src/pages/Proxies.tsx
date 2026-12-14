@@ -88,12 +88,33 @@ function saveSpeedCache(cache: Record<string, SpeedEntry>) {
  * в пул вместе с первым. Тот же отбор, что у запасных в мастере (без логина
  * и пароля, сомнительные и повторы - нет), плюс без тех, что уже в пуле, и
  * не больше свободных мест (первый тоже займёт место, если его ещё нет).
- * overflow - подходящих больше, чем мест.
+ * overflow - подходящих больше, чем мест. inPool - сколько подошли, но уже в пуле.
  */
-function moreFromList(first: ParsedProxy, rest: ParsedProxy[], pool: string[]): { urls: string[]; overflow: boolean } {
-  const fresh = backupsOf(first, rest).filter((p) => !pool.some((u) => hostPortOf(u) === hostPortOf(p.url)));
+function moreFromList(
+  first: ParsedProxy,
+  rest: ParsedProxy[],
+  pool: string[],
+): { urls: string[]; overflow: boolean; inPool: number } {
+  const fit = backupsOf(first, rest);
+  const fresh = fit.filter((p) => !pool.some((u) => hostPortOf(u) === hostPortOf(p.url)));
   const room = Math.max(0, MAX_POOL - pool.length - (pool.includes(first.url) ? 0 : 1));
-  return { urls: fresh.slice(0, room).map((p) => p.url), overflow: fresh.length > room };
+  return { urls: fresh.slice(0, room).map((p) => p.url), overflow: fresh.length > room, inPool: fit.length - fresh.length };
+}
+
+/**
+ * Вставили список, а добавится только первый: почему. null - сказать нечего
+ * (не список, есть галочка «Добавить ещё» или первый сам уже в пуле - тогда
+ * честная ошибка по «Добавить»).
+ */
+function onlyFirstNote(
+  more: { urls: string[]; overflow: boolean; inPool: number },
+  listed: number,
+  firstKnown: boolean,
+): string | null {
+  if (!listed || more.urls.length || firstKnown) return null;
+  if (more.overflow) return `Добавлю только первый: всего в программе до ${MAX_POOL} прокси`;
+  if (more.inPool === listed) return "Добавлю только первый: остальные уже в пуле";
+  return "Добавлю только первый: остальные из списка не подошли";
 }
 
 /*
@@ -126,10 +147,15 @@ export function Proxies() {
   const addInput = useProxyInput();
   // Вставили список: остальные из него - тоже в пул (по умолчанию да, как в мастере).
   const [addMore, setAddMore] = useState(true);
+  const addParsed = addInput.shopKey ? null : addInput.parsed;
+  const firstKnown = !!addParsed && !!pool?.includes(addParsed.url);
+  // «Станет основным», а первый уже в пуле: добавить нельзя (ошибка по
+  // «Добавить»), галочку «Добавить ещё» не предлагаем.
   const more =
-    addInput.parsed && pool && !addInput.shopKey
-      ? moreFromList(addInput.parsed, addInput.rest, pool)
-      : { urls: [], overflow: false };
+    addParsed && pool && !(addFirst && firstKnown)
+      ? moreFromList(addParsed, addInput.rest, pool)
+      : { urls: [], overflow: false, inPool: 0 };
+  const onlyFirst = addParsed && pool ? onlyFirstNote(more, addInput.more, firstKnown) : null;
   // Замена прокси (новый логин или пароль): URL заменяемого.
   const [replacing, setReplacing] = useState<string | null>(intent?.kind === "replace" ? intent.url : null);
   const replaceInput = useProxyInput();
@@ -298,6 +324,12 @@ export function Proxies() {
     const extra = addMore ? more.urls : [];
     // Первый уже в пуле: из списка - только остальные (вставили письмо продавца заново).
     const known = pool.includes(parsed.url);
+    // Форма обещает «Станет основным» про этот прокси - молча дописать одни
+    // остальные нельзя: основной бы не сменился.
+    if (known && addFirst) {
+      setError("Этот прокси уже в пуле. Вставьте другой - он станет основным");
+      return;
+    }
     if (known && !extra.length) {
       setError("Этот прокси уже в пуле");
       return;
@@ -558,9 +590,7 @@ export function Proxies() {
                   </span>
                 </label>
               ) : (
-                more.overflow && (
-                  <p className="mt-2 text-[12px] text-vb-silver-dim">Добавлю только первый: всего в программе до {MAX_POOL} прокси</p>
-                )
+                onlyFirst && <p className="mt-2 text-[12px] text-vb-silver-dim">{onlyFirst}</p>
               )}
 
               <div className="mt-4 flex items-center justify-end gap-2">
