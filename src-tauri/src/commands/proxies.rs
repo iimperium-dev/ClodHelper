@@ -41,9 +41,6 @@ pub struct ProxyPing {
     /// по просьбе человека). Мост такой прокси считает живым: его подключения
     /// открываются, - поэтому окно здесь верит проверке, а не мосту.
     pub stalled: bool,
-    /// Ваш IP напрямую - для совета вписать его у продавца. Только когда
-    /// прокси отказал в доступе (REFUSED): у продавца бывает доступ по IP.
-    pub home_ip: Option<String>,
     /// Каким путём шла проверка (для отчёта поддержки, в UI не уходит).
     #[serde(skip)]
     pub path: crate::diagnostics::CheckPath,
@@ -187,48 +184,6 @@ async fn probe_with(client: reqwest::Client) -> Result<(), String> {
     }
 }
 
-/// Ваш IP напрямую, мимо моста и прокси, - его вписывают в кабинете
-/// продавца, когда доступ к прокси по IP. Путь - как у моста к прокси: мимо
-/// VPN, если мост ходит так, и той же версии IP (прокси с адресом IPv4 видит
-/// ваш IPv4, совет с IPv6 не помог бы). Узнаём только по действию человека
-/// (`fetch`): это запрос на сторонний сайт. Фоновая проверка берёт
-/// запомненный адрес, пока он свежий: сеть могла смениться.
-async fn home_ip(proxy_host: &str, fetch: bool) -> Option<String> {
-    use std::net::{IpAddr, Ipv4Addr};
-    static CACHE: Mutex<Option<(bool, String, std::time::Instant)>> = Mutex::new(None);
-    const KEEP: std::time::Duration = std::time::Duration::from_secs(10 * 60);
-    let v6 = wants_v6(proxy_host);
-    let cached = CACHE.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if let Some((was_v6, ip, at)) = cached {
-        if was_v6 == v6 && at.elapsed() < KEEP {
-            return Some(ip);
-        }
-    }
-    if !fetch {
-        return None;
-    }
-    #[derive(Deserialize)]
-    struct Echo {
-        ip: String,
-    }
-    let mut b = reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(5));
-    if !v6 {
-        // Только IPv4: на сети с IPv6 запрос иначе ушёл бы по нему.
-        b = b.local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-    }
-    let (b, _) = crate::net_bypass::apply(b, proxy_host);
-    let echo: Echo = b.build().ok()?.get("https://ipleak.net/json/").send().await.ok()?.json().await.ok()?;
-    let ip = echo.ip.trim().parse::<IpAddr>().ok().filter(|ip| ip.is_ipv6() == v6)?.to_string();
-    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((v6, ip.clone(), std::time::Instant::now()));
-    Some(ip)
-}
-
-/// Прокси с адресом IPv6 видит ваш IPv6, с IPv4 или именем - IPv4 (у прокси
-/// почти всегда IPv4).
-fn wants_v6(proxy_host: &str) -> bool {
-    proxy_host.trim_matches(['[', ']']).parse::<std::net::Ipv6Addr>().is_ok()
-}
-
 // ─── Соединение замирает ─────────────────────────────────────────
 
 /// Сколько скачать, чтобы заметить замирание. Сети хостингов бывают
@@ -331,22 +286,101 @@ async fn stall_through(url: &str, targets: &[&str], idle: std::time::Duration) -
     stall_verdict(&flows)
 }
 
+/// Пометка «замирает»: какой прокси и когда его проверяли последний раз.
+#[derive(Debug, Clone)]
+struct StallMark {
+    url: String,
+    checked: std::time::Instant,
+}
+
+/// Пометки «замирает» и флаг тихой перепроверки.
+struct StallMarks {
+    list: Mutex<Vec<StallMark>>,
+    /// Идёт тихая перепроверка: вторая разом не начинается.
+    busy: std::sync::atomic::AtomicBool,
+}
+
+impl StallMarks {
+    const fn new() -> Self {
+        Self { list: Mutex::new(Vec::new()), busy: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<StallMark>> {
+        self.list.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn has(&self, url: &str) -> bool {
+        self.lock().iter().any(|m| m.url == url)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.lock().is_empty()
+    }
+
+    /// Итог полной проверки: замирает - пометка с этим временем, нет - снять.
+    fn set(&self, url: &str, stalled: bool, now: std::time::Instant) {
+        let mut list = self.lock();
+        list.retain(|m| m.url != url);
+        if stalled {
+            list.push(StallMark { url: url.to_string(), checked: now });
+        }
+    }
+
+    /// Какие пометки пора тихо перепроверить: с прошлой проверки прошло
+    /// STALL_RECHECK_EVERY. Пометки прокси, которых больше нет в списке
+    /// моста (убрали или заменили), - лишние: снимаем без проверки.
+    fn due(&self, upstreams: &[String], now: std::time::Instant) -> Vec<String> {
+        let mut list = self.lock();
+        // Пустой список - скорее не прочитались настройки: пометки не трогаем.
+        if upstreams.is_empty() {
+            return Vec::new();
+        }
+        list.retain(|m| upstreams.contains(&m.url));
+        list.iter().filter(|m| recheck_due(m.checked, now)).map(|m| m.url.clone()).collect()
+    }
+
+    /// Взять пометку на перепроверку, если она ещё есть и всё ещё пора:
+    /// пока шла перепроверка другого прокси, человек мог проверить этот сам.
+    /// Время - сразу, чтобы её не взял и следующий круг.
+    fn claim(&self, url: &str, now: std::time::Instant) -> bool {
+        match self.lock().iter_mut().find(|m| m.url == url) {
+            Some(m) if recheck_due(m.checked, now) => {
+                m.checked = now;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Итог тихой перепроверки. Она пометку только снимает или продлевает:
+    /// сняли, пока шла (человек проверил сам), - не возвращаем. Не понять
+    /// (серверы замера не ответили) - помним замирание, как полная проверка.
+    /// true - пометка снялась.
+    fn apply(&self, url: &str, verdict: Option<bool>, now: std::time::Instant) -> bool {
+        let mut list = self.lock();
+        let Some(i) = list.iter().position(|m| m.url == url) else { return false };
+        if stall_after(true, verdict) {
+            list[i].checked = now;
+            false
+        } else {
+            list.remove(i);
+            true
+        }
+    }
+}
+
 /// Прокси, у которых полная проверка заметила замирание. Обычная проверка
 /// пула (в фоне) дорогую проверку не повторяет, а берёт итог отсюда - иначе
-/// прокси через 5 минут снова стал бы «рабочим». Снимает пометку только
-/// следующая полная проверка: она идёт по действию человека.
-static STALLED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// прокси через 5 минут снова стал бы «рабочим». Пометку снимает следующая
+/// полная проверка: по действию человека или тихая раз в 15 минут.
+static STALLED: StallMarks = StallMarks::new();
 
 fn stall_marked(url: &str) -> bool {
-    STALLED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|u| u == url)
+    STALLED.has(url)
 }
 
 fn set_stall_mark(url: &str, stalled: bool) {
-    let mut list = STALLED.lock().unwrap_or_else(|e| e.into_inner());
-    list.retain(|u| u != url);
-    if stalled {
-        list.push(url.to_string());
-    }
+    STALLED.set(url, stalled, std::time::Instant::now());
 }
 
 /// Замирает ли после полной проверки: её итог, а понять не вышло (серверы
@@ -355,8 +389,9 @@ fn stall_after(marked: bool, verdict: Option<bool>) -> bool {
     verdict.unwrap_or(marked)
 }
 
-/// Замирает ли соединение через прокси. Качаем только по просьбе человека
-/// (`deep`): это трафик. Иначе - что помним.
+/// Замирает ли соединение через прокси. Проверка пула качает только по
+/// просьбе человека (`deep`): это трафик. Иначе - что помним (помеченные
+/// тихо перепроверяет `spawn_stall_recheck`).
 async fn stall_status(url: &str, deep: bool) -> bool {
     let marked = stall_marked(url);
     if !deep {
@@ -365,6 +400,86 @@ async fn stall_status(url: &str, deep: bool) -> bool {
     let stalled = stall_after(marked, stall_through(url, STALL_TARGETS, STALL_IDLE).await);
     set_stall_mark(url, stalled);
     stalled
+}
+
+// ─── Тихая перепроверка замирающих ───────────────────────────────
+
+/// Как часто тихо перепроверять прокси с пометкой «замирает»: сеть хостинга
+/// могут починить, а прокси висел бы «замирающим» до кнопки «Проверить».
+/// Это две загрузки по 128 КБ через прокси, и только у помеченных.
+const STALL_RECHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+/// Как часто смотреть, не пора ли (сама проверка - раз в 15 минут).
+const STALL_RECHECK_TICK: std::time::Duration = std::time::Duration::from_secs(60);
+/// Окну: пометка снялась - освежить проверку пула (без уведомлений). То же
+/// имя слушает StatusProvider (src/lib/status.tsx).
+const STALL_EVENT: &str = "proxies:stall";
+
+/// Пора ли перепроверить пометку, поставленную или продлённую в `checked`.
+fn recheck_due(checked: std::time::Instant, now: std::time::Instant) -> bool {
+    now.saturating_duration_since(checked) >= STALL_RECHECK_EVERY
+}
+
+/// Один круг тихой перепроверки: та же проверка, что у «Проверить», по
+/// одному прокси за раз и только у помеченных. Не идёт, пока программа
+/// отключена (`off`), пометок нет или уже идёт другой круг. true - какая-то
+/// пометка снялась.
+async fn stall_recheck_round<Fut>(
+    marks: &StallMarks,
+    off: impl Fn() -> bool,
+    upstreams: impl FnOnce() -> Vec<String>,
+    now: impl Fn() -> std::time::Instant,
+    mut check: impl FnMut(String) -> Fut,
+) -> bool
+where
+    Fut: std::future::Future<Output = Option<bool>>,
+{
+    use std::sync::atomic::Ordering;
+    if off() || marks.is_empty() || marks.busy.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    /// Флаг круга снимается и при отмене задачи.
+    struct Free<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for Free<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let _free = Free(&marks.busy);
+    let mut cleared = false;
+    for url in marks.due(&upstreams(), now()) {
+        // Программу отключили посреди круга - дальше не качаем.
+        if off() {
+            break;
+        }
+        if !marks.claim(&url, now()) {
+            continue;
+        }
+        let verdict = check(url.clone()).await;
+        cleared |= marks.apply(&url, verdict, now());
+    }
+    cleared
+}
+
+/// Тихо перепроверять замирающие прокси раз в 15 минут: пометка снимается
+/// сама, когда прокси снова отдаёт данные, и продлевается, если он всё ещё
+/// замирает. Без уведомлений: окно только освежает состояние прокси.
+pub(crate) fn spawn_stall_recheck(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(STALL_RECHECK_TICK).await;
+            let cleared = stall_recheck_round(
+                &STALLED,
+                crate::restore::is_off,
+                || settings::bridge_upstreams(&settings::load()),
+                std::time::Instant::now,
+                |url| async move { stall_through(&url, STALL_TARGETS, STALL_IDLE).await },
+            )
+            .await;
+            if cleared {
+                let _ = app.emit(STALL_EVENT, ());
+            }
+        }
+    });
 }
 
 /// Замер скорости скачивания через прокси.
@@ -685,7 +800,7 @@ mod tests {
     }
 
     /// 403 от самого прокси - не «работает», а отказ: по нему окно узнаёт
-    /// причину и подсказывает ваш IP.
+    /// причину и советует проверить оплату и список разрешённых IP.
     #[tokio::test]
     async fn forbidden_proxy_is_not_alive() {
         let port = proxy_answering(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
@@ -835,7 +950,7 @@ mod tests {
         set_stall_mark(url, true);
         assert!(stall_marked(url));
         set_stall_mark(url, true);
-        assert_eq!(STALLED.lock().unwrap().iter().filter(|u| *u == url).count(), 1);
+        assert_eq!(STALLED.lock().iter().filter(|m| m.url == url).count(), 1);
         set_stall_mark(url, false);
         assert!(!stall_marked(url));
     }
@@ -863,14 +978,159 @@ mod tests {
         assert!(!stall_after(false, None), "не понять - и не было - не замирает");
     }
 
-    /// Ваш IP - той же версии, что адрес прокси: у прокси с IPv4 совет с
-    /// IPv6 не помог бы.
+    // ─── Тихая перепроверка замирающих ───
+
+    const RA: &str = "http://u:p@198.51.100.1:8000";
+    const RB: &str = "http://u:p@198.51.100.2:8000";
+    const LATER: std::time::Duration = std::time::Duration::from_secs(16 * 60);
+
+    fn pool() -> Vec<String> {
+        vec![RA.to_string(), RB.to_string()]
+    }
+
+    /// Круг с подменной проверкой: ответ `verdict`, список проверенных - в `seen`.
+    async fn round(
+        marks: &StallMarks,
+        off: bool,
+        at: std::time::Instant,
+        verdict: Option<bool>,
+        seen: &Mutex<Vec<String>>,
+    ) -> bool {
+        stall_recheck_round(marks, || off, pool, || at, |url| {
+            seen.lock().unwrap().push(url);
+            async move { verdict }
+        })
+        .await
+    }
+
+    /// Раз в 15 минут, не раньше: пометка свежая - круг ничего не качает.
+    #[tokio::test]
+    async fn recheck_waits_15_minutes() {
+        let marks = StallMarks::new();
+        let t0 = std::time::Instant::now();
+        marks.set(RA, true, t0);
+        let seen = Mutex::new(Vec::new());
+        assert!(!round(&marks, false, t0 + std::time::Duration::from_secs(14 * 60), Some(false), &seen).await);
+        assert!(seen.lock().unwrap().is_empty(), "через 14 минут ещё рано");
+        assert!(marks.has(RA));
+        assert!(round(&marks, false, t0 + LATER, Some(false), &seen).await);
+        assert_eq!(*seen.lock().unwrap(), vec![RA.to_string()]);
+    }
+
+    /// Прокси снова отдаёт данные - пометка снимается сама.
+    #[tokio::test]
+    async fn recheck_clears_mark_when_data_flows() {
+        let marks = StallMarks::new();
+        let t0 = std::time::Instant::now();
+        marks.set(RA, true, t0);
+        let seen = Mutex::new(Vec::new());
+        assert!(round(&marks, false, t0 + LATER, Some(false), &seen).await, "окну - освежить пул");
+        assert!(!marks.has(RA));
+        assert!(marks.is_empty());
+    }
+
+    /// Всё ещё замирает - пометка остаётся, следующая проверка через 15 минут
+    /// от этой. Не понять (серверы замера молчат) - тоже остаётся.
+    #[tokio::test]
+    async fn recheck_keeps_mark_while_stalled() {
+        let t0 = std::time::Instant::now();
+        for verdict in [Some(true), None] {
+            let marks = StallMarks::new();
+            marks.set(RA, true, t0);
+            let seen = Mutex::new(Vec::new());
+            assert!(!round(&marks, false, t0 + LATER, verdict, &seen).await, "{verdict:?}");
+            assert!(marks.has(RA), "{verdict:?}");
+            // Тот же миг - уже не пора: время пометки продлено.
+            assert!(!round(&marks, false, t0 + LATER, Some(false), &seen).await);
+            assert_eq!(seen.lock().unwrap().len(), 1, "{verdict:?}");
+            assert!(round(&marks, false, t0 + LATER * 2, Some(false), &seen).await);
+        }
+    }
+
+    /// Только помеченные; программа отключена или пометок нет - не качаем.
+    #[tokio::test]
+    async fn recheck_only_marked_and_not_when_off() {
+        let t0 = std::time::Instant::now();
+        let seen = Mutex::new(Vec::new());
+        let empty = StallMarks::new();
+        assert!(!round(&empty, false, t0 + LATER, Some(false), &seen).await);
+        let marks = StallMarks::new();
+        marks.set(RB, true, t0);
+        assert!(!round(&marks, true, t0 + LATER, Some(false), &seen).await);
+        assert!(seen.lock().unwrap().is_empty(), "отключена или пусто - без загрузок");
+        assert!(marks.has(RB), "отключена - пометку не трогаем");
+        assert!(round(&marks, false, t0 + LATER, Some(false), &seen).await);
+        assert_eq!(*seen.lock().unwrap(), vec![RB.to_string()], "RA без пометки - не трогаем");
+    }
+
+    /// Прокси убрали из пула - его пометка лишняя: снимаем без загрузки.
+    #[tokio::test]
+    async fn recheck_drops_marks_of_removed_proxies() {
+        let t0 = std::time::Instant::now();
+        let marks = StallMarks::new();
+        marks.set("http://u:p@203.0.113.77:8000", true, t0);
+        let seen = Mutex::new(Vec::new());
+        assert!(!round(&marks, false, t0 + LATER, Some(false), &seen).await);
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(marks.is_empty());
+        // Список моста не прочитался (пустой) - пометки не трогаем.
+        marks.set(RA, true, t0);
+        assert!(marks.due(&[], t0 + LATER).is_empty());
+        assert!(marks.has(RA));
+    }
+
+    /// Пока шла перепроверка, человек проверил прокси сам и пометка снялась -
+    /// тихая перепроверка её не возвращает.
     #[test]
-    fn home_ip_family_follows_proxy() {
-        assert!(!wants_v6("203.0.113.9"));
-        assert!(!wants_v6("proxy.example.com"));
-        assert!(wants_v6("[2001:db8::1]"));
-        assert!(wants_v6("2001:db8::1"));
+    fn recheck_does_not_bring_back_cleared_mark() {
+        let t0 = std::time::Instant::now();
+        let marks = StallMarks::new();
+        marks.set(RA, true, t0);
+        assert!(marks.claim(RA, t0 + LATER));
+        assert!(!marks.claim(RA, t0 + LATER), "взятую второй раз не берём");
+        marks.set(RA, false, t0 + LATER);
+        assert!(!marks.apply(RA, Some(true), t0 + LATER));
+        assert!(!marks.has(RA));
+    }
+
+    /// Не больше одной перепроверки разом: и внутри круга (по одному
+    /// прокси), и между кругами (второй не начинается, пока идёт первый).
+    #[tokio::test]
+    async fn recheck_runs_one_at_a_time() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let t0 = std::time::Instant::now();
+        let marks = StallMarks::new();
+        marks.set(RA, true, t0);
+        marks.set(RB, true, t0);
+        let (running, peak, calls) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+        let (running, peak, calls) = (&running, &peak, &calls);
+        let check = move |_url: String| async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let n = running.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(n, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            running.fetch_sub(1, Ordering::SeqCst);
+            Some(true)
+        };
+        let at = || t0 + LATER;
+        let (a, b) = tokio::join!(
+            stall_recheck_round(&marks, || false, pool, at, check),
+            stall_recheck_round(&marks, || false, pool, at, check),
+        );
+        assert!(!a && !b);
+        assert_eq!(peak.load(Ordering::SeqCst), 1, "загрузки не шли разом");
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "каждый прокси - один раз");
+        assert!(!marks.busy.load(Ordering::SeqCst), "флаг круга снят");
+    }
+
+    /// Перепроверка запускается при старте программы, а окно слушает её событие.
+    #[test]
+    fn stall_recheck_is_wired() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let lib = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
+        assert!(lib.contains("commands::spawn_stall_recheck(app.handle().clone())"), "lib.rs не запускает перепроверку");
+        let status = std::fs::read_to_string(root.join("../src/lib/status.tsx")).unwrap();
+        assert!(status.contains(&format!("listen(\"{STALL_EVENT}\"")), "окно не слушает {STALL_EVENT}");
     }
 
     /// Живая проверка на замирание: адрес прокси - в CLOD_SPEED_URL.
@@ -1102,8 +1362,7 @@ pub async fn proxy_assignments_set(
 
 /// Проверка всего пула параллельно: TCP-пинг и маленький запрос через
 /// каждый прокси. `deep` - ещё и не замирает ли соединение (качает 128 КБ
-/// через каждый рабочий прокси) и ваш IP для прокси, отказавшего в доступе:
-/// только по действию человека, в фоне - трафик и запрос на сторонний сайт.
+/// через каждый рабочий прокси): только по действию человека, это трафик.
 #[tauri::command]
 pub async fn proxies_ping(deep: Option<bool>) -> Vec<ProxyPing> {
     let deep = deep.unwrap_or(false);
@@ -1137,7 +1396,6 @@ pub async fn proxies_ping(deep: Option<bool>) -> Vec<ProxyPing> {
                             error: Some(e),
                             backup_of,
                             stalled: false,
-                            home_ip: None,
                             path: crate::diagnostics::CheckPath::Plain,
                         }
                     }
@@ -1179,12 +1437,7 @@ pub async fn proxies_ping(deep: Option<bool>) -> Vec<ProxyPing> {
                         (Err(e), p) => (Some(false), Some(e), p, false),
                     }
                 };
-                // Отказал в доступе: если у продавца доступ по IP, нужен ваш.
-                let home_ip = match &error {
-                    Some(e) if e.starts_with(REFUSED) => home_ip(&host, deep).await,
-                    _ => None,
-                };
-                ProxyPing { url, host, port, ms, alive, error, backup_of, stalled, home_ip, path }
+                ProxyPing { url, host, port, ms, alive, error, backup_of, stalled, path }
             })
         })
         .collect();

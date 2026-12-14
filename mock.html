@@ -116,11 +116,16 @@
   ?stall - соединение через основной прокси замирает: находит только полная проверка (proxies_ping
   с deep: «Проверить», «Проверить снова», «Проверка по шагам»), дальше итог помнится; ?stall=all - замирают
   все прокси пула, и это уже известно; window.__pingDeep - флаги deep всех вызовов proxies_ping.
+  window.__stallRecheck() - тихая перепроверка (в программе раз в 15 минут) сняла пометку «замирает»:
+  событие proxies:stall, дальше proxies_ping отдаёт прокси рабочими.
   ?auto - Claude ни за чем не закреплён («Авто», как по умолчанию в программе).
   ?pinghold - обычная (не полная) проверка пула ждёт window.__pingRelease(): так видно, что полная,
   запрошенная во время обычной, идёт следом за ней.
+  ?pinglatch - первая обычная проверка пула отвечает тем, что было в момент вызова, но только после
+  window.__pingUnlatch() (функция появляется, когда ответ готов): так проверка, начатая до события
+  proxies:stall, приходит уже после него со старой пометкой «замирает».
   ?reachproxy - к сайту Claude не пустил сам прокси (claude_reach).
-  ?cause=stall|denied - второй прокси замирает / отказал в доступе (403, с вашим IP напрямую);
+  ?cause=stall|denied - второй прокси замирает / отказал в доступе (403);
   ?pin2 - Claude закреплён за вторым прокси (тогда причина видна и на шаге прокси «Проверки по шагам»).
   Перенос настроек («Настройки»): окна выбора файла подменены (plugin:dialog|save и |open для
   .clodhelper); settings_export / settings_import_preview / settings_import отвечают из подставного
@@ -242,11 +247,11 @@
   );
   // ?cause - почему не работает второй прокси (строки - как у proxies_ping и моста).
   // stall - соединение замирает (итог полной проверки, программа его помнит); denied - прокси
-  // отказал в доступе (403): не оплачен или доступ по IP; с вашим IP напрямую.
+  // отказал в доступе (403): не оплачен или доступ по IP.
   const STALL = "Соединение с сервером замирает: сеть этого хостинга ограничена";
   const CAUSES = {
     stall: { ms: 131, alive: false, stalled: true, error: STALL },
-    denied: { ms: 131, alive: false, error: "Прокси отказал в доступе (403)", home_ip: "203.0.113.5" },
+    denied: { ms: 131, alive: false, error: "Прокси отказал в доступе (403)" },
     auth: { ms: 131, alive: false, error: "Прокси не принял логин или пароль" },
     silent: { ms: 131, alive: false, error: "Порт открыт, но прокси молчит: сервер завис или ваш провайдер не пропускает к нему данные" },
     closed: { ms: null, alive: null, error: "Прокси не отвечает - порт закрыт, сервер выключен или провайдер не пускает к нему" },
@@ -527,6 +532,12 @@
   window.__emit = (event, payload) => {
     for (const l of listeners) if (l.event === event) callbacks[l.handler]?.({ event, id: l.id, payload });
   };
+  // Тихая перепроверка замирающих (в программе - раз в 15 минут): прокси снова отдаёт
+  // данные, пометка снята, окну приходит событие proxies:stall (как emit из Rust).
+  window.__stallRecheck = () => {
+    window.__stallCleared = true;
+    window.__emit("proxies:stall", null);
+  };
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   // «Отключить и вернуть как было»: отметка и итог по частям, как restore.rs.
   // ?off - уже отключено (мост стоит, задачи нет); ?offleft - задача осталась.
@@ -633,6 +644,14 @@
       if (cmd === "internet_check" && params.has("netcmdfail")) throw "unknown command: internet_check";
       if (cmd === "claude_reach" && params.has("reachcmdfail")) throw "unknown command: claude_reach";
       if (cmd === "proxies_ping" && params.has("pingfail")) throw "unknown command: proxies_ping";
+      // ?pinglatch - первая обычная проверка пула: ответ считается сразу, а отдаётся после
+      // window.__pingUnlatch().
+      if (cmd === "proxies_ping" && params.has("pinglatch") && !(args && args.deep) && !window.__pingLatched) {
+        window.__pingLatched = true;
+        const answer = await window.__TAURI_INTERNALS__.invoke(cmd, args);
+        await new Promise((r) => (window.__pingUnlatch = r));
+        return answer;
+      }
       // Мастер, ?wizfail: проверка через мост не прошла - прокси выключен или не принял пароль.
       if (cmd === "proxies_ping" && params.has("wizfail") && !window.__wizHeal) {
         const auth = params.get("wizfail") === "auth";
@@ -1119,7 +1138,7 @@
       // ?stall - соединение через основной прокси замирает: мост считает его живым, видно только
       // полной проверке; дальше программа помнит итог и в обычных проверках. ?stall=all - замирают
       // все прокси пула, и программа это уже знает.
-      if (cmd === "proxies_ping" && params.has("stall") && !window.__heal) {
+      if (cmd === "proxies_ping" && params.has("stall") && !window.__heal && !window.__stallCleared) {
         const all = params.get("stall") === "all";
         if ((args && args.deep) || all) window.__stallSeen = true;
         if (window.__stallSeen) {

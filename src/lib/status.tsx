@@ -100,8 +100,6 @@ export interface ProxyState {
   /** Соединение замирает на первых килобайтах: мост считает прокси живым и
       на резерв не переходит. */
   stalled?: boolean;
-  /** Ваш IP напрямую - для совета, когда прокси отказал в доступе. */
-  homeIp?: string;
   /** Человек скрыл предупреждение о поломке этого прокси (знает причину,
       например, не оплатил). Проверки идут как раньше, но «Обзор», сайдбар
       и мигание орба его не считают. Заработает - метка снимется сама. */
@@ -159,7 +157,6 @@ export function proxyStatesOf(
         state: "down" as const,
         reason: p.error ?? "Прокси не отвечает",
         ...(stalled ? { stalled: true } : {}),
-        ...(p.home_ip ? { homeIp: p.home_ip } : {}),
       };
     }
     if (p?.alive === true) {
@@ -343,19 +340,33 @@ export function StatusProvider({ children }: { children: ReactNode }) {
   /** Проверку пула попросили, пока окно скрыто: сделаем при показе. Скрытый
       трей-попап не проверяет пул параллельно с главным окном. */
   const pingWanted = useRef(false);
+  /** Сколько раз программа сама сняла пометку «замирает» (событие
+      proxies:stall). Проверка пула, начатая раньше, могла прочитать старую
+      пометку: её ответ уже не годится, нужна новая следом. */
+  const stallGen = useRef(0);
   // Проверка идёт до ~10 с (настоящий запрос через каждый прокси): вызовы,
   // пришедшие пока она идёт, ждут её же, а не запускают ещё одну. Полную
-  // (deep) обычная не заменяет: она идёт следом.
-  const inflight = useRef<{ run: Promise<void>; deep: boolean } | null>(null);
+  // (deep) обычная не заменяет: она идёт следом. Так же следом идёт новая,
+  // если идущая началась до снятия пометки (gen - stallGen на старте, null -
+  // ещё ждёт очереди).
+  type PingRun = { run: Promise<void>; deep: boolean; gen: number | null };
+  const inflight = useRef<PingRun | null>(null);
   const refreshPoolPing = useCallback((deep?: boolean) => {
     pingWanted.current = false;
     const full = deep === true;
     const cur = inflight.current;
-    if (cur && (cur.deep || !full)) return cur.run;
-    const run: Promise<void> = (cur ? cur.run.then(() => runPoolPing(full)) : runPoolPing(full)).finally(() => {
+    const fresh = cur !== null && (cur.gen === null || cur.gen === stallGen.current);
+    if (cur && fresh && (cur.deep || !full)) return cur.run;
+    const next: PingRun = { run: Promise.resolve(), deep: full, gen: null };
+    const start = () => {
+      next.gen = stallGen.current;
+      return runPoolPing(full);
+    };
+    const run: Promise<void> = (cur ? cur.run.then(start) : start()).finally(() => {
       if (inflight.current?.run === run) inflight.current = null;
     });
-    inflight.current = { run, deep: full };
+    next.run = run;
+    inflight.current = next;
     return run;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -483,6 +494,20 @@ export function StatusProvider({ children }: { children: ReactNode }) {
       void un.then((f) => f());
     };
   }, [setBridgeFile]);
+
+  // Программа тихо перепроверила замирающий прокси (раз в 15 минут), и он
+  // снова отдаёт данные: обычная проверка пула покажет его рабочим. Без
+  // уведомлений, скрытое окно - при показе. Идущая проверка могла прочитать
+  // пометку до снятия - её ответ не в счёт, нужна новая (stallGen).
+  useEffect(() => {
+    const un = listen("proxies:stall", () => {
+      stallGen.current += 1;
+      wantPoolPing();
+    });
+    return () => {
+      void un.then((f) => f());
+    };
+  }, [wantPoolPing]);
 
   useEffect(() => {
     const un = listen<BridgeHealth>("bridge-health", (e) => {

@@ -7,7 +7,7 @@ import { expect, test, type Page } from "@playwright/test";
   - мост с замирающего прокси не уходит: совет - другой основной, а не
     запасной прокси;
   - прокси отказал в доступе (403) - совет проверить оплату и список
-    разрешённых IP, с вашим IP напрямую;
+    разрешённых IP (сам адрес программа не узнаёт и не показывает);
   - отказ самого прокси не сваливается на сайт Claude.
 */
 
@@ -173,13 +173,11 @@ test("«Проверка по шагам»: замирают все, Claude на
   expect(errors).toEqual([]);
 });
 
-test("прокси отказал в доступе (403): оплата и разрешённые IP, с вашим IP; не «неверный пароль»", async ({ page }) => {
+test("прокси отказал в доступе (403): оплата и разрешённые IP; не «неверный пароль»", async ({ page }) => {
   const errors = await open(page, "cause=denied");
   await expect(issue(page)).toContainText("нет доступа");
   await issue(page).getByRole("button").first().click();
-  await expect(cause(page)).toHaveText(
-    "Прокси отказал в доступе. Проверьте в кабинете продавца оплату и список разрешённых IP. Ваш IP сейчас 203.0.113.5.",
-  );
+  await expect(cause(page)).toHaveText("Прокси отказал в доступе. Проверьте в кабинете продавца оплату и список разрешённых IP.");
   await expect(page.getByRole("button", { name: "Заменить пароль" })).toHaveCount(0);
   await expect(issue(page).getByRole("button", { name: "Проверить снова" })).toBeVisible();
   await page.screenshot({ path: "test-results/v110-denied-overview.png" });
@@ -194,7 +192,7 @@ test("«Проверка по шагам»: прокси отказал в до�
   const errors = await runSteps(page, "cause=denied&pin2");
   await expect(step(page, "proxy")).toHaveAttribute("data-state", "bad");
   await expect(step(page, "proxy")).toContainText("Не пускает");
-  await expect(step(page, "proxy")).toContainText("Ваш IP сейчас 203.0.113.5");
+  await expect(step(page, "proxy")).toContainText("Проверьте в кабинете продавца оплату и список разрешённых IP.");
   await expect(dialog(page).getByRole("status")).toContainText("Нашёл причину: прокси не пускает");
   await expect(dialog(page).getByRole("status")).not.toContainText("не отвечает");
   await expect(dialog(page)).not.toContainText("Сайт Claude не пускает");
@@ -225,7 +223,7 @@ test("трей: отказ в доступе - «нет доступа», а н�
   await page.goto("/mock.html?still&platform=win&view=tray&cause=denied");
   await expect(page.getByRole("button", { name: "Тест соединения" })).toBeVisible({ timeout: 20_000 });
   await expect(page.getByText(": нет доступа")).toBeVisible();
-  await expect(page.getByTestId("tray-cause")).toContainText("Ваш IP сейчас 203.0.113.5");
+  await expect(page.getByTestId("tray-cause")).toContainText("Проверьте в кабинете продавца оплату и список разрешённых IP.");
 });
 
 test("«Проверка по шагам»: к Claude не пустил сам прокси - сайт Claude не виноват", async ({ page }) => {
@@ -241,9 +239,8 @@ test("причины по тексту проверки: отказ, замир�
   await open(page, "");
   const r = await page.evaluate(async () => {
     const m = await import("/src/lib/proxyCause.ts");
-    type P = { url: string; host: string; state: "ok" | "down"; reason?: string; homeIp?: string; stalled?: boolean; backupOf?: number };
-    const of = (reason: string, homeIp?: string) =>
-      m.causeOf({ url: "http://u:p@1.2.3.4:8000", host: "", state: "down", reason, homeIp }, { canAddSpare: false });
+    type P = { url: string; host: string; state: "ok" | "down"; reason?: string; stalled?: boolean; backupOf?: number };
+    const of = (reason: string) => m.causeOf({ url: "http://u:p@1.2.3.4:8000", host: "", state: "down", reason }, { canAddSpare: false });
     const STALL = "Соединение с сервером замирает: сеть этого хостинга ограничена";
     const ok: P = { url: "http://u:p@5.6.7.8:8000", host: "", state: "ok" };
     const st: P = { url: "http://u:p@1.2.3.4:8000", host: "", state: "down", reason: STALL, stalled: true };
@@ -251,7 +248,6 @@ test("причины по тексту проверки: отказ, замир�
       m.causeOf(pool[i], { canAddSpare, ...m.stallContext(pool, i, opts) }).action;
     return {
       denied: of("Прокси отказал в доступе (403)").text,
-      deniedIp: of("Прокси отказал в доступе (403)", "203.0.113.5").text,
       deniedLabel: m.causeLabel("Прокси отказал в доступе (403)"),
       bad407: of("Прокси не принял логин или пароль").action,
       silent: of("Порт открыт, но прокси молчит: сервер завис или ваш провайдер не пропускает к нему данные").text,
@@ -268,9 +264,6 @@ test("причины по тексту проверки: отказ, замир�
     };
   });
   expect(r.denied).toBe("Прокси отказал в доступе. Проверьте в кабинете продавца оплату и список разрешённых IP.");
-  expect(r.deniedIp).toBe(
-    "Прокси отказал в доступе. Проверьте в кабинете продавца оплату и список разрешённых IP. Ваш IP сейчас 203.0.113.5.",
-  );
   expect(r.deniedLabel).toBe("Нет доступа");
   expect(r.bad407).toBe("replace");
   // «Молчит» и «порт закрыт» - честно про оба варианта, без одного «попросите новый IP».
