@@ -140,12 +140,25 @@ pub fn chime() {
             return;
         }
     }
-    let _ = std::process::Command::new("/usr/bin/afplay")
-        .arg(&path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    // macOS - afplay; Linux - paplay (PulseAudio и PipeWire в Ubuntu), без
+    // него - aplay (ALSA).
+    let players: &[&str] = if cfg!(target_os = "macos") { &["/usr/bin/afplay"] } else { &["paplay", "pw-play", "aplay"] };
+    for player in players {
+        let spawned = std::process::Command::new(player)
+            .arg(&path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        if let Ok(child) = spawned {
+            // Дождаться в фоне: без этого завершённый плеер висел бы «зомби».
+            std::thread::spawn(move || {
+                let mut child = child;
+                let _ = child.wait();
+            });
+            return;
+        }
+    }
 }
 
 #[cfg(test)]

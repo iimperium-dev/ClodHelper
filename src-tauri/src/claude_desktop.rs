@@ -2,7 +2,11 @@
 //! every launch.
 //!   - Windows: всё делает сама программа (без PowerShell); ярлык «Claude
 //!     Desktop (proxy)» запускает Clod Helper с флагом LAUNCH_FLAG;
-//!   - macOS: sh-лаунчер, общий с ярлыком.
+//!   - macOS: sh-лаунчер, общий с ярлыком;
+//!   - Linux: как Windows - всё делает сама программа, ярлык .desktop
+//!     запускает Clod Helper с флагом LAUNCH_FLAG. Официальная бета для
+//!     Linux (пакет claude-desktop) штатной политики прокси не имеет: прокси
+//!     задаёт флаг запуска и переменные окружения.
 
 use std::{
     path::PathBuf,
@@ -18,7 +22,7 @@ use crate::apps::{AppProfile, LaunchKind};
 pub const PROFILE_ID: &str = "claude-desktop";
 pub const PROXY_PORT: u16 = 8890;
 /// macOS: exe_path - путь к бандлу `Claude.app`.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 const LAUNCHER: &str = include_str!("../resources/claude-desktop-launch.sh");
 static INSTALL_CACHE: Mutex<Option<(Instant, Option<Installation>)>> = Mutex::new(None);
 
@@ -29,17 +33,17 @@ pub struct Installation {
     pub kind: LaunchKind,
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 const DETECT_ARGS: &str = "--detect-only";
 
 /// Порт зашит в sh-лаунчер (8890), как и в его проверке /healthz.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn launch_args() -> String {
     String::new()
 }
 
 /// macOS: тот же лаунчер, что у ярлыка, - через stdin, без временных файлов.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn run_script(arguments: &str) -> Result<String, String> {
     use std::io::Write;
     use std::process::Stdio;
@@ -69,11 +73,22 @@ fn run_script(arguments: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 pub fn detect_fresh() -> Result<Option<Installation>, String> {
     let json = run_script(DETECT_ARGS)?;
     serde_json::from_str(&json)
         .map_err(|e| format!("Не удалось определить установку Claude Desktop: {e}"))
+}
+
+/// Linux: пакет claude-desktop (apt-репозиторий Anthropic) - его ярлык в
+/// меню или команда claude-desktop. Claude Code CLI (`claude`) - не он.
+#[cfg(target_os = "linux")]
+pub fn detect_fresh() -> Result<Option<Installation>, String> {
+    let exe = crate::linux::find_program(
+        &["claude-desktop.desktop", "com.anthropic.claude-desktop.desktop", "com.anthropic.Claude.desktop"],
+        &["/usr/bin/claude-desktop", "/usr/lib/claude-desktop/claude-desktop", "/opt/Claude/claude-desktop"],
+    );
+    Ok(exe.map(|p| Installation { exe_path: p.to_string_lossy().to_string(), app_id: None, kind: LaunchKind::ExeFlag }))
 }
 
 /// Windows: та же логика, что Resolve-ClaudeDesktopInstallation прежнего
@@ -173,7 +188,14 @@ pub fn preset() -> AppProfile {
             }),
         exe_path: installation.as_ref().map(|i| i.exe_path.clone()),
         app_id: installation.and_then(|i| i.app_id),
-        process_names: vec![if cfg!(target_os = "windows") { "Claude.exe" } else { "Claude" }.into()],
+        process_names: vec![if cfg!(target_os = "windows") {
+            "Claude.exe"
+        } else if cfg!(target_os = "linux") {
+            "claude-desktop"
+        } else {
+            "Claude"
+        }
+        .into()],
         enabled: false,
         builtin: true,
         hidden: false,
@@ -182,7 +204,7 @@ pub fn preset() -> AppProfile {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 pub fn launch() -> Result<(), String> {
     // The launcher checks the bridge and rejects existing Desktop processes:
     // Electron's single-instance handoff would otherwise ignore the proxy flag.
@@ -191,7 +213,7 @@ pub fn launch() -> Result<(), String> {
 
 /// Флаг командной строки: ярлык «Claude Desktop (proxy)» запускает Clod
 /// Helper без окна, он проверяет мост и политику и открывает Claude Desktop.
-#[cfg(target_os = "windows")]
+#[cfg(not(target_os = "macos"))]
 pub const LAUNCH_FLAG: &str = "--launch-claude-desktop";
 
 /// Windows: запуск Claude Desktop через мост - перенос
@@ -262,9 +284,60 @@ pub fn launch() -> Result<(), String> {
     Ok(())
 }
 
+/// Linux: запуск Claude Desktop через строгий вход моста - те же проверки и
+/// тексты, что на Windows, кроме политики (её у бета-версии для Linux нет).
+#[cfg(target_os = "linux")]
+pub fn launch() -> Result<(), String> {
+    let installation = detect_fresh()?.ok_or_else(|| {
+        "Claude Desktop не найден. Установите его по инструкции на claude.ai/download (пакет claude-desktop).".to_string()
+    })?;
+    if running() {
+        return Err("Claude Desktop уже запущен. Полностью закройте его (меню Claude - Выход), затем снова запустите через Clod Helper или ярлык Claude Desktop (proxy). Это нужно, чтобы приложение применило прокси.".into());
+    }
+    if !bridge_ready(PROXY_PORT, Duration::from_millis(4000)) {
+        return Err(format!(
+            "Мост Claude на 127.0.0.1:{PROXY_PORT} не подтвердил работу без DIRECT. Откройте Clod Helper - Приложения - Claude Desktop - «Подключить»."
+        ));
+    }
+    let proxy = format!("http://127.0.0.1:{PROXY_PORT}");
+    let mut cmd = Command::new(&installation.exe_path);
+    cmd.arg(format!("--proxy-server={proxy}"))
+        // WebRTC мимо прокси: на Linux нет запрета UDP (leak_guard), флаг -
+        // единственная защита.
+        .arg("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
+        .env("HTTP_PROXY", &proxy)
+        .env("HTTPS_PROXY", &proxy)
+        .env("ALL_PROXY", &proxy)
+        .env("NO_PROXY", crate::env_proxy::NO_PROXY_LOCAL)
+        .env(crate::env_proxy::NODE_KEY, "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("Не удалось запустить Claude Desktop: {e}"))?;
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(750) {
+        match child.try_wait() {
+            Ok(Some(status)) if !status.success() => {
+                return Err(format!(
+                    "Claude Desktop завершился при запуске (код {}). Полностью закройте Claude и повторите запуск.",
+                    status.code().unwrap_or(-1)
+                ));
+            }
+            Ok(Some(_)) | Err(_) => return Ok(()),
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    crate::linux::reap(child);
+    Ok(())
+}
+
 /// Мост Claude отвечает и подтверждает режим без DIRECT - как
 /// Test-ClaudeDesktopBridge: попытки до `timeout`, каждая не дольше 700 мс.
-#[cfg(target_os = "windows")]
+#[cfg(not(target_os = "macos"))]
 fn bridge_ready(port: u16, timeout: Duration) -> bool {
     let started = Instant::now();
     loop {
@@ -283,7 +356,7 @@ fn bridge_ready(port: u16, timeout: Duration) -> bool {
 }
 
 /// Ответ /healthz моста (тело при коде 2xx); None - мост не ответил.
-#[cfg(target_os = "windows")]
+#[cfg(not(target_os = "macos"))]
 fn healthz(port: u16, timeout: Duration) -> Option<String> {
     use std::io::{Read, Write};
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
@@ -339,16 +412,20 @@ fn policy_ready() -> bool {
 
 /// Режим ярлыка: `args` - аргументы после имени программы. None - обычный
 /// запуск. Ошибка - в окне сообщения (у ярлыка нет другого способа сказать).
-#[cfg(target_os = "windows")]
+#[cfg(not(target_os = "macos"))]
 pub fn launch_cli(args: &[String]) -> Option<i32> {
     if args.first().map(String::as_str) != Some(LAUNCH_FLAG) {
         return None;
     }
+    #[cfg(target_os = "windows")]
     crate::win::allow_foreground();
     Some(match launch() {
         Ok(()) => 0,
         Err(message) => {
+            #[cfg(target_os = "windows")]
             crate::win::message_box("Claude Desktop - прокси", &message);
+            #[cfg(target_os = "linux")]
+            crate::linux::message_box("Claude Desktop - прокси", &message);
             1
         }
     })
@@ -410,7 +487,12 @@ pub fn running() -> bool {
     {
         !running_pids().is_empty()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        let Some(i) = detect() else { return false };
+        !crate::apps::program_pids(std::path::Path::new(&i.exe_path)).is_empty()
+    }
+    #[cfg(target_os = "macos")]
     {
         let Some(i) = detect() else { return false };
         let app = i.exe_path.trim_end_matches('/');
@@ -434,20 +516,23 @@ pub fn focus() -> Result<(), String> {
         }
         None => Command::new(&i.exe_path),
     };
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     let mut cmd = {
         let mut c = Command::new("/usr/bin/open");
         c.arg(&i.exe_path);
         c
     };
+    // Linux: повторный запуск Electron отдаёт открытому окну и выходит.
+    #[cfg(target_os = "linux")]
+    let mut cmd = Command::new(&i.exe_path);
     cmd.spawn()
         .map(|_| ())
         .map_err(|e| format!("Не удалось открыть Claude Desktop: {e}"))
 }
 
 /// macOS: install a stable launcher script for the .app shortcut wrapper.
-/// Windows такого файла больше не нужно: ярлык запускает сам Clod Helper.
-#[cfg(not(target_os = "windows"))]
+/// Windows и Linux такого файла не нужно: ярлык запускает сам Clod Helper.
+#[cfg(target_os = "macos")]
 pub fn install_launcher() -> Result<PathBuf, String> {
     let dir = dirs::data_local_dir()
         .ok_or_else(|| "Не найдена папка LOCALAPPDATA".to_string())?

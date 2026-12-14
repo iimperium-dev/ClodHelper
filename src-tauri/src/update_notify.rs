@@ -305,7 +305,8 @@ fn corner(app: &AppHandle) -> (f64, f64) {
     let (ax, ay) = (area.position.x as f64 / scale, area.position.y as f64 / scale);
     let (aw, ah) = (area.size.width as f64 / scale, area.size.height as f64 / scale);
     let x = ax + aw - TOAST_W - MARGIN;
-    let y = if cfg!(target_os = "macos") { ay + MARGIN } else { ay + ah - TOAST_H - MARGIN };
+    // Windows - над панелью задач (снизу), macOS и Linux - под верхней панелью.
+    let y = if cfg!(target_os = "windows") { ay + ah - TOAST_H - MARGIN } else { ay + MARGIN };
     (x, y)
 }
 

@@ -7,8 +7,9 @@
 //! - `.lnk` на рабочем столе → `<Имя> (proxy).app` со sh-скриптом внутри;
 //! - Mark of the Web → атрибут `com.apple.quarantine`.
 
-// На Windows модуль компилируется только в тестах - остальное там не нужно.
-#![cfg_attr(target_os = "windows", allow(dead_code))]
+// На Windows модуль компилируется только в тестах, на Linux из него
+// берутся только общие помощники (PATH, права файлов) - остальное там не нужно.
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

@@ -25,6 +25,9 @@ mod firewall;
 // юнит-тестами, а реальный прогон на macOS доступен только в CI.
 #[cfg(any(not(target_os = "windows"), test))]
 mod macos;
+// Linux: systemd --user, окружение сессии, ярлыки .desktop. В тестах - на любой ОС.
+#[cfg(any(target_os = "linux", test))]
+mod linux;
 // Разбор ярлыков .lnk: нужен на Windows, тесты - на любой ОС.
 #[cfg(any(target_os = "windows", test))]
 mod lnk;
@@ -66,8 +69,17 @@ mod wincom;
 mod fwrule;
 
 use tauri::{
-    tray::{MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    tray::TrayIconBuilder,
     Manager, WindowEvent,
+};
+
+/// Название системы для текстов («Windows не дала…», отчёт диагностики).
+pub(crate) const OS_NAME: &str = if cfg!(target_os = "windows") {
+    "Windows"
+} else if cfg!(target_os = "macos") {
+    "macOS"
+} else {
+    "Linux"
 };
 
 /// Служебные CLI-режимы, которые отрабатывают и выходят без GUI
@@ -84,13 +96,20 @@ pub fn cli_mode() -> Option<i32> {
             return Some(code);
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    // Linux: ярлык Claude Desktop запускает Clod Helper без окна.
+    #[cfg(target_os = "linux")]
+    {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if let Some(code) = claude_desktop::launch_cli(&args) {
+            return Some(code);
+        }
+    }
+    #[cfg(target_os = "macos")]
     {
         let args: Vec<String> = std::env::args().collect();
         if let Some(code) = env_proxy::apply_env_cli(&args) {
             return Some(code);
         }
-        #[cfg(target_os = "macos")]
         if let Some(code) = autostart::login_item_cli(&args) {
             return Some(code);
         }
@@ -106,6 +125,26 @@ pub fn run() {
     // Первой строкой: set_var безопасен, пока других потоков нет.
     #[cfg(not(target_os = "windows"))]
     macos::init_path_env();
+    // Linux: WebKitGTK с DMA-BUF на части видеокарт (NVIDIA, виртуальные
+    // машины) рисует пустое окно. Тот же рецепт, что у других программ на
+    // Tauri; человек может переопределить переменную сам.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    }
+    // Linux под Wayland: окно не может само выбрать место на экране, и
+    // уведомление в углу появлялось бы посреди экрана. Через XWayland место
+    // соблюдается. Только если XWayland есть (DISPLAY задан); свой
+    // GDK_BACKEND человека не трогаем. После запуска GTK переменная
+    // убирается (setup) - запускаемым программам она не передаётся.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && std::env::var_os("DISPLAY").is_some()
+        && std::env::var_os("GDK_BACKEND").is_none()
+    {
+        std::env::set_var("GDK_BACKEND", "x11");
+        std::env::set_var("CLOD_SET_GDK_BACKEND", "1");
+    }
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -142,7 +181,8 @@ pub fn run() {
     let builder = tauri::Builder::default();
     // Одна копия: второй запуск сразу выходит, а запущенная показывает окно
     // (кроме тихого автозапуска --tray). Плагин должен стоять первым.
-    #[cfg(target_os = "windows")]
+    // macOS сам не запускает вторую копию (LaunchServices).
+    #[cfg(not(target_os = "macos"))]
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
         if !args.iter().any(|a| a == "--tray") {
             show_main_window(app);
@@ -151,9 +191,10 @@ pub fn run() {
     // Ссылки clodhelper:// со страницы покупки. Вторая копия, открытая
     // ссылкой, передаёт её сюда через single-instance (фича deep-link).
     let builder = builder.plugin(tauri_plugin_deep_link::init());
-    // Автозапуск: на Windows - плагин (ключ Run), на macOS - SMAppService
-    // (src/autostart.rs); плагин там больше не регистрируется.
-    #[cfg(target_os = "windows")]
+    // Автозапуск: на Windows - плагин (ключ Run), на Linux - он же (ярлык в
+    // ~/.config/autostart), на macOS - SMAppService (src/autostart.rs);
+    // плагин там больше не регистрируется.
+    #[cfg(not(target_os = "macos"))]
     let builder = builder.plugin(tauri_plugin_autostart::init(
         tauri_plugin_autostart::MacosLauncher::LaunchAgent,
         Some(vec!["--tray"]),
@@ -326,6 +367,12 @@ pub fn run() {
             restore::restore_run,
         ])
         .setup(|app| {
+            // GTK уже запущен - x11 для своих окон больше не нужен (см. main).
+            #[cfg(target_os = "linux")]
+            if std::env::var_os("CLOD_SET_GDK_BACKEND").is_some() {
+                std::env::remove_var("GDK_BACKEND");
+                std::env::remove_var("CLOD_SET_GDK_BACKEND");
+            }
             // PATH из login-шелла - в фоне; запуски node/npm ждут его барьер.
             #[cfg(not(target_os = "windows"))]
             macos::spawn_path_resolver();
@@ -404,7 +451,7 @@ pub fn run() {
             if !restore::is_off() {
                 std::thread::spawn(|| {
                     env_proxy::ensure_node_flag();
-                    #[cfg(not(target_os = "windows"))]
+                    #[cfg(target_os = "macos")]
                     env_proxy::migrate_legacy_agent();
                 });
             }
@@ -438,6 +485,15 @@ pub fn run() {
         .on_window_event(|window, event| {
             match event {
                 WindowEvent::CloseRequested { api, .. } => {
+                    // Linux без значка у часов («чистый» GNOME без расширения
+                    // AppIndicator): спрятанное окно было бы не вернуть. Там
+                    // крестик закрывает программу, мост работает дальше
+                    // (служба systemd), а открыть её снова - из меню программ.
+                    #[cfg(target_os = "linux")]
+                    if window.label() == "main" && !linux::tray_available() {
+                        window.app_handle().exit(0);
+                        return;
+                    }
                     // Close-to-tray: крестик прячет окно, не закрывает приложение.
                     // Полный выход - только через меню трея "Выход".
                     api.prevent_close();
@@ -501,9 +557,28 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<monitor::TrayHandles> {
         .icon_as_template(true);
     #[cfg(not(target_os = "macos"))]
     let builder = builder.icon(app.default_window_icon().unwrap().clone());
-    let tray = builder
-        .tooltip("Clod Helper")
-        .on_tray_icon_event(|tray, event| match event {
+    // Linux: значок у часов (AppIndicator) не сообщает программе о щелчке -
+    // только показывает меню. Поэтому там короткое нативное меню, а попап
+    // недоступен; всё остальное - в главном окне.
+    #[cfg(target_os = "linux")]
+    let builder = {
+        use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+        let open = MenuItem::with_id(app, "open", "Открыть Clod Helper", true, None::<&str>)?;
+        let quit = MenuItem::with_id(app, "quit", "Выйти из Clod Helper", true, None::<&str>)?;
+        let menu = Menu::with_items(app, &[&open, &PredefinedMenuItem::separator(app)?, &quit])?;
+        builder
+            .menu(&menu)
+            .on_menu_event(|app, event| match event.id.as_ref() {
+                "open" => show_main_window(app),
+                "quit" => app.exit(0),
+                _ => {}
+            })
+    };
+    let builder = builder.tooltip("Clod Helper");
+    #[cfg(not(target_os = "linux"))]
+    use tauri::tray::{MouseButtonState, TrayIconEvent};
+    #[cfg(not(target_os = "linux"))]
+    let builder = builder.on_tray_icon_event(|tray, event| match event {
             #[cfg(target_os = "windows")]
             TrayIconEvent::DoubleClick {
                 button: tauri::tray::MouseButton::Left,
@@ -517,7 +592,7 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<monitor::TrayHandles> {
                 rect,
                 ..
             } => show_tray_popup(tray.app_handle(), position.x, position.y, rect),
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(target_os = "macos")]
             TrayIconEvent::Click {
                 button_state: MouseButtonState::Up,
                 position,
@@ -525,8 +600,8 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<monitor::TrayHandles> {
                 ..
             } => show_tray_popup(tray.app_handle(), position.x, position.y, rect),
             _ => {}
-        })
-        .build(app)?;
+        });
+    let tray = builder.build(app)?;
 
     Ok(monitor::TrayHandles { tray })
 }
@@ -644,6 +719,7 @@ fn mac_show_panel(win: &tauri::WebviewWindow) {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn show_tray_popup(app: &tauri::AppHandle, cx: f64, cy: f64, icon: tauri::Rect) {
     // Окно объявлено в tauri.conf.json и создаётся при старте; если его нет
     // (создание упало) - создаём на лету, иначе клик по трею «молчит».
@@ -777,7 +853,7 @@ fn setup_deep_link(app: &tauri::AppHandle) {
     // или программу перенесли. Отладочная сборка запись не трогает, чтобы не
     // перехватить ссылки у установленной программы (CLOD_DEEPLINK_REGISTER=1
     // - зарегистрировать и её). На macOS схема живёт в Info.plist.
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     if !cfg!(debug_assertions) || std::env::var("CLOD_DEEPLINK_REGISTER").is_ok_and(|v| v == "1") {
         if let Err(e) = dl.register_all() {
             tracing::warn!("deep-link: регистрация схемы: {e}");

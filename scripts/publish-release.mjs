@@ -244,7 +244,7 @@ async function publish(tag, opts) {
   const built = await builtSums(tok, tag, commit);
   const assets = new Map();
   for (const a of rel.assets) {
-    if (/\.(exe|dmg)$/i.test(a.name)) assets.set(a.name, sha256(await asset(tok, a)));
+    if (/\.(exe|dmg|deb)$/i.test(a.name)) assets.set(a.name, sha256(await asset(tok, a)));
   }
   const sumsAsset = byName("SHA256SUMS.txt");
   const sumsTxt = sumsAsset ? (await asset(tok, sumsAsset)).toString("utf8") : undefined;

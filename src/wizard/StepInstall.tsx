@@ -8,7 +8,7 @@ import { WizardReport } from "./WizardReport";
 import { openWindowsSecurity, wizardInstall } from "../lib/api";
 import type { WizardInstallResult } from "../lib/types";
 import { cn } from "../lib/cn";
-import { isMac } from "../lib/platform";
+import { isMac, isLinux, isWindows } from "../lib/platform";
 import { AV_HINT } from "../lib/winSecurity";
 
 interface Props {
@@ -34,7 +34,9 @@ const PHASES: { id: string; label: string }[] = [
     id: "claude",
     label: isMac
       ? "Подключаю Claude Desktop - macOS спросит пароль"
-      : "Подключаю Claude Desktop - Windows спросит разрешение",
+      : isLinux
+        ? "Подключаю Claude Desktop"
+        : "Подключаю Claude Desktop - Windows спросит разрешение",
   },
   { id: "test", label: "Проверяю соединение настоящим запросом" },
 ];
@@ -238,7 +240,7 @@ export function StepInstall({ proxyUrl, onBack, onDone }: Props) {
           >
             <p>{error}</p>
             {/* Антивирус или Smart App Control не дали записать или запустить мост: сразу в «Безопасность Windows». */}
-            {!isMac && AV_HINT.test(error) && (
+            {isWindows && AV_HINT.test(error) && (
               <Button
                 size="sm"
                 variant="secondary"

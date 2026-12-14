@@ -36,11 +36,15 @@ import {
 import { useStatus } from "../lib/status";
 import type { BrowserProxyExtensions, BypassApp, SitesScope, SeenHost, SiteEntry, SitesStatus } from "../lib/types";
 import { fadeInUp, staggerContainer } from "../lib/motion";
-import { isMac } from "../lib/platform";
+import { isMac, isLinux, osName } from "../lib/platform";
 import { cn } from "../lib/cn";
 
 /** Кто берёт системные настройки прокси (для подписей «Во всех браузерах»). */
-const BROWSERS = isMac ? "Chrome, Safari, Edge, Firefox и другие" : "Chrome, Edge, Firefox и другие";
+const BROWSERS = isMac
+  ? "Chrome, Safari, Edge, Firefox и другие"
+  : isLinux
+    ? "Chrome, Chromium, Firefox и другие"
+    : "Chrome, Edge, Firefox и другие";
 
 /** Вход сайтов моста (mirror tasks::SITES_PORT). */
 const SITES_SERVER = "127.0.0.1:8887";
@@ -810,8 +814,8 @@ export function Sites({ onOpenApps }: { onOpenApps: () => void }) {
             {!pac.enabled && pac.foreign && (
               <p className="px-4 py-2.5 text-[11px] leading-snug text-vb-warn">
                 {pac.foreign.startsWith("прокси ")
-                  ? `В ${isMac ? "macOS" : "Windows"} уже задан ${pac.foreign}. Сайты из списка пойдут через Clod Helper, остальные - через него, как раньше. Выключение вернёт всё как было`
-                  : `В ${isMac ? "macOS" : "Windows"} уже задан ${pac.foreign}. Включение заменит его, выключение - вернёт как было`}
+                  ? `В ${osName} уже задан ${pac.foreign}. Сайты из списка пойдут через Clod Helper, остальные - через него, как раньше. Выключение вернёт всё как было`
+                  : `В ${osName} уже задан ${pac.foreign}. Включение заменит его, выключение - вернёт как было`}
               </p>
             )}
           </div>
@@ -819,7 +823,8 @@ export function Sites({ onOpenApps }: { onOpenApps: () => void }) {
             Каждый браузер перед каждым запросом спрашивает, идти ли через прокси, - это несколько
             миллисекунд на запрос. Не нужно в каждом браузере - выберите «Только в выбранных»
           </p>
-          <BypassCard />
+          {/* Linux: мост пока не умеет пропускать программы мимо себя. */}
+          {!isLinux && <BypassCard />}
             </>
           ) : (
             <>

@@ -61,8 +61,8 @@ pub async fn claude_proxy_enable(app: AppHandle) -> Result<crate::claude_proxy::
     }
     crate::claude_proxy::check_bridge().await?;
     let policy = tokio::task::spawn_blocking(|| {
-        // macOS: лаунчер для ярлыка; на Windows ярлык запускает сам Clod Helper.
-        #[cfg(not(target_os = "windows"))]
+        // macOS: лаунчер для ярлыка; на Windows и Linux ярлык запускает сам Clod Helper.
+        #[cfg(target_os = "macos")]
         crate::claude_desktop::install_launcher()?;
         crate::claude_policy::enable()
     }).await.map_err(|e| e.to_string())??;
@@ -124,9 +124,10 @@ pub(crate) fn resolve_resource(app: &AppHandle, name: &str) -> Result<std::path:
 /// сбои без скриншотов. Размер ограничен: при 512 КБ файл начинается заново.
 #[tauri::command]
 pub fn ui_log(level: String, message: String) {
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     let dir = dirs::home_dir().map(|h| h.join("Library/Logs/ClodHelper"));
-    #[cfg(target_os = "windows")]
+    // Windows: %LOCALAPPDATA%\ClodHelper, Linux: ~/.local/share/ClodHelper.
+    #[cfg(not(target_os = "macos"))]
     let dir = dirs::data_local_dir().map(|d| d.join("ClodHelper"));
     let Some(dir) = dir else { return };
     let _ = std::fs::create_dir_all(&dir);

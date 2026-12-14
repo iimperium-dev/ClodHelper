@@ -158,8 +158,7 @@ pub fn builtin_presets() -> Vec<AppProfile> {
             id: TELEGRAM_ID.into(),
             name: "Telegram".into(),
             kind: LaunchKind::ExeFlag,
-            exe_path: crate::macos::find_app(&["Telegram.app", "Telegram Desktop.app"])
-                .map(|p| p.to_string_lossy().to_string()),
+            exe_path: find_telegram_exe().map(|p| p.to_string_lossy().to_string()),
             app_id: None,
             process_names: vec!["Telegram".into()],
             enabled: false,
@@ -223,23 +222,63 @@ fn windsurf_name(exe: Option<&Path>) -> &'static str {
     // Разбор без учёта ОС: «C:\…\Windsurf.exe», «/Applications/Windsurf.app».
     let path = exe.map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let leaf = path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("");
-    if leaf == "windsurf.exe" || leaf == "windsurf.app" {
+    if leaf == "windsurf.exe" || leaf == "windsurf.app" || leaf == "windsurf" {
         "Windsurf"
     } else {
         "Devin Desktop"
     }
 }
 
-/// Cursor на macOS - обычный бандл.
+/// Программа на macOS (бандл в «Программах») или на Linux (по ярлыку
+/// .desktop из пакета или snap, иначе по известным путям).
+#[cfg(not(target_os = "windows"))]
+fn find_native(mac: &[&str], linux_desktop_ids: &[&str], linux_paths: &[&str]) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (linux_desktop_ids, linux_paths);
+        crate::macos::find_app(mac)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = mac;
+        crate::linux::find_program(linux_desktop_ids, linux_paths)
+    }
+}
+
+/// Cursor на macOS - обычный бандл; на Linux - пакет .deb (/usr/share/cursor).
 #[cfg(not(target_os = "windows"))]
 pub fn find_cursor_exe() -> Option<PathBuf> {
-    crate::macos::find_app(&["Cursor.app"])
+    find_native(&["Cursor.app"], &["cursor.desktop"], &["/usr/share/cursor/cursor", "/opt/Cursor/cursor"])
+}
+
+/// Telegram на macOS - бандл; на Linux - пакет telegram-desktop (apt, snap)
+/// или своя распаковка с сайта (ярлык org.telegram.desktop._….desktop).
+#[cfg(not(target_os = "windows"))]
+pub fn find_telegram_exe() -> Option<PathBuf> {
+    let found = find_native(
+        &["Telegram.app", "Telegram Desktop.app"],
+        &["org.telegram.desktop.desktop", "telegram-desktop_telegram-desktop.desktop", "telegramdesktop.desktop"],
+        &["/usr/bin/telegram-desktop", "/snap/bin/telegram-desktop"],
+    );
+    #[cfg(target_os = "linux")]
+    let found = found.or_else(|| {
+        crate::linux::desktop_entries()
+            .into_iter()
+            .filter_map(|e| crate::linux::exec_program(&e.exec))
+            .map(PathBuf::from)
+            .find(|p| p.file_name().is_some_and(|n| n == "Telegram" || n == "telegram-desktop") && p.is_file())
+    });
+    found
 }
 
 /// Windsurf на macOS: после переименования - Devin.app.
 #[cfg(not(target_os = "windows"))]
 pub fn find_windsurf_exe() -> Option<PathBuf> {
-    crate::macos::find_app(&["Devin.app", "Windsurf.app"])
+    find_native(
+        &["Devin.app", "Windsurf.app"],
+        &["devin.desktop", "windsurf.desktop"],
+        &["/usr/share/devin/devin", "/usr/share/windsurf/windsurf"],
+    )
 }
 
 /// Cursor на Windows: установка для пользователя
@@ -326,13 +365,13 @@ fn cached_detect(id: &'static str, detect: impl FnOnce() -> Option<PathBuf>) -> 
 /// На Mac Codex поставляется внутри десктопного ChatGPT.app.
 #[cfg(not(target_os = "windows"))]
 fn find_codex_app() -> Option<PathBuf> {
-    crate::macos::find_app(&["Codex.app", "ChatGPT.app"])
+    find_native(&["Codex.app", "ChatGPT.app"], &["codex.desktop", "chatgpt.desktop"], &[])
 }
 
 /// Antigravity на macOS - обычный бандл в /Applications.
 #[cfg(not(target_os = "windows"))]
 pub fn find_antigravity_exe() -> Option<PathBuf> {
-    crate::macos::find_app(&["Antigravity.app"])
+    find_native(&["Antigravity.app"], &["antigravity.desktop"], &["/usr/share/antigravity/antigravity"])
 }
 
 /// Antigravity на Windows - установка Electron для пользователя (обычно в
@@ -631,7 +670,8 @@ fn is_telegram_exe_name(p: &Path) -> bool {
 
 #[cfg(not(target_os = "windows"))]
 pub fn find_vscode_exe() -> Option<PathBuf> {
-    crate::macos::find_app(&["Visual Studio Code.app"])
+    // Linux: пакет Microsoft (/usr/share/code) или snap (code_code.desktop).
+    find_native(&["Visual Studio Code.app"], &["code.desktop", "code_code.desktop"], &["/usr/share/code/code"])
 }
 
 #[cfg(target_os = "windows")]
@@ -767,8 +807,10 @@ pub fn desktop_dir() -> Option<PathBuf> {
 /// Расширение ярлыка: `.lnk` на Windows, `.app`-обёртка на macOS.
 #[cfg(target_os = "windows")]
 pub const SHORTCUT_EXT: &str = "lnk";
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 pub const SHORTCUT_EXT: &str = "app";
+#[cfg(target_os = "linux")]
+pub const SHORTCUT_EXT: &str = "desktop";
 
 pub(crate) fn desktop_shortcut_path(name: &str) -> Option<PathBuf> {
     Some(desktop_dir()?.join(format!("{name} (proxy).{SHORTCUT_EXT}")))
@@ -895,6 +937,7 @@ const WEBRTC_FLAGS: [&str; 2] = [
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
 ];
 /// Те же флаги одной строкой - для ярлыков и команд оболочки.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 const WEBRTC_GUARD: &str =
     "--webrtc-ip-handling-policy=disable_non_proxied_udp --force-webrtc-ip-handling-policy=disable_non_proxied_udp";
 
@@ -921,7 +964,7 @@ fn local_proxy_url() -> String {
 /// Приложение уже открыто мимо моста: настройки прокси применяются только при
 /// старте, поэтому закрываем его штатно (как Cmd+Q - с вопросами о
 /// несохранённом) и запускаем заново через мост.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 pub fn relaunch(p: &AppProfile) -> Result<(), String> {
     let (installed, location) = profile_installed(p);
     if !installed {
@@ -960,6 +1003,104 @@ pub fn relaunch(p: &AppProfile) -> Result<(), String> {
         }
     }
     launch(p)
+}
+
+/// Linux: закрыть программу сигналом SIGTERM - Chromium и Electron на него
+/// сохраняют сессию и выходят штатно (как при выключении компьютера).
+/// Сигнал - только главному процессу: вкладки и помощники закрывает он сам,
+/// а убитые по отдельности вкладки браузер считал бы упавшими. Кто не вышел
+/// за 8 с - завершаем. Трогаем только процессы этой программы (по файлу).
+#[cfg(target_os = "linux")]
+pub fn relaunch(p: &AppProfile) -> Result<(), String> {
+    use std::time::{Duration, Instant};
+    let exe = if p.id == crate::claude_desktop::PROFILE_ID {
+        crate::claude_desktop::detect().map(|i| i.exe_path)
+    } else {
+        profile_installed(p).1
+    };
+    let Some(exe) = exe else { return launch(p) };
+    let running = program_pids(Path::new(&exe));
+    if running.is_empty() {
+        return launch(p);
+    }
+    let not_closed = || format!("{} не закрылся - закройте его и нажмите «Открыть»", p.name);
+    let wait = |secs: u64| -> Vec<u32> {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        loop {
+            let left = alive_pids(&running.iter().map(|(pid, _)| *pid).collect::<Vec<_>>());
+            if left.is_empty() || Instant::now() >= deadline {
+                return left;
+            }
+            std::thread::sleep(Duration::from_millis(400));
+        }
+    };
+    let roots: Vec<u32> = running
+        .iter()
+        .filter(|(_, parent)| !parent.is_some_and(|pp| running.iter().any(|(pid, _)| *pid == pp)))
+        .map(|(pid, _)| *pid)
+        .collect();
+    signal_pids(&roots, sysinfo::Signal::Term);
+    let left = wait(8);
+    if !left.is_empty() {
+        kill_pids(&left);
+        if !wait(3).is_empty() {
+            return Err(not_closed());
+        }
+    }
+    if crate::browser_ext::is_chromium_browser(&exe) && matches!(p.kind, LaunchKind::ExeFlag | LaunchKind::Custom) {
+        return launch_exe(p, &["--restore-last-session"]);
+    }
+    launch(p)
+}
+
+/// Linux: процессы программы `exe` - (PID, PID родителя). Свой файл у
+/// процесса совпадает с файлом программы (ссылки раскрываем: /usr/bin/code
+/// ведёт в /usr/share/code); snap-обёртка /snap/bin/<имя> - процессы из
+/// /snap/<имя>/.
+#[cfg(target_os = "linux")]
+pub(crate) fn program_pids(exe: &Path) -> Vec<(u32, Option<u32>)> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let real = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let snap = exe
+        .strip_prefix("/snap/bin")
+        .ok()
+        .and_then(|n| n.to_str())
+        .map(|n| format!("/snap/{}/", n.split('.').next().unwrap_or(n)));
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::new().with_exe(UpdateKind::OnlyIfNotSet),
+    );
+    let me = std::process::id();
+    sys.processes()
+        .iter()
+        .filter(|(pid, _)| pid.as_u32() != me)
+        .filter(|(_, proc)| {
+            let Some(pe) = proc.exe() else { return false };
+            let pe_str = pe.to_string_lossy();
+            let pe_str = pe_str.trim_end_matches(" (deleted)");
+            Path::new(pe_str) == real || snap.as_deref().is_some_and(|s| pe_str.starts_with(s))
+        })
+        .map(|(pid, proc)| (pid.as_u32(), proc.parent().map(|p| p.as_u32())))
+        .collect()
+}
+
+/// Послать сигнал процессам (Linux).
+#[cfg(target_os = "linux")]
+pub(crate) fn signal_pids(pids: &[u32], signal: sysinfo::Signal) {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    if pids.is_empty() {
+        return;
+    }
+    let list: Vec<Pid> = pids.iter().map(|p| Pid::from_u32(*p)).collect();
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&list), true, ProcessRefreshKind::new());
+    for pid in pids {
+        if let Some(proc) = sys.process(Pid::from_u32(*pid)) {
+            let _ = proc.kill_with(signal);
+        }
+    }
 }
 
 /// Windows: закрыть так же, как Windows закрывает программы для обновления
@@ -1068,7 +1209,7 @@ pub(crate) fn pids_where(image: &str, path_ok: impl Fn(&str) -> bool) -> Vec<u32
 
 /// Какие из этих PID ещё живы. Обновляет только их - без снимка всех
 /// процессов системы и без путей к exe.
-#[cfg(target_os = "windows")]
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn alive_pids(pids: &[u32]) -> Vec<u32> {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
     if pids.is_empty() {
@@ -1080,7 +1221,7 @@ pub(crate) fn alive_pids(pids: &[u32]) -> Vec<u32> {
     pids.iter().copied().filter(|p| sys.process(Pid::from_u32(*p)).is_some()).collect()
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn kill_pids(pids: &[u32]) {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
     if pids.is_empty() {
@@ -1182,7 +1323,7 @@ fn launch_exe(p: &AppProfile, extra: &[&str]) -> Result<(), String> {
 
     // macOS: бандл запускаем через LaunchServices. Env через `open` не
     // передаётся - его дают глобальные переменные (launchctl setenv).
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
         if p.id == TELEGRAM_ID {
             // Прокси Telegram - в его собственных настройках (SOCKS моста):
@@ -1264,8 +1405,27 @@ fn is_access_denied(e: &std::io::Error) -> bool {
 /// активация пакета через shell:AppsFolder.
 #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
 fn spawn_app(exe: &Path, build: impl Fn(&Path) -> Command, name: &str, plain_ok: bool) -> Result<(), String> {
-    let err = match build(exe).spawn() {
-        Ok(_) => return Ok(()),
+    let mut first = build(exe);
+    // Linux: своя группа процессов - программа живёт дальше, когда закрывают
+    // Clod Helper; её вывод - не в наш журнал.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        first
+            .process_group(0)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+    }
+    let err = match first.spawn() {
+        Ok(child) => {
+            // Дождаться выхода в фоне, иначе закрытая программа висит «зомби».
+            #[cfg(target_os = "linux")]
+            crate::linux::reap(child);
+            #[cfg(not(target_os = "linux"))]
+            drop(child);
+            return Ok(());
+        }
         Err(e) => e,
     };
     #[cfg(target_os = "windows")]
@@ -1330,13 +1490,13 @@ pub fn open_in_browser(p: &AppProfile, url: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 pub(crate) fn open_app(app: &str, proxy: &str, name: &str) -> Result<(), String> {
     open_app_with(app, proxy, name, &[])
 }
 
 /// open_app с дополнительными флагами запуска.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn open_app_with(app: &str, proxy: &str, name: &str, extra: &[&str]) -> Result<(), String> {
     // Защита WebRTC в профилях - пока браузер закрыт (флаг ниже соблюдают не все).
     if crate::browser_ext::is_chromium_browser(app) && !crate::browser_ext::bundle_running(app) {
@@ -1492,7 +1652,52 @@ pub enum ShortcutTarget {
 ///
 /// macOS: `.app`-обёртка (см. macos::create_app_wrapper) на рабочем столе или
 /// в `~/Applications` («Программы» - оттуда её можно перетащить в Dock).
-#[cfg(not(target_os = "windows"))]
+///
+/// Linux: ярлык .desktop. На рабочем столе - «<имя> (proxy).desktop»
+/// (исполняемый и помеченный доверенным, иначе GNOME спросит «Доверять?»),
+/// в меню программ - ~/.local/share/applications/clod-helper-<id>.desktop:
+/// оттуда его можно закрепить в доке.
+#[cfg(target_os = "linux")]
+pub fn create_shortcut(p: &AppProfile, target: ShortcutTarget) -> Result<String, String> {
+    let (installed, location) = profile_installed(p);
+    if !installed {
+        return Err(format!("{} не найден - сначала установите приложение", p.name));
+    }
+    let app = location.ok_or_else(|| "Нет пути к приложению".to_string())?;
+    let icon = crate::linux::entry_for_program(&app).and_then(|e| e.icon);
+    let exec: Vec<String> = if p.id == crate::claude_desktop::PROFILE_ID {
+        // Ярлык запускает сам Clod Helper без окна: он проверит мост и
+        // запустит Claude Desktop или покажет причину отказа.
+        let helper = std::env::current_exe().map_err(|e| format!("Не найден файл Clod Helper: {e}"))?;
+        vec![helper.to_string_lossy().to_string(), crate::claude_desktop::LAUNCH_FLAG.to_string()]
+    } else if p.id == TELEGRAM_ID {
+        // Прокси Telegram - в его собственных настройках (SOCKS моста).
+        vec![app.clone()]
+    } else {
+        let mut v = vec![app.clone(), format!("--proxy-server={}", launch_proxy_url(p))];
+        v.extend(WEBRTC_FLAGS.iter().map(|f| f.to_string()));
+        v
+    };
+    let name = format!("{} (proxy)", p.name);
+    let text = crate::linux::shortcut_text(&name, &exec, icon.as_deref(), "Запуск через Clod Helper");
+    let dest = match target {
+        ShortcutTarget::Desktop => desktop_shortcut_path(&p.name).ok_or("Не нашёл папку рабочего стола")?,
+        ShortcutTarget::StartMenu => {
+            let id: String = p.id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+            crate::linux::user_applications_dir()
+                .ok_or("Не нашёл папку меню программ")?
+                .join(format!("clod-helper-{id}.desktop"))
+        }
+    };
+    crate::linux::write_private(&dest, &text, 0o755)?;
+    match target {
+        ShortcutTarget::Desktop => crate::linux::trust_desktop_file(&dest),
+        ShortcutTarget::StartMenu => crate::linux::refresh_menu(),
+    }
+    Ok(dest.to_string_lossy().to_string())
+}
+
+#[cfg(target_os = "macos")]
 pub fn create_shortcut(
     p: &AppProfile,
     target: ShortcutTarget,
@@ -1907,7 +2112,7 @@ fn match_score(name: &str, needles: &[String]) -> Option<u32> {
 }
 
 /// Отбор и сортировка ответа Spotlight (`путь   kMDItemDisplayName = Имя`).
-#[cfg_attr(target_os = "windows", allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn rank_found(mdfind_out: &str, query: &str, home: &str) -> Vec<FoundApp> {
     let needles = vec![query.trim().to_lowercase(), translit(query.trim())];
     let mut found: Vec<(u32, FoundApp)> = Vec::new();
@@ -1950,7 +2155,7 @@ fn rank_found(mdfind_out: &str, query: &str, home: &str) -> Vec<FoundApp> {
 /// Поиск среди установленных программ через Spotlight: берём все бандлы
 /// приложений разом (с именами как в Finder, в т.ч. «Терминал») и ранжируем
 /// сами - так работают и транслит («телег»), и первые буквы слов («vsc»).
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 pub fn search_installed(query: &str) -> Vec<FoundApp> {
     let q = query.trim();
     if q.chars().count() < 2 {
@@ -1982,6 +2187,62 @@ pub fn search_installed(query: &str) -> Vec<FoundApp> {
     rank_found(&out, q, &home)
 }
 
+/// Linux: ярлыки программ из меню (.desktop из пакетов, snap, flatpak и
+/// своих установок) - имя как в меню, путь - запускаемый файл. Иконки - в
+/// том же ответе.
+#[cfg(target_os = "linux")]
+pub fn search_installed(query: &str) -> Vec<FoundApp> {
+    let q = query.trim();
+    if q.chars().count() < 2 {
+        return Vec::new();
+    }
+    let needles = vec![q.to_lowercase(), translit(q)];
+    let mut found: Vec<(u32, FoundApp)> = Vec::new();
+    for (name, path) in linux_installed_apps() {
+        let file = Path::new(&path).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let Some(score) = match_score(&name, &needles).max(match_score(&file, &needles)) else { continue };
+        if found.iter().any(|(_, f)| f.path == path) {
+            continue;
+        }
+        found.push((score, FoundApp { name, path, icon: None }));
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.len().cmp(&b.1.name.len())));
+    with_icons(found.into_iter().take(6).map(|(_, f)| f).collect())
+}
+
+/// Linux: программы из меню - (имя, запускаемый файл). Без служебных
+/// (NoDisplay), терминальных, наших ярлыков «(proxy)» и самого Clod Helper.
+/// flatpak пропускаем: обёртка `flatpak run` не принимает флаг прокси.
+/// Кэш 30 с - запрос идёт на каждую букву.
+#[cfg(target_os = "linux")]
+fn linux_installed_apps() -> Vec<(String, String)> {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<(std::time::Instant, Vec<(String, String)>)>> = Mutex::new(None);
+    if let Ok(c) = CACHE.lock() {
+        if let Some((t, v)) = c.as_ref() {
+            if t.elapsed() < std::time::Duration::from_secs(30) {
+                return v.clone();
+            }
+        }
+    }
+    let me = std::env::current_exe().ok();
+    let apps: Vec<(String, String)> = crate::linux::desktop_entries()
+        .into_iter()
+        .filter(|e| !e.hidden && !e.terminal && !e.name.ends_with(" (proxy)"))
+        .filter_map(|e| {
+            let prog = crate::linux::exec_program(&e.exec)?;
+            let path = Path::new(&prog);
+            let leaf = path.file_name()?.to_string_lossy().to_string();
+            let skip = leaf == "flatpak" || leaf == "env" || me.as_deref() == Some(path);
+            (!skip && path.is_file()).then_some((e.name, prog))
+        })
+        .collect();
+    if let Ok(mut c) = CACHE.lock() {
+        *c = Some((std::time::Instant::now(), apps.clone()));
+    }
+    apps
+}
+
 /// Windows: ярлыки меню «Пуск» (общие и пользователя) и «Приложения и
 /// возможности» - то, что человек видит как установленные программы
 /// (Telegram в своей папке без ярлыка в «Пуске» - тоже). Ярлыки разбираем
@@ -2005,8 +2266,8 @@ pub fn search_installed(query: &str) -> Vec<FoundApp> {
     with_icons(out)
 }
 
-/// Windows: иконки - в том же ответе (миллисекунды; потом из кэша).
-#[cfg(target_os = "windows")]
+/// Windows и Linux: иконки - в том же ответе (миллисекунды; потом из кэша).
+#[cfg(not(target_os = "macos"))]
 fn with_icons(mut found: Vec<FoundApp>) -> Vec<FoundApp> {
     let paths: Vec<String> = found.iter().filter(|f| f.icon.is_none()).map(|f| f.path.clone()).collect();
     let mut icons = icons(&paths);
@@ -2017,7 +2278,7 @@ fn with_icons(mut found: Vec<FoundApp>) -> Vec<FoundApp> {
 }
 
 /// macOS: иконки подгружает окно поиска отдельным запросом.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn with_icons(found: Vec<FoundApp>) -> Vec<FoundApp> {
     found
 }
@@ -2470,7 +2731,7 @@ mod search_tests {
 
 // ─── Иконки программ ────────────────────────────────────────────
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 const ICON_SCRIPT: &str = include_str!("../resources/app-icons.js");
 
 /// Иконки программ как data-URL PNG (для подсказок поиска и строк
@@ -2546,9 +2807,13 @@ const ICON_CACHE_DIR: &str = "icons";
 const ICON_CACHE_DIR: &str = "icons64-v2";
 
 /// Файл, по дате которого видно, что программа обновилась.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn icon_stamp(p: &str) -> PathBuf {
     std::path::Path::new(p).join("Contents/Info.plist")
+}
+#[cfg(target_os = "linux")]
+fn icon_stamp(p: &str) -> PathBuf {
+    PathBuf::from(p)
 }
 #[cfg(target_os = "windows")]
 fn icon_stamp(p: &str) -> PathBuf {
@@ -2564,6 +2829,10 @@ fn has_icon(p: &str) -> bool {
     #[cfg(target_os = "windows")]
     if msix_root(p).is_some() {
         return true;
+    }
+    // Linux: у программ нет расширения - иконку ищем по ярлыку меню.
+    if cfg!(target_os = "linux") {
+        return std::path::Path::new(p).is_file();
     }
     let ext = if cfg!(target_os = "windows") { ".exe" } else { ".app" };
     p.to_ascii_lowercase().ends_with(ext) && std::path::Path::new(p).exists()
@@ -2650,8 +2919,23 @@ fn best_logo_variant(base: &std::path::Path) -> Option<Vec<u8>> {
     std::fs::read(best?.1).ok()
 }
 
+/// Linux: значок из ярлыка программы в меню (тема hicolor или pixmaps,
+/// только PNG): по пути - base64.
+#[cfg(target_os = "linux")]
+fn extract_icons(paths: &[&String]) -> std::collections::HashMap<String, String> {
+    use base64::Engine;
+    paths
+        .iter()
+        .filter_map(|p| {
+            let icon = crate::linux::entry_for_program(p)?.icon?;
+            let png = std::fs::read(crate::linux::find_icon(&icon)?).ok()?;
+            Some((p.to_string(), base64::engine::general_purpose::STANDARD.encode(png)))
+        })
+        .collect()
+}
+
 /// macOS: PNG 64×64 иконок бандлов (JXA, NSWorkspace): путь → base64.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn extract_icons(paths: &[&String]) -> std::collections::HashMap<String, String> {
     use std::io::Write;
     let child = Command::new("/usr/bin/osascript")

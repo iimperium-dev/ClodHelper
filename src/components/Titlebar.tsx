@@ -1,6 +1,6 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Minus, Square, X } from "lucide-react";
-import { isMac } from "../lib/platform";
+import { isWindows } from "../lib/platform";
 import { NotificationBell } from "./NotificationBell";
 
 /*
@@ -14,11 +14,14 @@ import { NotificationBell } from "./NotificationBell";
   macOS: окно с нативным «светофором» поверх контента (titleBarStyle
   Overlay в tauri.macos.conf.json) - свои кнопки не рисуем, бар остаётся
   только drag-областью той же высоты.
+
+  Linux: у окна родная рамка (tauri.linux.conf.json): кнопки и
+  перетаскивание - её, здесь только колокольчик, как на macOS.
 */
 export function Titlebar({ bell = true }: { bell?: boolean }) {
   const win = getCurrentWindow();
 
-  if (isMac) {
+  if (!isWindows) {
     return (
       <header
         data-tauri-drag-region

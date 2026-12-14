@@ -844,7 +844,7 @@ pub fn migrate_from_startup_vbs() {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 pub use launchd::{exit_hint, is_registered, migrate_from_startup_vbs, register, start, status, stop_ignore_errors, unregister};
 
 /// Прокси не осталось: мост без них не запускается, и автозапуск крутил бы
@@ -858,7 +858,7 @@ pub fn unregister() {
 }
 
 /// Автозапуск моста на macOS: LaunchAgent с KeepAlive.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 mod launchd {
     use std::path::PathBuf;
 
@@ -1014,10 +1014,173 @@ mod launchd {
     pub fn migrate_from_startup_vbs() {}
 }
 
+#[cfg(target_os = "linux")]
+pub use systemd::{exit_hint, is_registered, migrate_from_startup_vbs, register, start, status, stop_ignore_errors, unregister};
+
+/// Автозапуск моста на Linux: служба `systemd --user` с Restart=always.
+/// Включена в default.target - поднимается при входе пользователя в систему,
+/// упавший мост systemd перезапускает сам через 5 секунд.
+#[cfg(target_os = "linux")]
+mod systemd {
+    use std::path::PathBuf;
+
+    use super::{
+        bridge_supports_pin_listen, bridge_supports_rules, bridge_supports_upstream_file, pin_count, sites_args,
+        upstream_pool, write_rules_file, write_upstream_file, BridgeTaskStatus, PIN_PORT_BASE,
+    };
+    use crate::linux;
+    use crate::shim::{self, LISTEN_PORT};
+
+    pub const UNIT: &str = "clod-bridge.service";
+
+    fn unit_path() -> Option<PathBuf> {
+        linux::user_units_dir().map(|d| d.join(UNIT))
+    }
+
+    /// Есть файл службы (без systemctl: состояние тут не нужно).
+    pub fn is_registered() -> bool {
+        unit_path().is_some_and(|p| p.exists())
+    }
+
+    /// Состояние для интерфейса - в словах Планировщика: Running - мост
+    /// работает, Ready - служба есть, процесса нет.
+    pub fn status() -> BridgeTaskStatus {
+        let registered = is_registered();
+        BridgeTaskStatus {
+            registered,
+            state: registered.then(|| match linux::unit_state(UNIT).as_deref() {
+                Some("active") | Some("reloading") => "Running".into(),
+                Some(_) => "Ready".into(),
+                None => "NotLoaded".into(),
+            }),
+        }
+    }
+
+    /// Записать службу с актуальным пулом и правилами. Работающую службу
+    /// останавливаем: вызывающие сразу делают shim::start/restart (как с
+    /// задачей на Windows), и мост поднимается уже с новыми аргументами.
+    pub fn register(proxy_url: &str) -> Result<(), String> {
+        // Файл моста пропал - вернуть до регистрации: службе нужен файл.
+        crate::bridge_file::ensure(false)?;
+        let exe = shim::bridge_exe_path().ok_or_else(|| "Не нашёл папку ClaudeDesktopProxy".to_string())?;
+        if !exe.exists() {
+            return Err(format!("Не найден {}. Запустите установщик заново.", exe.display()));
+        }
+        if !bridge_supports_rules(&exe) {
+            return Err(format!("Мост {} не запускается. Переустановите Clod Helper.", exe.display()));
+        }
+        let rules_path = write_rules_file()?;
+        let mut args: Vec<String> =
+            vec![exe.to_string_lossy().to_string(), "--listen".into(), format!("127.0.0.1:{LISTEN_PORT}")];
+        let pool = upstream_pool(proxy_url);
+        let pins = pin_count(&pool);
+        let modern = bridge_supports_upstream_file(&exe);
+        if modern {
+            // Пул - файлом 0600: командную строку процесса видит любой
+            // пользователь компьютера, а в адресе прокси лежит пароль.
+            let file = write_upstream_file(&pool)?;
+            args.push("--upstream-file".into());
+            args.push(file.to_string_lossy().to_string());
+        } else {
+            for u in pool {
+                args.push("--upstream".into());
+                args.push(u);
+            }
+        }
+        args.push("--rules".into());
+        args.push(rules_path.to_string_lossy().to_string());
+        args.push("--quiet".into());
+        if bridge_supports_pin_listen(&exe) {
+            for i in 0..pins {
+                args.push("--pin-listen".into());
+                args.push(format!("127.0.0.1:{}={i}", PIN_PORT_BASE + i as u16));
+            }
+        }
+        if let Some((file, listen)) = sites_args(&exe)? {
+            args.push("--sites".into());
+            args.push(file.to_string_lossy().to_string());
+            args.push("--sites-listen".into());
+            args.push(listen);
+        }
+        // Ошибки моста - в свой файл (мост сам ротирует его по 1 МБ), а не
+        // в общий журнал systemd: так их видит диагностика программы.
+        if let (true, Some(log)) = (modern, shim::install_dir().map(|d| d.join("bridge.log"))) {
+            args.push("--log".into());
+            args.push(log.to_string_lossy().to_string());
+        }
+
+        let path = unit_path().ok_or_else(|| "Не нашёл домашнюю папку".to_string())?;
+        let text = linux::service_text(&linux::Service {
+            description: "Clod Helper: локальный мост прокси",
+            exec: &args,
+            restart: true,
+        });
+        // 0600: в старом формате (без файла пула) адреса прокси с паролем
+        // лежат прямо в аргументах.
+        linux::write_private(&path, &text, 0o600)?;
+        let (ok, out) = linux::systemctl_user(&["daemon-reload"]);
+        if !ok {
+            return Err(no_systemd(&out));
+        }
+        let (ok, out) = linux::systemctl_user(&["enable", UNIT]);
+        if !ok {
+            return Err(format!("systemctl --user enable: {}", out.trim()));
+        }
+        let _ = linux::systemctl_user(&["stop", UNIT]);
+        Ok(())
+    }
+
+    /// Понятная причина, если systemd --user недоступен.
+    fn no_systemd(out: &str) -> String {
+        format!(
+            "Не удалось настроить автозапуск моста: службы пользователя (systemd --user) недоступны ({})",
+            out.trim().lines().next().unwrap_or("нет ответа")
+        )
+    }
+
+    pub fn start() -> Result<(), String> {
+        if !is_registered() {
+            return Err("Автозапуск моста не настроен".into());
+        }
+        // Служба могла упасть много раз подряд - сбросить счётчик, иначе
+        // systemd откажется её запускать.
+        let _ = linux::systemctl_user(&["reset-failed", UNIT]);
+        let (ok, out) = linux::systemctl_user(&["start", UNIT]);
+        if ok {
+            Ok(())
+        } else {
+            Err(format!("systemctl --user start: {}", out.trim()))
+        }
+    }
+
+    /// Почему мост не поднялся: код выхода из `systemctl show`.
+    pub fn exit_hint() -> Option<String> {
+        linux::unit_exit_status(UNIT)
+    }
+
+    /// Остановить службу - иначе Restart=always поднял бы убитый мост через 5 секунд.
+    pub fn stop_ignore_errors() {
+        let _ = linux::systemctl_user(&["stop", UNIT]);
+    }
+
+    /// Прокси не осталось: выключить службу, убрать её файл и затереть файл пула.
+    pub fn unregister() {
+        let _ = linux::systemctl_user(&["disable", "--now", UNIT]);
+        if let Some(p) = unit_path() {
+            let _ = std::fs::remove_file(p);
+        }
+        let _ = linux::systemctl_user(&["daemon-reload"]);
+        let _ = write_upstream_file(&[]);
+    }
+
+    /// На Linux легаси-автозапуска (.vbs) не было - мигрировать нечего.
+    pub fn migrate_from_startup_vbs() {}
+}
+
 /// Подсказка из вывода `launchctl print`: «last exit code = 78: …» - с чем
 /// вышел процесс моста (без неё отчёт «процесс моста не появился» ничего не
 /// говорит о причине). 0 и «(never exited)» - не причина.
-#[cfg_attr(target_os = "windows", allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn launchd_exit_hint(print: &str) -> Option<String> {
     let line = print.lines().map(str::trim).find(|l| l.starts_with("last exit code"))?;
     let value = line.split_once('=')?.1.trim();

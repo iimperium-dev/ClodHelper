@@ -4,7 +4,7 @@ import { Check, TriangleAlert, X } from "lucide-react";
 import { LogoTile } from "../components/LogoTile";
 import { ProxyDownActions, RenewActions, UpdateActions, type ToastNote } from "../components/ToastActions";
 import { noticeEvent, noticesList, updateLatest, updateToastClose, updateToastOpen } from "../lib/api";
-import { isMac } from "../lib/platform";
+import { isWindows } from "../lib/platform";
 import { cn } from "../lib/cn";
 
 /** Сколько уведомление висит само; наведение мыши или фокус ставят отсчёт на паузу. */
@@ -142,8 +142,9 @@ export function UpdateToast() {
   };
 
   return (
-    // Windows - угол над панелью задач (снизу), macOS - под строкой меню.
-    <div className={`flex h-screen w-screen justify-end p-4 ${isMac ? "items-start" : "items-end"}`}>
+    // Windows - угол над панелью задач (снизу), macOS и Linux (GNOME) - под
+    // верхней панелью.
+    <div className={`flex h-screen w-screen justify-end p-4 ${isWindows ? "items-end" : "items-start"}`}>
       <AnimatePresence
         onExitComplete={() => void (action.current === "open" ? updateToastOpen(id || undefined) : updateToastClose())}
       >

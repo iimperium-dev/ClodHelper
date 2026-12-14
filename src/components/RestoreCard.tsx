@@ -4,7 +4,7 @@ import { Check, Loader2, TriangleAlert } from "lucide-react";
 import { Button } from "./Button";
 import { ConfirmStrip } from "./ConfirmStrip";
 import { useStatus } from "../lib/status";
-import { isMac } from "../lib/platform";
+import { isMac, isLinux } from "../lib/platform";
 import { cn } from "../lib/cn";
 import {
   ADMIN_PARTS,
@@ -215,7 +215,7 @@ export function RestoreCard({ onDone }: { onDone?: () => void }) {
                 open={confirm}
                 className="mt-3"
                 text="Отключить Clod Helper и вернуть как было?"
-                note={`Приложения и сайты пойдут напрямую. ${isMac ? "macOS может спросить пароль" : "Windows может спросить разрешение администратора"}`}
+                note={`Приложения и сайты пойдут напрямую.${isMac ? " macOS может спросить пароль" : isLinux ? "" : " Windows может спросить разрешение администратора"}`}
                 confirmLabel="Отключить"
                 busy={busy}
                 onConfirm={() => void run()}

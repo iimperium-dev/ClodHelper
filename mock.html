@@ -10,7 +10,8 @@
 <!--
   Стенд интерфейса без Tauri: подставной бэкенд с реалистичными данными.
   npm run mock → http://localhost:1420/mock.html (в vite build не входит).
-  ?still - без анимаций (для снимков), ?platform=win - интерфейс Windows,
+  ?still - без анимаций (для снимков), ?platform=win - интерфейс Windows
+  (?platform=linux - Linux: данные как у Mac, браузер называет себя Linux),
   ?fresh - первый запуск: моста ещё нет, открывается мастер (?wizfail -
   проверка через мост не прошла, как в жизни: установка доходит до «Готово»,
   proxies_ping видит первый прокси выключенным, &wizfail=auth - с отказом в
@@ -149,9 +150,10 @@
     ? "В окне Windows не дали разрешения, Claude Desktop остался как был."
     : "Пароль Mac не ввели, Claude Desktop остался как был.";
   if (!win) {
-    Object.defineProperty(navigator, "userAgent", {
-      get: () => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141 Safari/537.36",
-    });
+    const ua = params.get("platform") === "linux"
+      ? "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141 Safari/537.36"
+      : "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141 Safari/537.36";
+    Object.defineProperty(navigator, "userAgent", { get: () => ua });
   }
   const app = (id, name, kind, builtin, location, extra = {}) => ({
     id, name, kind, enabled: false, builtin, hidden: false, proxy: null,

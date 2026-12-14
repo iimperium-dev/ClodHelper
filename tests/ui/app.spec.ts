@@ -368,6 +368,17 @@ test("mac: у Codex нет защиты брандмауэра - pf не раз�
   expect(errors).toEqual([]);
 });
 
+test("linux: нет защиты от утечек и очистки Claude", async ({ page }) => {
+  const errors = await open(page, "still&platform=linux");
+  await go(page, "Приложения");
+  await gear(page, "Claude Desktop");
+  await expect(page.getByRole("dialog").getByRole("switch", { name: "Не пускать мимо прокси" })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await go(page, "Инструменты");
+  await expect(page.getByText("Очистка локальных данных Claude")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
 test("windows: Claude - обычная строка с «Подключить», без отдельной панели", async ({ page }) => {
   await page.addInitScript(() => {
     (window as unknown as { __mockOverrides: unknown }).__mockOverrides = {

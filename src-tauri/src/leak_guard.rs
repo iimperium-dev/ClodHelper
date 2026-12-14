@@ -9,7 +9,7 @@
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 pub(crate) const SCRIPT: &str = include_str!("../resources/leak-guard.sh");
 
 /// Сервисы, которые умеет закрывать защита. Codex - только на Windows: у
@@ -42,12 +42,14 @@ pub struct LeakGuardStatus {
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 struct ScriptResult {
     ok: bool,
     status: Option<LeakGuardStatus>,
     error: Option<String>,
 }
 
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn parse(payload: &str) -> Result<LeakGuardStatus, String> {
     let r: ScriptResult = serde_json::from_str(payload.trim())
         .map_err(|e| format!("Некорректный ответ защиты от утечек: {e}"))?;
@@ -89,7 +91,7 @@ pub fn with_service(current: &LeakGuardStatus, service: &str, on: bool) -> Resul
 /// Фрагмент shell для root: включить защиту для `services` (проверенного
 /// normalize). Вывод глушится - его вставляют в чужую root-команду (окно
 /// пароля Claude), где stdout занят своим JSON.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 pub fn shell_enable(services: &str) -> String {
     use base64::Engine;
     let enc = base64::engine::general_purpose::STANDARD.encode(SCRIPT);
@@ -131,6 +133,7 @@ fn probed(mut st: LeakGuardStatus) -> LeakGuardStatus {
 
 /// Не верим выводу привилегированного процесса: состояние перечитано, а для
 /// Claude ещё и проверено вживую.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn confirm(services: &str, real: LeakGuardStatus) -> Result<LeakGuardStatus, String> {
     if services.is_empty() {
         return if real.enabled {
@@ -191,7 +194,22 @@ pub fn release(service: &str) -> Result<(), String> {
     set(&with_service(&cur, service, false)?).map(|_| ())
 }
 
-#[cfg(not(target_os = "windows"))]
+/// Linux: защиты пока нет (правила nftables требуют root и своей службы) -
+/// интерфейс её не показывает, состояние - «выключена».
+#[cfg(target_os = "linux")]
+fn status_raw() -> Result<LeakGuardStatus, String> {
+    Ok(LeakGuardStatus::default())
+}
+
+#[cfg(target_os = "linux")]
+pub fn set(services: &str) -> Result<LeakGuardStatus, String> {
+    if services.is_empty() {
+        return Ok(LeakGuardStatus::default());
+    }
+    Err("Защита от утечек на Linux пока недоступна".into())
+}
+
+#[cfg(target_os = "macos")]
 fn status_raw() -> Result<LeakGuardStatus, String> {
     use std::io::Write;
     let mut child = std::process::Command::new("/bin/sh")
@@ -211,7 +229,7 @@ fn status_raw() -> Result<LeakGuardStatus, String> {
 /// Включить для `services` ("claude,telegram") или снять (пустая строка).
 /// Enable кладёт копию скрипта в root-папку - её запускает служба после
 /// перезагрузки; пользовательский процесс подменить её не может.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 pub fn set(services: &str) -> Result<LeakGuardStatus, String> {
     use base64::Engine;
     let enc = base64::engine::general_purpose::STANDARD.encode(SCRIPT);

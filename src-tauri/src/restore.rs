@@ -177,7 +177,9 @@ pub(crate) enum Admin {
     Ran(Vec<(Part, String)>),
     /// Человек отказал в окне.
     Cancelled,
-    /// Не запустилась или не вернула итог.
+    /// Не запустилась или не вернула итог. На Linux не бывает (там
+    /// права администратора не нужны).
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     Failed(String),
 }
 
@@ -573,8 +575,11 @@ fn shortcut_dirs() -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = crate::apps::desktop_dir().into_iter().collect();
     #[cfg(target_os = "windows")]
     out.extend(dirs::config_dir().map(|d| d.join("Microsoft\\Windows\\Start Menu\\Programs")));
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     out.extend(dirs::home_dir().map(|h| h.join("Applications")));
+    // Linux: ярлыки меню - clod-helper-<id>.desktop, их ищет proxy_shortcuts.
+    #[cfg(target_os = "linux")]
+    out.extend(crate::linux::user_applications_dir());
     out
 }
 
@@ -588,7 +593,20 @@ fn has_proxy_shortcut(dir: &Path, ext: &str) -> bool {
 
 /// Ярлыки «<приложение> (proxy)»: без программы и моста они не работают.
 fn proxy_shortcuts() -> bool {
-    shortcut_dirs().iter().any(|d| has_proxy_shortcut(d, crate::apps::SHORTCUT_EXT))
+    shortcut_dirs().iter().any(|d| has_proxy_shortcut(d, crate::apps::SHORTCUT_EXT) || has_menu_shortcut(d))
+}
+
+/// Linux: ярлык в меню программ - clod-helper-<id>.desktop.
+fn has_menu_shortcut(dir: &Path) -> bool {
+    cfg!(target_os = "linux")
+        && std::fs::read_dir(dir)
+            .map(|entries| {
+                entries.flatten().any(|e| {
+                    let n = e.file_name().to_string_lossy().to_string();
+                    n.starts_with("clod-helper-") && n.ends_with(".desktop")
+                })
+            })
+            .unwrap_or(false)
 }
 
 // ─── Настоящая система ───────────────────────────────────────────
@@ -719,6 +737,23 @@ impl Host for System {
     }
 }
 
+/// Linux: прав администратора не нужно - из «админских» частей на Linux
+/// есть только отметка подключения Claude (claude_policy), она снимается
+/// обычным выключением. Защиты от утечек, killswitch и политик браузеров
+/// там нет - снимать нечего.
+#[cfg(target_os = "linux")]
+fn admin_os(plan: &AdminPlan) -> Admin {
+    let mut errors = Vec::new();
+    for part in &plan.parts {
+        if *part == Part::ClaudePolicy {
+            if let Err(e) = crate::claude_policy::disable() {
+                errors.push((Part::ClaudePolicy, e));
+            }
+        }
+    }
+    Admin::Ran(errors)
+}
+
 /// Windows: одно окно UAC - программа запускает сама себя (elevate.rs), и
 /// там каждая часть снимается своей обычной операцией выключения.
 #[cfg(target_os = "windows")]
@@ -766,7 +801,7 @@ fn parse_elevated(payload: &str) -> Result<Vec<(Part, String)>, String> {
 /// macOS: одно окно пароля. Каждая часть - тот же вызов скрипта, что делает
 /// её обычное выключение (`… | /bin/sh -s -- Disable`); строки итога
 /// помечены именем части.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn admin_os(plan: &AdminPlan) -> Admin {
     let apple = format!(
         "do shell script \"{}\" with prompt \"Clod Helper снимает свои настройки и возвращает всё как было.\" with administrator privileges",
@@ -788,7 +823,7 @@ fn admin_os(plan: &AdminPlan) -> Admin {
     Admin::Ran(mac::parse(&String::from_utf8_lossy(&out.stdout)))
 }
 
-#[cfg(any(not(target_os = "windows"), test))]
+#[cfg(any(target_os = "macos", test))]
 mod mac {
     use super::{AdminPlan, Part, BROWSERS};
     use base64::Engine;

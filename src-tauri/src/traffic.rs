@@ -35,11 +35,12 @@ pub struct AppTraffic {
 /// принадлежат кому угодно.
 fn traffic_names(p: &AppProfile) -> Vec<String> {
     match p.id.as_str() {
-        "claude-desktop" => vec!["Claude".into()],
+        // Linux: бинарник claude-desktop.
+        "claude-desktop" => vec!["Claude".into(), "claude-desktop".into()],
         "vscode" => vec!["Code".into(), "Electron".into()],
         // На Mac Codex живёт внутри ChatGPT.app.
         "codex" => vec!["ChatGPT".into(), "Codex".into()],
-        "telegram" => vec!["Telegram".into()],
+        "telegram" => vec!["Telegram".into(), "telegram-desktop".into()],
         "cursor" => vec!["Cursor".into()],
         // Windsurf после переименования - Devin (Devin.exe, Devin.app).
         "windsurf" => vec!["Devin".into(), "Windsurf".into()],
@@ -73,14 +74,14 @@ fn matches(command: &str, names: &[String]) -> bool {
 /// «Devin» и «Devin Helper (…)». Сравнение по имени без учёта регистра
 /// приписало бы CLI строке Windsurf, поэтому его отсеиваем заранее, с учётом
 /// регистра. На Windows - по пути (apps::is_devin_cli).
-#[cfg_attr(target_os = "windows", allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn is_devin_cli_command(command: &str) -> bool {
     command == "devin"
 }
 
 /// Разобрать `lsof -Fcn`: «c<команда>» задаёт процесс, «n<лок>-><удал>» -
 /// его соединения. Возвращает (команда, удалённый адрес).
-#[cfg_attr(target_os = "windows", allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn parse_lsof(out: &str) -> Vec<(String, String)> {
     let mut cmd = String::new();
     let mut conns = Vec::new();
@@ -266,7 +267,7 @@ pub fn snapshot(profiles: &[AppProfile]) -> Vec<AppTraffic> {
     fresh
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn snapshot_uncached(profiles: &[AppProfile]) -> Vec<AppTraffic> {
     use std::process::Command;
     // -c: только имя процесса (без пути), как его показывает lsof.
@@ -292,6 +293,70 @@ fn snapshot_uncached(profiles: &[AppProfile]) -> Vec<AppTraffic> {
     let mut t = summarize(profiles, &running, &conns);
     mark_proxy_extensions(&mut t, profiles);
     t
+}
+
+/// Linux: соединения с PID - из `ss` (iproute2 есть в любой Ubuntu, lsof -
+/// не всегда), имя процесса - по файлу программы (/proc/PID/exe): имя
+/// процесса в ядре обрезано до 15 знаков («telegram-deskto»).
+#[cfg(target_os = "linux")]
+fn snapshot_uncached(profiles: &[AppProfile]) -> Vec<AppTraffic> {
+    let procs = crate::apps::running_processes();
+    let names: std::collections::HashMap<u32, String> = procs
+        .iter()
+        .map(|p| {
+            let name = p
+                .exe
+                .as_deref()
+                .and_then(|e| e.file_name())
+                .map(|n| n.to_string_lossy().trim_end_matches(" (deleted)").to_string())
+                .unwrap_or_else(|| p.name.clone());
+            (p.pid, name)
+        })
+        .collect();
+    let running: Vec<String> = names.values().cloned().collect();
+    let out = std::process::Command::new("ss")
+        .args(["-tnpH", "state", "established"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    let conns: Vec<(String, String)> = parse_ss(&out)
+        .into_iter()
+        .filter_map(|(pid, remote)| names.get(&pid).map(|n| (n.clone(), remote)))
+        .collect();
+    let mut t = summarize(profiles, &running, &conns);
+    mark_proxy_extensions(&mut t, profiles);
+    t
+}
+
+/// Разобрать `ss -tnpH state established`: «0 0 лок удал users:(("имя",pid=N,fd=M),…)».
+/// Возвращает (PID, удалённый адрес) - адрес в виде «1.2.3.4:443» или
+/// «[::1]:8889» (IPv4 внутри IPv6 «[::ffff:1.2.3.4]» - как обычный IPv4).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_ss(out: &str) -> Vec<(u32, String)> {
+    let mut conns = Vec::new();
+    for line in out.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 5 {
+            continue;
+        }
+        let remote = cols[3];
+        let remote = match remote.strip_prefix("[::ffff:").and_then(|r| r.split_once("]:")) {
+            Some((ip, port)) if ip.parse::<std::net::Ipv4Addr>().is_ok() => format!("{ip}:{port}"),
+            _ => remote.to_string(),
+        };
+        let users = cols[4..].join(" ");
+        let mut seen = Vec::new();
+        for part in users.split("pid=").skip(1) {
+            let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
+            if let Ok(pid) = digits.parse::<u32>() {
+                if !seen.contains(&pid) {
+                    seen.push(pid);
+                    conns.push((pid, remote.clone()));
+                }
+            }
+        }
+    }
+    conns
 }
 
 /// Браузеры: включённое расширение, перехватившее прокси (FoxyProxy…).
@@ -503,5 +568,25 @@ mod tests {
         let t = summarize(&profiles, &["Telegram".to_string()], &parse_lsof(lsof));
         assert_eq!((t[0].running, t[0].via_bridge, t[0].direct), (true, 0, 0));
         assert_eq!(t[0].other_proxy.as_deref(), Some("127.0.0.1:1442"));
+    }
+}
+
+#[cfg(test)]
+mod ss_tests {
+    #[test]
+    fn parses_ss_output() {
+        let out = "0 0 127.0.0.1:41234 127.0.0.1:8889 users:((\"node\",pid=1234,fd=23))\n\
+                   0 0 10.0.0.5:50000 [::ffff:142.250.1.1]:443 users:((\"code\",pid=77,fd=40),(\"code\",pid=78,fd=41),(\"code\",pid=77,fd=42))\n\
+                   0 0 [::1]:5000 [::1]:8889\n\
+                   0 0 [::1]:5001 [::1]:8890 users:((\"claude\",pid=9,fd=3))\n";
+        assert_eq!(
+            super::parse_ss(out),
+            vec![
+                (1234, "127.0.0.1:8889".to_string()),
+                (77, "142.250.1.1:443".to_string()),
+                (78, "142.250.1.1:443".to_string()),
+                (9, "[::1]:8890".to_string()),
+            ]
+        );
     }
 }

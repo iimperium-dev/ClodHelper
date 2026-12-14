@@ -58,7 +58,7 @@ import { formatUptime, isUsable, useStatus, type ProxyState } from "../lib/statu
 import type { AppProfileStatus, PrivacyReport, ShimTestResult, SiteEntry } from "../lib/types";
 import { fadeInUp, staggerContainer } from "../lib/motion";
 import { cn } from "../lib/cn";
-import { isMac } from "../lib/platform";
+import { isWindows } from "../lib/platform";
 import { AV_HINT } from "../lib/winSecurity";
 
 interface Props {
@@ -562,7 +562,7 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
         )}
       </AnimatePresence>
       {/* «Исправить» или запуск упёрлись в антивирус: сразу в «Безопасность Windows». */}
-      {actionError && !isMac && AV_HINT.test(actionError) && (
+      {actionError && isWindows && AV_HINT.test(actionError) && (
         <Button size="sm" variant="secondary" className="mt-2" onClick={() => void openWindowsSecurity().catch(() => {})}>
           <ShieldAlert className="h-3.5 w-3.5" aria-hidden />
           Безопасность Windows

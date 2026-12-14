@@ -6,7 +6,7 @@ import { WizardFooter, WizardTitle } from "../components/WizardShell";
 import { wizardApps, wizardConnectClaude, wizardOpenStore } from "../lib/api";
 import type { WizardAppId, WizardApps, WizardClaude } from "../lib/types";
 import { cn } from "../lib/cn";
-import { isMac } from "../lib/platform";
+import { isMac, isLinux, isWindows } from "../lib/platform";
 
 interface Props {
   /** Что было при входе на шаг: показываем только недостающее и уже стоящее. */
@@ -111,7 +111,7 @@ export function StepApps({ initial, onClaude, onDone }: Props) {
     }
   };
 
-  const store = isMac ? "с сайта разработчика" : "из Microsoft Store";
+  const store = isWindows ? "из Microsoft Store" : "с сайта разработчика";
   const anyMissing = APPS.some(({ id }) => rows[id] === "missing" || rows[id] === "wait");
 
   return (
@@ -159,7 +159,7 @@ export function StepApps({ initial, onClaude, onDone }: Props) {
                 ) : r === "connect" ? (
                   <span className="flex items-center gap-1.5 text-[12px] text-vb-silver">
                     <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
-                    {isMac ? "Подключаю, macOS спросит пароль" : "Подключаю, Windows спросит разрешение"}
+                    {isMac ? "Подключаю, macOS спросит пароль" : isLinux ? "Подключаю" : "Подключаю, Windows спросит разрешение"}
                   </span>
                 ) : r === "soft" ? (
                   <span className="flex items-center gap-1.5 text-[12px] text-vb-warn">

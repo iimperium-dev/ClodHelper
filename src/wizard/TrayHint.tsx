@@ -9,7 +9,7 @@ import trayDown from "../../src-tauri/icons/tray-down.png";
 import trayMacOk from "../../src-tauri/icons/tray-mac-ok-dark.png";
 import trayMacWarn from "../../src-tauri/icons/tray-mac-warn-dark.png";
 import trayMacDown from "../../src-tauri/icons/tray-mac-down-dark.png";
-import { isMac } from "../lib/platform";
+import { isMac, isLinux, isWindows } from "../lib/platform";
 import { Button } from "../components/Button";
 import { cn } from "../lib/cn";
 
@@ -63,7 +63,7 @@ export function TrayPinControl({ pin, run, msg, onGone }: { pin: PinState; run: 
   useEffect(() => {
     if (pin === "err" || pin === "missing") gone.current?.();
   }, [pin]);
-  if (isMac) return null;
+  if (!isWindows) return null;
   const fade = { duration: reduce ? 0 : 0.18, ease: [0.22, 1, 0.36, 1] as const };
   const cls = "text-[12px] leading-snug";
   const note = (key: string, text: React.ReactNode, tone: string) => (
@@ -149,7 +149,7 @@ export function TrayPinControl({ pin, run, msg, onGone }: { pin: PinState; run: 
 export function TrayLegend() {
   return (
     <span className="mt-0.5 flex flex-wrap items-center gap-x-3 text-[12px] leading-snug text-vb-silver-dim">
-      <span>{isMac ? "В строке меню:" : "Программа остаётся у часов:"}</span>
+      <span>{isMac ? "В строке меню:" : isLinux ? "В верхней панели:" : "Программа остаётся у часов:"}</span>
       <span role="list" className="flex flex-wrap gap-x-3" aria-label="Цвет значка">
         <Legend src={isMac ? trayMacOk : trayOk}>работает</Legend>
         <Legend src={isMac ? trayMacWarn : trayWarn}>перебои</Legend>
