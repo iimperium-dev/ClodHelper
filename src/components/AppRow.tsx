@@ -47,6 +47,10 @@ interface Props {
   confirm?: ReactNode;
 }
 
+/** У Claude Desktop шестерёнка есть и без установки: в его настройках -
+    «Claude Code в терминале» (на неё ссылается «Готово» мастера). */
+const CLAUDE_ID = "claude-desktop";
+
 /*
   Строка приложения - одна для всех (Claude, Telegram, VS Code, свои):
   логотип, имя, ОДНА строка статуса по живым соединениям, ОДНА кнопка -
@@ -127,7 +131,8 @@ export function AppRow({
                   onPointerDown={(e) => e.stopPropagation()}
                   onClick={onRemove}
                   aria-label={`Убрать ${app.name}`}
-                  className="-mr-1 flex h-[22px] shrink-0 items-center justify-center rounded-full bg-vb-loss text-white"
+                  // Как «−» у плиток: спокойный серый, без красной заливки.
+                  className="-mr-1 flex h-[22px] shrink-0 items-center justify-center rounded-full bg-vb-silver-dim text-vb-bg shadow"
                 >
                   <Minus className="h-3 w-3" strokeWidth={3} />
                 </motion.button>
@@ -161,9 +166,9 @@ export function AppRow({
 
             {editing ? (
               <GripVertical className="h-4 w-4 shrink-0 cursor-grab text-vb-silver-faint" aria-hidden />
-            ) : app.installed && (
+            ) : (app.installed || app.id === CLAUDE_ID) && (
               <div className="flex shrink-0 items-center gap-1">
-                {action ? (
+                {!app.installed ? null : action ? (
                   <Button size="sm" variant="secondary" onClick={() => run(action.run)} disabled={busy}>
                     {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                     {action.label}

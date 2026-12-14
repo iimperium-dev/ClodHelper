@@ -150,6 +150,46 @@ test("пока браузер не ответил, место под кнопк�
   expect((await claude.boundingBox())!.y).toBe(before);
 });
 
+test("после «Включить» кнопка уходит, а строки ниже стоят на месте и текст в одну строку", async ({ page }) => {
+  for (const query of ["&platform=win", "&platform=win&wizbrowser=selected"]) {
+    await start(page, query);
+    await expect(enableBtn(page)).toBeVisible({ timeout: 15_000 });
+    const claude = page.getByRole("button", { name: "Открыть Claude", exact: true });
+    const before = (await claude.boundingBox())!.y;
+    await enableBtn(page).click();
+    await expect(page.getByText(/^Браузер: claude\.ai и chatgpt\.com/)).toBeVisible();
+    await expect(enableBtn(page)).toHaveCount(0);
+    expect((await claude.boundingBox())!.y, query).toBe(before);
+    const line = page.getByText(/^Браузер: claude\.ai и chatgpt\.com/);
+    const h = await line.evaluate((el) => el.getBoundingClientRect().height);
+    expect(h, query).toBeLessThan(25);
+  }
+});
+
+test("проверка не прошла: у Claude Desktop нет кнопки «Открыть Claude», текст честный", async ({ page }) => {
+  for (const [query, heading] of [
+    ["&platform=win&wizfail=auth", /проверка не прошла/],
+    ["&platform=win&ru", /Почти готово/],
+  ] as const) {
+    await start(page, query);
+    await expect(page.getByRole("heading", { name: heading })).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByText("Claude Desktop подключён к мосту, заработает с рабочим прокси")).toBeVisible();
+    await expect(page.getByRole("button", { name: /Открыть Claude$|Перезапустить Claude/ })).toHaveCount(0);
+    await expect(page.getByText("Claude Desktop подключён и откроется уже через мост")).toHaveCount(0);
+  }
+});
+
+test("терминал напрямую: подсказка - простой фразой, куда идти", async ({ page }) => {
+  for (const query of ["&platform=win&noenv", "&platform=win&noenv&noclaude"]) {
+    await start(page, query);
+    // Без Claude Desktop мастер сначала предлагает его поставить - пропускаем.
+    if (query.includes("noclaude")) await page.getByRole("button", { name: "Пропустить" }).click({ timeout: 15_000 });
+    const hint = page.getByText("Терминал пока идёт напрямую. Включите в «Приложениях», в настройках Claude Desktop");
+    await expect(hint).toBeVisible({ timeout: 15_000 });
+    expect(await hint.evaluate((el) => el.getBoundingClientRect().height), query).toBeLessThan(25);
+  }
+});
+
 test("Claude Desktop не подключился без причины: запасной текст, куда идти", async ({ page }) => {
   await start(page, "&platform=win&claudeerr=bare");
   await expect(page.getByRole("heading", { name: "Почти готово" })).toBeVisible({ timeout: 15_000 });

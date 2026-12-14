@@ -154,13 +154,15 @@ export function StepDone({ result, proxyUrl, privacy, onPrivacy, onFinish, onBac
           {result.env_on
             ? // VS Code и его терминалы помнят старое окружение, пока не закрыть его целиком.
               "Новые окна терминала идут через мост. VS Code закройте целиком и откройте снова"
-            : "Терминал пока идёт напрямую. Включить: «Приложения», Claude Desktop, шестерёнка"}
+            : // Настройки Claude Desktop открываются и без установленного Claude (раздел про терминал).
+              "Терминал пока идёт напрямую. Включите в «Приложениях», в настройках Claude Desktop"}
         </Row>
         {!needOther && <BrowserRow onGone={() => finishRef.current?.focus()} />}
         <ClaudeRow
           claude={result.claude}
           error={result.claude_error ?? null}
           running={result.claude_running}
+          broken={needOther}
           onConnect={() => onFinish("apps")}
         />
       </ul>
@@ -343,6 +345,8 @@ function BrowserRow({ onGone }: { onGone?: () => void }) {
   const [err, setErr] = useState<string | null>(null);
   // Включили сейчас: выбранным браузерам нужен перезапуск, системную настройку браузеры подхватывают сами.
   const [justOn, setJustOn] = useState(false);
+  // Кнопка была и ушла: строка держит прежнюю высоту, строки ниже не прыгают вверх.
+  const [hold, setHold] = useState(false);
   useEffect(() => {
     let alive = true;
     void wizardBrowser()
@@ -363,6 +367,7 @@ function BrowserRow({ onGone }: { onGone?: () => void }) {
       const focused = document.activeElement === btnRef.current;
       setPlan(p);
       setJustOn(p.state === "on");
+      if (p.state !== "offer") setHold(true);
       if (p.state !== "offer" && focused) onGone?.();
     } catch (e) {
       setErr(browserError(e));
@@ -386,6 +391,7 @@ function BrowserRow({ onGone }: { onGone?: () => void }) {
   return (
     <Row
       icon={<Globe className={cn("h-4 w-4", on ? "text-vb-emerald" : err ? "text-vb-warn" : "text-vb-silver-dim")} aria-hidden />}
+      holdAction={hold && !offer}
       action={
         !plan ? (
           <span className="invisible" aria-hidden>
@@ -449,20 +455,43 @@ function RouteLine({ ok, pending, reduce, delay }: { ok: boolean; pending?: bool
   );
 }
 
-function Row({ icon, children, action }: { icon: React.ReactNode; children: React.ReactNode; action?: React.ReactNode }) {
+function Row({
+  icon,
+  children,
+  action,
+  holdAction,
+}: {
+  icon: React.ReactNode;
+  children: React.ReactNode;
+  action?: React.ReactNode;
+  /** Кнопка ушла (включили): высота и зазор как с кнопкой, а ширина - тексту. */
+  holdAction?: boolean;
+}) {
+  const withAction = !!action || !!holdAction;
   return (
     <li
       // Кнопка занимает всю высоту строки: две строки с кнопками подряд
       // разведены зазором, иначе кнопки слипаются.
-      data-action={action ? "" : undefined}
+      data-action={withAction ? "" : undefined}
       className={cn(
         "flex items-start gap-2.5 px-1 py-1 text-[13px] leading-snug text-vb-silver",
-        action && "[[data-action]+&]:mt-1.5",
+        withAction && "[[data-action]+&]:mt-1.5",
       )}
     >
       <span className="mt-px shrink-0">{icon}</span>
       <span className="min-w-0 flex-1">{children}</span>
-      {action && <span className="-my-1 shrink-0 self-center">{action}</span>}
+      {action ? (
+        <span className="-my-1 shrink-0 self-center">{action}</span>
+      ) : (
+        holdAction && (
+          // Невидимая копия кнопки нулевой ширины: держит только высоту строки.
+          <span aria-hidden className="invisible -my-1 -ml-2.5 w-0 shrink-0 self-center overflow-hidden">
+            <Button size="sm" variant="secondary" tabIndex={-1}>
+              Включить
+            </Button>
+          </span>
+        )
+      )}
     </li>
   );
 }
@@ -473,18 +502,22 @@ const CLAUDE_ID = "claude-desktop";
   Claude Desktop - честно: подключён, не вышло или его нет. Был открыт во
   время подключения - старое окно ходит мимо моста, пока его не перезапустить:
   кнопка «Перезапустить Claude». Не был открыт - «Открыть Claude», он сразу
-  пойдёт через мост.
+  пойдёт через мост. Проверка не прошла или сайт Claude через этот прокси не
+  открывается (broken) - открывать его некуда: без кнопок, спокойным цветом.
 */
 function ClaudeRow({
   claude,
   error,
   running: wasRunning,
+  broken,
   onConnect,
 }: {
   claude: WizardClaude;
   /** Почему не подключился - вместо общей строки. */
   error: string | null;
   running: boolean;
+  /** Через этот прокси Claude сейчас не заработает. */
+  broken?: boolean;
   onConnect: () => void;
 }) {
   // Открыли его уже после подключения, мимо моста: «Открыть» ответит
@@ -513,6 +546,13 @@ function ClaudeRow({
       >
         {/* Причина сама называет Claude Desktop (claude_error_text): одна строка вместо двух. */}
         {error ?? "Claude Desktop пока идёт напрямую. Подключите его в «Приложениях»"}
+      </Row>
+    );
+  }
+  if (broken) {
+    return (
+      <Row icon={<AppWindow className="h-4 w-4 text-vb-silver-dim" aria-hidden />}>
+        Claude Desktop подключён к мосту, заработает с рабочим прокси
       </Row>
     );
   }
