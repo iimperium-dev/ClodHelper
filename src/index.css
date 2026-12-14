@@ -207,14 +207,86 @@
     }
   }
 
-  /* Шаг мастера: коротко въезжает со стороны движения (вперёд - справа). */
-  .wizard-enter {
-    animation: wizard-enter 0.18s cubic-bezier(0.22, 1, 0.36, 1) both;
+  /* Шаг мастера (.wizard-enter - контейнер шага, сам не анимируется): части
+     шага входят по очереди (.wz-in), задержка - --wz-d. Вперёд - снизу вверх,
+     назад - сверху (--wizard-dir = ±1). Только transform и opacity. */
+  .wz-in {
+    animation: wz-in 360ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
+    animation-delay: var(--wz-d, 0ms);
   }
-  @keyframes wizard-enter {
+  @keyframes wz-in {
     from {
       opacity: 0;
-      transform: translateX(calc(12px * var(--wizard-dir, 1)));
+      transform: translateY(calc(10px * var(--wizard-dir, 1)));
+    }
+  }
+  /* Подвал шага, новые строки итога: только прозрачность. */
+  .wz-fade {
+    animation: wz-fade 200ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+    animation-delay: var(--wz-d, 0ms);
+  }
+  @keyframes wz-fade {
+    from {
+      opacity: 0;
+    }
+  }
+  /* «Шаг N из 3»: новое число проявляется из 0.2. */
+  .wz-dim-in {
+    animation: wz-dim-in 220ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  }
+  @keyframes wz-dim-in {
+    from {
+      opacity: 0.2;
+    }
+  }
+  /* Галочка рисуется сама (path с pathLength=1). */
+  .wz-draw {
+    stroke-dasharray: 1;
+    stroke-dashoffset: 1;
+    animation: wz-draw 280ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+    animation-delay: var(--wz-d, 0ms);
+  }
+  @keyframes wz-draw {
+    to {
+      stroke-dashoffset: 0;
+    }
+  }
+  /* Строка шага 2 в работе: по её нижней черте бежит тонкий отрезок. */
+  .wz-sweep {
+    animation: wz-sweep 1.4s cubic-bezier(0.77, 0, 0.175, 1) infinite;
+  }
+  @keyframes wz-sweep {
+    from {
+      transform: translateX(-100%);
+    }
+    to {
+      transform: translateX(340%);
+    }
+  }
+  /* Готовая строка: изумрудная черта дорастает слева. */
+  .wz-line-in {
+    transform-origin: left center;
+    animation: wz-line-in 600ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  }
+  @keyframes wz-line-in {
+    from {
+      transform: scaleX(0.62);
+      opacity: 0;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .wz-in,
+    .wz-fade,
+    .wz-dim-in,
+    .wz-line-in {
+      animation: none;
+    }
+    .wz-draw {
+      animation: none;
+      stroke-dashoffset: 0;
+    }
+    .wz-sweep {
+      display: none;
     }
   }
 
@@ -231,6 +303,7 @@
   .ui-asleep .animate-ping,
   .ui-asleep .warn-pulse-5,
   .ui-asleep .warn-pulse-10,
+  .ui-asleep .wz-sweep,
   .ui-idle .deco-loop {
     animation-play-state: paused !important;
   }
