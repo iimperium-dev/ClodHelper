@@ -269,7 +269,7 @@ pub async fn shop_add(items: Vec<AddItem>, make_primary: bool) -> Result<Vec<Str
 /// Мастер: купленный прокси подставлен в поле. Ключ и срок запоминаются
 /// заранее - мастер сам запишет прокси в пул; не дойдёт - запись уберётся
 /// при следующей смене пула.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn shop_remember(item: AddItem) -> Result<(), String> {
     crate::proxy::parse(&item.url)?;
     let Some(meta) = meta_of(&item) else { return Ok(()) };
@@ -292,7 +292,7 @@ pub struct ShopInfo {
 }
 
 /// Прокси из магазина: URL → срок. Ключ сюда не попадает.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn shop_meta_get() -> std::collections::HashMap<String, ShopInfo> {
     settings::load()
         .shop_proxies
@@ -320,7 +320,7 @@ fn meta_for<'a>(s: &'a settings::Settings, url: &str) -> Option<&'a ShopMeta> {
 
 /// «Продлить»: кабинет покупателя в браузере. Ключ берётся из настроек и
 /// окну не отдаётся.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn shop_renew(app: AppHandle, url: String) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
     let s = settings::load();

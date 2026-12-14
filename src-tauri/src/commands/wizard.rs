@@ -93,7 +93,7 @@ pub fn wizard_open_store(app: String) -> Result<(), String> {
 /// macOS: «Системные настройки → Основные → Объекты входа» - там разрешают
 /// автозапуск программы. Адрес - из кода, как у магазина: интерфейс такие
 /// схемы сам не открывает.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn open_login_items() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
