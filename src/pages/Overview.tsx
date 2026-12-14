@@ -25,7 +25,16 @@ import { WhoUsesProxy } from "../components/WhoUsesProxy";
 import { PauseMenu } from "../components/PauseMenu";
 import { pauseResumePhrase } from "../lib/pause";
 import { hostPort, loadGeoCache } from "../lib/proxyGeo";
-import { ACTION_LABEL, causeOf, isAuthReason, setProxyIntent, type CauseAction } from "../lib/proxyCause";
+import {
+  ACTION_LABEL,
+  causeOf,
+  intentOf,
+  isAuthReason,
+  isRefusedReason,
+  setProxyIntent,
+  stallContext,
+  type CauseAction,
+} from "../lib/proxyCause";
 import {
   bridgePauseFor,
   bridgeTaskRegister,
@@ -334,11 +343,10 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
     setActionError(null);
     try {
       // Заодно - свежий пинг: рядом с выходным IP должна стоять актуальная цифра.
-      const [t, r] = await Promise.all([
-        shimTest(),
-        privacyCheck().catch(() => null),
-        refreshPoolPing(),
-      ]);
+      // Полный: человек сам нажал «Проверить» - смотрим и не замирает ли соединение.
+      // Он дольше (до 20 с на прокси): итог связи его не ждёт, причина появится сама.
+      void refreshPoolPing(true).catch(() => {});
+      const [t, r] = await Promise.all([shimTest(), privacyCheck().catch(() => null)]);
       setTestResult(t);
       setReport(r);
     } catch (e) {
@@ -350,8 +358,9 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
 
   /** Кнопка под причиной поломки. */
   const runCause = async (action: CauseAction, url: string) => {
-    if (action === "replace" || action === "addSpare") {
-      setProxyIntent(action === "replace" ? { kind: "replace", url } : { kind: "add" });
+    const intent = intentOf(action, url);
+    if (intent) {
+      setProxyIntent(intent);
       onOpenProxies();
       return;
     }
@@ -362,7 +371,8 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
         await shimRestart();
         await refresh();
       }
-      await refreshPoolPing();
+      // Разбор причины по кнопке - полная проверка, с замиранием.
+      await refreshPoolPing(true);
     } catch (e) {
       setActionError(String(e));
     } finally {
@@ -403,6 +413,7 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
   // реальный выходной IP.
   const allMode = health?.mode === "all";
   // Сам прокси пула (по индексу моста) или резерв, который его подменяет.
+  // Замирающий прокси мост не бросает (подключения открываются): выход - через него.
   const viaCover = (i: number) => proxies[i]?.coveredBy ?? i;
   const poolIdx = proxies.map((p, i) => (p.backupOf === undefined ? i : -1)).filter((i) => i >= 0);
   const exitIndex: number | null = !poolIdx.length
@@ -411,7 +422,7 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
       ? viaCover(health.strict_upstream_index)
       : allMode
         ? viaCover(0)
-        : viaCover(poolIdx.find((i) => isUsable(proxies[i].state)) ?? 0);
+        : viaCover(poolIdx.find((i) => isUsable(proxies[i].state) || proxies[i].stalled) ?? 0);
   const exitProxy = exitIndex !== null ? proxies[exitIndex] : undefined;
   const exitIp =
     report?.exit?.ip ?? (testResult?.ok && testResult.external_ip ? testResult.external_ip : exitProxy?.host ?? null);
@@ -657,7 +668,7 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
                   : impactOf(p, i, exitIndex, allMode, pins, proxies);
                 const hurts = impact?.hurts ?? false;
                 const open = openIssue === p.url;
-                const cause = causeOf(p, { inRussia: ru, canAddSpare: poolSize < 5 });
+                const cause = causeOf(p, { inRussia: ru, canAddSpare: poolSize < 5, ...stallContext(proxies, i, { exit: exitIndex, pinned: pinnedTo(pins, i).length > 0 }) });
                 const busyHere = causeBusy === p.url;
                 return (
                   <li key={p.url || i} data-testid="proxy-issue">
@@ -687,7 +698,15 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
                           </span>
                           <span className={cn("ml-auto shrink-0", p.state === "down" && !ru ? "text-vb-loss/80" : "text-vb-warn/80")}>
                             {p.backupOf !== undefined ? "резерв " : ""}
-                            {ru ? "в России" : p.state === "down" ? "не отвечает" : "сбоит"}
+                            {ru
+                              ? "в России"
+                              : p.stalled
+                                ? "замирает"
+                                : isRefusedReason(p.reason)
+                                  ? "нет доступа"
+                                  : p.state === "down"
+                                    ? "не отвечает"
+                                    : "сбоит"}
                           </span>
                           <ChevronDown
                             className={cn(

@@ -382,9 +382,11 @@ export function proxySpeedtest(url: string): Promise<ProxySpeed> {
   return invoke<ProxySpeed>("proxy_speedtest", { url });
 }
 
-/** Лёгкий TCP-пинг всего пула (параллельно). */
-export async function proxiesPing(): Promise<ProxyPing[]> {
-  return invoke<ProxyPing[]>("proxies_ping");
+/** Проверка всего пула (параллельно): пинг и маленький запрос через каждый
+    прокси. deep - ещё и не замирает ли соединение (128 КБ через прокси):
+    только по действию человека, в фоне это лишний трафик. */
+export async function proxiesPing(deep = false): Promise<ProxyPing[]> {
+  return invoke<ProxyPing[]>("proxies_ping", { deep });
 }
 
 /** Заменить прокси на новый (новый логин или пароль) на том же месте. */

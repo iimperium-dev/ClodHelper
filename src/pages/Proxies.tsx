@@ -102,6 +102,12 @@ export function Proxies() {
   // Пришли с «Обзора» с готовым действием: заменить пароль или добавить прокси.
   const [intent] = useState(takeProxyIntent);
   const [adding, setAdding] = useState(intent?.kind === "add");
+  // Соединение через основной замирает, а мост с него не уходит: новый
+  // прокси встаёт основным, а не в конец.
+  const [addFirst, setAddFirst] = useState(intent?.kind === "add" && intent.primary === true);
+  useEffect(() => {
+    if (!adding) setAddFirst(false);
+  }, [adding]);
   const addInput = useProxyInput();
   // Замена прокси (новый логин или пароль): URL заменяемого.
   const [replacing, setReplacing] = useState<string | null>(intent?.kind === "replace" ? intent.url : null);
@@ -184,15 +190,16 @@ export function Proxies() {
   }, [load]);
 
   // Гео автоматом для записей без кэша - флаг виден всегда, не только
-  // после ручной проверки.
+  // после ручной проверки. deep - нажали «Проверить снова»: ещё и не
+  // замирает ли соединение (это трафик, поэтому не автоматом).
   const geoCheck = useCallback(
-    async (url: string) => {
+    async (url: string, deep = false) => {
       const key = hostPort(url);
       setGeoBusy((b) => ({ ...b, [key]: true }));
       try {
         // Заодно - настоящая проверка всего пула: состояние (точка, пинг,
         // «не работает») обновляется вместе с гео, а не через 5 минут.
-        const [r] = await Promise.all([checkProxy(url), refreshPoolPing()]);
+        const [r] = await Promise.all([checkProxy(url), refreshPoolPing(deep)]);
         if (!r) return; // нет ответа - не роняем страницу, просто без флага
         // Прокси не ответил - страна от этого не поменялась: флаг из кэша
         // оставляем, а «не работает» покажет состояние прокси.
@@ -273,7 +280,7 @@ export function Proxies() {
       return;
     }
     // Ввод чистим только при успехе - иначе пользователь перенабирает строку.
-    if (await applyPool([...pool, parsed.url], "add")) {
+    if (await applyPool(addFirst ? [parsed.url, ...pool] : [...pool, parsed.url], "add")) {
       addInput.reset();
       setAdding(false);
     }
@@ -404,6 +411,7 @@ export function Proxies() {
       ms: st?.ms,
       live: st?.state ?? "unknown",
       reason: st?.reason,
+      homeIp: st?.homeIp,
       coverHost: cover?.host,
       speed: speed[key],
       speedBusy: !!speedBusy[key],
@@ -420,7 +428,7 @@ export function Proxies() {
     busy,
     toggle: toggleExpanded,
     speed: (url) => void speedCheck(url),
-    recheck: (url) => void geoCheck(url),
+    recheck: (url) => void geoCheck(url, true),
     askDelete,
     remove: (i) => void handleRemove(i),
     cancelDelete: () => setConfirmDel(null),
@@ -445,7 +453,7 @@ export function Proxies() {
         states={proxies}
         geo={geo}
         geoBusy={geoBusy}
-        onRecheck={(u) => void geoCheck(u)}
+        onRecheck={(u) => void geoCheck(u, true)}
         onGeo={rememberGeo}
         users={usersOf(row.i)}
         existing={[...(pool ?? []), ...Object.values(backups).flat()]}
@@ -491,7 +499,14 @@ export function Proxies() {
             className="overflow-hidden"
           >
             <div className="surface-card mt-4 p-4">
-              <div className="mb-3 text-[13px] font-semibold text-vb-fg">Новый прокси</div>
+              <div className={addFirst ? "text-[13px] font-semibold text-vb-fg" : "mb-3 text-[13px] font-semibold text-vb-fg"}>
+                Новый прокси
+              </div>
+              {addFirst && (
+                <p className="mb-3 mt-0.5 text-[12px] text-vb-silver-faint">
+                  Станет основным: через него пойдёт всё, у чего нет своего прокси.
+                </p>
+              )}
               <ProxyInputField input={addInput} autoFocus shopKeys onEnter={() => void handleAdd()} />
 
               <div className="mt-4 flex items-center justify-end gap-2">

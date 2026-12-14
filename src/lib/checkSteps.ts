@@ -15,7 +15,7 @@ import {
   shimStatus,
   vpnStatus,
 } from "./api";
-import { causeOf } from "./proxyCause";
+import { causeOf, isRefusedReason } from "./proxyCause";
 import { hostPort, loadGeoCache } from "./proxyGeo";
 import { pauseResumePhrase } from "./pause";
 import { poolOnly, proxyStatesOf, type ProxyState } from "./status";
@@ -48,7 +48,8 @@ export type StepAction =
   | { kind: "startBridge"; label: string }
   | { kind: "restartBridge"; label: string }
   | { kind: "openProxies"; label: string }
-  | { kind: "addProxy"; label: string }
+  /** primary - новый прокси встаёт основным. */
+  | { kind: "addProxy"; label: string; primary?: boolean }
   | { kind: "openApps"; label: string }
   | { kind: "connect"; label: string; desktop: boolean; env: boolean }
   | { kind: "vpnHelp"; label: string };
@@ -160,7 +161,8 @@ async function stepProxy(ctx: Ctx): Promise<Outcome> {
     ctx.proxyBad = true;
     return bad("Прокси не добавлен", "нет прокси", "В программе нет ни одного прокси. Добавьте прокси в разделе «Прокси».", open, "proxy");
   }
-  const ping = await proxiesPing().catch(() => null);
+  // Полная проверка: человек ищет причину - смотрим и не замирает ли соединение.
+  const ping = await proxiesPing(true).catch(() => null);
   if (!ping) return unknown();
   const states = proxyStatesOf(ping, ctx.health, []);
   const pool = poolOnly(states);
@@ -174,6 +176,24 @@ async function stepProxy(ctx: Ctx): Promise<Outcome> {
   ctx.exit = via;
   if (carrier.state === "down" && carrier.coveredBy === undefined) {
     ctx.proxyBad = true;
+    // Маленький запрос прошёл, большой встал: дело в сети до сервера, а не в
+    // VPN, и Claude проверять дальше незачем - через этот прокси он не откроется.
+    if (carrier.stalled) {
+      // Мост с него не уходит: помогает другой основной. Claude закреплён за
+      // этим прокси - смена основного его не переведёт, совет общий.
+      const c = causeOf(carrier, {
+        canAddSpare: pool.length < 5,
+        carries: assign.anthropic === undefined && carrier === pool[0],
+        otherWorks: pool.some((p) => p !== carrier && p.state !== "down"),
+      });
+      return bad(
+        "Соединение замирает",
+        "соединение с прокси замирает",
+        c.text,
+        c.action === "addPrimary" ? { kind: "addProxy", label: "Добавить прокси", primary: true } : open,
+        "proxy",
+      );
+    }
     ctx.unreachable = true;
     const c = causeOf(carrier, { canAddSpare: false });
     // Голое «Прокси не отвечает» ничего не объясняет - говорим, что делать.
@@ -186,6 +206,8 @@ async function stepProxy(ctx: Ctx): Promise<Outcome> {
     if (spares.length > 0 && spares.every((s) => s.state === "down")) {
       text += " Запасные прокси тоже не отвечают.";
     }
+    // Отвечает, но отказывает: «не отвечает» было бы неправдой.
+    if (isRefusedReason(carrier.reason)) return bad("Не пускает", "прокси не пускает", text, open, "proxy");
     return bad("Не отвечает", "прокси не отвечает", text, open, "proxy");
   }
   if (carrier.state === "down") return done("Основной не отвечает, Claude идёт через запасной");
@@ -240,8 +262,12 @@ async function stepReach(ctx: Ctx): Promise<Outcome> {
   }
   if (r.ok) return done(r.ms != null ? `Открывается за ${r.ms} мс` : "Открывается");
   ctx.unreachable = true;
-  // Отказ с кодом (403, 451) человеку ни о чём не говорит: объясняем и советуем другой прокси.
-  const refused = /40[13]|451|отказ/i.test(r.error ?? "");
+  const err = r.error ?? "";
+  // Отказал сам прокси или мост не открыл туннель: сайт Claude тут ни при
+  // чём, причина - как её сказала программа.
+  const byProxy = /^(Прокси|Мост)/.test(err);
+  // Отказ сайта с кодом (403, 451) человеку ни о чём не говорит: объясняем и советуем другой прокси.
+  const refused = !byProxy && /40[13]|451|отказ/i.test(err);
   const another =
     ctx.poolCount > 1
       ? "У вас есть другой прокси: откройте «Прокси» и сделайте его основным."
@@ -256,8 +282,8 @@ async function stepReach(ctx: Ctx): Promise<Outcome> {
   }
   return bad(
     "Не открывается",
-    "Claude не открывается через прокси",
-    r.error,
+    /^Прокси/.test(err) ? "прокси не пускает к Claude" : "Claude не открывается через прокси",
+    err,
     { kind: "openProxies", label: "Открыть прокси" },
   );
 }

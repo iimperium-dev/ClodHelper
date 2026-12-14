@@ -31,6 +31,10 @@ const CLAUDE_URL: &str = "https://claude.ai/";
 const CLAUDE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Сколько тела страницы смотреть в поисках отказа по региону.
 const BODY_PEEK: usize = 64 * 1024;
+/// Столько без новых данных посреди страницы - соединение встало.
+const BODY_IDLE: Duration = Duration::from_secs(5);
+/// Потолок чтения начала страницы: медленно, но идёт - ответ есть.
+const BODY_MAX: Duration = Duration::from_secs(10);
 /// Обычный браузерный User-Agent: на «чужой» клиент Cloudflare отвечает
 /// проверкой, а не страницей сайта.
 const BROWSER_UA: &str =
@@ -82,9 +86,14 @@ pub(crate) enum Outcome {
     BridgeDown,
     /// Сайт ответил (TLS прошёл, есть HTTP-ответ от самого сайта).
     Response { status: u16, location: Option<String>, body: String },
+    /// Сам прокси не пустил мост к сайту: код ответа прокси (мост отдаёт его
+    /// как есть). Сайт Claude тут ни при чём.
+    Refused(u16),
     /// Мост не открыл туннель: прокси не отвечает или отказал.
     Tunnel,
     Timeout,
+    /// Страница начала приходить, и данные встали.
+    Stalled,
     /// Соединение оборвалось (TLS, сброс).
     Broken,
 }
@@ -120,11 +129,23 @@ pub(crate) fn classify_claude(o: &Outcome) -> (bool, Option<String>) {
                 _ => (false, Some(format!("Сайт Claude ответил необычно (код {status}) - попробуйте позже"))),
             }
         }
+        Outcome::Refused(407) => (
+            false,
+            Some("Прокси не пустил мост к сайту Claude: не подошли логин и пароль или ваш IP. Проверьте их в кабинете продавца прокси".into()),
+        ),
+        Outcome::Refused(_) => (
+            false,
+            Some("Прокси не пустил мост к сайту Claude. Сам Claude тут ни при чём: проверьте оплату и доступ в кабинете продавца прокси".into()),
+        ),
         Outcome::Tunnel => (
             false,
             Some("Мост не смог открыть сайт Claude через прокси: прокси не отвечает или не пускает".into()),
         ),
         Outcome::Timeout => (false, Some("Сайт Claude не ответил через прокси за 10 секунд".into())),
+        Outcome::Stalled => (
+            false,
+            Some("Страница Claude начала открываться через прокси и замерла. Так бывает, когда сеть хостинга прокси ограничена: нужен сервер в другой сети или стране".into()),
+        ),
         Outcome::Broken => (
             false,
             Some("Соединение с сайтом Claude через прокси оборвалось - попробуйте ещё раз".into()),
@@ -132,20 +153,17 @@ pub(crate) fn classify_claude(o: &Outcome) -> (bool, Option<String>) {
     }
 }
 
-/// Вход моста для проверки: строгий вход Claude (8890), у старого моста -
+/// Строгий вход Claude у моста (claude_policy::PROXY_URL).
+const CLAUDE_ENTRY: u16 = 8890;
+
+/// Порт моста для проверки: строгий вход Claude (8890), у старого моста -
 /// общий (8889). None - мост не слушает ни один.
-fn bridge_entry() -> Option<String> {
+fn bridge_port() -> Option<u16> {
     let alive = |port: u16| {
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
         std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok()
     };
-    if alive(8890) {
-        Some(crate::claude_policy::PROXY_URL.to_string())
-    } else if alive(crate::shim::LISTEN_PORT) {
-        Some(format!("http://127.0.0.1:{}", crate::shim::LISTEN_PORT))
-    } else {
-        None
-    }
+    [CLAUDE_ENTRY, crate::shim::LISTEN_PORT].into_iter().find(|&p| alive(p))
 }
 
 /// Ошибка запроса через мост → исход. Туннель - по тексту reqwest
@@ -155,25 +173,47 @@ fn outcome_of_error(e: &reqwest::Error) -> Outcome {
         return Outcome::Timeout;
     }
     let text = format!("{e:?}").to_ascii_lowercase();
-    if text.contains("tunnel") || e.is_connect() {
+    if text.contains("proxyauthrequired") || text.contains("authorization required") {
+        Outcome::Refused(407)
+    } else if text.contains("tunnel") || e.is_connect() {
         Outcome::Tunnel
     } else {
         Outcome::Broken
     }
 }
 
-/// Открывается ли claude.ai через мост: TLS и любой ответ самого сайта.
+/// Код из первой строки ответа («HTTP/1.1 403 Forbidden» - 403).
+fn status_code(head: &[u8]) -> Option<u16> {
+    let head = String::from_utf8_lossy(head);
+    let mut parts = head.lines().next()?.split_whitespace();
+    parts.next().filter(|v| v.starts_with("HTTP/"))?;
+    parts.next()?.parse().ok()
+}
+
+/// Каким кодом мост ответил на CONNECT к сайту Claude. Мост отдаёт ответ
+/// прокси как есть - так видно, отказал ли сам прокси. reqwest код не отдаёт.
+fn connect_code(port: u16) -> Option<u16> {
+    use std::io::{Read, Write};
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    s.write_all(b"CONNECT claude.ai:443 HTTP/1.1\r\nHost: claude.ai:443\r\n\r\n").ok()?;
+    let mut buf = [0u8; 512];
+    let n = s.read(&mut buf).ok()?;
+    status_code(&buf[..n])
+}
+
+/// Открывается ли claude.ai через мост: TLS и ответ самого сайта.
 pub async fn claude_reach() -> ReachResult {
-    let entry = tokio::task::spawn_blocking(bridge_entry).await.ok().flatten();
-    let Some(entry) = entry else {
+    let port = tokio::task::spawn_blocking(bridge_port).await.ok().flatten();
+    let Some(port) = port else {
         let (_, error) = classify_claude(&Outcome::BridgeDown);
         return ReachResult { ok: false, ms: None, error };
     };
-    let client = match reqwest::Proxy::all(&entry).and_then(|p| {
+    let client = match reqwest::Proxy::all(format!("http://127.0.0.1:{port}")).and_then(|p| {
         reqwest::Client::builder()
             .proxy(p)
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(CLAUDE_TIMEOUT)
             .user_agent(BROWSER_UA)
             .build()
     }) {
@@ -181,8 +221,11 @@ pub async fn claude_reach() -> ReachResult {
         Err(e) => return fail(format!("Не получилось начать проверку: {e}")),
     };
     let started = Instant::now();
-    let (outcome, ms) = match client.get(CLAUDE_URL).send().await {
-        Ok(resp) => {
+    // Сроки - свои: ответ ждём CLAUDE_TIMEOUT, а начало страницы читаем с
+    // проверкой на замирание (общий тайм-аут клиента их не различил бы).
+    let (outcome, ms) = match tokio::time::timeout(CLAUDE_TIMEOUT, client.get(CLAUDE_URL).send()).await {
+        Err(_) => (Outcome::Timeout, None),
+        Ok(Ok(resp)) => {
             let ms = started.elapsed().as_millis() as u64;
             let status = resp.status().as_u16();
             let location = resp
@@ -190,26 +233,48 @@ pub async fn claude_reach() -> ReachResult {
                 .get(reqwest::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
-            let body = read_head(resp).await;
-            (Outcome::Response { status, location, body }, Some(ms))
+            match read_head(resp, BODY_IDLE).await {
+                Ok(body) => (Outcome::Response { status, location, body }, Some(ms)),
+                Err(o) => (o, None),
+            }
         }
-        Err(e) => (outcome_of_error(&e), None),
+        Ok(Err(e)) => match outcome_of_error(&e) {
+            // Туннель не открылся: не отказал ли сам прокси (403 и т.п.).
+            Outcome::Tunnel => {
+                let code = tokio::task::spawn_blocking(move || connect_code(port)).await.ok().flatten();
+                (code.filter(|c| matches!(c, 401 | 403 | 407)).map_or(Outcome::Tunnel, Outcome::Refused), None)
+            }
+            o => (o, None),
+        },
     };
     let (ok, error) = classify_claude(&outcome);
     ReachResult { ok, ms, error }
 }
 
 /// Начало тела страницы (не больше BODY_PEEK): отказ по региону виден сразу.
-async fn read_head(mut resp: reqwest::Response) -> String {
+/// Заголовки без страницы - ещё не «открывается»: данные встали посреди -
+/// Stalled, оборвались - Broken. Так выглядит сеть хостинга, где первые
+/// килобайты проходят, а дальше всё замирает.
+async fn read_head(mut resp: reqwest::Response, idle: Duration) -> Result<String, Outcome> {
+    let start = Instant::now();
     let mut buf: Vec<u8> = Vec::new();
     while buf.len() < BODY_PEEK {
-        match resp.chunk().await {
-            Ok(Some(chunk)) => buf.extend_from_slice(&chunk),
-            _ => break,
+        let left = BODY_MAX.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            break;
+        }
+        let wait = idle.min(left);
+        match tokio::time::timeout(wait, resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => buf.extend_from_slice(&chunk),
+            Ok(Ok(None)) => break,
+            Ok(Err(_)) => return Err(Outcome::Broken),
+            // Кончился потолок, а не терпение: страница идёт, хоть и медленно.
+            Err(_) if wait < idle => break,
+            Err(_) => return Err(Outcome::Stalled),
         }
     }
     buf.truncate(BODY_PEEK);
-    String::from_utf8_lossy(&buf).into_owned()
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 #[cfg(test)]
@@ -257,6 +322,83 @@ mod tests {
     fn region_marks_ignore_case() {
         assert!(region_blocked(Some("/App-Unavailable-In-Region"), ""));
         assert!(!region_blocked(Some("/login"), "welcome"));
+    }
+
+    /// Отказал сам прокси - причина про прокси, а не про сайт Claude.
+    #[test]
+    fn proxy_refusal_does_not_blame_claude() {
+        let (ok, err) = classify_claude(&Outcome::Refused(403));
+        let err = err.unwrap();
+        assert!(!ok);
+        assert!(err.starts_with("Прокси") && err.contains("ни при чём"), "{err}");
+        let (ok, err) = classify_claude(&Outcome::Refused(407));
+        let err = err.unwrap();
+        assert!(!ok && err.starts_with("Прокси") && err.contains("логин и пароль или ваш IP"), "{err}");
+        let (ok, err) = classify_claude(&Outcome::Stalled);
+        assert!(!ok && err.unwrap().contains("замерла"));
+    }
+
+    #[test]
+    fn status_line_code() {
+        assert_eq!(status_code(b"HTTP/1.1 403 Forbidden\r\n\r\n"), Some(403));
+        assert_eq!(status_code(b"HTTP/1.0 200 Connection established\r\n\r\n"), Some(200));
+        assert_eq!(status_code(b"garbage"), None);
+        assert_eq!(status_code(b""), None);
+    }
+
+    #[test]
+    fn claude_entry_matches_policy() {
+        assert_eq!(crate::claude_policy::PROXY_URL, format!("http://127.0.0.1:{CLAUDE_ENTRY}"));
+    }
+
+    /// Мост вернул отказ прокси на CONNECT - код виден.
+    #[test]
+    fn connect_code_reads_bridge_reply() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Some(Ok(mut s)) = l.incoming().next() {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+        assert_eq!(connect_code(port), Some(403));
+    }
+
+    /// Сайт: заголовки и `sent` байт страницы, потом обрыв или тишина.
+    fn page_server(sent: usize, then_close: bool) -> u16 {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Some(Ok(mut s)) = l.incoming().next() {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n");
+                let _ = s.write_all(&vec![b'a'; sent]);
+                if !then_close {
+                    std::thread::sleep(Duration::from_secs(3));
+                }
+            }
+        });
+        port
+    }
+
+    async fn head_of(port: u16) -> Result<String, Outcome> {
+        let resp = reqwest::Client::builder().no_proxy().build().unwrap().get(format!("http://127.0.0.1:{port}/")).send().await.unwrap();
+        read_head(resp, Duration::from_millis(300)).await
+    }
+
+    /// Заголовки пришли, а страница встала - не «открывается» (раньше это
+    /// засчитывалось как ответ сайта).
+    #[tokio::test]
+    async fn stalled_body_is_not_reached() {
+        assert_eq!(head_of(page_server(16_000, false)).await, Err(Outcome::Stalled));
+        assert_eq!(head_of(page_server(16_000, true)).await, Err(Outcome::Broken));
+        let body = head_of(page_server(100_000, true)).await.unwrap();
+        assert_eq!(body.len(), BODY_PEEK, "смотрим только начало страницы");
     }
 
     /// Живая проверка (сеть): cargo test live_reach -- --ignored --nocapture

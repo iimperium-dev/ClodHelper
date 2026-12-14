@@ -3,7 +3,17 @@ import { AnimatePresence, motion } from "framer-motion";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Check, Loader2 } from "lucide-react";
 import { emitProxyIntent, proxyAssignmentsGet, proxyLabelsGet } from "../lib/api";
-import { ACTION_LABEL, causeOf, isAuthReason, type CauseAction, type ProxyCause } from "../lib/proxyCause";
+import {
+  ACTION_LABEL,
+  causeOf,
+  intentOf,
+  isAuthReason,
+  isRefusedReason,
+  isStallReason,
+  stallContext,
+  type CauseAction,
+  type ProxyCause,
+} from "../lib/proxyCause";
 import { hostPort, loadGeoCache } from "../lib/proxyGeo";
 import { poolOnly, useStatus, type ProxyState } from "../lib/status";
 import { cn } from "../lib/cn";
@@ -60,7 +70,9 @@ function countryOf(g?: { country_code?: string; country_name?: string }): string
 /** Что с прокси, двумя-тремя словами для подписи под заголовком. */
 function whatOf(p: ProxyState, ru: boolean): string {
   if (ru) return "Claude не откроется";
+  if (isStallReason(p.reason)) return "соединение замирает";
   if (isAuthReason(p.reason)) return "неверный пароль";
+  if (isRefusedReason(p.reason)) return "нет доступа";
   if (/Мост не может/.test(p.reason ?? "")) return "мост не подключается";
   return p.state === "down" ? "не отвечает" : "сбоит";
 }
@@ -128,7 +140,7 @@ export function useTrayProblem(): TrayProblem | null {
     const top = [...items].sort((a, b) => rank(a) - rank(b) || a.i - b.i)[0];
     // Как назвать прокси: своё имя, иначе страна по-русски, иначе адрес.
     const name = labels[top.p.url] || countryOf(geo[hostPort(top.p.url)]) || top.p.host;
-    let cause = causeOf(top.p, { inRussia: top.ru, canAddSpare: pool.length < 5 });
+    let cause = causeOf(top.p, { inRussia: top.ru, canAddSpare: pool.length < 5, ...stallContext(proxies, top.i, { pinned: Object.values(assign).includes(top.i) }) });
     // Общая причина без подробностей: говорим, что это значит и что делать.
     if (all && cause.text === "Прокси не отвечает.") {
       cause = {
@@ -139,7 +151,8 @@ export function useTrayProblem(): TrayProblem | null {
     if (all) {
       return {
         level: "all" as const,
-        title: pool.length > 1 ? "Прокси не отвечают" : "Прокси не отвечает",
+        // Замирающий прокси отвечает: «не отвечает» спорило бы с причиной ниже.
+        title: pool.every((p) => p.stalled) ? "Соединение замирает" : pool.length > 1 ? "Прокси не отвечают" : "Прокси не отвечает",
         subtitle: sinceText(poolDownSince, now),
         cause,
         url: top.p.url,
@@ -259,10 +272,11 @@ export function TrayCause({
     const g = gen.current;
     setError(null);
     setDone(null);
-    if (action === "replace" || action === "addSpare") {
+    const intent = intentOf(action, url);
+    if (intent) {
       setBusy(action);
       try {
-        await emitProxyIntent(action === "replace" ? { kind: "replace", url } : { kind: "add" });
+        await emitProxyIntent(intent);
         await onOpenMain();
       } catch (e) {
         setError(String(e));
@@ -287,7 +301,8 @@ export function TrayCause({
         await new Promise((r) => window.setTimeout(r, 1500));
         if (g !== gen.current) return;
       }
-      await Promise.all([refreshPoolPing(), refresh()]);
+      // По кнопке - полная проверка: заодно видно, не замирает ли соединение.
+      await Promise.all([refreshPoolPing(true), refresh()]);
       await settle(action, before, g);
     } catch (e) {
       if (g === gen.current) {
