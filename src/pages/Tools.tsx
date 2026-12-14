@@ -946,7 +946,8 @@ function ClaudeWipeCard({ onOpenApps }: { onOpenApps: () => void }) {
                         <li>
                           <span className="text-vb-silver">Сам компьютер.</span> Имя компьютера, видеокарта, экран,
                           процессор и система - их файлами не сменить. Отчёты Claude об ошибках с этими данными
-                          отсекает «Не отправлять телеметрию» в настройках Claude Desktop.
+                          по умолчанию не уходят: их отсекает «Не отправлять телеметрию» у Claude Desktop в
+                          «Приложениях».
                         </li>
                         <li>
                           <span className="text-vb-silver">Браузеры.</span> Если вы входили на claude.ai в Chrome или

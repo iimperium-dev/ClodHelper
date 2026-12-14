@@ -1,17 +1,20 @@
 /*
   Добавить найденную программу - один путь для строки мастера «Что пустить
-  через прокси» и «Добавить» в «Есть на компьютере». Сначала программа
-  выбрана (apps_add_builtin: строка в «Приложениях»), потом её подключение:
-  - Claude Desktop - политика прокси (окно прав Windows, пароль macOS), если
-    он открыт - перезапуск через прокси;
-  - Telegram - его окно «Добавить прокси», ждём «Подключить»;
-  - остальные - открытую программу перезапускаем через прокси, закрытую
-    Clod Helper откроет через прокси сам.
-  Подключение не вышло - программа всё равно в списке, там же «Подключить».
+  через прокси», «Добавить» в «Есть на компьютере» и поиска «Своя программа»
+  (если нашлась встроенная). В список «Приложений» (apps_add_builtin)
+  программа попадает, только когда человек довёл подключение до конца:
+  - Claude Desktop - сначала политика прокси (окно прав Windows, пароль
+    macOS), потом в список; если он открыт - перезапуск через прокси;
+  - Telegram - сначала его окно «Добавить прокси» и «Подключить», потом в список;
+  - остальные - сразу в список; открытую программу перезапускаем через
+    прокси, закрытую Clod Helper откроет через прокси сам.
+  Отказ в окне прав или в Telegram - программа остаётся в «Есть на
+  компьютере», причина - в её строке. Не вышел только перезапуск - она уже в
+  списке, там же «Перезапустить».
 */
 import { appsAddBuiltin, appsRelaunch, appsTraffic, telegramSetup, wizardConnectClaude } from "./api";
-import { BROWSER_ID, CLAUDE_ID, OPEN_FROM_APP, TELEGRAM_ID, TERMINAL_ID } from "./wizardChoices";
-import type { AppProfileStatus } from "./types";
+import { BROWSER_ID, CLAUDE_ID, OPEN_FROM_APP, TELEGRAM_ID, TERMINAL_ID, offerLine } from "./wizardChoices";
+import type { AppProfileStatus, AppTraffic } from "./types";
 
 export interface AddRun {
   /** Что происходит сейчас - строкой в строке программы. */
@@ -34,22 +37,27 @@ async function trafficNow(id: string, fallback?: boolean) {
 
 /** Добавить и подключить. Ответ - итог одной строкой; ошибка - причина. */
 export async function addFoundApp(id: string, run: AddRun): Promise<string> {
-  const list = await appsAddBuiltin(id);
-  run.onChosen?.(list);
+  // Не «onChosen?.(await ...)»: без onChosen (мастер) вызов с аргументом пропускается целиком.
+  const choose = async () => {
+    const list = await appsAddBuiltin(id);
+    run.onChosen?.(list);
+  };
   switch (id) {
     case CLAUDE_ID: {
       // Уже настроен и идёт через прокси (или закрыт) - только в список.
       if (run.configured) {
         const now = await trafficNow(id, run.running);
-        if (!now.running) return "Откроется через прокси";
-        if (now.through) return "Идёт через прокси";
-      }
-      // Подключение Claude Desktop включает и защиту от утечек - говорим честно.
-      if (!run.configured) {
+        if (!now.running || now.through) {
+          await choose();
+          return now.running ? "Идёт через прокси" : "Откроется через прокси";
+        }
+      } else {
+        // Подключение Claude Desktop включает и защиту от утечек - говорим честно.
         run.note(`${run.mac ? "Введите пароль Mac" : "Разрешите в окне Windows"}. Включится и защита от утечек`);
       }
       const r = await wizardConnectClaude();
       if (!r.ok) throw r.error ?? "Claude Desktop не подключился. Подключить можно в «Приложениях»";
+      await choose();
       if (!r.running) return "Откроется через прокси";
       run.note("Перезапускаю Claude…");
       await appsRelaunch(CLAUDE_ID);
@@ -57,11 +65,14 @@ export async function addFoundApp(id: string, run: AddRun): Promise<string> {
     }
     case TELEGRAM_ID:
       // Уже идёт через мост (прокси в нём включён раньше) - окно не нужно.
-      if ((await trafficNow(id)).through) return "Идёт через прокси";
-      run.note("В окне Telegram нажмите «Подключить»");
-      await telegramSetup();
+      if (!(await trafficNow(id)).through) {
+        run.note("В окне Telegram нажмите «Подключить»");
+        await telegramSetup();
+      }
+      await choose();
       return "Идёт через прокси";
     default: {
+      await choose();
       const now = await trafficNow(id, run.running);
       if (!now.running) return OPEN_FROM_APP;
       if (now.through) return "Идёт через прокси";
@@ -88,13 +99,14 @@ export function shortRowError(id: string, full: string): string {
   return t.length <= ROW_ERROR_MAX ? t : (ROW_ERROR[id] ?? "Не включилась");
 }
 
+/** Найденная программа уже идёт через мост (её открыли из Clod Helper раньше), но её нет в списке. */
+export const FOUND_THROUGH = "Уже через прокси. Добавьте, чтобы видеть статус";
+
 /**
- * Что будет по «Добавить» в «Есть на компьютере» - коротко, одной строкой
- * (в мастере те же шаги расписаны подробнее).
+ * Что будет по «Добавить» в «Есть на компьютере» - те же слова, что в
+ * строке мастера (wizardChoices.offerLine).
  */
-export function addLine(id: string, running: boolean, mac: boolean): string {
-  const ask = mac ? "Спросит пароль Mac" : "Спросит разрешение Windows";
-  if (id === CLAUDE_ID) return running ? `${ask}, перезапустится` : ask;
-  if (id === TELEGRAM_ID) return "Покажет окно прокси в Telegram";
-  return running ? "Перезапустится через прокси" : "Открывать из Clod Helper";
+export function addLine(id: string, t: AppTraffic | undefined, o: { mac: boolean; configured?: boolean }): string {
+  if (t?.running && t.via_bridge > 0 && t.direct === 0) return FOUND_THROUGH;
+  return offerLine(id, { running: !!t?.running, mac: o.mac, configured: o.configured });
 }

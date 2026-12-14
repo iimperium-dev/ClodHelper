@@ -9,14 +9,20 @@ import { expect, test, type Page } from "@playwright/test";
   только о выбранных. Букв вместо иконок и строк «Не установлен» нет.
   После мастера «Мост не запустится сам после перезагрузки» не появляется.
 
+  Согласие идёт до записи в список: отказ в окне прав или в окне Telegram
+  оставляет программу в «Есть на компьютере». Строки «что будет» - одни
+  с мастером и не обрезаются при 600x520.
+
   Стенд: ?apps=none - ничего не выбрано; ?apps=some - выбраны Claude Desktop,
   VS Code и Chrome; ?apps=upgraded - обновился с 1.0.0, Telegram (его 1.0.0
   добавила сама) ушёл в «Есть на компьютере» и ходит через свой прокси;
-  ?apps=many - найдено шесть программ; ?noicon - у Antigravity нет иконки.
+  ?apps=many - найдено шесть программ; ?apps=claude - выбран только Claude
+  Desktop; ?noicon - у Antigravity нет иконки.
 */
 
 type W = Window & {
   __appsAdded?: string[];
+  __appsAddCustom?: unknown[];
   __appsOn?: string[];
   __telegramSetups?: unknown[];
   __claudeConnects?: unknown[];
@@ -44,6 +50,15 @@ async function go(page: Page, label: string) {
 const chosen = (page: Page, id: string) => page.locator(`[data-app-id="${id}"]`);
 const found = (page: Page, id: string) => page.getByTestId("found-apps").locator(`[data-found-id="${id}"]`);
 const read = <T,>(page: Page, key: keyof W) => page.evaluate((k) => (window as unknown as W)[k] as T | undefined, key);
+const foundIds = (page: Page) =>
+  page.getByTestId("found-apps").locator("[data-found-id]").evaluateAll((els) => els.map((e) => e.getAttribute("data-found-id")));
+/** Подписи в «Есть на компьютере» и у терминала, которые не влезли в строку. */
+const clippedLines = (page: Page) =>
+  page.evaluate(() =>
+    [...document.querySelectorAll<HTMLElement>("[data-found-id] p, [data-testid=code-mode-row] p")]
+      .filter((p) => p.scrollWidth > p.clientWidth + 1)
+      .map((p) => p.textContent),
+  );
 
 /** Ничего не вылезает вбок: ни страница, ни кнопки «Добавить». */
 async function fitsWidth(page: Page) {
@@ -70,8 +85,11 @@ for (const platform of ["win", "mac"] as const) {
       await expect(found(page, id).getByRole("button", { name: /^Добавить / })).toBeVisible();
     }
     await expect(page.getByText("Не установлен")).toHaveCount(0);
-    // Claude Desktop не в списке - «Claude Code в терминале» строкой внизу.
+    // Порядок - как в мастере: Claude Desktop, Telegram, потом остальные.
+    expect(await foundIds(page)).toEqual(["claude-desktop", "telegram", "antigravity", "vscode", "codex"]);
+    // Claude Desktop не в списке - «Claude Code и терминал» своим разделом.
     await expect(page.getByTestId("code-mode-row")).toBeVisible();
+    await expect(page.getByTestId("code-mode-row")).toContainText("Claude Code и терминал");
     await fitsWidth(page);
     if (SHOTS) await page.screenshot({ path: `${SHOTS}/none-${platform}.png`, fullPage: true });
     expect(errors).toEqual([]);
@@ -92,6 +110,8 @@ for (const platform of ["win", "mac"] as const) {
     await found(page, "codex").getByRole("button", { name: "Добавить ChatGPT Codex" }).click();
     await expect(chosen(page, "codex")).toBeVisible();
     expect(await read<string[]>(page, "__relaunched")).toEqual(["codex"]);
+    // Перезапущена через мост - строка в списке так и говорит.
+    await expect(chosen(page, "codex")).toContainText("Через мост", { timeout: 10_000 });
     // Пустой строки больше нет: в списке есть что показать.
     await expect(page.getByTestId("apps-empty")).toHaveCount(0);
     expect(errors).toEqual([]);
@@ -101,7 +121,7 @@ for (const platform of ["win", "mac"] as const) {
 test("«Добавить» Telegram: его окно прокси, потом строка в списке", async ({ page }) => {
   const errors = await open(page, "apps=none&platform=win");
   await go(page, "Приложения");
-  await expect(found(page, "telegram")).toContainText("Покажет окно прокси в Telegram");
+  await expect(found(page, "telegram")).toContainText("Покажет окно прокси и спросит разрешение");
   await found(page, "telegram").getByRole("button", { name: "Добавить Telegram" }).click();
   await expect(found(page, "telegram")).toContainText("В окне Telegram нажмите «Подключить»");
   // Пока идёт одно добавление, другие ждут: окна прав не идут наперегонки.
@@ -117,12 +137,87 @@ test("«Добавить» Telegram: его окно прокси, потом с
 test("«Добавить» Claude Desktop: подключение и перезапуск, строка в списке, отдельной строки терминала больше нет", async ({ page }) => {
   const errors = await open(page, "apps=none&platform=win");
   await go(page, "Приложения");
-  await expect(found(page, "claude-desktop")).toContainText("Спросит разрешение Windows, перезапустится");
+  await expect(found(page, "claude-desktop")).toContainText("Спросит разрешение Windows и перезапустится");
   await found(page, "claude-desktop").getByRole("button", { name: "Добавить Claude Desktop" }).click();
   await expect(chosen(page, "claude-desktop")).toBeVisible({ timeout: 10_000 });
   await expect(found(page, "claude-desktop")).toHaveCount(0);
   expect(await read<unknown[]>(page, "__claudeConnects")).toHaveLength(1);
   expect(await read<string[]>(page, "__relaunched")).toEqual(["claude-desktop"]);
+  await expect(page.getByTestId("code-mode-row")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("Claude Desktop: отказ в окне прав - в список не попал, причина и «Повторить» в его строке", async ({ page }) => {
+  const errors = await open(page, "apps=none&platform=win&claudeerr");
+  await go(page, "Приложения");
+  await found(page, "claude-desktop").getByRole("button", { name: "Добавить Claude Desktop" }).click();
+  await expect(found(page, "claude-desktop").getByRole("button", { name: "Повторить Claude Desktop" })).toBeVisible({ timeout: 10_000 });
+  await expect(found(page, "claude-desktop")).toContainText("Разрешение не дано");
+  // Согласие - до записи: строки в списке нет, выбор не сохранён.
+  await expect(chosen(page, "claude-desktop")).toHaveCount(0);
+  expect(await read<string[]>(page, "__appsAdded")).toBeUndefined();
+  await expect(page.getByTestId("apps-empty")).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test("Telegram: в его окне не нажали «Подключить» - в список не попал, «Повторить» в строке", async ({ page }) => {
+  const errors = await open(page, "apps=none&platform=win&wizenablefail=telegram");
+  await go(page, "Приложения");
+  await found(page, "telegram").getByRole("button", { name: "Добавить Telegram" }).click();
+  await expect(found(page, "telegram").getByRole("button", { name: "Повторить Telegram" })).toBeVisible({ timeout: 10_000 });
+  await expect(chosen(page, "telegram")).toHaveCount(0);
+  expect(await read<string[]>(page, "__appsAdded")).toBeUndefined();
+  expect(errors).toEqual([]);
+});
+
+test("«Своя программа» нашла Telegram - он добавляется своим путём, с окном прокси", async ({ page }) => {
+  const errors = await open(page, "apps=none&platform=win");
+  await go(page, "Приложения");
+  await page.getByRole("button", { name: "Своя программа" }).click();
+  await page.getByPlaceholder("Название программы").fill("Telegr");
+  await page.getByRole("option", { name: /Telegram/ }).click();
+  await expect(chosen(page, "telegram")).toBeVisible({ timeout: 10_000 });
+  expect(await read<unknown[]>(page, "__telegramSetups")).toHaveLength(1);
+  expect(await read<string[]>(page, "__appsAdded")).toEqual(["telegram"]);
+  await expect(found(page, "telegram")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("добавленная строка подсвечивается спокойно, без зелёного", async ({ page }) => {
+  const errors = await open(page, "apps=none&platform=win");
+  await go(page, "Приложения");
+  await found(page, "vscode").getByRole("button", { name: "Добавить VS Code" }).click();
+  await expect(chosen(page, "vscode")).toHaveClass(/app-flash-added/);
+  await expect(chosen(page, "vscode")).not.toHaveClass(/(^|\s)app-flash(\s|$)/);
+  expect(errors).toEqual([]);
+});
+
+test("перезапуск не вышел: программа в списке, коротко над списком и «Перезапустить» в строке", async ({ page }) => {
+  const errors = await open(page, "apps=none&platform=win&relaunchfail");
+  await go(page, "Приложения");
+  await found(page, "codex").getByRole("button", { name: "Добавить ChatGPT Codex" }).click();
+  await expect(chosen(page, "codex")).toBeVisible();
+  await expect(page.getByRole("alert")).toContainText("ChatGPT Codex в списке, но не перезапустился через прокси");
+  await expect(chosen(page, "codex").getByRole("button", { name: /Перезапустить/ })).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test("сетка: «Есть на компьютере» - короче, без подписей", async ({ page }) => {
+  const errors = await open(page, "apps=upgraded&platform=win");
+  await go(page, "Приложения");
+  await page.getByRole("radio", { name: "Сетка" }).click();
+  await expect(found(page, "telegram")).toBeVisible();
+  await expect(found(page, "telegram")).not.toContainText("Уже через прокси");
+  await expect(found(page, "telegram").getByRole("button", { name: "Добавить Telegram" })).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test("?apps=claude: выбран только Claude Desktop, остальное ниже по порядку мастера", async ({ page }) => {
+  const errors = await open(page, "apps=claude&platform=win");
+  await go(page, "Приложения");
+  await expect(page.locator("[data-app-id]")).toHaveCount(1);
+  await expect(chosen(page, "claude-desktop")).toContainText("Через мост");
+  expect(await foundIds(page)).toEqual(["telegram", "antigravity", "vscode", "codex"]);
   await expect(page.getByTestId("code-mode-row")).toHaveCount(0);
   expect(errors).toEqual([]);
 });
@@ -170,10 +265,10 @@ test("обновился с 1.0.0: Telegram в «Есть на компьюте�
   expect(errors).toEqual([]);
 });
 
-test("ничего не выбрано: на «Обзоре» - «Приложения пока не выбраны» и «Выбрать»", async ({ page }) => {
+test("ничего не выбрано: на «Обзоре» - «Пока ничего не выбрано» и «Выбрать»", async ({ page }) => {
   const errors = await open(page, "apps=none&platform=win");
   const who = page.getByTestId("who-uses-proxy");
-  await expect(who.getByText("Приложения пока не выбраны")).toBeVisible();
+  await expect(who.getByText("Пока ничего не выбрано")).toBeVisible();
   await expect(who.getByTestId("who-chip")).toHaveCount(0);
   await who.getByRole("button", { name: "Выбрать" }).click();
   await expect(page.getByRole("heading", { level: 1, name: "Приложения" })).toBeVisible();
@@ -192,7 +287,20 @@ for (const size of [
     await fitsWidth(page);
     // Последняя строка достижима прокруткой.
     await rows.last().scrollIntoViewIfNeeded();
-    await expect(rows.last().getByRole("button", { name: "Добавить Telegram" })).toBeInViewport();
+    await expect(rows.last().getByRole("button", { name: /^Добавить / })).toBeInViewport();
+    // Подписи «что будет» влезают целиком, без многоточия.
+    expect(await clippedLines(page)).toEqual([]);
+    expect(errors).toEqual([]);
+  });
+}
+
+for (const platform of ["win", "mac"] as const) {
+  test(`${platform}, 600x520: подписи «что будет» не обрезаны`, async ({ page }) => {
+    const errors = await open(page, `apps=none${platform === "win" ? "&platform=win" : ""}`, { width: 600, height: 520 });
+    await go(page, "Приложения");
+    await expect(found(page, "telegram")).toBeVisible();
+    expect(await clippedLines(page)).toEqual([]);
+    await fitsWidth(page);
     expect(errors).toEqual([]);
   });
 }
@@ -255,6 +363,8 @@ for (const platform of ["win", "mac"] as const) {
     expect((await task()).registered).toBe(true);
     await expect(page.getByRole("tab", { name: "Обзор" })).toHaveAttribute("aria-selected", "true", { timeout: 15_000 });
     await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
+    // Мастер поставил и запустил мост: «Обзор» так и говорит.
+    await expect(page.getByText("Мост активен").first()).toBeVisible();
     // Полный статус перечитан после установки: предупреждения нет и через пару секунд.
     await page.waitForTimeout(1500);
     await expect(page.getByText("Мост не запустится сам после перезагрузки")).toHaveCount(0);

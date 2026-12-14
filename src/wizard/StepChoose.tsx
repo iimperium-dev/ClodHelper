@@ -12,6 +12,7 @@ import {
   SquareTerminal,
 } from "lucide-react";
 import {
+  appsAddBuiltin,
   appsList,
   appsTraffic,
   claudeProxyStatus,
@@ -215,6 +216,20 @@ export function StepChoose({ install, proxyUrl, picks, onPicks, onBack, onRetryI
       if (r?.s === "err") return [{ ...base, ok: false, note: r.full ?? r.note ?? "" }];
       return [];
     });
+  /**
+   * Дальше, на «Готово». Программы со строкой «Уже идёт через прокси» (их
+   * когда-то подключили через Clod Helper: политика Claude, прокси в
+   * Telegram, открыли через мост) - в списке «Приложений»: мастер показал их
+   * включёнными, а в «Приложениях» их не было бы. Сам Clod Helper ничего
+   * нового не выбирает: только то, что уже идёт через него.
+   */
+  const finish = async (o: Outcome[]) => {
+    const ours = (choices ?? []).filter(
+      (c) => c.state === "on" && !c.glyph && facts?.apps?.find((a) => a.id === c.id)?.hidden,
+    );
+    for (const c of ours) await appsAddBuiltin(c.id).catch(() => {});
+    onDone(o);
+  };
   const rowsNow = useRef(rows);
   rowsNow.current = rows;
   const listRef = useRef<HTMLUListElement | null>(null);
@@ -252,7 +267,7 @@ export function StepChoose({ install, proxyUrl, picks, onPicks, onBack, onRetryI
   const allOk = phase === "finished" && Object.values(rows).every((r) => r.s === "ok");
   useEffect(() => {
     if (!allOk) return;
-    const t = window.setTimeout(() => onDone(outcomes(rowsNow.current)), ADVANCE_MS);
+    const t = window.setTimeout(() => void finish(outcomes(rowsNow.current)), ADVANCE_MS);
     return () => window.clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [allOk]);
@@ -283,7 +298,7 @@ export function StepChoose({ install, proxyUrl, picks, onPicks, onBack, onRetryI
     const ready = await install.wait();
     if (!alive.current) return;
     if (!ready) return setPhase("pick");
-    onDone(outcomes({}));
+    await finish(outcomes({}));
   };
 
   // Проверка через мост не прошла: «Проверить снова» - только проверка, без переустановки.
@@ -368,7 +383,7 @@ export function StepChoose({ install, proxyUrl, picks, onPicks, onBack, onRetryI
             </>
           }
         >
-          <Button variant="ghost" onClick={() => onDone(outcomes({}))} disabled={rechecking}>
+          <Button variant="ghost" onClick={() => void finish(outcomes({}))} disabled={rechecking}>
             Пропустить
           </Button>
           <Button onClick={() => void retest()} disabled={rechecking} aria-busy={rechecking}>
@@ -466,7 +481,7 @@ export function StepChoose({ install, proxyUrl, picks, onPicks, onBack, onRetryI
               Готово
             </Button>
           ) : (
-            <Button onClick={() => onDone(outcomes(rows))} disabled={retrying}>
+            <Button onClick={() => void finish(outcomes(rows))} disabled={retrying}>
               Дальше
               <ArrowRight className="h-4 w-4" aria-hidden />
             </Button>

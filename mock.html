@@ -28,15 +28,19 @@
   до настройки и идёт напрямую (строка предлагает перезапуск).
   ?wizenablefail=claude|terminal|browser|telegram|vscode|codex|... (можно через запятую) - включение этой
   строки не выходит (тексты как у программы), window.__enableHeal = true - «Повторить» пройдёт.
-  С ?fresh найденные программы ещё не выбраны (hidden), а задачи автозапуска моста нет, пока
-  wizard_install не прошёл шаг «task» (как в жизни: «Мост не запустится сам» после мастера быть не должно).
+  С ?fresh найденные программы ещё не выбраны (hidden), своей программы (Chrome) нет, Claude Desktop, Codex
+  и Telegram открыты напрямую; моста и задачи автозапуска нет, пока wizard_install не прошёл шаги «bridge» и
+  «task» (как в жизни: после мастера мост работает, «Мост не запустится сам» быть не должно).
   Выбор программ (1.1.0): Clod Helper сам ничего в «Приложения» не добавляет. По умолчанию всё на стенде
   выбрано (строки видны). ?apps=none - ничего не выбрано (новый человек после мастера, всё пропустил):
   пустой список и «Есть на компьютере»; ?apps=some - выбраны Claude Desktop, VS Code и Chrome, остальное
   найдено; ?apps=upgraded - обновился с 1.0.0: Telegram, который 1.0.0 добавила сама, ушёл в «Есть на
   компьютере» (и ходит через свой прокси - на «Обзоре» о нём ни слова), Claude Desktop, Codex и Chrome
   остались; ?apps=many - найдено много (ещё Cursor и Devin Desktop), выбран только Claude Desktop;
-  ?noicon - у Antigravity нет иконки (спокойный знак вместо буквы). apps_add_builtin - «Добавить» и
+  ?apps=claude - выбран только Claude Desktop (подключён), остальное найдено и идёт напрямую;
+  в ?apps=none переменных прокси нет (Claude Code и терминал - «Выключено», как после мастера с «Пропустить»).
+  ?noicon - у Antigravity нет иконки (спокойный знак вместо буквы). apps_relaunch переводит программу на
+  мост (соединения через мост, напрямую - ни одного). apps_add_builtin - «Добавить» и
   строка мастера: window.__appsAdded - все добавленные, __appsOn - включённые (кроме Claude Desktop и
   Telegram: их подключают своими командами); ?addfail=<id> - добавить не вышло.
   window.__claudeConnects, __envSets, __appsOn, __telegramSetups, __browserEnables (режимы),
@@ -274,7 +278,8 @@
   if (appsMode === "some") chooseOnly(["claude-desktop", "vscode"]);
   if (appsMode === "upgraded") chooseOnly(["claude-desktop", "codex"]);
   if (appsMode === "many") { chooseOnly(["claude-desktop"]); dropOwn(); }
-  if (params.has("fresh")) chooseOnly([]);
+  if (appsMode === "claude") { chooseOnly(["claude-desktop"]); dropOwn(); }
+  if (params.has("fresh")) { chooseOnly([]); dropOwn(); }
   // Как apps::statuses: встроенной строки без программы в интерфейсе нет (и у Claude Desktop тоже).
   const shownApps = (list) => list.filter((a) => a.installed || !a.builtin);
   window.__mockApps = apps; // тест может дописать приложение и прислать tauri://focus
@@ -553,15 +558,22 @@
   if (params.has("ru")) R.check_proxy = { ...R.check_proxy, country_code: "RU", country_name: "Russia" };
   // ?apps=none - новый человек после мастера: ничего не подключено, Claude Desktop, Codex и
   // Telegram открыты напрямую. ?apps=upgraded - Telegram (не выбран) ходит через свой прокси.
+  // Открыты, но идут напрямую (их ещё не подключали).
+  const goDirect = (ids) => {
+    R.apps_traffic = R.apps_traffic.map((t) => (t.id in ids ? { ...t, via_bridge: 0, direct: ids[t.id], other_proxy: null } : t));
+    if ("telegram" in ids) R.telegram_status = { ...R.telegram_status, via_bridge: 0, direct: ids.telegram };
+  };
   if (appsMode === "none") {
     R.claude_proxy_status = {
       policy: { configured: false, managed: false, conflict: null, proxy_url: null, pac_configured: false, notice: null, auto_restore: false },
       bridge_ready: true, bridge_error: null, network_enforced: false,
     };
-    const direct = { "claude-desktop": 4, codex: 3, telegram: 2 };
-    R.apps_traffic = R.apps_traffic.map((t) => (t.id in direct ? { ...t, via_bridge: 0, direct: direct[t.id] } : t));
-    R.telegram_status = { ...R.telegram_status, via_bridge: 0, direct: 2 };
+    goDirect({ "claude-desktop": 4, codex: 3, telegram: 2 });
+    // Мастер пропустили: переменных прокси нет, Claude Code и терминал - «Выключено».
+    R.global_proxy_env = { present: false, points_to_bridge: false, values: [] };
   }
+  // ?apps=claude - выбран и подключён только Claude Desktop, найденное идёт напрямую.
+  if (appsMode === "claude") goDirect({ codex: 3, telegram: 2 });
   if (appsMode === "upgraded") {
     R.apps_traffic = R.apps_traffic.map((t) => (t.id === "telegram" ? { ...t, via_bridge: 0, direct: 0, other_proxy: "127.0.0.1:1442" } : t));
     R.telegram_status = { ...R.telegram_status, via_bridge: 0, direct: 0 };
@@ -569,6 +581,8 @@
   // Тесты подменяют ответы: page.addInitScript(() => { window.__mockOverrides = {...} }).
   Object.assign(R, window.__mockOverrides || {});
   if (params.has("fresh")) {
+    // Ничего ещё не подключено: открытые программы идут напрямую (wizclaude=early - ниже, как было).
+    goDirect({ "claude-desktop": 4, codex: 3, telegram: 2 });
     // Задачи автозапуска моста ещё нет: её ставит wizard_install (шаг «task»).
     R.bridge_task_status = { registered: false, state: null };
     R.settings_get = { proxy_url: null };
@@ -1103,6 +1117,8 @@
         (window.__relaunched ||= []).push(args.id);
         if (params.has("relaunchfail")) throw "Claude Desktop не закрылся - закройте его и нажмите «Открыть»";
         if (args.id === "claude-desktop") window.__claudeRelaunched = true;
+        // Перезапущена через мост: соединения идут через него, напрямую - ни одного.
+        R.apps_traffic = R.apps_traffic.map((t) => (t.id === args.id ? { ...t, running: true, via_bridge: Math.max(t.via_bridge, 3), direct: 0, other_proxy: null } : t));
         return null;
       }
       // Перенос настроек: окна выбора файла. Отмена (?dialogcancel) - путь не выбран (null).
@@ -1430,6 +1446,8 @@
           await wait(step);
           // Шаг «task» прошёл - задача автозапуска моста стоит (ниже - отказы на этом шаге).
           if (ph === "test") R.bridge_task_status = { registered: true, state: "Running" };
+          // Мост поставлен и запущен, задача стоит (как в жизни): «Обзор» после мастера - «Мост активен».
+          if (ph === "presets") R.shim_status = { running: true, pid: 1, uptime_sec: 1, listen: "127.0.0.1:8889" };
           if (ph === "bridge" && wizfail === "bridge") {
             throw "Файл моста занят другой программой. Подождите минуту и нажмите «Повторить». Не поможет - перезагрузите компьютер.";
           }

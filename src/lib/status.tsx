@@ -337,6 +337,16 @@ export function StatusProvider({ children }: { children: ReactNode }) {
       он. Интервальный тик их не читает - и не должен отменять их ответ (иначе
       после мастера «Мост не запустится сам» висело бы до следующего полного). */
   const fullGen = useRef(0);
+  /** Переменные прокси поставило или сняло действие (режим Claude Code,
+      «Вернуть»): ответ полного refresh, начатого раньше, уже устарел. */
+  const envGen = useRef(0);
+  const setEnvByAction = useCallback(
+    (v: GlobalProxyEnv) => {
+      envGen.current += 1;
+      setEnv(v);
+    },
+    [setEnv],
+  );
 
   /** Повторный замер, если какой-то прокси не ответил: короткий сбой у
       провайдера не должен висеть красным «нет связи» до следующего круга. */
@@ -537,11 +547,12 @@ export function StatusProvider({ children }: { children: ReactNode }) {
     const fresh = () => gen.current === g;
     const fg = full ? ++fullGen.current : fullGen.current;
     const freshFull = () => fullGen.current === fg;
+    const eg = envGen.current;
     const t = tick.current++;
     const slow: Promise<unknown>[] = full
       ? [
           bridgeTaskStatus().then((v) => freshFull() && setTask(v)).catch(() => {}),
-          globalProxyEnv().then((v) => freshFull() && setEnv(v)).catch(() => {}),
+          globalProxyEnv().then((v) => freshFull() && envGen.current === eg && setEnv(v)).catch(() => {}),
           bridgeExeLegacy().then((v) => freshFull() && setExeLegacy(v)).catch(() => {}),
           bridgeVersions().then((v) => freshFull() && setVersions(v)).catch(() => {}),
           // Сразу, не дожидаясь моста: при показе скрытого окна (трей-попап)
@@ -739,7 +750,7 @@ export function StatusProvider({ children }: { children: ReactNode }) {
       poolPing,
       refresh,
       refreshPoolPing,
-      setEnv,
+      setEnv: setEnvByAction,
       bridgeFile,
       setBridgeFile,
       pac,
@@ -751,7 +762,7 @@ export function StatusProvider({ children }: { children: ReactNode }) {
     }),
     [
       status, health, healthErr, task, env, exeLegacy, versions, quality, proxies, orb, orbPulse, pause,
-      history, poolPing, refresh, refreshPoolPing, setEnv, bridgeFile, setBridgeFile, pac, setPac,
+      history, poolPing, refresh, refreshPoolPing, setEnvByAction, bridgeFile, setBridgeFile, pac, setPac,
       sitesBroken, poolDownSince, vpn, setAlertMuted,
     ],
   );

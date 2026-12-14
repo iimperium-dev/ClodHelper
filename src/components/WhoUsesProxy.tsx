@@ -197,7 +197,7 @@ export function WhoUsesProxy({ onOpenApps }: { onOpenApps: (appId?: string) => v
                 "Приложения из списка сейчас не запущены"
               ) : (
                 <>
-                  Приложения пока не выбраны
+                  Пока ничего не выбрано
                   <button
                     type="button"
                     onClick={() => onOpenApps()}

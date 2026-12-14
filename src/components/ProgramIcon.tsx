@@ -1,14 +1,14 @@
 import { useEffect, useState } from "react";
-import { AppWindow } from "lucide-react";
 import { appsIcons } from "../lib/api";
 import { cn } from "../lib/cn";
+import { NoIcon } from "./AppTile";
 
 /*
   Маленькая иконка программы перед её названием (браузеры на «Сайтах»).
   Берётся настоящая иконка установленной программы - та же, что в «Пуске»
   или в Dock. Размер - с заглавную букву строки, квадрат со скруглением и
   лёгкой тенью снизу, чтобы иконка не выглядела наклейкой. Пока иконки нет
-  (или её не извлечь) - тихая плитка того же размера со знаком окна.
+  (или её не извлечь) - NoIcon, та же тихая плитка, что в «Приложениях».
 */
 
 const cache = new Map<string, string | null>();
@@ -49,6 +49,7 @@ export function useProgramIcons(paths: (string | undefined)[]): Record<string, s
 }
 
 export function ProgramIcon({ icon, size = 16, className }: { name: string; icon?: string | null; size?: number; className?: string }) {
+  if (!icon) return <NoIcon size={size} className={className} />;
   return (
     <span
       aria-hidden
@@ -56,15 +57,10 @@ export function ProgramIcon({ icon, size = 16, className }: { name: string; icon
       className={cn(
         "inline-flex shrink-0 items-center justify-center overflow-hidden rounded-[28%]",
         "shadow-[0_1px_1.5px_rgba(0,0,0,0.45),inset_0_0_0_0.5px_rgba(255,255,255,0.08)]",
-        icon ? "bg-transparent" : "bg-vb-surface-2 text-vb-silver-faint",
         className,
       )}
     >
-      {icon ? (
-        <img src={icon} alt="" draggable={false} className="h-full w-full select-none object-contain" />
-      ) : (
-        <AppWindow data-no-icon style={{ width: size * 0.62, height: size * 0.62 }} strokeWidth={1.8} />
-      )}
+      <img src={icon} alt="" draggable={false} className="h-full w-full select-none object-contain" />
     </span>
   );
 }

@@ -44,9 +44,8 @@ import { isMac } from "../lib/platform";
 import { cn } from "../lib/cn";
 import { trafficText } from "../lib/trafficText";
 import { useStatus } from "../lib/status";
-import { foundApps, isChosen } from "../lib/appChoice";
+import { foundApps, foundByPath, isChosen } from "../lib/appChoice";
 import { addFoundApp, addLine, shortRowError } from "../lib/addApp";
-import { ALREADY } from "../lib/wizardChoices";
 
 /** Статус по соединениям: раз в 5с, после действия - чаще (ждём переключения). */
 const TRAFFIC_POLL_MS = 5_000;
@@ -72,9 +71,11 @@ function trafficStatus(t: AppTraffic | undefined, idle: string): RowStatus {
   У каждой - статус по ЖИВЫМ соединениям (через мост / мимо моста) и одна
   кнопка, если что-то не так. Claude Desktop и Telegram - такие же строки;
   их настройка - та же кнопка «Подключить», а не отдельные панели.
-  Ниже, тише - «Есть на компьютере»: найденные программы, которые Clod
-  Helper сам в список не добавляет. «Добавить» у каждой - тот же путь, что
-  строка мастера (lib/addApp). Своя программа - кнопкой «Добавить» вверху.
+  Claude Desktop в списке нет - ниже раздел «Терминал» (режим Claude Code).
+  Под тонкой линией, тише - «Есть на компьютере»: найденные программы,
+  которые Clod Helper сам в список не добавляет. «Добавить» у каждой - тот
+  же путь, что строка мастера (lib/addApp). Своя программа - кнопкой «Своя
+  программа» вверху; нашлась там встроенная - добавляется тем же путём.
   macOS и Windows - одна логика: соединения считаются по lsof / netstat.
 */
 export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
@@ -116,9 +117,12 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
   }, []);
   const visible = (apps ?? []).filter(isChosen);
   const found = apps ? foundApps(apps) : [];
-  // Добавили из «Есть на компьютере», а подключение не вышло: программа уже в
-  // списке (там же «Подключить»), причина - здесь.
-  const [addNote, setAddNote] = useState<{ id: string; text: string } | null>(null);
+  // Добавили из «Есть на компьютере», а перезапуск через прокси не вышел:
+  // программа уже в списке (там же «Перезапустить»), причина - здесь.
+  const [addNote, setAddNote] = useState<{ id: string; text: string; full: string } | null>(null);
+  // В поиске «Своя программа» выбрали найденную встроенную: её добавляет
+  // «Есть на компьютере» - тем же путём, что «Добавить» (окно Telegram, права).
+  const [startFound, setStartFound] = useState<{ id: string; n: number } | null>(null);
   const layout = reconcile(savedLayout ?? null, visible);
   const saveTimer = useRef<number | null>(null);
   const updateLayout = (l: AppsLayout) => {
@@ -137,6 +141,9 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
 
   // Пришли с другого экрана «к этому приложению» (или только что добавили его
   // из «Есть на компьютере»): прокрутить к строке и подсветить ~1.5 с.
+  // Переход к строке - янтарём (ей может быть нужно внимание), только что
+  // добавленная - нейтрально: успех не должен выглядеть предупреждением.
+  // У добавленной n < 0.
   const focusDone = useRef(-1);
   const [added, setAdded] = useState<{ id: string; n: number } | null>(null);
   const target = added ?? focus ?? null;
@@ -156,11 +163,12 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
         return;
       }
       focusDone.current = target.n;
+      const flash = target.n < 0 ? "app-flash-added" : "app-flash";
       el.scrollIntoView({ block: "center", behavior: "smooth" });
-      el.classList.remove("app-flash");
+      el.classList.remove("app-flash", "app-flash-added");
       void el.offsetWidth;
-      el.classList.add("app-flash");
-      t = window.setTimeout(() => el.classList.remove("app-flash"), 1600);
+      el.classList.add(flash);
+      t = window.setTimeout(() => el.classList.remove(flash), 1600);
     };
     t = window.setTimeout(go, 60);
     return () => window.clearTimeout(t);
@@ -225,20 +233,15 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
   };
 
   /** Что будет по «Добавить» у найденной программы - те же слова, что в мастере. */
-  const foundLine = (app: AppProfileStatus) => {
-    const t = traffic[app.id];
-    if (t?.running && t.via_bridge > 0 && t.direct === 0) return ALREADY;
-    if (app.id === CLAUDE_ID && claude?.policy?.configured) {
-      return t?.running ? "Перезапустится через прокси" : "Откроется через прокси";
-    }
-    return addLine(app.id, !!t?.running, isMac);
-  };
+  const foundLine = (app: AppProfileStatus) =>
+    addLine(app.id, traffic[app.id], { mac: isMac, configured: app.id === CLAUDE_ID && !!claude?.policy?.configured });
 
   /**
-   * «Добавить» в «Есть на компьютере»: в список, потом подключение - как в
-   * мастере. Строка переезжает в список, когда всё закончилось. Не
-   * добавилась - причина остаётся в строке; добавилась, а подключение не
-   * вышло - она уже в списке (там «Подключить»), причина - над списком.
+   * «Добавить» в «Есть на компьютере»: подключение и список - как в
+   * мастере. Строка переезжает в список, когда всё закончилось. Отказ в
+   * окне прав или в Telegram - программа не добавлена, причина остаётся в
+   * её строке. Добавилась, а перезапуск не вышел - она уже в списке (там
+   * «Перезапустить»), коротко - над списком, полный текст - в подсказке.
    */
   const addFound = async (app: AppProfileStatus, note: (text: string) => void) => {
     const got: { list: AppProfileStatus[] | null } = { list: null };
@@ -255,8 +258,11 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
       });
     } catch (e) {
       if (!got.list) throw e;
-      const why = String(e).replace(/^Error:\s*/i, "").trim();
-      setAddNote({ id: app.id, text: `${app.name} в списке, но не подключился. ${why}` });
+      setAddNote({
+        id: app.id,
+        text: `${app.name} в списке, но не перезапустился через прокси. Нажмите «Перезапустить» в его строке`,
+        full: String(e).replace(/^Error:\s*/i, "").trim(),
+      });
     } finally {
       fastTicks.current = FAST_TICKS;
       void loadSetup();
@@ -314,7 +320,7 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
       : [{ label: "Удалить из списка", run: () => askRemove(app.id), danger: true }];
     const t = traffic[app.id];
     const relaunch: RowAction = {
-      label: "Перезапустить через мост",
+      label: "Перезапустить",
       run: () => after(appsRelaunch(app.id)),
     };
     if (app.id === CLAUDE_ID) {
@@ -528,7 +534,7 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
             Приложения
           </h1>
           <p className="text-[12px] text-vb-silver-faint">
-            {editing ? "Перетаскивайте между папками" : "Всё, что идёт через ваш прокси"}
+            {editing ? "Перетаскивайте между папками" : "Что вы пустили через прокси"}
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-2">
@@ -556,7 +562,7 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
                   adding && "rotate-45",
                 )}
               />
-              {adding ? "Закрыть" : "Добавить"}
+              {adding ? "Закрыть" : "Своя программа"}
             </Button>
           )}
         </div>
@@ -567,6 +573,14 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
         <AppSearchAdd
           existing={visible.map((a) => a.location ?? "").filter(Boolean)}
           onAdd={async (name, path) => {
+            // Нашлась встроенная из «Есть на компьютере» (Telegram, Claude
+            // Desktop…) - её добавляют там, с её подключением.
+            const builtin = apps ? foundByPath(apps, path) : undefined;
+            if (builtin) {
+              setAdding(false);
+              setStartFound({ id: builtin.id, n: Date.now() });
+              return;
+            }
             setApps(await appsAddCustom(name, path));
             setAdding(false);
             void loadTraffic();
@@ -581,7 +595,9 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
           className="mt-4 flex items-start gap-2.5 rounded-xl border border-vb-warn/30 bg-vb-warn/[0.06] px-3.5 py-2.5 text-[13px] leading-snug text-vb-silver"
         >
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-vb-warn" aria-hidden />
-          <span className="min-w-0 flex-1">{addNote.text}</span>
+          <span className="min-w-0 flex-1" title={addNote.full}>
+            {addNote.text}
+          </span>
           <button
             type="button"
             onClick={() => setAddNote(null)}
@@ -615,8 +631,8 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
           // Ничего не выбрано: одна строка, ниже - что есть на компьютере.
           <p className="px-1 text-[13px] leading-relaxed text-vb-silver-dim" data-testid="apps-empty">
             {found.length
-              ? "Пока ничего не выбрано. Добавьте то, что должно идти через прокси."
-              : "Пока ничего не выбрано. Свою программу можно добавить кнопкой «Добавить»."}
+              ? "Пока ничего не выбрано. Добавьте программы ниже."
+              : "Пока ничего не выбрано. Свою программу можно добавить кнопкой выше."}
           </p>
         ) : (
           <AppsBoard
@@ -636,16 +652,24 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
         )}
       </motion.section>
 
-      {found.length > 0 && !editing && (
-        <motion.div variants={fadeInUp}>
-          <FoundApps apps={found} icons={icons} line={foundLine} onAdd={addFound} short={shortRowError} />
-        </motion.div>
-      )}
-
-      {/* «Claude Code в терминале» обычно - в настройках Claude Desktop; его нет в списке - строкой здесь. */}
+      {/* «Claude Code и терминал» обычно - в настройках Claude Desktop; его нет в списке - разделом здесь. */}
       {apps !== null && !visible.some((a) => a.id === CLAUDE_ID) && !editing && (
         <motion.div variants={fadeInUp}>
           <CodeModeRow />
+        </motion.div>
+      )}
+
+      {found.length > 0 && !editing && (
+        <motion.div variants={fadeInUp}>
+          <FoundApps
+            apps={found}
+            icons={icons}
+            line={foundLine}
+            onAdd={addFound}
+            short={shortRowError}
+            compact={layout.view === "grid"}
+            start={startFound}
+          />
         </motion.div>
       )}
       {(() => {

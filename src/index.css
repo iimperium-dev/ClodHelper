@@ -327,6 +327,15 @@
     0%, 35% { background-color: oklch(76% 0.15 75 / 0.16); }
     100% { background-color: transparent; }
   }
+  /* Только что добавленная строка: нейтральная вспышка. Янтарь - для
+     переходов к строке, которой нужно внимание; успех не должен им выглядеть. */
+  .app-flash-added {
+    animation: app-flash-added 1.5s ease-out both;
+  }
+  @keyframes app-flash-added {
+    0%, 35% { background-color: oklch(96% 0.004 160 / 0.07); }
+    100% { background-color: transparent; }
+  }
 
   /* Reduced motion: не «ноль», а мягче - убираем движение, оставляем opacity. */
   @media (prefers-reduced-motion: reduce) {

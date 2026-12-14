@@ -238,9 +238,9 @@ test("шаг 2: только то, что есть на компьютере, в
   for (const id of ["claude-desktop", "telegram", "antigravity"]) {
     await expect(row(page, id).locator("img")).toHaveCount(1);
   }
-  await expect(row(page, "claude-desktop")).toContainText("Windows спросит разрешение, Claude перезапустится");
+  await expect(row(page, "claude-desktop")).toContainText("Спросит разрешение Windows и перезапустится");
   await expect(row(page, "terminal")).toContainText("Новые окна терминала пойдут через прокси");
-  await expect(row(page, "telegram")).toContainText("Покажет окно прокси, потом Windows спросит разрешение");
+  await expect(row(page, "telegram")).toContainText("Покажет окно прокси и спросит разрешение");
   await expect(row(page, "antigravity")).toContainText("Открывайте из Clod Helper - пойдёт через прокси");
   expect(errors).toEqual([]);
 });
@@ -338,7 +338,7 @@ test("шаг 2: Claude Desktop - окно прав Windows и перезапус
 
 test("шаг 2, macOS: Claude Desktop спросит пароль; закрытый - без перезапуска", async ({ page }) => {
   await toChoose(page, "&noapps");
-  await expect(row(page, "claude-desktop")).toContainText("macOS спросит пароль");
+  await expect(row(page, "claude-desktop")).toContainText("Спросит пароль macOS");
   await expect(row(page, "claude-desktop")).not.toContainText("перезапустится");
   await sw(page, "Claude Desktop").click();
   await enableBtn(page).click();
@@ -518,7 +518,7 @@ test("шаг 2: свои переменные прокси в системе - �
 test("шаг 2: Claude Desktop настроен, но открыт до настройки - перезапуск без окна прав", async ({ page }) => {
   await toChoose(page, "&platform=win&wizclaude=early");
   const claude = row(page, "claude-desktop");
-  await expect(claude).toContainText("Открыт до настройки, перезапустится через прокси");
+  await expect(claude).toContainText("Открыт до настройки, перезапустится");
   await sw(page, "Claude Desktop").click();
   await enableBtn(page).click();
   await expect(claude).toContainText("Перезапущен через прокси", { timeout: 10_000 });

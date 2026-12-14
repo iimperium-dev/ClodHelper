@@ -9,6 +9,7 @@
   прокси», без переключателя. Нельзя включить (чужой прокси в системе, свои
   переменные прокси, свой прокси у Claude Desktop) - одна строка почему.
 */
+import { PROGRAM_ORDER, chosenElsewhere } from "./appChoice";
 import type {
   AppProfileStatus,
   AppTraffic,
@@ -31,8 +32,8 @@ export const TERMINAL_NAME = "Claude Code и терминал";
 export const BROWSER_ID = "browser";
 export const TELEGRAM_ID = "telegram";
 
-/** Программы со своей строкой - в этом порядке, если стоят. */
-export const PROGRAM_IDS = ["antigravity", "cursor", "windsurf", "vscode", "codex"] as const;
+/** Программы со своей строкой - в этом порядке, если стоят (тот же, что в «Есть на компьютере»). */
+export const PROGRAM_IDS = PROGRAM_ORDER.filter((id) => id !== CLAUDE_ID && id !== TELEGRAM_ID);
 
 export interface Choice {
   id: string;
@@ -66,6 +67,25 @@ export const ALREADY = "Уже идёт через прокси";
 const BROWSER_LATER = "Браузер не подключён. Включить можно в «Сайтах»";
 /** Программа закрыта: Clod Helper откроет её через прокси. */
 export const OPEN_FROM_APP = "Открывайте из Clod Helper - пойдёт через прокси";
+/** Claude Desktop настроен раньше, но открыт до настройки и идёт напрямую. */
+const CLAUDE_EARLY = "Открыт до настройки, перезапустится";
+
+/**
+ * Что будет при включении найденной программы - одной строкой. Одни слова
+ * для строки мастера и «Есть на компьютере» в «Приложениях»; там строка
+ * уже, чем в мастере: каждая - не длиннее ширины строки при 600x520.
+ * configured - у Claude Desktop политика уже стоит: окна прав не будет.
+ */
+export function offerLine(id: string, o: { running: boolean; mac: boolean; configured?: boolean }): string {
+  if (id === CLAUDE_ID) {
+    if (o.configured) return o.running ? CLAUDE_EARLY : "Откроется через прокси";
+    const ask = o.mac ? "Спросит пароль macOS" : "Спросит разрешение Windows";
+    return o.running ? `${ask} и перезапустится` : ask;
+  }
+  // После «Подключить» в окне Telegram включается защита от утечек - второе окно прав.
+  if (id === TELEGRAM_ID) return `Покажет окно прокси и спросит ${o.mac ? "пароль" : "разрешение"}`;
+  return o.running ? "Перезапустится через прокси" : OPEN_FROM_APP;
+}
 
 /** Идёт через прокси по живым соединениям: открыта, через мост, напрямую - ничего. */
 const through = (t: AppTraffic | undefined) => !!t?.running && t.via_bridge > 0 && t.direct === 0;
@@ -75,9 +95,13 @@ const direct = (t: AppTraffic | undefined) => !!t?.running && t.direct > 0 && t.
 export function buildChoices(f: ChoiceFacts): Choice[] {
   const out: Choice[] = [];
   // Найденная программа (hidden - ещё не выбрана) - тоже строка: выбирают здесь.
-  const app = (id: string) => f.apps?.find((a) => a.id === id && a.installed);
+  // Уже выбрана своей строкой (добавили поиском) - не предлагаем: вышла бы вторая.
+  const app = (id: string) => {
+    const a = f.apps?.find((x) => x.id === id && x.installed);
+    return a && f.apps && !chosenElsewhere(f.apps, a) ? a : undefined;
+  };
   const traffic = (id: string) => f.traffic?.find((t) => t.id === id);
-  const os = f.mac ? "macOS спросит пароль" : "Windows спросит разрешение";
+  const line = (id: string, running: boolean, configured?: boolean) => offerLine(id, { running, mac: f.mac, configured });
 
   const claude = app(CLAUDE_ID);
   if (claude) {
@@ -94,7 +118,7 @@ export function buildChoices(f: ChoiceFacts): Choice[] {
             state: "offer",
             running: true,
             configured: true,
-            line: "Открыт до настройки, перезапустится через прокси",
+            line: line(CLAUDE_ID, true, true),
           }
         : policy?.configured
         ? { id: CLAUDE_ID, name: "Claude Desktop", location: claude.location, state: "on", line: ALREADY }
@@ -112,7 +136,7 @@ export function buildChoices(f: ChoiceFacts): Choice[] {
               location: claude.location,
               state: "offer",
               running,
-              line: running ? `${os}, Claude перезапустится` : os,
+              line: line(CLAUDE_ID, running),
             },
     );
   }
@@ -160,8 +184,7 @@ export function buildChoices(f: ChoiceFacts): Choice[] {
             name: tg.name,
             location: tg.location,
             state: "offer",
-            // После «Подключить» в окне Telegram включается защита от утечек - второе окно прав.
-            line: `Покажет окно прокси, потом ${os}`,
+            line: line(TELEGRAM_ID, !!traffic(TELEGRAM_ID)?.running),
           },
     );
   }
@@ -181,7 +204,7 @@ export function buildChoices(f: ChoiceFacts): Choice[] {
             location: a.location,
             state: "offer",
             running,
-            line: running ? "Перезапустится через прокси" : OPEN_FROM_APP,
+            line: line(id, running),
           },
     );
   }

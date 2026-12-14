@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import { Check, Loader2, Route } from "lucide-react";
 import { Button } from "./Button";
-import { claudeProxyEnable, proxyUsage } from "../lib/api";
+import { appsAddBuiltin, claudeProxyEnable, proxyUsage } from "../lib/api";
 import { easeExit, easeQuint } from "../lib/motion";
 import { useStatus } from "../lib/status";
 import type { ProxyUsage } from "../lib/types";
@@ -56,6 +56,9 @@ export function IdleNotice({ onNavigate }: { onNavigate: (view: "apps" | "sites"
     setError(null);
     try {
       const r = await claudeProxyEnable();
+      // Включил - значит выбрал: Claude Desktop - в список «Приложений», на
+      // «Обзор» и в трей (тот же выбор, что «Добавить» в «Есть на компьютере»).
+      await appsAddBuiltin("claude-desktop").catch(() => {});
       setDone(r.policy.notice ?? "Claude Desktop теперь ходит через прокси. Если он открыт, перезапустите его.");
       await Promise.all([load(), refresh()]);
     } catch (e) {

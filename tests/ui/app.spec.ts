@@ -79,7 +79,7 @@ test("приложения: сетка и режим упорядочивани�
   await expect(page.getByRole("button", { name: "Новая папка" })).toBeVisible();
   await page.screenshot({ path: "test-results/apps-editing.png", fullPage: true });
   await page.getByRole("button", { name: "Готово" }).click();
-  await expect(page.getByRole("button", { name: "Добавить" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Своя программа" })).toBeVisible();
   expect(errors).toEqual([]);
 });
 
@@ -119,7 +119,7 @@ test("окно настроек приложения в границах окн�
 test("приложения: умное добавление", async ({ page }) => {
   const errors = await open(page);
   await go(page, "Приложения");
-  await page.getByRole("button", { name: "Добавить" }).click();
+  await page.getByRole("button", { name: "Своя программа" }).click();
   await page.getByPlaceholder("Название программы").fill("wec");
   await expect(page.getByText("WeChat")).toBeVisible();
   await page.screenshot({ path: "test-results/apps-add.png" });
@@ -415,7 +415,7 @@ test("windows: обновление в один клик и «Всегда че�
 test("windows: умное добавление - программы из меню «Пуск»", async ({ page }) => {
   const errors = await open(page, "still&platform=win");
   await go(page, "Приложения");
-  await page.getByRole("button", { name: "Добавить" }).click();
+  await page.getByRole("button", { name: "Своя программа" }).click();
   await page.getByPlaceholder("Название программы").fill("wec");
   await expect(page.getByText("WeChat")).toBeVisible();
   // Папка программы - по Windows-пути, без имени exe.
@@ -455,13 +455,16 @@ test("Telegram без связи из-за защиты - видно в стро
   // Строки в списке нет, программа снова среди найденных (1.1.0: «Есть на компьютере»).
   await expect(page.locator('[data-app-id="telegram"]')).toHaveCount(0);
   await expect(page.getByTestId("found-apps").locator('[data-found-id="telegram"]')).toBeVisible();
-  await page.getByRole("button", { name: "Добавить", exact: true }).click();
+  await page.getByRole("button", { name: "Своя программа" }).click();
   await page.getByPlaceholder("Название программы").fill("teleg");
   await page.getByRole("option").filter({ hasText: "Telegram" }).getByRole("button").click();
+  // Нашлась встроенная - добавляется своим путём: окно прокси Telegram и
+  // защита, как «Добавить» в «Есть на компьютере».
   await expect(row).toBeVisible();
+  expect(await page.evaluate(() => (window as unknown as { __telegramSetups?: unknown[] }).__telegramSetups)).toHaveLength(1);
   await expect(page.getByText("Без связи: в Telegram не включён прокси")).toHaveCount(0);
   await gear(page, "Telegram");
-  await expect(page.getByRole("dialog").getByRole("switch", { name: "Не пускать мимо прокси" })).not.toBeChecked();
+  await expect(page.getByRole("dialog").getByRole("switch", { name: "Не пускать мимо прокси" })).toBeChecked();
   expect(errors).toEqual([]);
 });
 
@@ -474,7 +477,7 @@ test("windows: убранный Telegram находится поиском и в
   await page.getByRole("group", { name: "Подтверждение" }).getByRole("button", { name: "Убрать" }).click();
   await expect(page.locator('[data-app-id="telegram"]')).toHaveCount(0);
   // Раньше окно поиска отбрасывало его: путь совпадал с убранной строкой.
-  await page.getByRole("button", { name: "Добавить", exact: true }).click();
+  await page.getByRole("button", { name: "Своя программа" }).click();
   await page.getByPlaceholder("Название программы").fill("teleg");
   const option = page.getByRole("option").filter({ hasText: "Telegram" });
   await expect(option).toBeVisible();

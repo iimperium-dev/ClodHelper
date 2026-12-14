@@ -1,12 +1,13 @@
 import { useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { AppWindow, Minus, Settings } from "lucide-react";
+import { Box, Minus, Settings } from "lucide-react";
 import { cn } from "../lib/cn";
 import type { RowStatus } from "./AppRow";
 
 /**
- * Иконки нет (не извлеклась из программы): спокойный знак окна программы
- * на тихой плитке того же размера, а не буква имени.
+ * Иконки нет (не извлеклась из программы): тихая плитка того же размера,
+ * скруглённая и с тенью, как настоящие иконки, с нейтральным знаком. Не буква
+ * имени и не знак из бокового меню. Одна для всех экранов (ProgramIcon тоже).
  */
 export function NoIcon({ size, dim, className }: { size: number; dim?: boolean; className?: string }) {
   return (
@@ -15,12 +16,13 @@ export function NoIcon({ size, dim, className }: { size: number; dim?: boolean; 
       data-no-icon
       style={{ width: size, height: size }}
       className={cn(
-        "flex shrink-0 items-center justify-center rounded-[22%] bg-vb-surface-2 text-vb-silver-faint",
+        "inline-flex shrink-0 items-center justify-center rounded-[24%] bg-vb-surface-2 text-vb-silver-faint",
+        "shadow-[0_1px_1.5px_rgba(0,0,0,0.45),inset_0_0_0_0.5px_rgba(255,255,255,0.08)]",
         dim && "opacity-50",
         className,
       )}
     >
-      <AppWindow style={{ width: size * 0.56, height: size * 0.56 }} strokeWidth={1.6} />
+      <Box style={{ width: size * 0.5, height: size * 0.5 }} strokeWidth={1.6} />
     </span>
   );
 }

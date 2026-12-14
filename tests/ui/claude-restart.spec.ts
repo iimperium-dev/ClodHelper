@@ -92,7 +92,7 @@ test("мастер: открытый без прокси Claude Desktop пере
   await page.getByLabel("Строка прокси").fill("185.68.187.138:8000:user:pass", { timeout: 20_000 });
   await page.getByRole("button", { name: "Дальше" }).click();
   const row = page.locator('[data-choice="claude-desktop"]');
-  await expect(row).toContainText("Claude перезапустится", { timeout: 10_000 });
+  await expect(row).toContainText("Спросит разрешение Windows и перезапустится", { timeout: 10_000 });
   await page.getByRole("switch", { name: "Claude Desktop", exact: true }).click();
   await page.getByRole("button", { name: /^Включить/ }).click();
   await expect(row).toContainText("Перезапущен через прокси");

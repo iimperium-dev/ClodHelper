@@ -1,26 +1,35 @@
 import { useRef, useState } from "react";
 import { Loader2, SquareTerminal } from "lucide-react";
 import { useStatus } from "../lib/status";
-import { CODE_MODES, applyCodeMode, codeModeDone, codeModeOf, type CodeMode } from "../lib/codeMode";
+import { CODE_MODES, applyCodeMode, codeModeOf, type CodeMode } from "../lib/codeMode";
+import { TERMINAL_NAME } from "../lib/wizardChoices";
 import { cn } from "../lib/cn";
 
-/** Под строкой: что значит выбранный режим. */
+/** Под именем: что значит выбранный режим - одной строкой (сам режим виден на переключателе). */
 const LINE: Record<CodeMode, string> = {
-  ai: "AI через прокси, npm и git напрямую",
-  all: "Весь трафик терминала через прокси",
+  ai: "npm и git напрямую",
+  all: "Весь трафик через прокси",
   off: "Напрямую, без Clod Helper",
+};
+/** После выбора - коротко: подробности в подсказке. */
+const DONE: Record<CodeMode, string> = {
+  ai: "Сохранено для новых окон",
+  all: "Сохранено для новых окон",
+  off: "Выключено для новых окон",
 };
 
 /*
-  Claude Code в терминале - строкой внизу «Приложений», когда Claude Desktop
-  в списке нет (обычно этот выбор - в его настройках). Те же три режима,
-  что там, коротким переключателем.
+  Claude Code и терминал - своим разделом «Терминал» в «Приложениях», когда
+  Claude Desktop в списке нет (обычно этот выбор - в его настройках). Те же
+  три режима, что там, коротким переключателем. Имя - как строка мастера.
+  Подложка и рамка - как у «Есть на компьютере», значок - как у терминала в
+  мастере: строку не спутать с найденной программой.
 */
 export function CodeModeRow() {
   const { env, setEnv, health, refresh } = useStatus();
   const mode = codeModeOf(env, health);
   const [busy, setBusy] = useState<CodeMode | null>(null);
-  const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
+  const [note, setNote] = useState<{ ok: boolean; text: string; full: string } | null>(null);
   const radios = useRef<(HTMLButtonElement | null)[]>([]);
   if (!mode) return null;
 
@@ -30,9 +39,10 @@ export function CodeModeRow() {
     setNote(null);
     try {
       await applyCodeMode(m, { env, health, setEnv, refresh });
-      setNote({ ok: true, text: codeModeDone(m) });
+      setNote({ ok: true, text: DONE[m], full: "Действует в новых окнах терминала" });
     } catch (e) {
-      setNote({ ok: false, text: String(e).replace(/^Error:\s*/i, "") });
+      const full = String(e).replace(/^Error:\s*/i, "");
+      setNote({ ok: false, text: full, full });
     } finally {
       setBusy(null);
     }
@@ -47,27 +57,33 @@ export function CodeModeRow() {
     radios.current[next]?.focus();
   };
   const foreign = !!env?.present && !env.points_to_bridge;
+  const line = note?.text ?? (foreign && mode === "off" ? "В системе чужой прокси" : LINE[mode]);
+  const full = note?.full ?? (foreign && mode === "off" ? "В системе чужой прокси, выбор заменит его" : CODE_MODES.find((o) => o.id === mode)?.sub);
 
   return (
     <section aria-labelledby="code-mode-title" className="mt-7" data-testid="code-mode-row">
-      <div className="flex items-center gap-3 rounded-xl border border-vb-border/60 px-3.5 py-2.5">
-        <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[22%] bg-vb-surface-2 text-vb-silver-dim">
-          <SquareTerminal className="h-3.5 w-3.5" aria-hidden />
+      <h2 className="px-1 text-[12px] font-medium text-vb-silver-dim">Терминал</h2>
+      <div className="mt-2 flex items-center gap-3 rounded-xl border border-vb-border/60 bg-vb-surface/40 px-4 py-2.5">
+        <span className="flex w-8 shrink-0 justify-center">
+          <span className="flex h-6 w-6 items-center justify-center rounded-[24%] bg-vb-surface-2 text-vb-silver">
+            <SquareTerminal className="h-3.5 w-3.5" aria-hidden />
+          </span>
         </span>
         <div className="min-w-0 flex-1">
           <p id="code-mode-title" className="truncate text-[13px] leading-[18px] text-vb-silver">
-            Claude Code в терминале
+            {TERMINAL_NAME}
           </p>
           <p
             role="status"
-            className={cn("text-[12px] leading-4", note && !note.ok ? "text-vb-warn" : "text-vb-silver-faint")}
+            title={full}
+            className={cn("text-[12px] leading-4", note && !note.ok ? "text-pretty text-vb-warn" : "truncate text-vb-silver-faint")}
           >
-            {note?.text ?? (foreign && mode === "off" ? "В системе чужой прокси, выбор заменит его" : LINE[mode])}
+            {line}
           </p>
         </div>
         <div
           role="radiogroup"
-          aria-label="Claude Code в терминале"
+          aria-label={TERMINAL_NAME}
           className="flex shrink-0 rounded-lg border border-vb-border bg-vb-bg p-0.5"
         >
           {CODE_MODES.map((o, i) => (
