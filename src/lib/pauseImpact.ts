@@ -1,13 +1,14 @@
 import { useEffect, useState } from "react";
-import { claudeProxyStatus, leakGuardStatus } from "./api";
-import type { LeakGuardStatus } from "./types";
+import { claudeProxyStatus, leakGuardStatus, telegramStatus } from "./api";
+import type { LeakGuardStatus, TelegramStatus } from "./types";
 
 /*
   Что перестаёт работать, пока мост стоит (пауза или остановка). Пауза снимает
   только переменные прокси, и остальные программы идут напрямую. Но Claude
-  Desktop держит фиксированный прокси моста (политика), а защита от утечек
-  закрывает прямой выход к Claude и Telegram, даже через VPN. Без моста у них
-  связи нет, и обещать им «напрямую» нельзя.
+  Desktop держит фиксированный прокси моста (политика), защита от утечек
+  закрывает прямой выход к Claude и Telegram, даже через VPN, а в самом
+  Telegram, подключённом к мосту, прописан вход моста. Без моста у них связи
+  нет, и обещать им «напрямую» нельзя.
 */
 
 /**
@@ -17,15 +18,33 @@ import type { LeakGuardStatus } from "./types";
  */
 export type CutOff = string[] | null | undefined;
 
-export function cutOffWithoutBridge(policyConfigured: boolean, guard: LeakGuardStatus | null): string[] {
+/**
+ * tgViaBridge - в Telegram прописан вход моста (он шёл через мост), см. telegramViaBridge.
+ */
+export function cutOffWithoutBridge(policyConfigured: boolean, guard: LeakGuardStatus | null, tgViaBridge = false): string[] {
   const guarded = (service: string) => !!guard?.enabled && guard.services.split(",").includes(service);
   const out: string[] = [];
   // Защита закрывает Claude целиком (и терминал, и браузер), политика - только Claude Desktop.
-  if (guarded("claude")) out.push("Claude");
+  // Живая проверка видит, что защита не держит (verified === false): тогда
+  // Claude Code с VPN на паузе работает, остаётся только политика.
+  if (guarded("claude") && guard?.verified !== false) out.push("Claude");
   else if (policyConfigured) out.push("Claude Desktop");
-  // Telegram защиту получает только после того, как пошёл через мост.
-  if (guarded("telegram")) out.push("Telegram");
+  if (guarded("telegram") || tgViaBridge) out.push("Telegram");
   return out;
+}
+
+/**
+ * Telegram шёл через мост хоть раз, пока открыто окно: в нём прописан вход
+ * моста, и без моста он не подключится. Помним это, потому что при стоящем
+ * мосте соединений через него уже нет. Пошёл напрямую, мимо моста - значит,
+ * прокси в нём выключили.
+ */
+let tgSeenViaBridge = false;
+
+export function telegramViaBridge(tg: TelegramStatus | null): boolean {
+  if (tg?.running && tg.via_bridge > 0) tgSeenViaBridge = true;
+  else if (tg?.running && tg.direct > 0) tgSeenViaBridge = false;
+  return tgSeenViaBridge;
 }
 
 const names = (cut: string[]) => cut.join(" и ");
@@ -78,13 +97,20 @@ const FRESH_MS = 15_000;
 let cached: { at: number; cut: string[] | null } | null = null;
 let inflight: Promise<string[] | null> | null = null;
 
-/** Узнать по уже существующим статусам: политика Claude и защита от утечек. */
+/** Узнать по уже существующим статусам: политика Claude, защита от утечек, Telegram. */
 export function loadCutOff(): Promise<string[] | null> {
   if (cached && Date.now() - cached.at < FRESH_MS) return Promise.resolve(cached.cut);
   if (!inflight) {
-    inflight = Promise.all([claudeProxyStatus().catch(() => null), leakGuardStatus().catch(() => null)])
-      .then(([claude, guard]) => {
-        const cut = !claude && !guard ? null : cutOffWithoutBridge(claude?.policy.configured ?? false, guard);
+    inflight = Promise.all([
+      claudeProxyStatus().catch(() => null),
+      leakGuardStatus().catch(() => null),
+      telegramStatus().catch(() => null),
+    ])
+      .then(([claude, guard, tg]) => {
+        const tgBridge = telegramViaBridge(tg);
+        // Про Claude не узнали ничего - подписи прежние, без догадок: назвать
+        // один Telegram значило бы пообещать Claude «напрямую».
+        const cut = !claude && !guard ? null : cutOffWithoutBridge(claude?.policy.configured ?? false, guard, tgBridge);
         cached = { at: Date.now(), cut };
         return cut;
       })

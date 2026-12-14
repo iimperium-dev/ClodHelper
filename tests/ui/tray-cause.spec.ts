@@ -130,8 +130,8 @@ test("трей: остановка моста - сначала вопрос, Esc
   await page.getByRole("button", { name: "Остановить мост" }).click();
   const q = page.getByTestId("tray-stop-confirm");
   await expect(q).toBeVisible();
-  // На стенде защита от утечек закрывает Claude: без моста он без связи.
-  await expect(q.getByText("Claude останется без связи, остальное пойдёт напрямую")).toBeVisible();
+  // На стенде защита от утечек закрывает Claude, Telegram идёт через мост: без моста они без связи.
+  await expect(q.getByText("Claude и Telegram останутся без связи, остальное пойдёт напрямую")).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(q).toHaveCount(0);
   await expect(page.getByText("Мост активен")).toBeVisible();
@@ -146,7 +146,7 @@ test("трей: остановка моста - сначала вопрос, Esc
   await page.getByRole("button", { name: "Остановить мост" }).click();
   await page.getByRole("button", { name: "Остановить", exact: true }).click();
   await expect(page.getByText("Мост остановлен")).toBeVisible({ timeout: 5000 });
-  await expect(page.getByText("Claude без связи")).toBeVisible();
+  await expect(page.getByText("Claude и Telegram без связи")).toBeVisible();
   expect(errors).toEqual([]);
 });
 

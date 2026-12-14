@@ -87,7 +87,8 @@ test("2.3-2.4 кнопка паузы и «+15 мин» называются п�
   await expect(page.getByRole("button", { name: "Поставить мост на паузу" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Перезапустить мост" })).toBeVisible();
   await page.getByRole("button", { name: "Поставить мост на паузу" }).click();
-  await expect(page.getByText("Claude на паузе работать не будет")).toBeVisible();
+  // На стенде защита закрывает Claude, Telegram идёт через мост.
+  await expect(page.getByText("Claude и Telegram на паузе работать не будут")).toBeVisible();
   await page.getByRole("menuitem", { name: "На 15 минут" }).click();
   const plus = page.getByRole("button", { name: "+15 мин - продлить паузу" });
   await expect(plus).toBeVisible({ timeout: 5000 });

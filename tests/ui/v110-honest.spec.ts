@@ -4,8 +4,9 @@ import { expect, test, type Page } from "@playwright/test";
   1.1.0, честные тексты и запасные кнопки.
   - Пауза: Claude Desktop держит фиксированный прокси моста, защита от утечек
     закрывает прямой выход к Claude и Telegram. Им «напрямую» не обещаем.
-    Стенд по умолчанию: политика Claude стоит, защита закрывает Claude;
-    ?guard=off|tg|all, ?nopolicy, ?cutfail - другие сочетания.
+    Стенд по умолчанию: политика Claude стоит, защита закрывает Claude,
+    Telegram идёт через мост; ?guard=off|tg|all|leaky, ?nopolicy, ?tg=other
+    (Telegram не через мост), ?cutfail - другие сочетания.
   - Отчёт о проблеме: отправка не прошла - «Скопировать отчёт».
   - Предложение автообновления: когда оно правда ставится.
 */
@@ -31,7 +32,8 @@ async function pauseUntilOn(page: Page) {
 // ── Пауза ────────────────────────────────────────────────────────────
 
 test("пауза: Claude под защитой - меню честно говорит, что он не будет работать", async ({ page }) => {
-  const errors = await open(page);
+  // Telegram ходит через другой прокси, не через мост: его не называем.
+  const errors = await open(page, "tg=other");
   await expect(page.getByText("Мост активен").first()).toBeVisible({ timeout: 20_000 });
   await pauseButton(page).click();
   await expect(menu(page)).toContainText(
@@ -63,8 +65,57 @@ test("пауза: Claude и Telegram под защитой - оба в меню,
   expect(errors).toEqual([]);
 });
 
+test("пауза: Telegram подключён к мосту (без защиты) - тоже называем, и после паузы", async ({ page }) => {
+  const errors = await open(page);
+  await expect(page.getByText("Мост активен").first()).toBeVisible({ timeout: 20_000 });
+  await pauseButton(page).click();
+  await expect(menu(page)).toContainText(
+    "Claude и Telegram на паузе работать не будут - они настроены только через мост. Остальное пойдёт напрямую",
+  );
+  await page.getByRole("menuitem", { name: "Пока не включу" }).click();
+  await expect(page.getByRole("heading", { name: "Мост на паузе" })).toBeVisible({ timeout: 5000 });
+  // Через стоящий мост соединений у Telegram уже нет, но прокси в нём остался.
+  await expect(page.getByText("Claude и Telegram без связи", { exact: true })).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test("пауза: только Telegram подключён к мосту - называем только его", async ({ page }) => {
+  const errors = await open(page, "guard=off&nopolicy");
+  await expect(page.getByText("Мост активен").first()).toBeVisible({ timeout: 20_000 });
+  await pauseButton(page).click();
+  await expect(menu(page)).toContainText("Telegram на паузе работать не будет - он настроен только через мост. Остальное пойдёт напрямую");
+  await expect(menu(page)).not.toContainText("Claude");
+  await page.getByRole("menuitem", { name: "Пока не включу" }).click();
+  await expect(page.getByText("Telegram без связи", { exact: true })).toBeVisible({ timeout: 5000 });
+  expect(errors).toEqual([]);
+});
+
+test("пауза: мост стоит с запуска - Telegram через мост не видели, не называем", async ({ page }) => {
+  const errors = await open(page, "paused=15&pauseover=1&guard=off&nopolicy");
+  await expect(page.getByRole("heading", { name: "Пауза кончилась" })).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByText("Приложения идут без прокси - запустите мост")).toBeVisible();
+  await expect(page.getByText("Telegram без связи")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("пауза: защита Claude стоит, но не держит - Claude Code не называем, только Claude Desktop", async ({ page }) => {
+  const errors = await open(page, "guard=leaky&tg=other");
+  await expect(page.getByText("Мост активен").first()).toBeVisible({ timeout: 20_000 });
+  await pauseButton(page).click();
+  await expect(menu(page)).toContainText("Claude Desktop на паузе работать не будет - он настроен только через мост");
+  expect(errors).toEqual([]);
+});
+
+test("пауза: защита не держит и политики нет - прежнее «напрямую»", async ({ page }) => {
+  const errors = await open(page, "guard=leaky&nopolicy&tg=other");
+  await expect(page.getByText("Мост активен").first()).toBeVisible({ timeout: 20_000 });
+  await pauseButton(page).click();
+  await expect(menu(page)).toContainText("Приложения пойдут напрямую, без прокси");
+  expect(errors).toEqual([]);
+});
+
 test("пауза: только политика Claude Desktop (без защиты) - называем именно его", async ({ page }) => {
-  const errors = await open(page, "guard=off");
+  const errors = await open(page, "guard=off&tg=other");
   await expect(page.getByText("Мост активен").first()).toBeVisible({ timeout: 20_000 });
   await pauseButton(page).click();
   await expect(menu(page)).toContainText("Claude Desktop на паузе работать не будет - он настроен только через мост");
@@ -74,7 +125,8 @@ test("пауза: только политика Claude Desktop (без защи�
 });
 
 test("пауза: только Telegram под защитой", async ({ page }) => {
-  const errors = await open(page, "guard=tg&nopolicy");
+  // Через мост он сейчас не идёт - называем по защите.
+  const errors = await open(page, "guard=tg&nopolicy&tg=other");
   await expect(page.getByText("Мост активен").first()).toBeVisible({ timeout: 20_000 });
   await pauseButton(page).click();
   await expect(menu(page)).toContainText("Telegram на паузе работать не будет - он настроен только через мост");
@@ -83,7 +135,7 @@ test("пауза: только Telegram под защитой", async ({ page })
 });
 
 test("пауза: ничего не настроено только через мост - прежнее «напрямую»", async ({ page }) => {
-  const errors = await open(page, "guard=off&nopolicy");
+  const errors = await open(page, "guard=off&nopolicy&tg=other");
   await expect(page.getByText("Мост активен").first()).toBeVisible({ timeout: 20_000 });
   await pauseButton(page).click();
   await expect(menu(page)).toContainText("Приложения пойдут напрямую, без прокси");
@@ -116,7 +168,7 @@ test("пауза: пока мост работает и к паузе не тя�
   await pauseButton(page).hover();
   await expect.poll(calls).toBeGreaterThan(0);
   await pauseButton(page).click();
-  await expect(menu(page)).toContainText("Claude на паузе работать не будет");
+  await expect(menu(page)).toContainText("Claude и Telegram на паузе работать не будут");
   expect(errors).toEqual([]);
 });
 
@@ -169,7 +221,7 @@ test("трей: вопрос перед остановкой и подпись �
 });
 
 test("трей: ничего не настроено только через мост - прежние тексты", async ({ page }) => {
-  const errors = await open(page, "view=tray&guard=off&nopolicy", TRAY);
+  const errors = await open(page, "view=tray&guard=off&nopolicy&tg=other", TRAY);
   await page.getByRole("button", { name: "Остановить мост" }).click();
   const q = page.getByTestId("tray-stop-confirm");
   await expect(q).toContainText("Claude и другие приложения останутся без прокси");
@@ -205,17 +257,31 @@ test("проверка по шагам: мост на паузе, ничего �
 
 // ── Отчёт о проблеме ─────────────────────────────────────────────────
 
-/** Буфер обмена стенда: что скопировали. */
+/**
+ * Буфер обмена стенда: что скопировали и каким способом. inClick - запись
+ * началась прямо в обработчике щелчка: WebKit (macOS) иначе её не пускает.
+ */
 async function stubClipboard(page: Page, fail = false) {
   await page.addInitScript((fail) => {
-    const w = window as unknown as { __copied: string[] };
+    const w = window as unknown as { __copied: string[]; __copyCalls: { how: string; inClick: boolean }[]; __inClick: boolean };
     w.__copied = [];
+    w.__copyCalls = [];
+    w.__inClick = false;
+    // Щелчок идёт: от перехвата на window до всплытия обратно на window.
+    window.addEventListener("click", () => (w.__inClick = true), true);
+    window.addEventListener("click", () => (w.__inClick = false));
     Object.defineProperty(navigator, "clipboard", {
       configurable: true,
       value: {
         writeText: async (t: string) => {
+          w.__copyCalls.push({ how: "writeText", inClick: w.__inClick });
           if (fail) throw new Error("нет доступа к буферу");
           w.__copied.push(t);
+        },
+        write: async (items: ClipboardItem[]) => {
+          w.__copyCalls.push({ how: "write", inClick: w.__inClick });
+          if (fail) throw new Error("нет доступа к буферу");
+          for (const it of items) w.__copied.push(await (await it.getType("text/plain")).text());
         },
         readText: async () => "",
       },
@@ -223,6 +289,8 @@ async function stubClipboard(page: Page, fail = false) {
   }, fail);
 }
 const copied = (page: Page) => page.evaluate(() => (window as unknown as { __copied: string[] }).__copied);
+const copyCalls = (page: Page) =>
+  page.evaluate(() => (window as unknown as { __copyCalls: { how: string; inClick: boolean }[] }).__copyCalls);
 
 async function failedReport(page: Page, query: string) {
   const errors = await open(page, query, { width: 700, height: 580 });
@@ -255,6 +323,8 @@ test("отчёт: отправка не прошла - «Скопировать 
   expect(text).not.toContain(nonce);
   expect(text).not.toContain("nonce");
   expect(text).not.toContain("{");
+  // Текст готов заранее: в буфер пишем прямо в щелчке, без ожидания программы.
+  expect(await copyCalls(page)).toEqual([{ how: "writeText", inClick: true }]);
   // Надпись возвращается.
   await expect(dialog.getByRole("button", { name: "Скопировать отчёт" })).toBeVisible({ timeout: 4000 });
   // «Повторить» на месте.
@@ -269,8 +339,37 @@ test("отчёт: лимит на сегодня - «Повторить» нет
   const copy = dialog.getByRole("button", { name: "Скопировать отчёт" });
   await expect(copy).toBeFocused();
   await page.keyboard.press("Enter");
-  await expect(dialog.getByRole("button", { name: "Скопировано" })).toBeVisible();
+  const done = dialog.getByRole("button", { name: "Скопировано" });
+  await expect(done).toBeVisible();
   expect(await copied(page)).toHaveLength(1);
+  // Фокус не теряется: кнопка на время копирования не выключается.
+  await expect(done).toBeFocused();
+  expect(errors).toEqual([]);
+});
+
+test("отчёт: текст ещё готовится - запись всё равно начинается в щелчке", async ({ page }) => {
+  await stubClipboard(page);
+  // Программа готовит отчёт 800 мс: щёлкаем раньше.
+  const { errors, dialog } = await failedReport(page, "reportfail&previewslow");
+  await dialog.getByRole("button", { name: "Скопировать отчёт" }).click();
+  await expect(dialog.getByRole("button", { name: "Скопировано" })).toBeVisible({ timeout: 3000 });
+  expect(await copyCalls(page)).toEqual([{ how: "write", inClick: true }]);
+  const [text] = await copied(page);
+  expect(text).toContain("Что случилось:\nClaude не открывается с утра");
+  expect(errors).toEqual([]);
+});
+
+test("отчёт: текст поправили после ошибки - копируется новый", async ({ page }) => {
+  await stubClipboard(page);
+  const { errors, dialog } = await failedReport(page, "reportfail");
+  await dialog.getByLabel("Что случилось").fill("Claude не открывается с утра, и Telegram тоже");
+  // Дать подготовить текст заново, как будто человек дописал и потянулся к кнопке.
+  await page.waitForTimeout(600);
+  await dialog.getByRole("button", { name: "Скопировать отчёт" }).click();
+  await expect(dialog.getByRole("button", { name: "Скопировано" })).toBeVisible();
+  const [text] = await copied(page);
+  expect(text).toContain("Что случилось:\nClaude не открывается с утра, и Telegram тоже");
+  expect(await copyCalls(page)).toEqual([{ how: "writeText", inClick: true }]);
   expect(errors).toEqual([]);
 });
 
@@ -295,11 +394,13 @@ test("отчёт: пока отправка не падала, «Скопиро�
 
 // ── Автообновление ───────────────────────────────────────────────────
 
-test("предложение автообновления: ставится только при простое и когда мост не занят", async ({ page }) => {
+test("предложение автообновления: когда ставится само - как в коде", async ({ page }) => {
   const errors = await open(page, "autooffer", { width: 700, height: 580 });
   const dialog = page.getByRole("dialog", { name: "Автообновление. Включить?" });
   await expect(dialog).toBeVisible({ timeout: 20_000 });
-  await expect(dialog.getByText("Ставится само, только когда компьютер простаивает и мост не занят")).toBeVisible();
+  await expect(
+    dialog.getByText("Ставится само, когда вы отошли от компьютера и мост не занят. Если занят, ждёт до 2 часов"),
+  ).toBeVisible();
   await expect(dialog.getByText("когда программа свёрнута")).toHaveCount(0);
   // Окно целиком помещается без прокрутки.
   expect(await dialog.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(false);

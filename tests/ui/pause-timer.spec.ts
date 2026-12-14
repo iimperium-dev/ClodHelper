@@ -69,7 +69,7 @@ test("«Пока не включу»: без отсчёта и без «+15 ми
   await pauseButton(page).click();
   await page.getByRole("menuitem", { name: "Пока не включу" }).click();
   await expect(page.getByRole("heading", { name: "Мост на паузе" })).toBeVisible({ timeout: 5000 });
-  await expect(page.getByText("Claude без связи")).toBeVisible();
+  await expect(page.getByText("Claude и Telegram без связи")).toBeVisible();
   await expect(page.getByText("Включится сам")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "+15 мин - продлить паузу" })).toHaveCount(0);
   expect(await page.evaluate(() => (window as unknown as Win).__pauseCalls)).toEqual([null]);
