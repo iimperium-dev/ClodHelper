@@ -323,8 +323,10 @@ export function TrayPopup() {
             >
               {/* Вид - как вопрос в строке в главном окне (ConfirmRow): вопрос,
                   под ним что будет, «Отмена» и спокойная кнопка с красным
-                  текстом. В строку статуса он не помещается - трей узкий. */}
-              <div ref={stopBox} role="group" aria-label="Остановить мост?" data-testid="tray-stop-confirm" className="mx-4 mb-3 rounded-lg bg-vb-surface-2/50 px-3 py-2.5">
+                  текстом. В строку статуса он не помещается - трей узкий.
+                  Отступы плотнее обычных: в окне 332x460 вопрос встаёт на
+                  место прежней плашки, и панель не начинает прокручиваться. */}
+              <div ref={stopBox} role="group" aria-label="Остановить мост?" data-testid="tray-stop-confirm" className="mx-4 mb-2 rounded-lg bg-vb-surface-2/50 px-3 py-2">
                 <p className="text-[14px] font-semibold leading-snug text-vb-fg">Остановить мост?</p>{" "}
                 {/* Строка есть всегда: пока узнаём, кто без связи, вопрос не скачет. */}
                 <p className="mt-px text-[12px] leading-snug text-vb-silver-faint">{stopBridgeNote(cutOff) || " "}</p>

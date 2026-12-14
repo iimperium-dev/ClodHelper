@@ -9,9 +9,14 @@ interface Props {
   text: string;
   /** Что случится - строкой под вопросом. */
   note?: string | null;
-  /** Последствие переносится целиком (окно, карточка: высоту строки держать
-      не нужно). Иначе - не больше двух строк, полностью - в подсказке. */
+  /** Полное «что случится», когда в строке - сокращённое: в подсказке и для диктора. */
+  noteFull?: string | null;
+  /** Последствие переносится целиком (окно, ряд кнопок: высоту строки держать
+      не нужно). Иначе - одна строка, как у строки до вопроса; полностью - в
+      подсказке. Длинное «что будет» - отдельной строкой рядом (detailId). */
   wrap?: boolean;
+  /** Подробности вне вопроса (строка под ним): тоже читаются диктором. */
+  detailId?: string;
   /** Строка мельче обычной (резерв под прокси): вопрос и последствие на
       ступень меньше, чтобы строка не выросла. */
   compact?: boolean;
@@ -32,6 +37,37 @@ interface Props {
 }
 
 /*
+  Вопрос целиком в окне, с отступом scroll-my-4 сверху и снизу. Не
+  scrollIntoView: вопрос часто стоит в карточке с overflow-hidden (окно
+  настроек приложения), и Chrome обрезает отступ по её краю - низ вопроса
+  вставал вплотную к краю окна, скругление карточки уходило за него.
+  Прокручиваем ближайшую прокручиваемую область сами, как block: "nearest".
+*/
+function bringIntoView(el: HTMLElement, still: boolean) {
+  // overflow-x без overflow-y тоже даёт overflowY: auto - берём только ту
+  // область, которой правда есть куда прокручиваться.
+  let box = el.parentElement;
+  while (box && !(/(auto|scroll)/.test(getComputedStyle(box).overflowY) && box.scrollHeight > box.clientHeight + 1)) {
+    box = box.parentElement;
+  }
+  const behavior: ScrollBehavior = still ? "auto" : "smooth";
+  if (!box) {
+    el.scrollIntoView({ block: "nearest", behavior });
+    return;
+  }
+  const css = getComputedStyle(el);
+  const top = parseFloat(css.scrollMarginTop) || 0;
+  const bottom = parseFloat(css.scrollMarginBottom) || 0;
+  const r = el.getBoundingClientRect();
+  const c = box.getBoundingClientRect();
+  let dy = 0;
+  if (r.bottom + bottom > c.bottom) dy = r.bottom + bottom - c.bottom;
+  // Не влезает целиком - важнее верх (вопрос).
+  if (r.top - top - dy < c.top) dy = r.top - top - c.top;
+  if (Math.abs(dy) >= 1) box.scrollBy({ top: dy, behavior });
+}
+
+/*
   Подтверждение опасного действия - сама строка становится вопросом:
   приглушённая иконка, вопрос, под ним что случится, справа «Отмена» и
   действие. Ничего не выезжает и не перекрывает экран.
@@ -42,7 +78,9 @@ interface Props {
 export function ConfirmRow({
   text,
   note,
+  noteFull,
   wrap,
+  detailId,
   compact,
   icon,
   confirmLabel,
@@ -71,7 +109,7 @@ export function ConfirmRow({
     // Кадр спустя: меню, из которого пришли, успевает закрыться и вернуть фокус.
     const raf = requestAnimationFrame(() => {
       cancelRef.current?.focus({ preventScroll: true });
-      ref.current?.scrollIntoView({ block: "nearest", behavior: latest.current.still ? "auto" : "smooth" });
+      if (ref.current) bringIntoView(ref.current, latest.current.still);
     });
     const outside = (e: PointerEvent) => {
       if (latest.current.busy) return;
@@ -109,12 +147,26 @@ export function ConfirmRow({
     };
   }, []);
 
+  // Последствие часто узнаём уже после вопроса (статус защиты идёт секунду),
+  // а с переносом строка от него растёт - и низ вопроса уходит за край окна.
+  // Прокручиваем ещё раз, когда оно пришло впервые или появилась ошибка. На
+  // каждое изменение - нет: в «Инструментах» оно меняется от переключателей
+  // ниже, и страница дёргалась бы назад, пока человек их читает.
+  const hadNote = useRef(!!note);
+  useEffect(() => {
+    const first = !!note && !hadNote.current;
+    if (note) hadNote.current = true;
+    if (!first && !error) return;
+    const raf = requestAnimationFrame(() => ref.current && bringIntoView(ref.current, latest.current.still));
+    return () => cancelAnimationFrame(raf);
+  }, [note, error]);
+
   return (
     <motion.div
       ref={ref}
       role="group"
       aria-label="Подтверждение"
-      aria-describedby={`${textId} ${noteId}`}
+      aria-describedby={[textId, noteId, detailId].filter(Boolean).join(" ")}
       aria-busy={busy || undefined}
       data-keep-editing
       initial={{ opacity: 0 }}
@@ -152,12 +204,20 @@ export function ConfirmRow({
             className={cn(
               "mt-px break-words text-vb-silver-faint",
               compact ? "text-[11px] leading-tight" : "text-[12px] leading-snug",
-              !wrap && "line-clamp-2",
+              // Одна строка: строка, ставшая вопросом, не растёт.
+              !wrap && "truncate",
             )}
-            title={(!wrap && note) || undefined}
+            title={(!wrap && (noteFull || note)) || undefined}
           >
+            {note && noteFull && noteFull !== note && <span className="sr-only">{noteFull}</span>}
             {note ? (
-              <motion.span key={note} initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: still ? 0 : 0.16 }}>
+              <motion.span
+                key={note}
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                transition={{ duration: still ? 0 : 0.16 }}
+                aria-hidden={noteFull && noteFull !== note ? true : undefined}
+              >
                 {note}
               </motion.span>
             ) : (
