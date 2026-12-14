@@ -241,6 +241,7 @@ fn meta_of(it: &AddItem) -> Option<ShopMeta> {
         expires_at: it.expires_at.clone(),
         expired: false,
         checked_at: Some(unix_now()),
+        reminded: None,
     })
 }
 
@@ -305,13 +306,25 @@ pub fn renew_url(key: &str) -> String {
     format!("{RENEW_BASE}#key={key}")
 }
 
+/// Данные магазина для прокси: по адресу из пула, а для уведомления в углу -
+/// по host:port (логин и пароль в адрес окна уведомления не попадают).
+fn meta_for<'a>(s: &'a settings::Settings, url: &str) -> Option<&'a ShopMeta> {
+    s.shop_proxies.get(url).or_else(|| {
+        let addr = settings::proxy_addr_key(url)?;
+        s.shop_proxies
+            .iter()
+            .find(|(u, _)| settings::proxy_addr_key(u).as_deref() == Some(addr.as_str()))
+            .map(|(_, m)| m)
+    })
+}
+
 /// «Продлить»: кабинет покупателя в браузере. Ключ берётся из настроек и
 /// окну не отдаётся.
 #[tauri::command]
 pub fn shop_renew(app: AppHandle, url: String) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
     let s = settings::load();
-    let meta = s.shop_proxies.get(&url).ok_or("Этот прокси куплен не в магазине Clod Helper")?;
+    let meta = meta_for(&s, &url).ok_or("Этот прокси куплен не в магазине Clod Helper")?;
     app.opener()
         .open_url(renew_url(&meta.key), None::<&str>)
         .map_err(|_| "Не получилось открыть браузер".to_string())
@@ -328,13 +341,18 @@ fn unix_now() -> u64 {
 
 /// Раз в сутки на ключ.
 const CHECK_EVERY: u64 = 24 * 3600;
+/// Перед напоминанием о сроке сверяем его заново, если сверяли дольше часа
+/// назад: человек мог уже продлить, а программа узнала бы об этом только
+/// через сутки и напомнила зря.
+const REMIND_FRESH: u64 = 3600;
 
 /// Ключи, срок которых пора сверить с магазином.
 pub fn keys_due(s: &settings::Settings, now: u64) -> Vec<String> {
+    let older = |m: &ShopMeta, gap: u64| m.checked_at.is_none_or(|t| now.saturating_sub(t) >= gap);
     let mut keys: Vec<String> = s
         .shop_proxies
         .values()
-        .filter(|m| m.checked_at.is_none_or(|t| now.saturating_sub(t) >= CHECK_EVERY))
+        .filter(|m| older(m, CHECK_EVERY) || (reminder_days(m, now).is_some() && older(m, REMIND_FRESH)))
         .map(|m| m.key.clone())
         .collect();
     keys.sort();
@@ -368,9 +386,9 @@ pub fn apply_check(s: &mut settings::Settings, key: &str, status: u16, body: &st
 }
 
 /// Сверка срока прокси из магазина: раз в час смотрим, каким ключам пора
-/// (раз в сутки на ключ).
-pub fn spawn_expiry_check() {
-    tauri::async_runtime::spawn(async {
+/// (раз в сутки на ключ), и напоминаем о сроке, если он близко.
+pub fn spawn_expiry_check(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(90)).await;
         loop {
             let due = keys_due(&settings::load(), unix_now());
@@ -381,9 +399,226 @@ pub fn spawn_expiry_check() {
                     Ok(())
                 });
             }
+            remind(&app);
             tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
         }
     });
+}
+
+// ---------------------------------------------------------------- напоминания о сроке
+
+/// Уведомления в углу о сроке купленного прокси: «скоро закончится» и сбой
+/// прокси, у которого срок уже вышел. Обе с кнопкой «Продлить».
+pub const TOAST_EXPIRING: &str = "proxy-expiring";
+pub const TOAST_EXPIRED: &str = "proxy-expired";
+
+/// За сколько дней до срока напоминаем.
+const REMIND_DAYS: [u8; 2] = [3, 1];
+/// Строка под заголовком уведомления - не длиннее (две строки карточки).
+const SUB_MAX: usize = 70;
+
+/// Напоминание о сроке уже показали: о каком сроке и за сколько дней (меньший
+/// из показанных порогов). Срок продлили - он другой, и о новом напомним снова.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Reminded {
+    pub expires_at: String,
+    pub days: u8,
+}
+
+/// Срок из магазина (ISO 8601: «2026-12-22T00:00:00Z», с долями секунды, со
+/// сдвигом «+03:00» или одна дата) в секунды Unix. Без пояса - UTC.
+pub fn iso_secs(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let num = |t: Option<&str>| -> Option<i64> {
+        let t = t?;
+        if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        t.parse().ok()
+    };
+    let (y, mo, d) = (num(s.get(0..4))?, num(s.get(5..7))?, num(s.get(8..10))?);
+    if s.get(4..5) != Some("-") || s.get(7..8) != Some("-") || !(1..=12).contains(&mo) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let mut secs = crate::claude_chats_export::days_from_civil(y, mo as u32, d as u32) * 86_400;
+    let rest = s.get(10..)?;
+    if !rest.is_empty() {
+        let t = rest.strip_prefix(['T', 't', ' '])?;
+        let (h, mi) = (num(t.get(0..2))?, num(t.get(3..5))?);
+        if t.get(2..3) != Some(":") || h > 23 || mi > 59 {
+            return None;
+        }
+        let mut tail = t.get(5..)?;
+        let mut sec = 0;
+        if let Some(r) = tail.strip_prefix(':') {
+            sec = num(r.get(0..2))?;
+            tail = r.get(2..)?;
+        }
+        if let Some(r) = tail.strip_prefix('.') {
+            let n = r.bytes().take_while(u8::is_ascii_digit).count();
+            if n == 0 {
+                return None;
+            }
+            tail = r.get(n..)?;
+        }
+        let offset = match tail {
+            "" | "Z" | "z" => 0,
+            z => {
+                let sign = match z.get(0..1)? {
+                    "+" => 1,
+                    "-" => -1,
+                    _ => return None,
+                };
+                let z = z.get(1..)?;
+                let (oh, om) = match z.len() {
+                    2 => (num(Some(z))?, 0),
+                    4 => (num(z.get(0..2))?, num(z.get(2..4))?),
+                    5 if z.get(2..3) == Some(":") => (num(z.get(0..2))?, num(z.get(3..5))?),
+                    _ => return None,
+                };
+                sign * (oh * 3600 + om * 60)
+            }
+        };
+        if sec > 60 {
+            return None;
+        }
+        secs += h * 3600 + mi * 60 + sec - offset;
+    }
+    u64::try_from(secs).ok()
+}
+
+/// Срок прокси уже вышел: магазин так ответил или дата позади.
+pub fn is_expired(m: &ShopMeta, now: u64) -> bool {
+    m.expired || m.expires_at.as_deref().and_then(iso_secs).is_some_and(|end| end <= now)
+}
+
+/// Прокси с этим адресом (как его отдаёт мост, пароль скрыт) куплен в
+/// магазине, и срок у него вышел. Ответ - host:port для «Продлить».
+pub fn expired_addr(s: &settings::Settings, url: &str, now: u64) -> Option<String> {
+    let addr = settings::proxy_addr_key(url)?;
+    s.shop_proxies
+        .iter()
+        .any(|(u, m)| settings::proxy_addr_key(u).as_deref() == Some(addr.as_str()) && is_expired(m, now))
+        .then_some(addr)
+}
+
+/// За сколько дней напомнить об этом сроке сейчас (3 или 1) и когда он
+/// кончается. None - ещё рано, срок уже вышел или об этом пороге уже напоминали.
+pub fn reminder_days(m: &ShopMeta, now: u64) -> Option<(u8, u64)> {
+    if m.expired {
+        return None;
+    }
+    let exp = m.expires_at.as_deref()?;
+    let end = iso_secs(exp)?;
+    let left = end.checked_sub(now).filter(|&l| l > 0)?;
+    let days = REMIND_DAYS.into_iter().filter(|&d| left <= u64::from(d) * 86_400).min()?;
+    let told = m.reminded.as_ref().is_some_and(|r| r.expires_at == exp && r.days <= days);
+    (!told).then_some((days, end))
+}
+
+/// Напоминание, которое пора показать.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reminder {
+    /// Прокси одной покупки с этим сроком (адреса из настроек).
+    pub urls: Vec<String>,
+    pub expires_at: String,
+    pub end: u64,
+    pub days: u8,
+}
+
+/// Самое срочное напоминание. Прокси одной покупки с одним сроком - одним
+/// уведомлением: несколько подряд перебивали бы друг друга в углу.
+pub fn next_reminder(s: &settings::Settings, now: u64) -> Option<Reminder> {
+    let mut due: Vec<(&String, &ShopMeta, u8, u64)> = s
+        .shop_proxies
+        .iter()
+        .filter_map(|(u, m)| reminder_days(m, now).map(|(d, end)| (u, m, d, end)))
+        .collect();
+    due.sort_by(|a, b| a.3.cmp(&b.3).then_with(|| a.0.cmp(b.0)));
+    let &(_, first, days, end) = due.first()?;
+    let urls = due
+        .iter()
+        .filter(|(_, m, ..)| m.key == first.key && m.expires_at == first.expires_at)
+        .map(|(u, ..)| (*u).clone())
+        .collect();
+    Some(Reminder { urls, expires_at: first.expires_at.clone()?, end, days })
+}
+
+/// Напоминание показали: об этом пороге этого срока больше не напоминать.
+pub fn mark_reminded(s: &mut settings::Settings, r: &Reminder) {
+    for u in &r.urls {
+        if let Some(m) = s.shop_proxies.get_mut(u).filter(|m| m.expires_at.as_deref() == Some(r.expires_at.as_str())) {
+            m.reminded = Some(Reminded { expires_at: r.expires_at.clone(), days: r.days });
+        }
+    }
+}
+
+const MONTHS: [&str; 12] =
+    ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"];
+
+/// «22 декабря» по местному времени (`offset` - сдвиг от UTC, с), год - только
+/// если не текущий. Как срок в списке прокси. Пробелы неразрывные: дата не
+/// рвётся между строками подписи.
+pub fn date_ru(end: u64, now: u64, offset: i64) -> String {
+    let local = |t: u64| u64::try_from(t as i64 + offset).unwrap_or(0);
+    let (y, m, d, ..) = crate::claude_chats_export::civil(local(end));
+    let (ny, ..) = crate::claude_chats_export::civil(local(now));
+    let month = MONTHS[(m as usize).clamp(1, 12) - 1];
+    if y == ny {
+        format!("{d}\u{a0}{month}")
+    } else {
+        format!("{d}\u{a0}{month}\u{a0}{y}")
+    }
+}
+
+/// Имя прокси в подпись: пустое или слишком длинное (подпись не влезет в две
+/// строки) - без имени.
+fn sub_with_name(name: Option<&str>, with: impl Fn(&str) -> String, without: String) -> String {
+    match name.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(n) => {
+            let s = with(n);
+            if s.chars().count() <= SUB_MAX { s } else { without }
+        }
+        None => without,
+    }
+}
+
+/// Напоминание о сроке: заголовок и строка под ним. `names` - прокси одной
+/// покупки с этим сроком.
+pub fn reminder_text(days: u8, date: &str, names: &[String]) -> (String, String) {
+    let title = if days <= 1 { "Последний день прокси" } else { "Пора продлить прокси" };
+    let sub = match names {
+        [one] => sub_with_name(Some(one), |n| format!("Прокси {n} работает до {date}"), format!("Прокси работает до {date}")),
+        [] => format!("Прокси работает до {date}"),
+        many => format!("{} прокси работают до {date}", many.len()),
+    };
+    (title.to_string(), sub)
+}
+
+/// Сбой прокси, у которого вышел срок: заголовок и строка под ним.
+pub fn expired_text(name: Option<&str>) -> (String, String) {
+    const TAIL: &str = "не работает. Продлите, и связь вернётся";
+    let sub = sub_with_name(name, |n| format!("Прокси {n} {TAIL}"), format!("Прокси {TAIL}"));
+    ("Срок прокси закончился".to_string(), sub)
+}
+
+/// Напомнить о сроке, если пора. Показали - запомнить, чтобы не повторять.
+/// «Не беспокоить» или окно не создалось - попробуем через час.
+fn remind(app: &AppHandle) {
+    let now = unix_now();
+    let s = settings::load();
+    let Some(r) = next_reminder(&s, now) else { return };
+    let names: Vec<String> = r.urls.iter().map(|u| crate::conn_log::display_name(&s.proxy_labels, u)).collect();
+    let date = date_ru(r.end, now, crate::claude_chats_export::utc_offset());
+    let (title, sub) = reminder_text(r.days, &date, &names);
+    let addr = r.urls.first().and_then(|u| settings::proxy_addr_key(u)).unwrap_or_default();
+    let shown = crate::update_notify::show_toast_renew(app, TOAST_EXPIRING, &title, &sub, &addr);
+    if shown == crate::update_notify::ToastOutcome::Shown {
+        let _ = settings::with_settings_strict(|s| {
+            mark_reminded(s, &r);
+            Ok(())
+        });
+    }
 }
 
 #[cfg(test)]
@@ -510,7 +745,7 @@ mod tests {
         s.proxies = vec![url.clone()];
         s.shop_proxies.insert(
             url,
-            ShopMeta { key: KEY.into(), expires_at: Some("2026-12-15T00:00:00Z".into()), expired: false, checked_at: Some(1_000) },
+            ShopMeta { key: KEY.into(), expires_at: Some("2026-12-15T00:00:00Z".into()), checked_at: Some(1_000), ..Default::default() },
         );
         s
     }
@@ -570,5 +805,184 @@ mod tests {
     #[tokio::test]
     async fn claim_rejects_bad_key_without_network() {
         assert!(shop_claim("bad".into()).await.is_err());
+    }
+
+    const DAY: u64 = 86_400;
+    /// 2026-12-22T00:00:00Z
+    const END: u64 = 1_797_897_600;
+
+    fn meta(exp: &str) -> ShopMeta {
+        ShopMeta { key: KEY.into(), expires_at: Some(exp.into()), checked_at: Some(1_000), ..Default::default() }
+    }
+
+    #[test]
+    fn shop_dates_parse() {
+        assert_eq!(iso_secs("2026-12-22T00:00:00Z"), Some(END));
+        assert_eq!(iso_secs("2026-12-22"), Some(END));
+        assert_eq!(iso_secs(" 2026-12-22T00:00:00.000Z "), Some(END));
+        assert_eq!(iso_secs("2026-12-22T00:00"), Some(END));
+        assert_eq!(iso_secs("2026-12-22T03:00:00+03:00"), Some(END));
+        assert_eq!(iso_secs("2026-12-21T19:00:00-0500"), Some(END));
+        assert_eq!(iso_secs("2026-12-22 01:30:15+01"), Some(END + 30 * 60 + 15));
+        for bad in [
+            "",
+            "скоро",
+            "2026-13-01",
+            "2026-12-32",
+            "22.12.2026",
+            "1969-12-31",
+            "2026-12-22T25:00:00Z",
+            "2026-12-22T00:00:00X",
+            "2026-12-22T00:00:00.Z",
+            "2026-12-22T00:00:00+3",
+            "2026-12-22Tж",
+        ] {
+            assert_eq!(iso_secs(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn expiry_date_is_local_and_russian() {
+        let now = END - 2 * DAY;
+        assert_eq!(date_ru(END, now, 3 * 3600), "22\u{a0}декабря");
+        // Последний час 21-го по UTC - уже 22-е по Москве.
+        assert_eq!(date_ru(END - 3600, now, 3 * 3600), "22\u{a0}декабря");
+        assert_eq!(date_ru(END - 3600, now, 0), "21\u{a0}декабря");
+        // Другой год - с годом, как в списке прокси.
+        let jan = iso_secs("2027-01-01T12:00:00Z").unwrap();
+        assert_eq!(date_ru(jan, now, 3 * 3600), "1\u{a0}января\u{a0}2027");
+        assert_eq!(date_ru(jan, jan - 3600, 3 * 3600), "1\u{a0}января");
+    }
+
+    #[test]
+    fn reminders_come_three_days_and_one_day_before() {
+        let m = meta("2026-12-22T00:00:00Z");
+        assert_eq!(reminder_days(&m, END - 4 * DAY), None, "рано");
+        assert_eq!(reminder_days(&m, END - 3 * DAY), Some((3, END)));
+        assert_eq!(reminder_days(&m, END - 2 * DAY), Some((3, END)));
+        assert_eq!(reminder_days(&m, END - DAY), Some((1, END)));
+        assert_eq!(reminder_days(&m, END - 60), Some((1, END)));
+        assert_eq!(reminder_days(&m, END), None, "срок вышел - об этом скажет сбой, не напоминание");
+        // За 3 дня уже напомнили: за 3 молчим, за день скажем.
+        let mut told = m.clone();
+        told.reminded = Some(Reminded { expires_at: "2026-12-22T00:00:00Z".into(), days: 3 });
+        assert_eq!(reminder_days(&told, END - 2 * DAY), None);
+        assert_eq!(reminder_days(&told, END - DAY + 1), Some((1, END)));
+        told.reminded = Some(Reminded { expires_at: "2026-12-22T00:00:00Z".into(), days: 1 });
+        assert_eq!(reminder_days(&told, END - 60), None);
+        // Продлили: срок другой - о нём напомним снова.
+        told.expires_at = Some("2027-01-22T00:00:00Z".into());
+        let end2 = iso_secs("2027-01-22T00:00:00Z").unwrap();
+        assert_eq!(reminder_days(&told, end2 - 2 * DAY), Some((3, end2)));
+        // Магазин сказал «срок закончился», срока нет или он непонятный - молчим.
+        let mut gone = m.clone();
+        gone.expired = true;
+        assert_eq!(reminder_days(&gone, END - DAY), None);
+        assert_eq!(reminder_days(&ShopMeta { key: KEY.into(), ..Default::default() }, END - DAY), None);
+        assert_eq!(reminder_days(&meta("скоро"), END - DAY), None);
+    }
+
+    #[test]
+    fn one_reminder_per_purchase_most_urgent_first() {
+        let (a, b, c) = ("http://u:p@10.0.0.1:8000", "http://u:p@10.0.0.2:8000", "http://u:p@10.0.0.3:8000");
+        let mut s = settings::Settings::default();
+        s.shop_proxies.insert(a.into(), meta("2026-12-22T00:00:00Z"));
+        s.shop_proxies.insert(b.into(), meta("2026-12-22T00:00:00Z"));
+        let mut other = meta("2026-12-23T00:00:00Z");
+        other.key = "B".repeat(43);
+        s.shop_proxies.insert(c.into(), other);
+        let now = END - 2 * DAY;
+        // Два прокси одной покупки - одно уведомление.
+        let r = next_reminder(&s, now).unwrap();
+        assert_eq!(r.urls, vec![a.to_string(), b.to_string()]);
+        assert_eq!((r.days, r.end, r.expires_at.as_str()), (3, END, "2026-12-22T00:00:00Z"));
+        mark_reminded(&mut s, &r);
+        // Дальше - другая покупка, о первой больше не напоминаем.
+        let r2 = next_reminder(&s, now).unwrap();
+        assert_eq!(r2.urls, vec![c.to_string()]);
+        mark_reminded(&mut s, &r2);
+        assert_eq!(next_reminder(&s, now), None);
+        // За день до срока - ещё раз, обоим прокси первой покупки.
+        assert_eq!(next_reminder(&s, END - DAY / 2).map(|r| (r.urls.len(), r.days)), Some((2, 1)));
+    }
+
+    #[test]
+    fn term_is_rechecked_right_before_a_reminder() {
+        let mut s = settings::Settings::default();
+        let mut m = meta("2026-12-22T00:00:00Z");
+        let now = END - 2 * DAY;
+        m.checked_at = Some(now - 2 * 3600);
+        s.shop_proxies.insert("http://u:p@10.0.0.1:8000".into(), m);
+        // Пора напоминать, а сверяли два часа назад: вдруг уже продлили.
+        assert_eq!(keys_due(&s, now), vec![KEY.to_string()]);
+        // Сверяли только что - магазин не дёргаем.
+        s.shop_proxies.values_mut().for_each(|m| m.checked_at = Some(now - 60));
+        assert!(keys_due(&s, now).is_empty());
+        // Уже напомнили - обычная сверка раз в сутки.
+        s.shop_proxies.values_mut().for_each(|m| {
+            m.checked_at = Some(now - 2 * 3600);
+            m.reminded = Some(Reminded { expires_at: "2026-12-22T00:00:00Z".into(), days: 3 });
+        });
+        assert!(keys_due(&s, now).is_empty());
+    }
+
+    #[test]
+    fn reminded_mark_survives_settings_file() {
+        let old: ShopMeta = serde_json::from_str(r#"{"key":"k","expires_at":"2026-12-22T00:00:00Z"}"#).unwrap();
+        assert_eq!(old.reminded, None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("reminded"));
+        let mut m = meta("2026-12-22T00:00:00Z");
+        m.reminded = Some(Reminded { expires_at: "2026-12-22T00:00:00Z".into(), days: 1 });
+        let back: ShopMeta = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+        assert_eq!(back, m);
+    }
+
+    #[test]
+    fn expiry_texts_are_short_and_plain() {
+        let (t, s) = reminder_text(3, "22 декабря", &["Финляндия".into()]);
+        assert_eq!((t.as_str(), s.as_str()), ("Пора продлить прокси", "Прокси Финляндия работает до 22 декабря"));
+        assert_eq!(reminder_text(1, "22 декабря", &["Финляндия".into()]).0, "Последний день прокси");
+        assert_eq!(reminder_text(3, "22 декабря", &["a".into(), "b".into()]).1, "2 прокси работают до 22 декабря");
+        // Длинное имя не раздувает подпись.
+        let long = "о".repeat(60);
+        assert_eq!(reminder_text(3, "22 декабря", std::slice::from_ref(&long)).1, "Прокси работает до 22 декабря");
+        let (t, s) = expired_text(Some("Финляндия"));
+        assert_eq!((t.as_str(), s.as_str()), ("Срок прокси закончился", "Прокси Финляндия не работает. Продлите, и связь вернётся"));
+        assert!(!expired_text(Some(&long)).1.contains(&long));
+        assert_eq!(expired_text(Some("  ")).1, "Прокси не работает. Продлите, и связь вернётся");
+        for (t, s) in [
+            reminder_text(1, "22 сентября 2027", &["45.142.7.19:8000".into()]),
+            expired_text(Some("45.142.7.19:8000")),
+            expired_text(None),
+        ] {
+            assert!(s.chars().count() <= SUB_MAX, "{s}");
+            for x in [&t, &s] {
+                assert!(!x.contains('\u{2014}') && !x.contains('\u{2013}') && !x.contains('\u{2192}'), "{x}");
+            }
+        }
+    }
+
+    #[test]
+    fn expired_proxy_is_found_by_bridge_address() {
+        let mut s = shop_settings();
+        let end = iso_secs("2026-12-15T00:00:00Z").unwrap();
+        // Мост отдаёт адрес со скрытым паролем.
+        let masked = "http://buyer:****@45.142.7.19:8000";
+        assert_eq!(expired_addr(&s, masked, end - 60), None, "срок ещё не вышел");
+        assert_eq!(expired_addr(&s, masked, end).as_deref(), Some("45.142.7.19:8000"));
+        assert_eq!(expired_addr(&s, "http://u:****@10.0.0.9:8000", end + DAY), None, "куплен не в магазине");
+        // Магазин сказал «срок закончился» - верим и до даты.
+        s.shop_proxies.values_mut().for_each(|m| m.expired = true);
+        assert_eq!(expired_addr(&s, masked, end - DAY).as_deref(), Some("45.142.7.19:8000"));
+    }
+
+    #[test]
+    fn renew_finds_purchase_by_url_or_address() {
+        let s = shop_settings();
+        assert_eq!(meta_for(&s, "http://buyer:pw@45.142.7.19:8000").map(|m| m.key.as_str()), Some(KEY));
+        // Из уведомления в углу приходит только host:port.
+        assert_eq!(meta_for(&s, "45.142.7.19:8000").map(|m| m.key.as_str()), Some(KEY));
+        assert!(meta_for(&s, "45.142.7.19:9000").is_none());
+        assert!(meta_for(&s, "").is_none());
     }
 }

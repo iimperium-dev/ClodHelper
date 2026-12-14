@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import { Check, TriangleAlert, X } from "lucide-react";
 import { LogoTile } from "../components/LogoTile";
-import { ProxyDownActions, UpdateActions, type ToastNote } from "../components/ToastActions";
+import { ProxyDownActions, RenewActions, UpdateActions, type ToastNote } from "../components/ToastActions";
 import { noticeEvent, noticesList, updateLatest, updateToastClose, updateToastOpen } from "../lib/api";
 import { isMac } from "../lib/platform";
 import { cn } from "../lib/cn";
@@ -22,8 +22,10 @@ const TICK_MS = 200;
   сбоку, тает через 12 с (полоска внизу показывает остаток). Клик - главное
   окно (для обновления - с окном обновления). Виды: «update-X» (кнопки
   «Обновить» и «Напомнить завтра»), «proxy-down» (проверка прокси прямо тут),
-  «proxy-back» (без кнопок), «vpn-…» и рассылки. Окно прозрачное и не
-  забирает фокус (update_notify.rs), звук играет Rust.
+  «proxy-back» (без кнопок), «proxy-expiring» и «proxy-expired» (срок
+  купленного прокси, кнопка «Продлить»; host:port прокси - в «a»), «vpn-…» и
+  рассылки. Окно прозрачное и не забирает фокус (update_notify.rs), звук
+  играет Rust.
 */
 export function UpdateToast() {
   const q = new URLSearchParams(window.location.search);
@@ -31,9 +33,12 @@ export function UpdateToast() {
   const isUpdate = id === "" || id.startsWith("update-");
   const isDown = id === "proxy-down";
   const isBack = id === "proxy-back";
+  // Срок купленного прокси: скоро закончится или уже закончился (это сбой).
+  const isExpired = id === "proxy-expired";
+  const isRenew = isExpired || id === "proxy-expiring";
   // Тревожные (знак внимания, жёлтая полоска) и «всё хорошо» (галочка,
   // короче висят): прокси и мост делят одно окно в углу.
-  const isWarn = isDown || id === "proxy-slow" || id === "bridge-down";
+  const isWarn = isDown || isExpired || id === "proxy-slow" || id === "bridge-down";
   const isOk = isBack || id === "bridge-up";
   // Свои уведомления программы («vpn-…», «proxy-…», «bridge-…», «bypass-…»):
   // текст приходит в адресе. «bypass-…»: клик перезапускает приложения.
@@ -114,7 +119,7 @@ export function UpdateToast() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const hasActions = isUpdate || isDown;
+  const hasActions = isUpdate || isDown || isRenew;
   const tone = isWarn && !recovered ? "bg-vb-warn/70" : "bg-vb-emerald/70";
 
   const onBusy = (b: boolean) => {
@@ -180,7 +185,7 @@ export function UpdateToast() {
                   {note?.text ?? sub}
                 </div>
                 {/* Ошибка кнопок: область для чтения с экрана есть всегда, меняется только текст. */}
-                {isUpdate && (
+                {(isUpdate || isRenew) && (
                   <span role="status" className="sr-only">
                     {note?.tone === "error" ? note.text : ""}
                   </span>
@@ -190,6 +195,9 @@ export function UpdateToast() {
             {isUpdate && <UpdateActions onOpen={() => dismiss("open")} onLater={() => dismiss("close")} onNote={setNote} onBusy={onBusy} />}
             {isDown && (
               <ProxyDownActions onOpen={() => dismiss("open")} onBusy={onBusy} onRecovered={onRecovered} onNote={setNote} />
+            )}
+            {isRenew && (
+              <RenewActions addr={q.get("a") ?? ""} onOpen={() => dismiss("open")} onDone={() => dismiss("close")} onNote={setNote} onBusy={onBusy} />
             )}
             <button
               type="button"

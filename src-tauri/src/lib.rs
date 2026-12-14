@@ -328,8 +328,8 @@ pub fn run() {
             let handles = setup_tray(app.handle())?;
 
             setup_deep_link(app.handle());
-            // Срок прокси из магазина: сверка раз в сутки.
-            shop::spawn_expiry_check();
+            // Срок прокси из магазина: сверка раз в сутки, напоминания за 3 дня и за день.
+            shop::spawn_expiry_check(app.handle().clone());
 
             // Трей-монитор: живая иконка (зелёная/жёлтая/красная точка),
             // tooltip со счётчиками и системные уведомления о переходах

@@ -176,6 +176,12 @@ pub fn show_toast_text(app: &AppHandle, id: &str, title: &str, sub: &str) -> Toa
     show_toast_with(app, id, &[("t", title), ("s", sub)])
 }
 
+/// Срок купленного прокси («proxy-expiring», «proxy-expired»): свой текст и
+/// адрес прокси для кнопки «Продлить» - только host:port, без логина и пароля.
+pub fn show_toast_renew(app: &AppHandle, id: &str, title: &str, sub: &str, addr: &str) -> ToastOutcome {
+    show_toast_with(app, id, &[("t", title), ("s", sub), ("a", addr)])
+}
+
 fn show_toast_with(app: &AppHandle, id: &str, extra: &[(&str, &str)]) -> ToastOutcome {
     // «Не беспокоить» в колокольчике: в углу ничего не всплывает, а сама
     // запись остаётся в колокольчике.
@@ -332,7 +338,8 @@ pub fn open_from_toast(app: &AppHandle, id: &str) {
         return;
     }
     // Мост встал/поднялся: своего колокольчика нет - просто главное окно.
-    if id.starts_with("bridge-") {
+    // Срок купленного прокси - тоже: срок и «Продлить» видны в самой программе.
+    if id.starts_with("bridge-") || id == crate::shop::TOAST_EXPIRING || id == crate::shop::TOAST_EXPIRED {
         return;
     }
     // Сбой прокси: колокольчик на вкладке «Связь» (так он читает этот id).
@@ -360,6 +367,8 @@ mod tests {
         assert!(is_own("vpn-ok"));
         assert!(is_own("proxy-down"));
         assert!(is_own("proxy-back"));
+        assert!(is_own(crate::shop::TOAST_EXPIRING));
+        assert!(is_own(crate::shop::TOAST_EXPIRED));
         assert!(is_own("bypass-codex,custom-1"));
         assert!(!is_own("update-0.9.5"));
         assert!(!is_own("news-1"));

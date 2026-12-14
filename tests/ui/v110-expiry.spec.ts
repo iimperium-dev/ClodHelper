@@ -63,3 +63,61 @@ test("отсчёт: после неудачной проверки срок пр
   // Дали минимум 6 с прочитать итог: полоска выросла (6 из 12 с).
   expect(await scale(page)).toBeGreaterThan(low + 0.2);
 });
+
+// Срок купленного прокси: напоминание и сбой из-за срока, оба с «Продлить».
+
+const ADDR = "45.142.7.19:8000";
+const SOON = `n=proxy-expiring&t=${enc("Пора продлить прокси")}&s=${enc("Прокси Финляндия работает до 22 декабря")}&a=${ADDR}`;
+const ENDED = `n=proxy-expired&t=${enc("Срок прокси закончился")}&s=${enc("Прокси Финляндия не работает. Продлите, и связь вернётся")}&a=${ADDR}`;
+
+type W = { __renewed?: string[]; __toastOpened?: string[] };
+
+test("срок скоро закончится: «Продлить» открывает кабинет по адресу прокси и убирает уведомление", async ({ page }) => {
+  const errors = await open(page, SOON);
+  const card = page.getByRole("group", { name: "Пора продлить прокси" });
+  await expect(card).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByText("Прокси Финляндия работает до 22 декабря")).toBeVisible();
+  // Напоминание - не сбой: без знака внимания, полоска спокойного цвета.
+  await expect(bar(page)).toHaveClass(/bg-vb-emerald/);
+  await expect(page.getByRole("button", { name: "Проверить" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Открыть Clod Helper" })).toBeVisible();
+  // Карточка с кнопками и отступом помещается в окно 372x180.
+  expect((await card.boundingBox())!.height + 32).toBeLessThanOrEqual(180);
+
+  await page.getByRole("button", { name: "Продлить" }).click();
+  await expect(card).toHaveCount(0);
+  expect(await page.evaluate(() => (window as unknown as W).__renewed ?? [])).toEqual([ADDR]);
+  // «Продлить» не открывает главное окно - только кабинет в браузере.
+  expect(await page.evaluate(() => (window as unknown as W).__toastOpened ?? [])).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+test("срок: браузер не открылся - причина видна, уведомление и кнопки на месте", async ({ page }) => {
+  await open(page, `${SOON}&renewfail`);
+  await page.getByRole("button", { name: "Продлить" }).click();
+  await expect(page.getByRole("status")).toHaveText(/Не получилось открыть сайт/);
+  await expect(page.getByRole("button", { name: "Продлить" })).toBeEnabled();
+  await expect(page.getByRole("group", { name: "Пора продлить прокси" })).toBeVisible();
+  expect(await page.evaluate(() => (window as unknown as W).__renewed ?? [])).toEqual([]);
+});
+
+test("срок вышел: знак внимания и «Продлить» вместо «Проверить», «Открыть» ведёт в программу", async ({ page }) => {
+  const errors = await open(page, ENDED);
+  await expect(page.getByText("Срок прокси закончился", { exact: true })).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByText("Продлите, и связь вернётся")).toBeVisible();
+  await expect(bar(page)).toHaveClass(/bg-vb-warn/);
+  await expect(page.getByRole("button", { name: "Проверить" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Продлить" })).toBeVisible();
+  await page.getByRole("button", { name: "Открыть Clod Helper" }).click();
+  await expect
+    .poll(() => page.evaluate(() => (window as unknown as W).__toastOpened ?? []))
+    .toEqual(["proxy-expired"]);
+  expect(await page.evaluate(() => (window as unknown as W).__renewed ?? [])).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+test("срок: без адреса прокси кнопки «Продлить» нет", async ({ page }) => {
+  await open(page, SOON.replace(`&a=${ADDR}`, ""));
+  await expect(page.getByRole("button", { name: "Открыть Clod Helper" })).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByRole("button", { name: "Продлить" })).toHaveCount(0);
+});

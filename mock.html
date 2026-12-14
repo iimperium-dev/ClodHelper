@@ -70,6 +70,8 @@
   «Проверить» (настоящий запрос через мост, shim_test, 0,8 с; по умолчанию не прошёл, &testok - прошёл); n=proxy-back&t=...&s=... - «Прокси снова работает»
   без кнопок. n=proxy-slow / n=bridge-down - знак внимания (жёлтая полоска); n=bridge-up - галочка (как proxy-back). Текст у них в t/s.
   window.__toastOpened - id, с которыми просили открыть главное окно (update_toast_open).
+  n=proxy-expiring&t=...&s=...&a=host:port - срок купленного прокси скоро закончится; n=proxy-expired&... - срок вышел (знак внимания).
+  У обоих «Продлить» (shop_renew с host:port пишет в window.__renewed; ?renewfail - браузер не открылся) и «Открыть».
   История связи (колокольчик, вкладка «Связь», команда connection_events): по умолчанию события за сегодня, вчера и
   позавчера (по часам от текущего дня; будущие отбрасываются); ?events=empty - журнал пуст, ?events=fail - команда
   падает, ?events=slow - ответ через 1,5 с, ?events=ongoing - связи нет уже 12 минут (net_down без пары, сбой идёт сейчас).
@@ -600,6 +602,7 @@
         window.__trayPinned = true;
         return null;
       }
+      if (cmd === "shop_renew" && params.has("renewfail")) throw "Не получилось открыть браузер";
       if (cmd === "shop_renew") { (window.__renewed ||= []).push(args.url); return null; }
       if (cmd === "proxies_set") {
         await wait(params.has("still") ? 20 : 400);
