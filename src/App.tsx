@@ -28,7 +28,7 @@ import { WhatsNewModal } from "./components/WhatsNewModal";
 import { AutoUpdateOffer } from "./components/AutoUpdateOffer";
 import { ShopClaimDialog, type ShopClaimState } from "./components/ShopClaimDialog";
 import { SHOP_KEY_EVENT } from "./lib/shopClaim";
-import { REWIZARD_EVENT, openRewizard, useSwitchedOff } from "./lib/restore";
+import { REWIZARD_EVENT, askShowRestore, openRewizard, useSwitchedOff } from "./lib/restore";
 import { useTrayProxyIntent } from "./lib/trayIntent";
 import { listen } from "@tauri-apps/api/event";
 import { openPrivacyNext } from "./components/PrivacyCard";
@@ -478,7 +478,9 @@ function App() {
                     key={wizFill}
                     initialUrl={wizProxyUrl}
                     onSkipToTools={() => {
-                      setNoProxy(true);
+                      // Мастер открыт из отключённой программы: прокси есть,
+                      // сверху остаётся полоса «отключён», а не «прокси нет».
+                      if (!switchedOff?.off) setNoProxy(true);
                       prevIndex.current = NAV_ORDER.indexOf("tools");
                       showView("tools");
                     }}
@@ -562,11 +564,26 @@ function App() {
             >
               <Info className="h-4 w-4 shrink-0 text-vb-silver-dim" aria-hidden />
               <span className="min-w-0 flex-1 text-[12px] text-vb-silver">
-                Clod Helper отключён и ничего не меняет в системе
+                {switchedOff.left.length
+                  ? "Clod Helper отключён, но не всё снято"
+                  : "Clod Helper отключён и ничего не меняет в системе"}
               </span>
-              <Button variant="secondary" size="sm" onClick={openRewizard}>
-                Включить снова
-              </Button>
+              {switchedOff.left.length ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    askShowRestore();
+                    navigate("settings");
+                  }}
+                >
+                  Подробнее
+                </Button>
+              ) : (
+                <Button variant="secondary" size="sm" onClick={openRewizard}>
+                  Включить снова
+                </Button>
+              )}
             </div>
           )}
           {noticeBanner && (

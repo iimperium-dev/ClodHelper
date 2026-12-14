@@ -36,6 +36,8 @@ export interface RestoreReport {
   claude_running: boolean;
   /** В Telegram мог остаться прокси моста. */
   telegram: boolean;
+  /** Есть ярлыки «<приложение> (proxy)»: без программы они не работают. */
+  shortcuts: boolean;
   error: string | null;
 }
 
@@ -43,7 +45,15 @@ export interface RestoreState {
   off: boolean;
   /** Когда отключили (мс эпохи). */
   since: number | null;
+  /** Что снято (за все запуски). */
+  removed: RestorePart[];
+  /** Что осталось включённым после последнего запуска. */
+  left: RestorePart[];
+  /** Есть ярлыки «<приложение> (proxy)». */
+  shortcuts: boolean;
 }
+
+const NOT_OFF: RestoreState = { off: false, since: null, removed: [], left: [], shortcuts: false };
 
 /** Части, которые снимаются с правами администратора, одним окном. */
 export const ADMIN_PARTS: RestorePart[] = ["claude_policy", "leak_guard", "browsers", "killswitch"];
@@ -59,26 +69,58 @@ export function openRewizard() {
   window.dispatchEvent(new CustomEvent(REWIZARD_EVENT));
 }
 
+/*
+  Полоса «отключён, но не всё снято» ведёт в «Настройки» к этому разделу.
+  Раздел мог ещё не открыться - просьба ждёт его в переменной.
+*/
+export const SHOW_EVENT = "clod:restore-show";
+let showAsked = false;
+
+export function askShowRestore() {
+  showAsked = true;
+  window.dispatchEvent(new CustomEvent(SHOW_EVENT));
+}
+
+/** Просили показать раздел (просьба остаётся, пока её не заберут)? */
+export function wantsShowRestore(): boolean {
+  return showAsked;
+}
+
+/** Забрать просьбу: показ сделан. */
+export function takeShowRestore(): boolean {
+  const asked = showAsked;
+  showAsked = false;
+  return asked;
+}
+
 // Общее состояние для полосы сверху и «Настроек»: один запрос и одна подписка.
 let current: RestoreState | null = null;
 const subs = new Set<(s: RestoreState) => void>();
 let started = false;
 
 function publish(s: RestoreState) {
-  current = s;
-  for (const f of subs) f(s);
+  // Старый ответ без списков - как пустые.
+  const full = { ...NOT_OFF, ...s, removed: s.removed ?? [], left: s.left ?? [] };
+  current = full;
+  for (const f of subs) f(full);
 }
 
-/** Итог отключения уже известен окну - не ждать события. */
-export function noteRestoreState(s: RestoreState) {
-  publish(s);
+function fetchState() {
+  // В программе без этой команды отметки нет.
+  return invoke<RestoreState>("restore_state").then(publish, () => {
+    if (!current) publish(NOT_OFF);
+  });
+}
+
+/** Отключение закончилось - перечитать отметку, не дожидаясь события. */
+export function refreshRestoreState() {
+  return fetchState();
 }
 
 function start() {
   if (started) return;
   started = true;
-  // В программе без этой команды отметки нет.
-  invoke<RestoreState>("restore_state").then(publish, () => publish({ off: false, since: null }));
+  void fetchState();
   void listen<RestoreState>("restore:changed", (e) => publish(e.payload)).catch(() => {});
 }
 

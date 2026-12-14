@@ -12,21 +12,26 @@
 //! Порядок важен. Сначала - то, что требует прав. Если человек отказал в
 //! окне или часть не снялась, остальное не трогаем: политика Claude и
 //! браузеров ведёт в мост, защита закрывает прямой выход, и без моста эти
-//! программы остались бы совсем без сети.
+//! программы остались бы совсем без сети. Так же с переменными прокси: не
+//! снялись - мост не останавливаем, иначе терминал и редактор кода остались
+//! бы без сети. «Сайты во всех браузерах» мост не держат: без моста браузеры
+//! не получают сценарий настройки и идут напрямую.
 //!
 //! Отметка «отключено» (файл `switched-off.json` рядом с настройками) держит
 //! мост остановленным и после перезапуска программы: watchdog его не
-//! поднимает (как после «Остановить»), автообновлению моста без задачи
-//! делать нечего, а сама задача снята. Отметку снимает любой запуск моста
-//! человеком - мастер, «Запустить», смена прокси (`bridge_started` в
-//! `shim::start`): значит, программу включили снова.
+//! поднимает (как после «Остановить»), пауза моста и автообновление моста
+//! при старте не запускаются, а сама задача снята. В отметке - что снято и
+//! что осталось: полоса сверху и «Настройки» говорят правду и после
+//! перезапуска. Отметку снимает любой запуск моста человеком - мастер,
+//! «Запустить», смена прокси (`bridge_started` в `shim::start`): значит,
+//! программу включили снова.
 //!
 //! Правило проверки - как у каждой части: выводу не верим, после действий
 //! состояние перечитывается.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
@@ -50,8 +55,13 @@ pub enum Part {
 impl Part {
     /// С правами администратора, одним окном.
     const ADMIN: [Part; 4] = [Part::ClaudePolicy, Part::LeakGuard, Part::Browsers, Part::Killswitch];
-    /// Без прав, по порядку: мост останавливается до снятия задачи (тогда
-    /// задача уже не поднимет его снова).
+    /// Без прав, до остановки моста.
+    const BEFORE_STOP: [Part; 2] = [Part::SystemPac, Part::Env];
+    /// Без прав, после проверки переменных, по порядку: мост
+    /// останавливается до снятия задачи (тогда задача уже не поднимет его
+    /// снова).
+    const STOP: [Part; 3] = [Part::Autostart, Part::Bridge, Part::Task];
+    /// Все без прав, по порядку.
     const USER: [Part; 5] = [Part::SystemPac, Part::Env, Part::Autostart, Part::Bridge, Part::Task];
 
     fn name(self) -> &'static str {
@@ -105,6 +115,8 @@ pub struct Report {
     pub claude_running: bool,
     /// В самом Telegram мог остаться прокси моста - подсказать выключить.
     pub telegram: bool,
+    /// Есть ярлыки «<приложение> (proxy)»: без программы они не работают.
+    pub shortcuts: bool,
     /// Не сохранилась отметка «отключено» (после перезапуска программы
     /// мост может подняться снова).
     pub error: Option<String>,
@@ -120,6 +132,7 @@ pub(crate) struct Found {
     pub errors: Vec<(Part, String)>,
     pub claude_running: bool,
     pub telegram: bool,
+    pub shortcuts: bool,
 }
 
 impl Found {
@@ -168,11 +181,45 @@ pub(crate) trait Host {
     fn scan(&self) -> Found;
     fn admin(&self, plan: &AdminPlan) -> Admin;
     fn turn_off(&self, part: Part) -> Result<(), String>;
-    fn mark_off(&self) -> Result<(), String>;
+    /// Отметка «отключено»: что снято и что осталось.
+    fn mark_off(&self, removed: &[Part], left: &[Part]) -> Result<(), String>;
 }
 
 /// Часть включена, а после выключения всё ещё на месте - без текста ошибки.
 const STILL_ON: &str = "Не получилось подтвердить: настройка осталась";
+
+/// Итог части без прав по перечитанному состоянию.
+fn verdict(part: Part, after: &Found, errors: &[(Part, String)]) -> Step {
+    if !after.has(part) {
+        return Step { part, state: StepState::Done, error: None };
+    }
+    let error = errors
+        .iter()
+        .find(|(p, _)| *p == part)
+        .map(|(_, e)| e.clone())
+        .or_else(|| after.error(part))
+        .unwrap_or_else(|| STILL_ON.into());
+    Step { part, state: StepState::Failed, error: Some(error) }
+}
+
+/// Выключить части по порядку, перечитать состояние и дописать итог.
+fn turn_off_all(host: &dyn Host, parts: &[Part], report: &mut Report) {
+    if parts.is_empty() {
+        return;
+    }
+    let mut errors = Vec::new();
+    for part in parts {
+        if let Err(e) = host.turn_off(*part) {
+            errors.push((*part, e));
+        }
+    }
+    let after = host.scan();
+    report.steps.extend(parts.iter().map(|p| verdict(*p, &after, &errors)));
+}
+
+fn parts_in(report: &Report, state: StepState) -> Vec<Part> {
+    report.steps.iter().filter(|s| s.state == state).map(|s| s.part).collect()
+}
 
 /// Отключение целиком (блокирующее).
 pub(crate) fn run(host: &dyn Host) -> Report {
@@ -180,6 +227,7 @@ pub(crate) fn run(host: &dyn Host) -> Report {
     let mut report = Report {
         claude_running: before.claude_running,
         telegram: before.telegram,
+        shortcuts: before.shortcuts,
         ..Default::default()
     };
 
@@ -214,34 +262,34 @@ pub(crate) fn run(host: &dyn Host) -> Report {
         }
     }
 
-    // Отметка - до первого шага: watchdog не должен поднять мост (и заново
-    // поставить задачу) посреди отключения. Не сохранилась - отключение всё
-    // равно идёт (в этом запуске программы отметка есть), окно скажет.
-    report.off = true;
-    if let Err(e) = host.mark_off() {
-        report.error = Some(e);
+    // «Сайты во всех браузерах» и переменные прокси - пока мост работает.
+    let first: Vec<Part> = Part::BEFORE_STOP.into_iter().filter(|p| before.has(*p)).collect();
+    turn_off_all(host, &first, &mut report);
+    let stop: Vec<Part> = Part::STOP.into_iter().filter(|p| before.has(*p)).collect();
+    // Переменные остались на мосту: без него терминал и редактор кода
+    // остались бы без сети. Мост, задачу и открытие при входе не трогаем,
+    // отметки нет - программа работает дальше.
+    if report.steps.iter().any(|s| s.part == Part::Env && s.state == StepState::Failed) {
+        report.steps.extend(stop.into_iter().map(|part| Step { part, state: StepState::Kept, error: None }));
+        return report;
     }
-    let mut errors = Vec::new();
-    for part in Part::USER.into_iter().filter(|p| before.has(*p)) {
-        if let Err(e) = host.turn_off(part) {
-            errors.push((part, e));
+
+    // Отметка - до остановки моста: watchdog не должен поднять мост (и
+    // заново поставить задачу) посреди отключения. Не сохранилась -
+    // отключение всё равно идёт (в этом запуске программы отметка есть),
+    // окно скажет.
+    report.off = true;
+    let mut saved = host.mark_off(&parts_in(&report, StepState::Done), &parts_in(&report, StepState::Failed));
+    if !stop.is_empty() {
+        turn_off_all(host, &stop, &mut report);
+        // Итог - в отметку. Первая запись уже держит мост остановленным,
+        // так что ошибка здесь важна, только если не вышло и тогда.
+        let again = host.mark_off(&parts_in(&report, StepState::Done), &parts_in(&report, StepState::Failed));
+        if saved.is_err() {
+            saved = again;
         }
     }
-    let after = host.scan();
-    for part in Part::USER.into_iter().filter(|p| before.has(*p)) {
-        let (state, error) = if after.has(part) {
-            let error = errors
-                .iter()
-                .find(|(p, _)| *p == part)
-                .map(|(_, e)| e.clone())
-                .or_else(|| after.error(part))
-                .unwrap_or_else(|| STILL_ON.into());
-            (StepState::Failed, Some(error))
-        } else {
-            (StepState::Done, None)
-        };
-        report.steps.push(Step { part, state, error });
-    }
+    report.error = saved.err();
     report
 }
 
@@ -250,22 +298,105 @@ pub(crate) fn run(host: &dyn Host) -> Report {
 /// Файл отметки рядом с настройками.
 const MARK_FILE: &str = "switched-off.json";
 
+/// Отметка не сохранилась: текст для окна (подробности - в журнал).
+const MARK_NOT_SAVED: &str =
+    "Не удалось сохранить отметку «отключено». После перезапуска программы мост может запуститься снова";
+
 /// Ответ `restore_state` и событие `restore:changed`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct RestoreState {
     pub off: bool,
     /// Когда отключили (мс эпохи).
     pub since: Option<i64>,
+    /// Что снято (за все запуски «Вернуть как было»).
+    pub removed: Vec<Part>,
+    /// Что осталось включённым после последнего запуска.
+    pub left: Vec<Part>,
+    /// Есть ярлыки «<приложение> (proxy)» (только когда отключено).
+    pub shortcuts: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Mark {
     since: i64,
+    #[serde(default)]
+    removed: Vec<Part>,
+    #[serde(default)]
+    left: Vec<Part>,
 }
 
-static OFF: AtomicBool = AtomicBool::new(false);
-static SINCE: AtomicI64 = AtomicI64::new(0);
+/// Отметка «отключено»: файл и его копия в памяти. Путь задаётся один раз
+/// при старте программы (`init`), в тестах - временный.
+struct Store {
+    path: Option<PathBuf>,
+    mark: Option<Mark>,
+}
+
+impl Store {
+    const fn empty() -> Self {
+        Store { path: None, mark: None }
+    }
+
+    /// Прочитать отметку из файла (битый файл - не отметка).
+    fn load(path: Option<PathBuf>) -> Self {
+        let mark = path.as_deref().and_then(read_mark);
+        Store { path, mark }
+    }
+
+    fn is_off(&self) -> bool {
+        self.mark.is_some()
+    }
+
+    /// Отключено. Повторный запуск («снять остатки») сохраняет дату и
+    /// дополняет список снятого; оставшееся - по последнему запуску.
+    fn switch_off(&mut self, now: i64, removed: &[Part], left: &[Part]) -> Result<(), String> {
+        let mut mark = self.mark.take().unwrap_or(Mark { since: now, removed: Vec::new(), left: Vec::new() });
+        for part in removed {
+            if !mark.removed.contains(part) {
+                mark.removed.push(*part);
+            }
+        }
+        mark.removed.retain(|p| !left.contains(p));
+        mark.left = left.to_vec();
+        let saved = match &self.path {
+            Some(path) => write_mark(path, &mark),
+            None => Err(MARK_NOT_SAVED.into()),
+        };
+        self.mark = Some(mark);
+        saved
+    }
+
+    /// Мост запущен: отметки больше нет. true - она была.
+    fn started(&mut self) -> bool {
+        if self.mark.take().is_none() {
+            return false;
+        }
+        if let Some(path) = &self.path {
+            let _ = std::fs::remove_file(path);
+        }
+        true
+    }
+
+    fn state(&self) -> RestoreState {
+        match &self.mark {
+            Some(m) => RestoreState {
+                off: true,
+                since: Some(m.since),
+                removed: m.removed.clone(),
+                left: m.left.clone(),
+                shortcuts: false,
+            },
+            None => RestoreState::default(),
+        }
+    }
+}
+
+static STORE: Mutex<Store> = Mutex::new(Store::empty());
 static APP: OnceLock<AppHandle> = OnceLock::new();
+
+fn store() -> MutexGuard<'static, Store> {
+    STORE.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn mark_path() -> Option<PathBuf> {
     crate::settings::data_dir().map(|d| d.join(MARK_FILE))
@@ -285,7 +416,8 @@ fn write_mark(path: &Path, mark: &Mark) -> Result<(), String> {
         std::fs::rename(&tmp, path)
     };
     write().map_err(|e| {
-        format!("Не удалось сохранить отметку «отключено» ({e}). После перезапуска программы мост может запуститься снова")
+        tracing::warn!("отметка «отключено» не сохранилась: {e}");
+        MARK_NOT_SAVED.to_string()
     })
 }
 
@@ -296,14 +428,18 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Отключено ли сейчас (в памяти: монитор спрашивает каждые 5 с).
+/// Отключено ли сейчас (в памяти: дёшево для `restore_state` и проверок
+/// при старте программы).
 pub fn is_off() -> bool {
-    OFF.load(Ordering::SeqCst)
+    store().is_off()
 }
 
 fn state() -> RestoreState {
-    let off = is_off();
-    RestoreState { off, since: off.then(|| SINCE.load(Ordering::SeqCst)) }
+    let mut state = store().state();
+    if state.off {
+        state.shortcuts = proxy_shortcuts();
+    }
+    state
 }
 
 fn emit() {
@@ -313,40 +449,69 @@ fn emit() {
 }
 
 /// Поставить отметку: мост держится остановленным (как после «Остановить»).
-fn set_off() -> Result<(), String> {
-    let since = now_ms();
-    SINCE.store(since, Ordering::SeqCst);
-    OFF.store(true, Ordering::SeqCst);
-    crate::shim::hold_stopped();
-    let saved = match mark_path() {
-        Some(path) => write_mark(&path, &Mark { since }),
-        None => Err("Не найдена папка настроек".into()),
+fn set_off(removed: &[Part], left: &[Part]) -> Result<(), String> {
+    let saved = {
+        let mut store = store();
+        if store.path.is_none() {
+            store.path = mark_path();
+        }
+        store.switch_off(now_ms(), removed, left)
     };
+    crate::shim::hold_stopped();
     emit();
     saved
 }
 
 /// Мост запускает человек (`shim::start`): программа снова включена.
-/// Без отметки - ничего (дёшево: одна атомарная переменная).
+/// Без отметки - ничего.
 pub fn bridge_started() {
-    if !OFF.swap(false, Ordering::SeqCst) {
+    let was_off = store().started();
+    if !was_off {
         return;
-    }
-    if let Some(path) = mark_path() {
-        let _ = std::fs::remove_file(path);
     }
     tracing::info!("отметка «отключено» снята: мост запущен");
     emit();
 }
 
-/// При старте программы - до watchdog'а: отключённую не включать обратно.
+/// При старте программы - до паузы моста и watchdog'а: отключённую не
+/// включать обратно.
 pub fn init(app: &AppHandle) {
     let _ = APP.set(app.clone());
-    let Some(mark) = mark_path().and_then(|p| read_mark(&p)) else { return };
-    SINCE.store(mark.since, Ordering::SeqCst);
-    OFF.store(true, Ordering::SeqCst);
-    crate::shim::hold_stopped();
-    tracing::info!("Clod Helper отключён кнопкой «Вернуть как было»: мост не поднимаем");
+    let off = {
+        let mut store = store();
+        *store = Store::load(mark_path());
+        store.is_off()
+    };
+    if off {
+        crate::shim::hold_stopped();
+        tracing::info!("Clod Helper отключён кнопкой «Вернуть как было»: мост не поднимаем");
+    }
+}
+
+// ─── Ярлыки «<приложение> (proxy)» ──────────────────────────────────────────
+
+/// Папки, куда программа кладёт ярлыки: рабочий стол и меню «Пуск»
+/// (macOS - «Программы» в домашней папке).
+fn shortcut_dirs() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = crate::apps::desktop_dir().into_iter().collect();
+    #[cfg(target_os = "windows")]
+    out.extend(dirs::config_dir().map(|d| d.join("Microsoft\\Windows\\Start Menu\\Programs")));
+    #[cfg(not(target_os = "windows"))]
+    out.extend(dirs::home_dir().map(|h| h.join("Applications")));
+    out
+}
+
+/// Есть ли в папке ярлык «<имя> (proxy).<расширение>».
+fn has_proxy_shortcut(dir: &Path, ext: &str) -> bool {
+    let suffix = format!(" (proxy).{ext}");
+    std::fs::read_dir(dir)
+        .map(|entries| entries.flatten().any(|e| e.file_name().to_string_lossy().ends_with(&suffix)))
+        .unwrap_or(false)
+}
+
+/// Ярлыки «<приложение> (proxy)»: без программы и моста они не работают.
+fn proxy_shortcuts() -> bool {
+    shortcut_dirs().iter().any(|d| has_proxy_shortcut(d, crate::apps::SHORTCUT_EXT))
 }
 
 // ─── Настоящая система ───────────────────────────────────────────
@@ -409,6 +574,7 @@ impl Host for System {
         f.note(Part::Task, Ok(crate::tasks::is_registered() || legacy_autostart().is_some()));
         f.claude_running = crate::claude_desktop::running();
         f.telegram = guard_telegram || settings.telegram_prompted;
+        f.shortcuts = proxy_shortcuts();
         f
     }
 
@@ -446,7 +612,10 @@ impl Host for System {
             Part::Task => {
                 crate::tasks::unregister();
                 if let Some(vbs) = legacy_autostart() {
-                    std::fs::remove_file(&vbs).map_err(|e| format!("Не удалось удалить {}: {e}", vbs.display()))?;
+                    std::fs::remove_file(&vbs).map_err(|e| {
+                        tracing::warn!("вернуть как было: не удалён {}: {e}", vbs.display());
+                        "Не удалось удалить прежний файл автозапуска моста из папки «Автозагрузка»".to_string()
+                    })?;
                 }
                 Ok(())
             }
@@ -454,8 +623,8 @@ impl Host for System {
         }
     }
 
-    fn mark_off(&self) -> Result<(), String> {
-        set_off()
+    fn mark_off(&self, removed: &[Part], left: &[Part]) -> Result<(), String> {
+        set_off(removed, left)
     }
 }
 
@@ -657,6 +826,8 @@ mod tests {
         mark_error: Option<String>,
         log: RefCell<Vec<String>>,
         plans: RefCell<Vec<AdminPlan>>,
+        /// Что записано в отметку: (снято, осталось) на каждую запись.
+        marks: RefCell<Vec<(Vec<Part>, Vec<Part>)>>,
     }
 
     impl Fake {
@@ -701,8 +872,9 @@ mod tests {
             }
             Ok(())
         }
-        fn mark_off(&self) -> Result<(), String> {
+        fn mark_off(&self, removed: &[Part], left: &[Part]) -> Result<(), String> {
             self.log.borrow_mut().push("mark".into());
+            self.marks.borrow_mut().push((removed.to_vec(), left.to_vec()));
             self.mark_error.clone().map_or(Ok(()), Err)
         }
     }
@@ -734,16 +906,19 @@ mod tests {
         assert_eq!(
             fake.log(),
             [
-                "scan", "admin", "scan", "mark", "off:system_pac", "off:env", "off:autostart", "off:bridge",
-                "off:task", "scan"
+                "scan", "admin", "scan", "off:system_pac", "off:env", "scan", "mark", "off:autostart", "off:bridge",
+                "off:task", "scan", "mark"
             ],
-            "одно окно прав, отметка до первого шага, мост - до задачи"
+            "одно окно прав, переменные проверены до отметки, отметка до остановки моста, мост - до задачи"
         );
         let plans = fake.plans.borrow();
         assert_eq!(plans.len(), 1);
         assert_eq!(plans[0].parts, Part::ADMIN);
         assert_eq!(plans[0].browsers, ["com.google.Chrome"]);
         assert!(r.claude_running);
+        let marks = fake.marks.borrow();
+        assert_eq!(marks[0].0, [Part::ClaudePolicy, Part::LeakGuard, Part::Browsers, Part::Killswitch, Part::SystemPac, Part::Env]);
+        assert_eq!(marks.last().unwrap(), &(ALL.to_vec(), Vec::new()), "в отметке итог: снято всё");
     }
 
     #[test]
@@ -807,28 +982,65 @@ mod tests {
         let fake = Fake::with(&[Part::Env, Part::Bridge, Part::Task]);
         let r = run(&fake);
         assert!(r.off);
-        assert_eq!(fake.log(), ["scan", "mark", "off:env", "off:bridge", "off:task", "scan"]);
+        assert_eq!(fake.log(), ["scan", "off:env", "scan", "mark", "off:bridge", "off:task", "scan", "mark"]);
         assert!(fake.plans.borrow().is_empty());
     }
 
     #[test]
-    fn user_parts_fail_one_by_one_without_stopping_the_rest() {
+    fn proxy_variables_left_keep_the_bridge_running() {
+        // Не снялись с ошибкой или «снялись», а остались - одно и то же:
+        // терминал смотрит на мост, останавливать его нельзя.
+        for sticky in [false, true] {
+            let mut fake = Fake::with(&[Part::SystemPac, Part::Env, Part::Autostart, Part::Bridge, Part::Task]);
+            if sticky {
+                fake.sticky = vec![Part::Env];
+            } else {
+                fake.off_errors = vec![(Part::Env, "Нет доступа к переменным среды".into())];
+            }
+            let r = run(&fake);
+            assert!(!r.off && !r.cancelled && r.error.is_none(), "{r:?}");
+            assert_eq!(
+                states(&r),
+                [
+                    (Part::SystemPac, StepState::Done),
+                    (Part::Env, StepState::Failed),
+                    (Part::Autostart, StepState::Kept),
+                    (Part::Bridge, StepState::Kept),
+                    (Part::Task, StepState::Kept),
+                ]
+            );
+            let reason = if sticky { STILL_ON } else { "Нет доступа к переменным среды" };
+            assert_eq!(r.steps[1].error.as_deref(), Some(reason));
+            assert_eq!(fake.log(), ["scan", "off:system_pac", "off:env", "scan"], "без отметки, мост и задача не тронуты");
+        }
+    }
+
+    #[test]
+    fn after_the_variables_parts_fail_one_by_one_without_stopping_the_rest() {
         let mut fake = Fake::with(&[Part::SystemPac, Part::Env, Part::Bridge, Part::Task]);
-        fake.off_errors = vec![(Part::Env, "Нет доступа к переменным среды".into())];
+        fake.off_errors = vec![(Part::SystemPac, "Не удалось вернуть прежние настройки прокси".into())];
         fake.sticky = vec![Part::Task];
         let r = run(&fake);
         assert!(r.off, "отключено: мост остановлен, осталось - в списке");
         assert_eq!(
             states(&r),
             [
-                (Part::SystemPac, StepState::Done),
-                (Part::Env, StepState::Failed),
+                (Part::SystemPac, StepState::Failed),
+                (Part::Env, StepState::Done),
                 (Part::Bridge, StepState::Done),
                 (Part::Task, StepState::Failed),
             ]
         );
-        assert_eq!(r.steps[1].error.as_deref(), Some("Нет доступа к переменным среды"));
+        assert_eq!(r.steps[0].error.as_deref(), Some("Не удалось вернуть прежние настройки прокси"));
         assert_eq!(r.steps[3].error.as_deref(), Some(STILL_ON), "выключение «прошло», а задача на месте");
+        assert_eq!(
+            *fake.marks.borrow(),
+            [
+                (vec![Part::Env], vec![Part::SystemPac]),
+                (vec![Part::Env, Part::Bridge], vec![Part::SystemPac, Part::Task]),
+            ],
+            "в отметке - что осталось: полоса и «Настройки» скажут после перезапуска"
+        );
     }
 
     #[test]
@@ -836,13 +1048,14 @@ mod tests {
         let fake = Fake::with(&[]);
         let r = run(&fake);
         assert!(r.off && r.steps.is_empty());
-        assert_eq!(fake.log(), ["scan", "mark", "scan"]);
+        assert_eq!(fake.log(), ["scan", "mark"]);
 
         let mut fake = Fake::with(&[Part::Bridge]);
-        fake.mark_error = Some("Не удалось сохранить отметку «отключено» (диск)".into());
+        fake.mark_error = Some(MARK_NOT_SAVED.into());
         let r = run(&fake);
         assert!(r.off, "в этом запуске отключено");
-        assert!(r.error.as_deref().unwrap().contains("отметку"));
+        assert_eq!(r.error.as_deref(), Some(MARK_NOT_SAVED));
+        assert!(!MARK_NOT_SAVED.contains("os error"));
         assert_eq!(states(&r), [(Part::Bridge, StepState::Done)], "мост всё равно остановлен");
     }
 
@@ -862,15 +1075,119 @@ mod tests {
         assert_eq!(Part::from_name("evil"), None);
     }
 
+    /// Своя временная папка на тест (тесты идут параллельно).
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("clod-helper-restore-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
     #[test]
     fn mark_file_round_trip() {
-        let dir = std::env::temp_dir().join(format!("clod-helper-restore-test-{}", std::process::id()));
+        let dir = temp_dir("round-trip");
         let path = dir.join(MARK_FILE);
         assert_eq!(read_mark(&path), None);
-        write_mark(&path, &Mark { since: 42 }).unwrap();
-        assert_eq!(read_mark(&path), Some(Mark { since: 42 }));
+        let mark = Mark { since: 42, removed: vec![Part::SystemPac], left: vec![Part::Task] };
+        write_mark(&path, &mark).unwrap();
+        assert_eq!(read_mark(&path), Some(mark));
+        std::fs::write(&path, r#"{"since":7}"#).unwrap();
+        assert_eq!(
+            read_mark(&path),
+            Some(Mark { since: 7, removed: Vec::new(), left: Vec::new() }),
+            "отметка без списков тоже отметка"
+        );
         std::fs::write(&path, "{broken").unwrap();
         assert_eq!(read_mark(&path), None, "битый файл - не отметка");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mark_on_disk_means_off_and_bridge_start_removes_it() {
+        let dir = temp_dir("started");
+        let path = dir.join(MARK_FILE);
+        write_mark(&path, &Mark { since: 42, removed: vec![Part::Env], left: vec![Part::Task] }).unwrap();
+
+        // Запуск программы: отметка из файла - отключено (init держит мост).
+        let mut store = Store::load(Some(path.clone()));
+        assert!(store.is_off());
+        assert_eq!(
+            store.state(),
+            RestoreState {
+                off: true,
+                since: Some(42),
+                removed: vec![Part::Env],
+                left: vec![Part::Task],
+                shortcuts: false
+            }
+        );
+
+        // Мост запустили - отметки нет ни в памяти, ни на диске.
+        assert!(store.started());
+        assert!(!store.is_off() && !path.exists());
+        assert_eq!(store.state(), RestoreState::default());
+        assert!(!Store::load(Some(path.clone())).is_off(), "и после следующего запуска программы");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn without_mark_bridge_start_changes_nothing() {
+        let dir = temp_dir("no-mark");
+        let path = dir.join(MARK_FILE);
+        let mut store = Store::load(Some(path.clone()));
+        assert!(!store.is_off());
+        assert!(!store.started());
+        assert!(!dir.exists(), "ни файла, ни папки");
+        assert!(!Store::empty().is_off());
+    }
+
+    #[test]
+    fn switching_off_again_keeps_the_date_and_adds_what_was_removed() {
+        let dir = temp_dir("again");
+        let path = dir.join(MARK_FILE);
+        let mut store = Store::load(Some(path.clone()));
+        store.switch_off(100, &[Part::ClaudePolicy, Part::Env], &[Part::Task]).unwrap();
+        assert_eq!(
+            read_mark(&path),
+            Some(Mark { since: 100, removed: vec![Part::ClaudePolicy, Part::Env], left: vec![Part::Task] })
+        );
+
+        // «Проверить и снять остатки»: задача снялась.
+        store.switch_off(200, &[Part::Task], &[]).unwrap();
+        let mark = read_mark(&path).unwrap();
+        assert_eq!(mark, Mark { since: 100, removed: vec![Part::ClaudePolicy, Part::Env, Part::Task], left: Vec::new() });
+
+        // Что-то включили снова и оно не снялось - уже не «снято».
+        store.switch_off(300, &[], &[Part::Env]).unwrap();
+        let mark = read_mark(&path).unwrap();
+        assert_eq!(mark.removed, [Part::ClaudePolicy, Part::Task]);
+        assert_eq!(mark.left, [Part::Env]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Папки настроек нет: в этом запуске отключено, а окно скажет про отметку.
+        let mut store = Store::empty();
+        assert_eq!(store.switch_off(1, &[], &[]), Err(MARK_NOT_SAVED.to_string()));
+        assert!(store.is_off());
+    }
+
+    #[test]
+    fn state_uses_the_names_the_window_knows() {
+        let state = RestoreState { off: true, since: Some(1), removed: vec![Part::SystemPac], left: vec![Part::Task], shortcuts: true };
+        let v = serde_json::to_value(&state).unwrap();
+        assert_eq!(v["removed"][0], "system_pac");
+        assert_eq!(v["left"][0], "task");
+        assert_eq!(v["shortcuts"], true);
+    }
+
+    #[test]
+    fn proxy_shortcuts_are_found_by_name() {
+        let dir = temp_dir("shortcuts");
+        assert!(!has_proxy_shortcut(&dir, "lnk"), "нет папки - нет ярлыков");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Claude.lnk"), "").unwrap();
+        std::fs::write(dir.join("Telegram (proxy).app"), "").unwrap();
+        assert!(!has_proxy_shortcut(&dir, "lnk"));
+        std::fs::write(dir.join("Codex (proxy).lnk"), "").unwrap();
+        assert!(has_proxy_shortcut(&dir, "lnk"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

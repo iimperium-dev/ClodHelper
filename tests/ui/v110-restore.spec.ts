@@ -1,10 +1,11 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 
 /*
   «Настройки» - «Отключить Clod Helper и вернуть как было»: подтверждение,
   итог по каждой части, что дальше, полоса «Clod Helper отключён» сверху и
   «Включить снова» через мастер. Стенд: ?restorecancel, ?restorefail,
-  ?restorepartial, ?off; window.__restoreRuns - вызовы restore_run.
+  ?restorepartial, ?restoreleft, ?off, ?offleft; window.__restoreRuns - вызовы
+  restore_run.
 */
 
 type Win = { __restoreRuns?: number };
@@ -26,6 +27,9 @@ const card = (page: Page) => page.getByRole("region", { name: "Вернуть к
 const banner = (page: Page) => page.getByRole("region", { name: "Clod Helper отключён" });
 const strip = (page: Page) => card(page).getByRole("group", { name: "Подтверждение" });
 const runs = (page: Page) => page.evaluate(() => (window as unknown as Win).__restoreRuns ?? 0);
+/** Строка итога по точному названию части. */
+const row = (result: Locator, label: string) =>
+  result.getByRole("list", { name: "Что сделано" }).getByRole("listitem").filter({ has: result.page().getByText(label, { exact: true }) });
 
 async function confirmRestore(page: Page) {
   await card(page).getByRole("button", { name: "Отключить" }).click();
@@ -36,7 +40,7 @@ async function confirmRestore(page: Page) {
 test("отключить: подтверждение, итог по частям, что дальше и полоса сверху", async ({ page }) => {
   const errors = collectErrors(page);
   await openSettings(page);
-  await expect(card(page).getByText("Снимет всё, что программа меняла в системе")).toBeVisible();
+  await expect(card(page).getByText(/Снимет настройки прокси и защиту, которые программа ставила в систему/)).toBeVisible();
   await expect(banner(page)).toHaveCount(0);
 
   // Сначала - вопрос; «Отмена» ничего не запускает.
@@ -52,19 +56,25 @@ test("отключить: подтверждение, итог по частям
   await expect(result.getByText("Clod Helper отключён", { exact: true })).toBeVisible();
   expect(await runs(page)).toBe(1);
 
-  const rows = result.getByRole("list", { name: "Что сделано" }).getByRole("listitem");
-  await expect(rows).toHaveCount(7);
-  await expect(rows.filter({ hasText: "Прокси в Claude Desktop" })).toContainText("снято");
-  await expect(rows.filter({ hasText: "Защита от утечек" })).toContainText("снято");
-  await expect(rows.filter({ hasText: /^Мост/ })).toContainText("остановлен");
-  await expect(rows.filter({ hasText: "Автозапуск моста" })).toContainText("снято");
+  await expect(result.getByRole("list", { name: "Что сделано" }).getByRole("listitem")).toHaveCount(7);
+  await expect(row(result, "Прокси в Claude Desktop")).toContainText("снято");
+  await expect(row(result, "Защита от утечек")).toContainText("снято");
+  await expect(row(result, "Мост")).toContainText("остановлен");
+  await expect(row(result, "Мост запускается сам")).toContainText("снято");
+  await expect(row(result, "Открывать при входе")).toContainText("снято");
 
   await expect(result.getByText("Что дальше")).toBeVisible();
   await expect(result.getByText("Перезапустите Claude Desktop: до перезапуска он держит прежнюю настройку")).toBeVisible();
   await expect(result.getByText("Откройте заново терминал и редактор кода")).toBeVisible();
   await expect(result.getByText("Перезапустите браузеры")).toBeVisible();
   await expect(result.getByText(/В Telegram выключите прокси/)).toBeVisible();
-  await expect(result.getByText(/Программу можно удалить обычным способом/)).toBeVisible();
+  await expect(result.getByText("Ярлыки с «(proxy)» в названии без программы не работают, их можно удалить")).toBeVisible();
+  await expect(result.getByText("Программу можно удалить обычным способом")).toBeVisible();
+  // Мастер возвращает не всё - сказано честно.
+  await expect(result.getByText("«Включить снова» откроет мастер: он подключит мост, терминал и Claude Desktop")).toBeVisible();
+  await expect(
+    result.getByText("Мастер не включает сайты в браузерах и открытие при входе: они в «Сайтах» и «Настройках»"),
+  ).toBeVisible();
   await expect(result.getByRole("button", { name: "Повторить" })).toHaveCount(0);
 
   // Сверху окна - спокойная полоса с возвратом.
@@ -101,30 +111,75 @@ test("не снялось то, что требует прав: причина, 
   await confirmRestore(page);
   const result = card(page).getByRole("status");
   await expect(result.getByText("Не всё снялось, отключение остановлено")).toBeVisible();
-  await expect(result.getByText(/Мост работает дальше/)).toBeVisible();
-  const rows = result.getByRole("list", { name: "Что сделано" }).getByRole("listitem");
-  await expect(rows.filter({ hasText: "Прокси в Claude Desktop" })).toContainText("снято");
-  await expect(rows.filter({ hasText: "Защита от утечек" })).toContainText("не вышло");
-  await expect(rows.filter({ hasText: "Защита от утечек" })).toContainText("Не удалось снять правила брандмауэра.");
-  await expect(rows.filter({ hasText: /^Мост/ })).toContainText("оставлено");
+  await expect(result.getByText("Мост работает дальше, иначе приложения с прокси остались бы без сети")).toBeVisible();
+  await expect(row(result, "Прокси в Claude Desktop")).toContainText("снято");
+  await expect(row(result, "Защита от утечек")).toContainText("не вышло");
+  await expect(row(result, "Защита от утечек")).toContainText("Не удалось снять правила брандмауэра.");
+  await expect(row(result, "Мост")).toContainText("оставлено");
   await expect(banner(page)).toHaveCount(0);
 });
 
-test("отключено, но не всё: причина и «Повторить»", async ({ page }) => {
+test("переменные прокси не снялись: мост оставлен ради терминала, программа не отключена", async ({ page }) => {
   await openSettings(page, "&restorepartial");
   await confirmRestore(page);
   const result = card(page).getByRole("status");
-  await expect(result.getByText("Clod Helper отключён, но не всё снято")).toBeVisible();
-  const env = result.getByRole("listitem").filter({ hasText: "Прокси для терминала и VS Code" });
+  await expect(result.getByText("Не всё снялось, отключение остановлено")).toBeVisible();
+  await expect(result.getByText("Мост работает дальше, иначе терминал и редактор кода остались бы без сети")).toBeVisible();
+  const env = row(result, "Прокси для терминала и VS Code");
   await expect(env).toContainText("не вышло");
   await expect(env).toContainText("Нет доступа к переменным среды");
-  // Переменные не сняты - совет открыть терминал заново не нужен.
-  await expect(result.getByText("Откройте заново терминал и редактор кода")).toHaveCount(0);
-  await expect(banner(page)).toBeVisible();
+  await expect(row(result, "Сайты во всех браузерах")).toContainText("снято");
+  await expect(row(result, "Мост")).toContainText("оставлено");
+  await expect(row(result, "Мост запускается сам")).toContainText("оставлено");
+  await expect(row(result, "Открывать при входе")).toContainText("оставлено");
+  await expect(result.getByText("Что дальше")).toHaveCount(0);
+  await expect(banner(page)).toHaveCount(0);
+  await expect(result.getByRole("button", { name: "Попробовать снова" })).toBeVisible();
+});
 
+test("отключено, но задача осталась: причина, полоса «не всё снято» и «Повторить»", async ({ page }) => {
+  const errors = collectErrors(page);
+  await openSettings(page, "&restoreleft");
+  await confirmRestore(page);
+  const result = card(page).getByRole("status");
+  await expect(result.getByText("Clod Helper отключён, но не всё снято")).toBeVisible();
+  const task = row(result, "Мост запускается сам");
+  await expect(task).toContainText("не вышло");
+  await expect(task).toContainText("Не получилось подтвердить: настройка осталась");
+  // Пока что-то осталось, не советуем удалять программу.
+  await expect(result.getByText("Программу можно удалить обычным способом")).toHaveCount(0);
+  await expect(banner(page).getByText("Clod Helper отключён, но не всё снято")).toBeVisible();
+  await expect(banner(page).getByRole("button", { name: "Подробнее" })).toBeVisible();
+
+  // Повтор снимает только то, что осталось.
   await result.getByRole("button", { name: "Повторить" }).click();
-  await expect(card(page).getByRole("status").getByText("В системе ничего не было включено")).toBeVisible();
+  const again = card(page).getByRole("status");
+  await expect(again.getByText("Clod Helper отключён", { exact: true })).toBeVisible();
+  await expect(again.getByRole("list", { name: "Что сделано" }).getByRole("listitem")).toHaveCount(1);
+  await expect(row(again, "Мост запускается сам")).toContainText("снято");
+  await expect(banner(page).getByText("Clod Helper отключён и ничего не меняет в системе")).toBeVisible();
   expect(await runs(page)).toBe(2);
+  expect(errors).toEqual([]);
+});
+
+test("уже отключена, но не всё: «Подробнее» ведёт к разделу, «Снять остатки»", async ({ page }) => {
+  const errors = collectErrors(page);
+  await page.setViewportSize({ width: 760, height: 640 });
+  await page.goto("/mock.html?still&platform=win&offleft");
+  await expect(banner(page).getByText("Clod Helper отключён, но не всё снято")).toBeVisible({ timeout: 20_000 });
+  await banner(page).getByRole("button", { name: "Подробнее" }).click();
+  await expect(page.getByRole("tab", { name: "Настройки" })).toHaveAttribute("aria-selected", "true");
+  await expect(card(page)).toBeInViewport();
+  await expect(card(page).getByText(/^Clod Helper отключён с \d+ \S+, но не всё снято$/)).toBeVisible();
+  await expect(card(page).getByText("Осталось: мост запускается сам")).toBeVisible();
+  await expect(card(page).getByText("Программу можно удалить обычным способом")).toHaveCount(0);
+
+  await card(page).getByRole("button", { name: "Снять остатки" }).click();
+  const result = card(page).getByRole("status");
+  await expect(result.getByText("Clod Helper отключён", { exact: true })).toBeVisible();
+  await expect(banner(page).getByText("Clod Helper отключён и ничего не меняет в системе")).toBeVisible();
+  expect(await runs(page)).toBe(1);
+  expect(errors).toEqual([]);
 });
 
 test("уже отключена: полоса и «Включить снова» ведут в мастер с прежним прокси", async ({ page }) => {
@@ -132,7 +187,11 @@ test("уже отключена: полоса и «Включить снова»
   await openSettings(page, "&off");
   await expect(banner(page)).toBeVisible();
   await expect(card(page).getByText(/^Clod Helper отключён с \d+ \S+$/)).toBeVisible();
-  await expect(card(page).getByText(/Программу можно удалить обычным способом/)).toBeVisible();
+  await expect(card(page).getByText("Ничего не меняет в системе, мост не запускается")).toBeVisible();
+  await expect(card(page).getByText("Программу можно удалить обычным способом")).toBeVisible();
+  await expect(card(page).getByText("Ярлыки с «(proxy)» в названии без программы не работают, их можно удалить")).toBeVisible();
+  await expect(card(page).getByText("«Включить снова» откроет мастер: он подключит мост, терминал и Claude Desktop")).toBeVisible();
+  await expect(card(page).getByText("Мастер не включает сайты в браузерах и открытие при входе: они в «Сайтах» и «Настройках»")).toBeVisible();
 
   await banner(page).getByRole("button", { name: "Включить снова" }).click();
   await expect(page.getByRole("heading", { name: "Вставьте прокси" })).toBeVisible();
@@ -148,6 +207,15 @@ test("уже отключена: полоса и «Включить снова»
   await page.getByRole("tab", { name: "Настройки" }).click();
   await expect(card(page).getByRole("button", { name: "Отключить" })).toBeVisible();
   expect(errors).toEqual([]);
+});
+
+test("мастер из отключённой программы: «Сначала очистка» не говорит, что прокси нет", async ({ page }) => {
+  await openSettings(page, "&off");
+  await banner(page).getByRole("button", { name: "Включить снова" }).click();
+  await expect(page.getByRole("heading", { name: "Вставьте прокси" })).toBeVisible();
+  await page.getByRole("button", { name: /Сначала очистка/ }).click();
+  await expect(banner(page).getByText("Clod Helper отключён и ничего не меняет в системе")).toBeVisible();
+  await expect(page.getByText(/Прокси ещё не добавлен/)).toHaveCount(0);
 });
 
 test("запуск моста снимает отметку; на Mac - про пароль", async ({ page }) => {

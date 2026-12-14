@@ -8,12 +8,16 @@ import { isMac } from "../lib/platform";
 import { cn } from "../lib/cn";
 import {
   ADMIN_PARTS,
-  noteRestoreState,
+  SHOW_EVENT,
   openRewizard,
+  refreshRestoreState,
   restoreRun,
+  takeShowRestore,
   useSwitchedOff,
+  wantsShowRestore,
   type RestorePart,
   type RestoreReport,
+  type RestoreState,
   type RestoreStep,
 } from "../lib/restore";
 
@@ -21,21 +25,35 @@ import {
 const LABEL: Record<RestorePart, string> = {
   claude_policy: "Прокси в Claude Desktop",
   leak_guard: "Защита от утечек",
-  browsers: "Браузеры всегда через мост",
+  browsers: "Прокси в настройках браузеров",
   killswitch: "Старая блокировка прямого выхода",
   system_pac: "Сайты во всех браузерах",
   env: "Прокси для терминала и VS Code",
-  autostart: "Открытие при входе",
+  autostart: "Открывать при входе",
   bridge: "Мост",
-  task: "Автозапуск моста",
+  task: "Мост запускается сам",
+};
+
+/** Внутри фразы «Осталось: <части>» - что именно осталось включённым. */
+const LEFT: Record<RestorePart, string> = {
+  claude_policy: "прокси в Claude Desktop",
+  leak_guard: "защита от утечек",
+  browsers: "прокси в настройках браузеров",
+  killswitch: "старая блокировка прямого выхода",
+  system_pac: "сайты во всех браузерах",
+  env: "прокси для терминала и VS Code",
+  autostart: "открытие при входе",
+  bridge: "мост работает",
+  task: "мост запускается сам",
 };
 
 const GENERIC = "Не получилось, попробуйте ещё раз";
 
-/** Русский текст от программы - как есть, остальное - общий. */
+/** Русский текст от программы - как есть (без хвоста «(os error N)»), остальное - общий. */
 function humanError(e: unknown): string {
-  const s = typeof e === "string" ? e : e instanceof Error ? e.message : "";
-  if (/[^\s/@]+:[^\s/@]*@/.test(s)) return GENERIC;
+  const raw = typeof e === "string" ? e : e instanceof Error ? e.message : "";
+  if (/[^\s/@]+:[^\s/@]*@/.test(raw)) return GENERIC;
+  const s = raw.replace(/\s*\(os error \d+\)/gi, "").trim();
   if (/[а-яё]/i.test(s) && !/os error/i.test(s)) return s;
   return GENERIC;
 }
@@ -53,20 +71,38 @@ function sinceText(ms: number | null): string {
   return d.toLocaleDateString("ru-RU", { day: "numeric", month: "long" });
 }
 
-/** «прокси в Claude Desktop, защита от утечек» - для фразы «Осталось как было: …». */
 function inlineList(parts: RestorePart[]): string {
-  return parts.map((p) => LABEL[p].charAt(0).toLowerCase() + LABEL[p].slice(1)).join(", ");
+  return parts.map((p) => LEFT[p]).join(", ");
+}
+
+/**
+  Что дальше, когда программа отключена: удалить или включить снова. Мастер
+  возвращает мост, переменные и Claude Desktop - про остальное, что было
+  снято, сказать отдельно.
+*/
+function afterOff(removed: RestorePart[], shortcuts: boolean, allRemoved: boolean): string[] {
+  const out: string[] = [];
+  if (shortcuts) out.push("Ярлыки с «(proxy)» в названии без программы не работают, их можно удалить");
+  if (allRemoved) out.push("Программу можно удалить обычным способом");
+  out.push("«Включить снова» откроет мастер: он подключит мост, терминал и Claude Desktop");
+  const sites = removed.includes("system_pac") || removed.includes("browsers");
+  const login = removed.includes("autostart");
+  if (sites && login) out.push("Мастер не включает сайты в браузерах и открытие при входе: они в «Сайтах» и «Настройках»");
+  else if (sites) out.push("Мастер не включает сайты в браузерах: они в разделе «Сайты»");
+  else if (login) out.push("Мастер не включает открытие при входе: оно в «Настройках»");
+  return out;
 }
 
 /** Итог показывается и после ухода на другую вкладку. */
 let lastReport: RestoreReport | null = null;
 
 /*
-  «Настройки» - «Отключить Clod Helper и вернуть как было». Снимает всё, что
-  программа ставила в систему (политика Claude Desktop, защита от утечек,
-  браузеры, переменные прокси, «Сайты во всех браузерах», открытие при входе,
-  мост и его автозапуск). Сначала - полоса подтверждения; итог - по каждой
-  части простыми словами, и что делать дальше. Включить снова - через мастер.
+  «Настройки» - «Отключить Clod Helper и вернуть как было». Снимает прокси и
+  защиту, которые программа ставила в систему (политика Claude Desktop,
+  защита от утечек, браузеры, переменные прокси, «Сайты во всех браузерах»,
+  открытие при входе, мост и его автозапуск). Сначала - полоса
+  подтверждения; итог - по каждой части простыми словами, и что делать
+  дальше. Включить снова - через мастер.
 */
 export function RestoreCard({ onDone }: { onDone?: () => void }) {
   const { refresh } = useStatus();
@@ -77,6 +113,7 @@ export function RestoreCard({ onDone }: { onDone?: () => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [report, setReport] = useState<RestoreReport | null>(() => lastReport);
+  const sectionRef = useRef<HTMLElement>(null);
   const resultRef = useRef<HTMLDivElement>(null);
 
   // Программу включили снова (мастер, «Запустить») - прежний итог больше не правда.
@@ -86,6 +123,30 @@ export function RestoreCard({ onDone }: { onDone?: () => void }) {
       setReport(null);
     }
   }, [state, report]);
+
+  // Полоса «не всё снято» просит показать раздел (он в самом низу «Настроек»).
+  // Раздел только что открылся - ждём, пока он встанет на место. Просьба
+  // забирается, только когда показ сделан.
+  const reduceRef = useRef(reduce);
+  reduceRef.current = reduce;
+  useEffect(() => {
+    let t = 0;
+    const show = () => {
+      if (!wantsShowRestore()) return;
+      window.clearTimeout(t);
+      t = window.setTimeout(() => {
+        if (!takeShowRestore()) return;
+        const still = reduceRef.current;
+        sectionRef.current?.scrollIntoView({ block: "center", behavior: still ? "auto" : "smooth" });
+      }, 320);
+    };
+    show();
+    window.addEventListener(SHOW_EVENT, show);
+    return () => {
+      window.removeEventListener(SHOW_EVENT, show);
+      window.clearTimeout(t);
+    };
+  }, []);
 
   // Итог появился - фокус и прокрутка к нему (кнопка, которой начинали, ушла).
   useEffect(() => {
@@ -104,7 +165,7 @@ export function RestoreCard({ onDone }: { onDone?: () => void }) {
       const r = await restoreRun();
       lastReport = r;
       setReport(r);
-      if (r.off) noteRestoreState({ off: true, since: Date.now() });
+      if (r.off) void refreshRestoreState();
       void refresh().catch(() => {});
       onDone?.();
     } catch (e) {
@@ -121,7 +182,7 @@ export function RestoreCard({ onDone }: { onDone?: () => void }) {
     : { initial: { opacity: 0, y: 4 }, animate: { opacity: 1, y: 0 }, transition: { duration: 0.22, ease: [0.22, 1, 0.36, 1] as const } };
 
   return (
-    <section aria-labelledby={titleId} className="mt-6">
+    <section ref={sectionRef} aria-labelledby={titleId} className="mt-6 scroll-my-4">
       <h2 id={titleId} className="mb-1.5 px-1 text-[11px] font-medium text-vb-silver-faint">
         Вернуть как было
       </h2>
@@ -129,11 +190,11 @@ export function RestoreCard({ onDone }: { onDone?: () => void }) {
         <AnimatePresence initial={false} mode="wait">
           {report ? (
             <motion.div key="report" {...fade} ref={resultRef} tabIndex={-1} role="status" className="scroll-my-4 outline-none">
-              <Result report={report} busy={busy} onAgain={() => void run()} />
+              <Result report={report} removedBefore={state?.removed ?? []} busy={busy} onAgain={() => void run()} />
             </motion.div>
-          ) : off ? (
+          ) : off && state ? (
             <motion.div key="off" {...fade}>
-              <OffNote since={state?.since ?? null} busy={busy} onAgain={() => void run()} />
+              <OffNote state={state} busy={busy} onAgain={() => void run()} />
             </motion.div>
           ) : (
             <motion.div key="idle" {...fade}>
@@ -141,7 +202,8 @@ export function RestoreCard({ onDone }: { onDone?: () => void }) {
                 <div className="min-w-0">
                   <div className="text-[13px] text-vb-fg">Отключить Clod Helper</div>
                   <div className="text-[12px] leading-snug text-vb-silver-faint">
-                    Снимет всё, что программа меняла в системе. Прокси и сайты в ней останутся
+                    Снимет настройки прокси и защиту, которые программа ставила в систему. Список прокси и сайтов в ней
+                    останется
                   </div>
                 </div>
                 <Button variant="secondary" size="sm" className="shrink-0" onClick={() => setConfirm(true)} disabled={busy}>
@@ -176,32 +238,62 @@ export function RestoreCard({ onDone }: { onDone?: () => void }) {
   );
 }
 
-/** Отключено раньше (окно открыли заново): что это значит и как включить. */
-function OffNote({ since, busy, onAgain }: { since: number | null; busy: boolean; onAgain: () => void }) {
-  const when = sinceText(since);
+/** Отключено раньше (окно открыли заново): что это значит, что осталось и как включить. */
+function OffNote({ state, busy, onAgain }: { state: RestoreState; busy: boolean; onAgain: () => void }) {
+  const when = sinceText(state.since);
+  const left = state.left;
   return (
     <div>
-      <p className="text-[13px] text-vb-fg">Clod Helper отключён{when ? ` с ${when}` : ""}</p>
-      <p className="mt-0.5 text-[12px] leading-snug text-vb-silver-faint">
-        Ничего не меняет в системе, мост не запускается. Программу можно удалить обычным способом
+      <p className="text-[13px] text-vb-fg">
+        Clod Helper отключён{when ? ` с ${when}` : ""}
+        {left.length ? ", но не всё снято" : ""}
       </p>
+      <p className="mt-0.5 text-[12px] leading-snug text-vb-silver-faint">
+        {left.length ? `Осталось: ${inlineList(left)}` : "Ничего не меняет в системе, мост не запускается"}
+      </p>
+      <ul className="mt-2 space-y-0.5 text-[12px] leading-snug text-vb-silver-dim">
+        {afterOff(state.removed, state.shortcuts, left.length === 0).map((t) => (
+          <li key={t}>{t}</li>
+        ))}
+      </ul>
       <div className="mt-3 flex flex-wrap gap-2">
-        <Button variant="secondary" size="sm" onClick={openRewizard} disabled={busy}>
+        {left.length > 0 && (
+          <Button variant="secondary" size="sm" onClick={onAgain} disabled={busy}>
+            {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />}
+            Снять остатки
+          </Button>
+        )}
+        <Button variant={left.length ? "ghost" : "secondary"} size="sm" onClick={openRewizard} disabled={busy}>
           Включить снова
         </Button>
-        <Button variant="ghost" size="sm" onClick={onAgain} disabled={busy}>
-          {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />}
-          Проверить и снять остатки
-        </Button>
+        {left.length === 0 && (
+          <Button variant="ghost" size="sm" onClick={onAgain} disabled={busy}>
+            {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />}
+            Проверить и снять остатки
+          </Button>
+        )}
       </div>
     </div>
   );
 }
 
-function Result({ report, busy, onAgain }: { report: RestoreReport; busy: boolean; onAgain: () => void }) {
+function Result({
+  report,
+  removedBefore,
+  busy,
+  onAgain,
+}: {
+  report: RestoreReport;
+  /** Что было снято прошлыми запусками (из отметки). */
+  removedBefore: RestorePart[];
+  busy: boolean;
+  onAgain: () => void;
+}) {
   const failed = report.steps.filter((s) => s.state === "failed");
   const done = (p: RestorePart) => report.steps.some((s) => s.part === p && s.state === "done");
   const leftAdmin = failed.filter((s) => ADMIN_PARTS.includes(s.part)).map((s) => s.part);
+  // Переменные прокси не снялись: мост оставлен ради терминала.
+  const envLeft = !leftAdmin.length && failed.some((s) => s.part === "env");
 
   let head: string;
   let tone: "ok" | "warn" | "loss";
@@ -225,6 +317,8 @@ function Result({ report, busy, onAgain }: { report: RestoreReport; busy: boolea
     if (done("env")) next.push("Откройте заново терминал и редактор кода");
     if (done("browsers") || done("system_pac")) next.push("Перезапустите браузеры");
     if (report.telegram) next.push("В Telegram выключите прокси в настройках соединения, если включали его там");
+    const removed = [...removedBefore, ...report.steps.filter((s) => s.state === "done").map((s) => s.part)];
+    next.push(...afterOff(removed, report.shortcuts, failed.length === 0));
   }
 
   return (
@@ -246,7 +340,9 @@ function Result({ report, busy, onAgain }: { report: RestoreReport; busy: boolea
       )}
       {!report.cancelled && !report.off && (
         <p className="mt-1 pl-[22px] text-[12px] leading-snug text-vb-silver-dim">
-          Мост работает дальше, иначе приложения с прокси остались бы без сети
+          {envLeft
+            ? "Мост работает дальше, иначе терминал и редактор кода остались бы без сети"
+            : "Мост работает дальше, иначе приложения с прокси остались бы без сети"}
         </p>
       )}
 
@@ -284,7 +380,6 @@ function Result({ report, busy, onAgain }: { report: RestoreReport; busy: boolea
             {next.map((t) => (
               <li key={t}>{t}</li>
             ))}
-            <li>Программу можно удалить обычным способом. Или включить снова: мастер настроит всё заново</li>
           </ul>
         </div>
       )}
