@@ -125,10 +125,10 @@ export function StepApps({ initial, onClaude, onDone }: Props) {
         sub={
           both
             ? `Clod Helper подключит их к мосту. Каких нет, можно поставить сейчас ${store}. Мастер сам заметит, когда установка закончится.`
-            : `Clod Helper подключит его к мосту. Его можно поставить сейчас ${store}. Мастер сам заметит, когда установка закончится.`
+            : `«Установить» откроет ${isMac ? "сайт разработчика" : "Microsoft Store"}. Мастер сам заметит установку и подключит Claude Desktop к мосту.`
         }
       >
-        {both ? "Claude Desktop и Codex" : "Claude Desktop"}
+        {both ? "Claude Desktop и Codex" : "Поставьте Claude Desktop"}
       </WizardTitle>
 
       <ul className="mt-5 divide-y divide-vb-border/60 rounded-xl border border-vb-border bg-vb-surface">

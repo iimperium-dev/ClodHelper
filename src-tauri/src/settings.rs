@@ -916,7 +916,17 @@ pub fn load_with_presets() -> Settings {
 
 /// Merge detected presets without filesystem access so migrations can be checked
 /// independently of the installed apps and the user's saved proxy settings.
+/// Единственный вопрос к диску - цел ли сохранённый путь встроенной (`exists`).
 fn merge_presets(profiles: &mut Vec<AppProfile>, presets: Vec<AppProfile>) -> bool {
+    merge_presets_with(profiles, presets, &|p| std::path::Path::new(p).exists())
+}
+
+/// `merge_presets` с подставной проверкой «есть ли файл» (для тестов).
+fn merge_presets_with(
+    profiles: &mut Vec<AppProfile>,
+    presets: Vec<AppProfile>,
+    exists: &dyn Fn(&str) -> bool,
+) -> bool {
     let mut changed = false;
     let before = profiles.len();
     profiles.retain(|p| !crate::apps::OBSOLETE_IDS.contains(&p.id.as_str()));
@@ -963,6 +973,16 @@ fn merge_presets(profiles: &mut Vec<AppProfile>, presets: Vec<AppProfile>) -> bo
             if existing.exe_path.is_none() && preset.exe_path.is_some() {
                 existing.exe_path = preset.exe_path.clone();
                 changed = true;
+            }
+            // Сохранённого файла больше нет, а поиск нашёл программу в другом
+            // месте: Telegram из Microsoft Store после обновления живёт в папке
+            // новой версии, программу могли переставить. Путь у встроенных
+            // только из поиска - берём найденный, выбор человека остаётся.
+            if let (Some(saved), Some(found)) = (&existing.exe_path, &preset.exe_path) {
+                if saved != found && !exists(saved) {
+                    existing.exe_path = Some(found.clone());
+                    changed = true;
+                }
             }
             if existing.app_id.is_none() && preset.app_id.is_some() {
                 existing.app_id = preset.app_id.clone();
@@ -1694,6 +1714,35 @@ mod tests {
         let ag = &profiles[1];
         assert_eq!(ag.exe_path.as_deref(), Some(exe));
         assert!(ag.enabled && ag.proxy == Some(2) && ag.full_proxy == Some(true), "выбор человека остаётся");
+    }
+
+    /// Telegram из Microsoft Store: сохранённый путь ведёт в папку прежней
+    /// версии и после обновления пропадает. Строка берёт найденный путь,
+    /// выбор человека остаётся. Пока сохранённый файл цел - путь не трогаем.
+    #[test]
+    fn builtin_path_refreshed_when_saved_file_is_gone() {
+        let old = r"C:\Program Files\WindowsApps\TelegramMessengerLLP.TelegramDesktop_6.2.0.0_x64__t4vj0pshhgkwm\Telegram.exe";
+        let new = r"C:\Program Files\WindowsApps\TelegramMessengerLLP.TelegramDesktop_6.3.4.0_x64__t4vj0pshhgkwm\Telegram.exe";
+        let mut saved = editor(crate::apps::TELEGRAM_ID, Some(old), true);
+        saved.enabled = true;
+        saved.proxy = Some(2);
+        let found = || vec![editor(crate::apps::TELEGRAM_ID, Some(new), true)];
+
+        // Прежний файл на месте (например, второй Telegram) - ничего не меняем.
+        let mut profiles = vec![saved.clone()];
+        assert!(!merge_presets_with(&mut profiles, found(), &|_| true));
+        assert_eq!(profiles[0].exe_path.as_deref(), Some(old));
+
+        // Прежнего файла нет - путь найденный, включение и прокси - как были.
+        assert!(merge_presets_with(&mut profiles, found(), &|p| p != old));
+        assert_eq!(profiles[0].exe_path.as_deref(), Some(new));
+        assert!(profiles[0].enabled && profiles[0].proxy == Some(2));
+        assert!(!merge_presets_with(&mut profiles, found(), &|p| p != old), "второй раз менять нечего");
+
+        // Поиск ничего не нашёл - сохранённый путь не стираем.
+        let mut profiles = vec![saved];
+        assert!(!merge_presets_with(&mut profiles, vec![editor(crate::apps::TELEGRAM_ID, None, true)], &|_| false));
+        assert_eq!(profiles[0].exe_path.as_deref(), Some(old));
     }
 
     /// Перенос настроек с Mac на Windows: строка Codex пришла обычной

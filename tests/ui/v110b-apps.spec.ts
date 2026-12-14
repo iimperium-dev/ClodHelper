@@ -68,17 +68,29 @@ test("без ?gone всё как раньше: VS Code и Antigravity стоят
   await expect(row(page, "antigravity")).toBeVisible();
 });
 
-test("трей: в ряду запуска нет программ, которых нет на компьютере", async ({ page }) => {
+/*
+  Трей сам не показывает не установленные (TrayLaunch.launchable), поэтому по
+  ряду значков новый фильтр не отличить. Проверяем и то, что трей получает:
+  в apps_list строк без программы нет, Claude Desktop - есть и без программы.
+*/
+test("трей: в ряду запуска и в списке, который он получает, нет программ, которых нет на компьютере", async ({ page }) => {
   const errors: string[] = [];
   page.on("pageerror", (e) => errors.push(e.message));
   await page.setViewportSize({ width: 332, height: 460 });
-  await page.goto("/mock.html?still&platform=win&view=tray&gone");
+  await page.goto("/mock.html?still&platform=win&view=tray&gone=claude");
   const launch = page.getByTestId("tray-launch");
   await expect(launch).toBeVisible({ timeout: 20_000 });
   const names = await launch.getByRole("button").evaluateAll((b) => b.map((x) => x.getAttribute("aria-label")));
-  expect(names[0]).toBe("Открыть Claude Desktop через мост");
   expect(names).toContain("Открыть ChatGPT Codex через мост");
-  expect(names.join(" ")).not.toMatch(/VS Code|Antigravity/);
+  expect(names.join(" ")).not.toMatch(/VS Code|Antigravity|Claude Desktop/);
+
+  type Row = { id: string; installed: boolean };
+  type Ipc = { __TAURI_INTERNALS__: { invoke: (cmd: string) => Promise<Row[]> } };
+  const list = await page.evaluate(() => (window as unknown as Ipc).__TAURI_INTERNALS__.invoke("apps_list"));
+  const ids = list.map((a) => a.id);
+  expect(ids).not.toContain("vscode");
+  expect(ids).not.toContain("antigravity");
+  expect(list.find((a) => a.id === "claude-desktop")?.installed).toBe(false);
   expect(errors).toEqual([]);
 });
 
@@ -107,8 +119,8 @@ test("мастер: Codex нет - на шаге только Claude Desktop", a
   await page.goto("/mock.html?still&fresh&platform=win&noclaude&nocodex");
   await page.getByLabel("Строка прокси").fill("185.68.187.138:8000:user:pass", { timeout: 20_000 });
   await page.getByRole("button", { name: "Дальше" }).click();
-  await expect(page.getByRole("heading", { name: "Claude Desktop", exact: true })).toBeVisible({ timeout: 15_000 });
-  await expect(page.getByText("Clod Helper подключит его к мосту. Его можно поставить сейчас из Microsoft Store.")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Поставьте Claude Desktop" })).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText("«Установить» откроет Microsoft Store. Мастер сам заметит установку и подключит Claude Desktop к мосту.")).toBeVisible();
   await expect(page.locator("[data-app]")).toHaveCount(1);
   await expect(page.locator("[data-app=codex]")).toHaveCount(0);
   await page.evaluate(() => document.fonts.ready);

@@ -463,13 +463,40 @@ pub fn builtin_presets() -> Vec<AppProfile> {
     ]
 }
 
+/// Пакет Telegram Desktop из Microsoft Store (PackageFamilyName
+/// TelegramMessengerLLP.TelegramDesktop_t4vj0pshhgkwm).
+#[cfg(target_os = "windows")]
+const TELEGRAM_STORE_PACKAGE: &str = "TelegramMessengerLLP.TelegramDesktop";
+
+/// Telegram.exe в папке пакета Store: путь из его манифеста, иначе в корне.
+#[cfg(target_os = "windows")]
+fn telegram_in_store_package(root: &Path, manifest: Option<&str>) -> PathBuf {
+    let rel = manifest
+        .and_then(|xml| crate::win::manifest_app_in(xml, "Telegram.exe"))
+        .map(|(exe, _)| exe)
+        .unwrap_or_else(|| "Telegram.exe".into());
+    root.join(rel)
+}
+
+/// Telegram из Microsoft Store - по реестру пакетов пользователя. Записей
+/// установщика и обработчика tg:// в HKCU у него нет, а сохранённый путь
+/// ведёт в папку версии и пропадает после обновления из Store: без этого
+/// он находился бы, только пока запущен.
+#[cfg(target_os = "windows")]
+fn telegram_store_exe() -> Option<PathBuf> {
+    crate::win::store_packages(TELEGRAM_STORE_PACKAGE).into_iter().find_map(|p| {
+        let xml = std::fs::read_to_string(p.root.join("AppxManifest.xml")).ok();
+        Some(telegram_in_store_package(&p.root, xml.as_deref())).filter(|exe| exe.is_file())
+    })
+}
+
 /// Telegram Desktop на Windows. Сначала дешёвое: запись установщика (своя
-/// папка вроде D:\Telegram Desktop), обычные папки, обработчик ссылок tg://;
-/// затем «Приложения и возможности» и запущенный Telegram.exe (переносная
-/// копия). Обработчик tg:// перезаписывает каждый запущенный Telegram, и при
-/// втором аккаунте (копия exe под другим именем) он указывает на копию -
-/// поэтому от него берём только Telegram.exe. Кэш 30 с: детект идёт при
-/// каждом чтении настроек.
+/// папка вроде D:\Telegram Desktop), обычные папки, обработчик ссылок tg://,
+/// пакет Microsoft Store; затем «Приложения и возможности» и запущенный
+/// Telegram.exe (переносная копия). Обработчик tg:// перезаписывает каждый
+/// запущенный Telegram, и при втором аккаунте (копия exe под другим именем)
+/// он указывает на копию - поэтому от него берём только Telegram.exe. Кэш
+/// 30 с: детект идёт при каждом чтении настроек.
 #[cfg(target_os = "windows")]
 pub fn find_telegram_exe() -> Option<PathBuf> {
     use std::sync::Mutex;
@@ -489,6 +516,7 @@ pub fn find_telegram_exe() -> Option<PathBuf> {
                 .find(|p| p.is_file())
         })
         .or_else(|| telegram_link_handler().filter(|p| is_telegram_exe_name(p)))
+        .or_else(telegram_store_exe)
         .or_else(|| {
             crate::win::uninstall_entries()
                 .into_iter()
@@ -2417,6 +2445,22 @@ mod search_tests {
         assert_eq!(visible.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), want);
         // Сам профиль не трогается: выбор человека остаётся в настройках.
         assert!(all[1].enabled && all[1].proxy == Some(1));
+    }
+
+    /// Telegram из Microsoft Store: exe в папке пакета - по манифесту, без
+    /// него (повреждён, не читается) - в корне пакета.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn telegram_exe_in_store_package() {
+        let root = Path::new(r"C:\Program Files\WindowsApps\TelegramMessengerLLP.TelegramDesktop_6.3.4.0_x64__t4vj0pshhgkwm");
+        let xml = r#"<Package><Applications>
+            <Application Id="Telegram.TelegramDesktop.Store" Executable="Telegram.exe" EntryPoint="Windows.FullTrustApplication">
+            </Application></Applications></Package>"#;
+        assert_eq!(telegram_in_store_package(root, Some(xml)), root.join("Telegram.exe"));
+        let nested = xml.replace(r#"Executable="Telegram.exe""#, r#"Executable="app\Telegram.exe""#);
+        assert_eq!(telegram_in_store_package(root, Some(&nested)), root.join(r"app\Telegram.exe"));
+        assert_eq!(telegram_in_store_package(root, None), root.join("Telegram.exe"));
+        assert!(TELEGRAM_STORE_PACKAGE.starts_with("TelegramMessengerLLP."));
     }
 
     #[test]

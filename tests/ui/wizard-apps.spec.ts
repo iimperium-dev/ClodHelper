@@ -73,7 +73,7 @@ test("нет обоих: шаг только про Claude Desktop, «Устан
   await expect(page.getByText("Claude Desktop не установлен")).toBeVisible({ timeout: 10_000 });
   await expect(page.getByRole("progressbar", { name: "Ход настройки" })).toHaveAttribute("aria-valuenow", "100", { timeout: 10_000 });
   await page.evaluate(() => (window as unknown as W).__wizRelease());
-  await expect(page.getByRole("heading", { name: "Claude Desktop", exact: true })).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByRole("heading", { name: "Поставьте Claude Desktop" })).toBeVisible({ timeout: 10_000 });
   await expect(page.getByText("Шаг 3 из 4")).toBeVisible();
   // Codex нет на компьютере - его строки нет, поставить его мастер не предлагает.
   await expect(page.locator("[data-app=codex]")).toHaveCount(0);
