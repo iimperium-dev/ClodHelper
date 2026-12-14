@@ -5,7 +5,7 @@ import { CountryFlag } from "./CountryFlag";
 import { CopyIp } from "./CopyIp";
 import type { ProxyLive } from "../lib/status";
 import { cn } from "../lib/cn";
-import { ConfirmStrip as SharedConfirmStrip } from "./ConfirmStrip";
+import { ConfirmRow, InPlaceConfirm } from "./ConfirmStrip";
 import { causeLabel, causeOf, isAuthReason } from "../lib/proxyCause";
 import type { ProxyState } from "../lib/status";
 
@@ -37,8 +37,8 @@ export interface PoolRow {
   speedBusy: boolean;
   backups: number;
   open: boolean;
-  /** Ждёт подтверждения удаления: текст вопроса. */
-  confirm?: string;
+  /** Ждёт подтверждения удаления: вопрос и что случится (proxyDeleteAsk). */
+  confirm?: { text: string; note: string };
   /** Куплен в магазине Clod Helper: срок («до 15 декабря») и истёк ли он. */
   shop?: { until: string | null; expired: boolean };
   /** Предупреждение о поломке скрыто (на «Обзоре» кнопкой «Скрыть»). */
@@ -407,18 +407,52 @@ function Where({ row, ipToo = true }: { row: PoolRow; ipToo?: boolean }) {
 const pingText = (r: PoolRow) => (r.live === "down" ? "-" : typeof r.ms === "number" ? `${r.ms} мс` : "…");
 const pingWarn = (r: PoolRow) => r.live === "slow" || r.live === "unstable";
 
-/** Подтверждение удаления - выезжает полосой под прокси. */
-function ConfirmStrip({ row, a }: { row: PoolRow; a: PoolActions }) {
+/**
+  Вопрос об удалении прокси и что случится - по тому, что делает удаление:
+  последний - мост останавливается (proxies_set с пустым списком); основной -
+  основным становится следующий; закреплённые сервисы уходят на «Авто», а
+  резервы удаляются вместе с ним (replace_pool). Иначе мост просто
+  перезапускается с остальными.
+*/
+export function proxyDeleteAsk(p: {
+  /** Как прокси назван в строке: своё имя или IP. */
+  self: ProxyName;
+  /** Кто станет основным, если удаляют основной. */
+  next?: ProxyName;
+  last: boolean;
+  primary: boolean;
+  /** Сервисы, закреплённые за этим прокси. */
+  pinned: string[];
+  backups: number;
+}): { text: string; note: string } {
+  if (p.last) {
+    return { text: "Удалить последний прокси?", note: "Мост остановится, приложения через него останутся без сети" };
+  }
+  const parts: string[] = [];
+  if (p.primary && p.next) parts.push(`основным станет ${nameOf(p.next)}`);
+  if (p.pinned.length) parts.push(`${p.pinned.join(", ")} ${p.pinned.length === 1 ? "перейдёт" : "перейдут"} на «Авто»`);
+  if (p.backups) parts.push(`резервы (${p.backups}) удалятся вместе с ним`);
+  const note = parts.length ? parts.join(", ") : "мост перезапустится без него";
+  return { text: `Удалить прокси ${nameOf(p.self)}?`, note: note[0].toUpperCase() + note.slice(1) };
+}
+
+type ProxyName = { tag?: string; shown: string };
+const nameOf = (n: ProxyName) => (n.tag ? `«${n.tag}»` : n.shown);
+
+/** Строка прокси на время вопроса «Удалить?» - сама вопрос. */
+function DeleteAsk({ row, a }: { row: PoolRow; a: PoolActions }) {
+  if (!row.confirm) return null;
   return (
-    <SharedConfirmStrip
-      open={!!row.confirm}
-      text={row.confirm}
+    <ConfirmRow
+      icon={<span className={cn("h-2 w-2 rounded-full", dotClass(row))} />}
+      text={row.confirm.text}
+      note={row.confirm.note}
       confirmLabel="Удалить"
       busy={a.busy === `del:${row.i}`}
       disabled={a.busy !== null}
       onConfirm={() => a.remove(row.i)}
       onCancel={() => a.cancelDelete()}
-      className="mx-3 mb-3"
+      className="bg-vb-surface-2/50 px-4 py-3"
     />
   );
 }
@@ -478,111 +512,112 @@ function RowA({ row, a }: { row: PoolRow; a: PoolActions }) {
   const numbers = holdNumbers || row.speedBusy;
   return (
     <div className={cn("transition-colors duration-200", row.open && "bg-vb-surface-2/25")}>
-      <div
-        role="button"
-        tabIndex={0}
-        aria-expanded={row.open}
-        onClick={rowClick(a, row.url)}
-        onMouseLeave={() => !row.speedBusy && setHoldNumbers(false)}
-        onKeyDown={(e) => {
-          if ((e.key === "Enter" || e.key === " ") && e.target === e.currentTarget) {
-            e.preventDefault();
-            a.toggle(row.url);
-          }
-        }}
-        className="group flex cursor-pointer items-center gap-3 px-4 py-3 outline-none transition-colors hover:bg-vb-surface-2/40 focus-visible:bg-vb-surface-2/40"
-      >
-        <span title={statusTitle(row)}>
-          <StatusDot row={row} />
-        </span>
-        <div className="min-w-0 flex-1">
-          <NameField row={row} a={a} />
-          <ShopLine row={row} a={a} />
-          <div className="mt-1 flex min-w-0 items-center gap-1.5 whitespace-nowrap text-[11px] leading-none text-vb-silver-faint">
-            <Where row={row} />
-            {row.backups > 0 && !(row.live === "down" && row.coverHost) && (
-              <span className={cn("ml-1 shrink-0", row.coverHost ? "text-vb-warn" : "")}>
-                · {row.coverHost ? "работает резерв" : backupsLabel(row.backups)}
-              </span>
-            )}
-          </div>
-          {row.muted && row.live === "down" && <MutedLine onUnmute={() => a.unmute(row.url)} />}
-          <Problem row={row} a={a} />
-        </div>
-        {/* Цифры ↔ кнопки: один и тот же слот, сменяются при наведении */}
-        <div className="relative flex h-9 w-[132px] shrink-0 items-center justify-end">
-          <div
-            className={cn(
-              "flex flex-col items-end gap-1 text-[11px] leading-none transition-[opacity,transform] duration-200",
-              !numbers &&
-                "group-focus-within:-translate-y-0.5 group-focus-within:opacity-0 group-hover:-translate-y-0.5 group-hover:opacity-0",
-            )}
-          >
-            {row.live === "down" && !(row.shop?.expired && !row.coverHost) ? (
-              // Не работает: вместо прочерков - что случилось.
-              <>
-                {/* Тихо, в размер цифр соседних строк: точка слева уже красная. */}
-                <span className="text-vb-loss/75">{causeLabel(row.reason).toLowerCase()}</span>
-                {row.coverHost && <span className="text-vb-warn">работает резерв</span>}
-              </>
-            ) : (
-              <>
-                <span className={cn("tnum font-mono", pingWarn(row) ? "text-vb-warn" : row.live === "down" ? "text-vb-loss" : "text-vb-silver")}>
-                  {pingText(row)}
+      <InPlaceConfirm ask={row.confirm && <DeleteAsk row={row} a={a} />}>
+        <div
+          role="button"
+          tabIndex={0}
+          aria-expanded={row.open}
+          onClick={rowClick(a, row.url)}
+          onMouseLeave={() => !row.speedBusy && setHoldNumbers(false)}
+          onKeyDown={(e) => {
+            if ((e.key === "Enter" || e.key === " ") && e.target === e.currentTarget) {
+              e.preventDefault();
+              a.toggle(row.url);
+            }
+          }}
+          className="group flex cursor-pointer items-center gap-3 px-4 py-3 outline-none transition-colors hover:bg-vb-surface-2/40 focus-visible:bg-vb-surface-2/40"
+        >
+          <span title={statusTitle(row)}>
+            <StatusDot row={row} />
+          </span>
+          <div className="min-w-0 flex-1">
+            <NameField row={row} a={a} />
+            <ShopLine row={row} a={a} />
+            <div className="mt-1 flex min-w-0 items-center gap-1.5 whitespace-nowrap text-[11px] leading-none text-vb-silver-faint">
+              <Where row={row} />
+              {row.backups > 0 && !(row.live === "down" && row.coverHost) && (
+                <span className={cn("ml-1 shrink-0", row.coverHost ? "text-vb-warn" : "")}>
+                  · {row.coverHost ? "работает резерв" : backupsLabel(row.backups)}
                 </span>
-                {row.live === "unstable" ? (
-                  <span className="text-vb-warn">сбоит</span>
-                ) : row.speed || row.speedBusy ? (
-                  <>
-                    <SpeedMeter entry={row.speed} busy={row.speedBusy} />
-                    {!row.speedBusy && <SpeedIssueNote entry={row.speed} />}
-                  </>
-                ) : (
-                  <span className="text-vb-silver-faint">скорость -</span>
-                )}
-              </>
-            )}
+              )}
+            </div>
+            {row.muted && row.live === "down" && <MutedLine onUnmute={() => a.unmute(row.url)} />}
+            <Problem row={row} a={a} />
           </div>
-          <div
-            className={cn(
-              "pointer-events-none absolute inset-y-0 right-0 flex translate-y-0.5 items-center opacity-0 transition-[opacity,transform] duration-200",
-              !numbers &&
-                "group-focus-within:pointer-events-auto group-focus-within:translate-y-0 group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:translate-y-0 group-hover:opacity-100",
-            )}
-          >
-            <IconBtn
-              title="Замерить скорость"
-              onClick={() => {
-                setHoldNumbers(true);
-                (document.activeElement as HTMLElement | null)?.blur();
-                a.speed(row.url);
-              }} disabled={a.busy !== null || row.speedBusy || row.live === "down"}>
-              {row.speedBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Gauge className="h-3.5 w-3.5" />}
-            </IconBtn>
-            <IconBtn title="Проверить снова" onClick={() => a.recheck(row.url)} disabled={a.busy !== null || row.geoBusy}>
-              {row.geoBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
-            </IconBtn>
-            {row.primary ? (
-              <span title="Основной прокси" className="p-1.5 text-vb-emerald">
-                <Star className="h-3.5 w-3.5 fill-current" />
-              </span>
-            ) : (
-              <IconBtn title="Сделать основным" onClick={() => a.makePrimary(row.i)} disabled={a.busy !== null}>
-                {a.busy === `primary:${row.i}` ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Star className="h-3.5 w-3.5" />
-                )}
+          {/* Цифры ↔ кнопки: один и тот же слот, сменяются при наведении */}
+          <div className="relative flex h-9 w-[132px] shrink-0 items-center justify-end">
+            <div
+              className={cn(
+                "flex flex-col items-end gap-1 text-[11px] leading-none transition-[opacity,transform] duration-200",
+                !numbers &&
+                  "group-focus-within:-translate-y-0.5 group-focus-within:opacity-0 group-hover:-translate-y-0.5 group-hover:opacity-0",
+              )}
+            >
+              {row.live === "down" && !(row.shop?.expired && !row.coverHost) ? (
+                // Не работает: вместо прочерков - что случилось.
+                <>
+                  {/* Тихо, в размер цифр соседних строк: точка слева уже красная. */}
+                  <span className="text-vb-loss/75">{causeLabel(row.reason).toLowerCase()}</span>
+                  {row.coverHost && <span className="text-vb-warn">работает резерв</span>}
+                </>
+              ) : (
+                <>
+                  <span className={cn("tnum font-mono", pingWarn(row) ? "text-vb-warn" : row.live === "down" ? "text-vb-loss" : "text-vb-silver")}>
+                    {pingText(row)}
+                  </span>
+                  {row.live === "unstable" ? (
+                    <span className="text-vb-warn">сбоит</span>
+                  ) : row.speed || row.speedBusy ? (
+                    <>
+                      <SpeedMeter entry={row.speed} busy={row.speedBusy} />
+                      {!row.speedBusy && <SpeedIssueNote entry={row.speed} />}
+                    </>
+                  ) : (
+                    <span className="text-vb-silver-faint">скорость -</span>
+                  )}
+                </>
+              )}
+            </div>
+            <div
+              className={cn(
+                "pointer-events-none absolute inset-y-0 right-0 flex translate-y-0.5 items-center opacity-0 transition-[opacity,transform] duration-200",
+                !numbers &&
+                  "group-focus-within:pointer-events-auto group-focus-within:translate-y-0 group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:translate-y-0 group-hover:opacity-100",
+              )}
+            >
+              <IconBtn
+                title="Замерить скорость"
+                onClick={() => {
+                  setHoldNumbers(true);
+                  (document.activeElement as HTMLElement | null)?.blur();
+                  a.speed(row.url);
+                }} disabled={a.busy !== null || row.speedBusy || row.live === "down"}>
+                {row.speedBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Gauge className="h-3.5 w-3.5" />}
               </IconBtn>
-            )}
-            <IconBtn title="Удалить" danger onClick={() => a.askDelete(row.i)} disabled={a.busy !== null}>
-              <Trash2 className="h-3.5 w-3.5" />
-            </IconBtn>
+              <IconBtn title="Проверить снова" onClick={() => a.recheck(row.url)} disabled={a.busy !== null || row.geoBusy}>
+                {row.geoBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+              </IconBtn>
+              {row.primary ? (
+                <span title="Основной прокси" className="p-1.5 text-vb-emerald">
+                  <Star className="h-3.5 w-3.5 fill-current" />
+                </span>
+              ) : (
+                <IconBtn title="Сделать основным" onClick={() => a.makePrimary(row.i)} disabled={a.busy !== null}>
+                  {a.busy === `primary:${row.i}` ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Star className="h-3.5 w-3.5" />
+                  )}
+                </IconBtn>
+              )}
+              <IconBtn title="Удалить" danger onClick={() => a.askDelete(row.i)} disabled={a.busy !== null}>
+                <Trash2 className="h-3.5 w-3.5" />
+              </IconBtn>
+            </div>
           </div>
+          <ChevronDown aria-hidden className={cn("h-3.5 w-3.5 shrink-0 text-vb-silver-faint transition-transform duration-200", row.open && "rotate-180")} />
         </div>
-        <ChevronDown aria-hidden className={cn("h-3.5 w-3.5 shrink-0 text-vb-silver-faint transition-transform duration-200", row.open && "rotate-180")} />
-      </div>
-      <ConfirmStrip row={row} a={a} />
+      </InPlaceConfirm>
       <Backups row={row} a={a} />
     </div>
   );

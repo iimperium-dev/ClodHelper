@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { motion } from "framer-motion";
 import { LayoutGrid, List, Loader2, Plus } from "lucide-react";
 import { Button } from "../components/Button";
@@ -7,8 +7,8 @@ import { AppSearchAdd } from "../components/AppSearchAdd";
 import { AppsBoard } from "../components/AppsBoard";
 import { AppSettingsModal } from "../components/AppSettingsModal";
 import { LaunchNotice } from "../components/LaunchNotice";
-import { ConfirmStrip } from "../components/ConfirmStrip";
-import { removeConsequences } from "../lib/removeApp";
+import { ConfirmRow } from "../components/ConfirmStrip";
+import { removeNote } from "../lib/removeApp";
 import { isRestartOffer } from "../lib/launch";
 import { moveApp } from "../lib/appLayout";
 import { reconcile, type AppsLayout, type AppsView } from "../lib/appLayout";
@@ -380,8 +380,8 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
     }
   };
 
-  // «Убрать из списка» - в два клика, как удаление прокси: сначала вопрос
-  // полосой под приложением, с тем, что ещё снимется (защита, политика).
+  // «Убрать из списка» - в два клика, как удаление прокси: сначала строка
+  // приложения становится вопросом, с тем, что ещё снимется (защита, политика).
   const [removeAsk, setRemoveAsk] = useState<{
     id: string;
     name: string;
@@ -398,7 +398,7 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
     // Вопрос - сразу; что ещё снимется, дописываем, когда узнаем (статус
     // защиты может идти секунду: он проверяет соединение).
     setRemoveAsk({ id, name: app.name, note: null, busy: false, error: null });
-    const note = await removeConsequences(id);
+    const note = await removeNote(id, app.installed);
     if (seq !== askSeq.current || !note) return;
     setRemoveAsk((r) => (r?.id === id ? { ...r, note } : r));
   };
@@ -422,24 +422,21 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
       removing.current = false;
     }
   };
-  /** Полоса подтверждения - под строкой (список) или под папкой (сетка).
-      Пока полоса уезжает, AnimatePresence держит её с прежним текстом. */
-  const renderConfirm = (ids: string[], className?: string) => {
-    const view = removeAsk && ids.includes(removeAsk.id) ? removeAsk : null;
-    return (
-      <ConfirmStrip
-        open={!!view}
-        text={view ? `Убрать ${view.name} из списка?` : ""}
-        note={view?.note}
+  /** Вопрос на месте строки (список) или плитки (сетка) - про то приложение, о котором спросили. */
+  const renderConfirm = (id: string, icon: ReactNode, className: string) =>
+    removeAsk?.id === id ? (
+      <ConfirmRow
+        icon={icon}
+        text={`Убрать ${removeAsk.name}?`}
+        note={removeAsk.note}
         confirmLabel="Убрать"
-        busy={view?.busy}
-        error={view?.error}
+        busy={removeAsk.busy}
+        error={removeAsk.error}
         onConfirm={() => void confirmRemove()}
         onCancel={cancelRemove}
         className={className}
       />
-    );
-  };
+    ) : null;
 
   // «Открыть» у Claude Desktop, открытого без прокси: вопрос с кнопкой
   // «Перезапустить» над списком (в обоих видах). В виде плитками здесь же -

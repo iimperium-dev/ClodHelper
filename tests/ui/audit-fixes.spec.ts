@@ -218,7 +218,7 @@ test("5.1 «Заменить всё» на 640x480: полоса подтвер�
   await page.getByRole("button", { name: "Заменить всё", exact: true }).click();
   const strip = page.getByRole("group", { name: "Подтверждение" });
   await expect(strip).toBeVisible();
-  await expect(strip.getByRole("button", { name: "Да, заменить" })).toBeInViewport({ timeout: 4000 });
+  await expect(strip.getByRole("button", { name: "Заменить", exact: true })).toBeInViewport({ timeout: 4000 });
 });
 
 test("5.2 после замены: копия, «Показать копию», как вернуть", async ({ page }) => {
@@ -226,7 +226,7 @@ test("5.2 после замены: копия, «Показать копию», 
   await page.getByRole("button", { name: "Загрузить из файла" }).click();
   await page.getByRole("radio", { name: /Заменить всё/ }).click();
   await page.getByRole("button", { name: "Заменить всё", exact: true }).click();
-  await page.getByRole("button", { name: "Да, заменить" }).click();
+  await page.getByRole("group", { name: "Подтверждение" }).getByRole("button", { name: "Заменить", exact: true }).click();
   await expect(page.getByText("Прежние настройки сохранены в копию")).toBeVisible();
   await expect(page.getByText("Чтобы вернуть, загрузите копию с заменой")).toBeVisible();
   await page.getByRole("button", { name: "Показать копию" }).click();

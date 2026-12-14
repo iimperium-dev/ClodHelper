@@ -10,7 +10,7 @@ import {
 } from "framer-motion";
 import { FolderPlus, Trash2 } from "lucide-react";
 import { AppRow, type RowAction, type RowStatus } from "./AppRow";
-import { AppTile } from "./AppTile";
+import { AppIcon, AppTile } from "./AppTile";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { moveApp, newFolderId, type AppsLayout } from "../lib/appLayout";
 import { cn } from "../lib/cn";
@@ -33,10 +33,11 @@ interface Props {
   onLaunch: (id: string) => Promise<void>;
   /** Плитки и меню: у них нет своей строки для ошибки - её показывает страница. */
   onError?: (id: string, e: unknown) => void;
-  /** «Убрать из списка»: спросить подтверждение (полоса - renderConfirm). */
+  /** «Убрать из списка»: спросить подтверждение (вопрос - renderConfirm). */
   onRemove: (id: string) => void;
-  /** Полоса подтверждения для приложений ids (открыта, если вопрос про одно из них). */
-  renderConfirm?: (ids: string[], className?: string) => ReactNode;
+  /** Вопрос «Убрать?» на месте приложения id (ConfirmRow с этими icon и
+      className - отступами строки); null - про него не спрашиваем. */
+  renderConfirm?: (id: string, icon: ReactNode, className: string) => ReactNode;
   onSettings: (id: string) => void;
 }
 
@@ -347,7 +348,15 @@ export function AppsBoard({
 
   const folders = shown.folders.filter((f) => editing || f.apps.some((id) => byId.has(id)));
 
-  const content = (app: AppProfileStatus, info: RowInfo, ghost = false) =>
+  /** Вопрос «Убрать?» про приложение - или null, если спрашивают не о нём. */
+  const askOf = (app: AppProfileStatus, className: string): ReactNode =>
+    renderConfirm?.(
+      app.id,
+      <AppIcon name={app.name} icon={app.location ? icons[app.location] : undefined} size={32} dim={!app.installed} />,
+      className,
+    ) ?? null;
+
+  const content = (app: AppProfileStatus, info: RowInfo, ghost = false, ask: ReactNode = null) =>
     grid ? (
       <AppTile
         appId={app.id}
@@ -369,7 +378,7 @@ export function AppsBoard({
         onRemove={() => onRemove(app.id)}
         onSettings={ghost ? undefined : () => onSettings(app.id)}
         onLaunch={() => onLaunch(app.id)}
-        below={ghost ? undefined : renderConfirm?.([app.id], "ml-11 mt-2.5")}
+        confirm={ghost ? null : ask}
       />
     );
 
@@ -452,6 +461,18 @@ export function AppsBoard({
                 )}
                 {items.map((app) => {
                   const info = describe(app);
+                  // Сетка: в плитке вопрос не помещается - на её месте встаёт
+                  // строка-вопрос во всю ширину папки, как в виде списком.
+                  // Отдельный элемент, не растянутая плитка: та при смене
+                  // размера на миг сплющила бы содержимое.
+                  const ask = askOf(app, grid ? "rounded-[9px] bg-vb-surface-2/50 px-4 py-3" : "px-4 py-3");
+                  if (grid && ask) {
+                    return (
+                      <div key={`ask:${app.id}`} className="surface-card basis-full">
+                        {ask}
+                      </div>
+                    );
+                  }
                   return (
                     <BoardItem
                       key={app.id}
@@ -460,16 +481,15 @@ export function AppsBoard({
                       editing={editing}
                       reduced={reduced}
                       placeholder={drag?.id === app.id}
+                      asking={!!ask}
                       onPress={startPress}
                       onContextMenu={(e) => openMenu(e, app, info)}
                     >
-                      {content(app, info)}
+                      {content(app, info, false, ask)}
                     </BoardItem>
                   );
                 })}
               </div>
-              {/* Сетка: под плиткой места нет - вопрос под папкой. */}
-              {grid && renderConfirm?.(items.map((a) => a.id), "mt-2")}
             </motion.section>
           );
         })}
@@ -543,6 +563,7 @@ function BoardItem({
   editing,
   reduced,
   placeholder,
+  asking,
   onPress,
   onContextMenu,
   children,
@@ -552,6 +573,8 @@ function BoardItem({
   editing: boolean;
   reduced: boolean;
   placeholder: boolean;
+  /** Строка списка сейчас - вопрос «Убрать?»: чуть светлее, углы - по карточке. */
+  asking?: boolean;
   onPress: (e: React.PointerEvent, id: string, el: HTMLElement) => void;
   onContextMenu: (e: React.MouseEvent) => void;
   children: React.ReactNode;
@@ -567,8 +590,16 @@ function BoardItem({
       transition={SPRING}
       data-drop-app={id}
       onPointerDown={(e) => onPress(e, id, e.currentTarget)}
-      onContextMenu={onContextMenu}
-      className={cn("relative select-none", grid && "touch-none", editing && "cursor-grab")}
+      // На вопросе меню приложения не нужно.
+      onContextMenu={asking ? (e) => e.preventDefault() : onContextMenu}
+      className={cn(
+        "relative select-none",
+        grid && "touch-none",
+        editing && "cursor-grab",
+        // Внутренний радиус карточки списка (10px минус рамка).
+        !grid && "transition-colors duration-150 first:rounded-t-[9px] last:rounded-b-[9px]",
+        asking && "bg-vb-surface-2/50",
+      )}
     >
       <AnimatePresence>
         {placeholder && (

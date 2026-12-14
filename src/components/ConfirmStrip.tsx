@@ -1,19 +1,24 @@
 import { useEffect, useRef, type ReactNode } from "react";
-import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
+import { motion, useReducedMotion } from "framer-motion";
 import { Loader2 } from "lucide-react";
+import { Button } from "./Button";
 import { cn } from "../lib/cn";
 
 interface Props {
-  open: boolean;
-  /** Вопрос: «Удалить прокси?», «Убрать Telegram из списка?». */
-  text: ReactNode;
-  /** Что ещё случится - второй строкой. */
-  note?: ReactNode;
+  /** Вопрос: «Убрать Antigravity?», «Удалить прокси 93.1.2.3?». */
+  text: string;
+  /** Что случится - строкой под вопросом. */
+  note?: string | null;
+  /** Последствие переносится целиком (окно, карточка: высоту строки держать
+      не нужно). Иначе - не больше двух строк, полностью - в подсказке. */
+  wrap?: boolean;
+  /** Иконка того, о чём спрашиваем (приложение, точка прокси) - приглушается. */
+  icon?: ReactNode;
   confirmLabel: string;
   busy?: boolean;
   /** Кнопка подтверждения недоступна (идёт другое действие). */
   disabled?: boolean;
-  /** Действие не вышло - строка под вопросом, полоса остаётся. */
+  /** Действие не вышло - строка ошибки вместо последствия, вопрос остаётся. */
   error?: string | null;
   onConfirm: () => void;
   onCancel: () => void;
@@ -21,36 +26,31 @@ interface Props {
 }
 
 /*
-  Подтверждение опасного действия - полоса, которая выезжает под строкой.
-  Висит, пока не ответили: клик мимо полосы или Esc - отмена (Esc не
-  закрывает окно, в котором полоса). Фокус - на «Отмена»: Enter по
-  привычке ничего не удалит.
+  Подтверждение опасного действия - сама строка становится вопросом:
+  приглушённая иконка, вопрос, под ним что случится, справа «Отмена» и
+  действие. Ничего не выезжает и не перекрывает экран.
+  Висит, пока не ответили: клик мимо или Esc - отмена (Esc не закрывает
+  окно, в котором вопрос). Фокус - на «Отмена»: Enter по привычке ничего не
+  удалит. Ответили - фокус возвращается туда, откуда спросили.
 */
-export function ConfirmStrip({ open, ...rest }: Props) {
-  // Без движения по просьбе системы - только проявление.
-  const still = !!useReducedMotion();
-  return (
-    <AnimatePresence initial={false}>
-      {open && (
-        <motion.div
-          initial={{ height: still ? "auto" : 0, opacity: 0 }}
-          animate={{ height: "auto", opacity: 1 }}
-          exit={{ height: still ? "auto" : 0, opacity: 0, transition: { duration: 0.16, ease: [0.4, 0, 0.2, 1] } }}
-          transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-          className="overflow-hidden"
-        >
-          <Strip {...rest} />
-        </motion.div>
-      )}
-    </AnimatePresence>
-  );
-}
-
-function Strip({ text, note, confirmLabel, busy, disabled, error, onConfirm, onCancel, className }: Omit<Props, "open">) {
+export function ConfirmRow({
+  text,
+  note,
+  wrap,
+  icon,
+  confirmLabel,
+  busy,
+  disabled,
+  error,
+  onConfirm,
+  onCancel,
+  className,
+}: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
-  const latest = useRef({ busy, onCancel });
-  latest.current = { busy, onCancel };
+  const still = !!useReducedMotion();
+  const latest = useRef({ busy, onCancel, still });
+  latest.current = { busy, onCancel, still };
 
   useEffect(() => {
     const node = ref.current;
@@ -59,9 +59,8 @@ function Strip({ text, note, confirmLabel, busy, disabled, error, onConfirm, onC
     // Кадр спустя: меню, из которого пришли, успевает закрыться и вернуть фокус.
     const raf = requestAnimationFrame(() => {
       cancelRef.current?.focus({ preventScroll: true });
+      ref.current?.scrollIntoView({ block: "nearest", behavior: latest.current.still ? "auto" : "smooth" });
     });
-    // Докручиваем, когда полоса выросла: в первом кадре высота ещё 0, и «ближайшее» место - не то.
-    const scrollT = window.setTimeout(() => ref.current?.scrollIntoView({ block: "nearest", behavior: "smooth" }), 260);
     const outside = (e: PointerEvent) => {
       if (latest.current.busy) return;
       if (ref.current && !ref.current.contains(e.target as Node)) latest.current.onCancel();
@@ -77,7 +76,6 @@ function Strip({ text, note, confirmLabel, busy, disabled, error, onConfirm, onC
     window.addEventListener("keydown", esc, true);
     return () => {
       cancelAnimationFrame(raf);
-      window.clearTimeout(scrollT);
       window.removeEventListener("pointerdown", outside, true);
       window.removeEventListener("keydown", esc, true);
       const active = document.activeElement;
@@ -87,51 +85,99 @@ function Strip({ text, note, confirmLabel, busy, disabled, error, onConfirm, onC
   }, []);
 
   return (
-    <div
+    <motion.div
       ref={ref}
       role="group"
       aria-label="Подтверждение"
+      aria-busy={busy || undefined}
       data-keep-editing
-      // Нажатие в полосе - не начало перетаскивания строки, в которой она лежит.
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      transition={{ duration: still ? 0 : 0.16, ease: [0.22, 1, 0.36, 1] }}
+      // Нажатие в вопросе - не начало перетаскивания строки, в которой он стоит.
       onPointerDown={(e) => e.stopPropagation()}
-      className={cn("scroll-my-4 rounded-xl border border-vb-loss/35 bg-vb-loss/[0.06] px-3 py-2", className)}
+      className={cn("flex w-full min-w-0 scroll-my-4 items-center gap-3", className)}
     >
-      {/* Узко - кнопки уходят строкой ниже, вправо; текст не налезает на них. */}
-      <div className="flex flex-wrap items-center justify-end gap-x-2 gap-y-1.5">
-        <div className="min-w-[10rem] flex-1 break-words text-[12px] leading-snug">
-          <div className="text-vb-loss">{text}</div>
-          {note && <div className="mt-0.5 text-vb-silver-dim">{note}</div>}
+      {icon && <span className="flex shrink-0 opacity-40">{icon}</span>}
+      <div className="min-w-0 flex-1">
+        <div
+          className={cn("text-[14px] font-semibold leading-snug text-vb-fg", wrap ? "break-words" : "truncate")}
+          title={wrap ? undefined : text}
+        >
+          {text}
         </div>
-        <div className="flex shrink-0 items-center gap-2">
-          <button
-            ref={cancelRef}
-            type="button"
-            onClick={onCancel}
-            disabled={busy}
-            className="rounded-full px-2.5 py-1 text-[12px] font-medium text-vb-silver-dim transition-colors hover:bg-vb-surface-2 hover:text-vb-silver disabled:opacity-40"
+        {error ? (
+          <p role="alert" className="mt-px break-words text-[12px] leading-snug text-vb-loss">
+            {error}
+          </p>
+        ) : (
+          // Строка есть всегда: пока последствие узнаём, вопрос не скачет.
+          <div
+            className={cn("mt-px break-words text-[12px] leading-snug text-vb-silver-faint", !wrap && "line-clamp-2")}
+            title={(!wrap && note) || undefined}
           >
-            Отмена
-          </button>
-          <button
-            type="button"
-            onClick={onConfirm}
-            disabled={busy || disabled}
-            className={cn(
-              "relative inline-flex items-center justify-center rounded-full bg-vb-loss px-3 py-1 text-[12px] font-semibold text-white transition-colors hover:bg-vb-loss/85 active:scale-[0.96] disabled:opacity-40",
-              busy && "disabled:opacity-100",
+            {note ? (
+              <motion.span key={note} initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: still ? 0 : 0.16 }}>
+                {note}
+              </motion.span>
+            ) : (
+              " "
             )}
-          >
-            {/* Ширина кнопки не прыгает: подпись держит место под спиннер. */}
-            <span className={cn(busy && "invisible")}>{confirmLabel}</span>
-            {busy && <Loader2 className="absolute h-3.5 w-3.5 animate-spin" aria-hidden />}
-          </button>
-        </div>
+          </div>
+        )}
       </div>
-      {error && (
-        <p role="alert" className="mt-1.5 text-[12px] leading-snug text-vb-loss">
-          {error}
-        </p>
-      )}
+      <div className="flex shrink-0 items-center gap-1.5">
+        <Button ref={cancelRef} variant="ghost" size="sm" onClick={onCancel} disabled={busy}>
+          Отмена
+        </Button>
+        <Button
+          variant="secondary-danger"
+          size="sm"
+          onClick={onConfirm}
+          disabled={busy || disabled}
+          className={cn("relative", busy && "disabled:cursor-wait disabled:opacity-100")}
+        >
+          {/* Ширина кнопки не прыгает: подпись держит место под спиннер (и
+              остаётся названием кнопки для экранного диктора). */}
+          <span className={cn(busy && "opacity-0")}>{confirmLabel}</span>
+          {busy && <Loader2 className="absolute h-3.5 w-3.5 animate-spin" aria-hidden />}
+        </Button>
+      </div>
+    </motion.div>
+  );
+}
+
+/*
+  Строка, которая на время вопроса становится вопросом. Прежнее содержимое
+  остаётся на месте невидимым и держит высоту строки (и кнопку, с которой
+  спросили, - на неё вернётся фокус), вопрос - в той же клетке поверх, во
+  всю её высоту: отступы строки он берёт себе (className у ConfirmRow), и
+  нажатие у края строки - тоже «в вопросе», а не мимо.
+  Прячется содержимое плавно, а видимым становится сразу (проявляется только
+  прозрачность): иначе кнопка, на которую возвращаем фокус, ещё «скрыта».
+  `ask` - вопрос (ConfirmRow) или null.
+*/
+export function InPlaceConfirm({
+  ask,
+  children,
+  className,
+}: {
+  ask: ReactNode | null | undefined;
+  children: ReactNode;
+  className?: string;
+}) {
+  const asking = !!ask;
+  return (
+    <div className={cn("grid", className)}>
+      <div
+        className={cn(
+          "min-w-0 [grid-area:1/1] transition-opacity duration-150 motion-reduce:transition-none",
+          asking && "invisible opacity-0 transition-[opacity,visibility]",
+        )}
+      >
+        {children}
+      </div>
+      {asking && <div className="flex min-w-0 [grid-area:1/1]">{ask}</div>}
     </div>
   );
 }

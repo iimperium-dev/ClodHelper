@@ -29,9 +29,10 @@ test("приложения: «Убрать из списка» спрашива�
   const chrome = page.getByText("Google Chrome", { exact: true });
   await chrome.click({ button: "right" });
   await page.getByRole("menuitem", { name: "Убрать из списка" }).click();
-  await expect(ask(page).getByText("Убрать Google Chrome из списка?")).toBeVisible();
-  // Своё приложение без защиты - лишнего предупреждения нет.
-  await expect(ask(page).getByText("Защита от прямого соединения снимется")).toHaveCount(0);
+  await expect(ask(page).getByText("Убрать Google Chrome?")).toBeVisible();
+  // Своё приложение без защиты - лишнего предупреждения нет, только что программа останется.
+  await expect(ask(page).getByText("Снимется «Не пускать мимо прокси»")).toHaveCount(0);
+  await expect(ask(page).getByText("Программа останется на компьютере")).toBeVisible();
   // Фокус - на «Отмена»: Enter по привычке ничего не убирает.
   await expect(ask(page).getByRole("button", { name: "Отмена" })).toBeFocused();
   await page.screenshot({ path: "test-results/apps-remove-confirm.png" });
@@ -56,10 +57,12 @@ test("приложения: Claude - предупреждение о защит�
   await go(page, "Приложения");
   await page.getByText("Claude Desktop", { exact: true }).click({ button: "right" });
   await page.getByRole("menuitem", { name: "Убрать из списка" }).click();
-  await expect(ask(page).getByText("Защита от прямого соединения снимется")).toBeVisible();
+  await expect(ask(page).getByText("Снимется «Не пускать мимо прокси»")).toBeVisible();
   await ask(page).getByRole("button", { name: "Убрать" }).click();
   // Раньше ошибка проглатывалась: строка молча оставалась на месте.
   await expect(ask(page).getByRole("alert")).toHaveText("Нет прав, чтобы снять защиту от прямого соединения");
+  // Вопрос остаётся на месте строки, а «Отмена» возвращает строку как была.
+  await ask(page).getByRole("button", { name: "Отмена" }).click();
   await expect(page.getByText("Claude Desktop", { exact: true })).toBeVisible();
   expect(errors).toEqual([]);
 });
@@ -75,7 +78,7 @@ test("приложения: окно настроек - убрать в два �
   await expect(dialog.getByRole("button", { name: "Закрыть" })).toBeFocused();
   await dialog.locator(".overflow-y-auto").evaluate((el) => el.scrollTo(0, el.scrollHeight));
   await dialog.getByText("Убрать из списка").click();
-  await expect(ask(page).getByText("Убрать Telegram из списка?")).toBeVisible();
+  await expect(ask(page).getByText("Убрать Telegram?")).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(ask(page)).toHaveCount(0);
   await expect(dialog).toBeVisible();
@@ -102,7 +105,7 @@ test("приложения: в сетке «−» тоже спрашивает"
   await page.getByText("VS Code", { exact: true }).click({ button: "right" });
   await page.getByRole("menuitem", { name: "Выбрать" }).click();
   await page.getByRole("button", { name: "Убрать VS Code" }).click();
-  await expect(ask(page).getByText("Убрать VS Code из списка?")).toBeVisible();
+  await expect(ask(page).getByText("Убрать VS Code?")).toBeVisible();
   await page.screenshot({ path: "test-results/apps-grid-remove-confirm.png" });
   await ask(page).getByRole("button", { name: "Убрать" }).click();
   await expect(page.getByText("VS Code", { exact: true })).toHaveCount(0);
@@ -115,7 +118,7 @@ test("прокси: вопрос об удалении не исчезает с�
   // Кнопки строки появляются при наведении.
   await page.getByText("93.1.2.3", { exact: true }).first().hover();
   await page.getByRole("button", { name: "Удалить", exact: true }).last().click();
-  await expect(ask(page).getByText(/Удалить прокси\?/)).toBeVisible();
+  await expect(ask(page).getByText("Удалить прокси 93.1.2.3?")).toBeVisible();
   await page.waitForTimeout(4500);
   await expect(ask(page)).toBeVisible();
   await page.keyboard.press("Escape");

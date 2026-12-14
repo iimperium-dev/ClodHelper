@@ -7,9 +7,9 @@ import { CountryFlag } from "./CountryFlag";
 import { CopyIp } from "./CopyIp";
 import { hostOnly, hostPort, loadGeoCache, saveGeoCache } from "../lib/proxyGeo";
 import { AppIcon } from "./AppTile";
-import { ConfirmStrip } from "./ConfirmStrip";
+import { ConfirmRow, InPlaceConfirm } from "./ConfirmStrip";
 import { useDialogFocus } from "../lib/useDialogFocus";
-import { removeConsequences } from "../lib/removeApp";
+import { removeNote } from "../lib/removeApp";
 import type { RowAction, RowStatus } from "./AppRow";
 import {
   appsCreateShortcut,
@@ -325,7 +325,7 @@ export function AppSettingsModal({
     askFor.current = appId;
     setRemoveError(null);
     setRemoveAsk({ note: null });
-    const note = await removeConsequences(appId);
+    const note = await removeNote(appId, app?.installed ?? true);
     if (askFor.current === appId && note) setRemoveAsk((r) => (r ? { note } : r));
   };
   const confirmRemove = async () => {
@@ -808,19 +808,28 @@ export function AppSettingsModal({
                       }
                     />
                   ))}
-                <ActionRow label="Убрать из списка" danger onClick={() => void askRemove()} />
+                {/* Пункт сам становится вопросом - как строка в списке приложений.
+                    Иконка уже в шапке окна, а окно узкое: место - тексту. */}
+                <InPlaceConfirm
+                  ask={
+                    removeAsk && (
+                      <ConfirmRow
+                        text={`Убрать ${app.name}?`}
+                        note={removeAsk.note}
+                        wrap
+                        confirmLabel="Убрать"
+                        busy={removeBusy}
+                        error={removeError}
+                        onConfirm={() => void confirmRemove()}
+                        onCancel={() => setRemoveAsk(null)}
+                        className="bg-vb-surface-2/50 px-3.5 py-2.5"
+                      />
+                    )
+                  }
+                >
+                  <ActionRow label="Убрать из списка" danger onClick={() => void askRemove()} />
+                </InPlaceConfirm>
               </Section>
-              <ConfirmStrip
-                open={removeAsk !== null}
-                text={`Убрать ${app.name} из списка?`}
-                note={removeAsk?.note}
-                confirmLabel="Убрать"
-                busy={removeBusy}
-                error={removeError}
-                onConfirm={() => void confirmRemove()}
-                onCancel={() => setRemoveAsk(null)}
-                className="mx-4 mb-3"
-              />
             </div>
 
             {/* Плавающая панель: сохранить выбранный прокси / перезапустить */}

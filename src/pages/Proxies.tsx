@@ -26,6 +26,7 @@ import { ProxyBackups } from "../components/ProxyBackups";
 import { BridgeFileNotice } from "../components/BridgeFileNotice";
 import {
   ProxyPoolView,
+  proxyDeleteAsk,
   type PoolActions,
   type PoolRow,
   type SpeedEntry,
@@ -245,10 +246,16 @@ export function Proxies() {
 
   const applyPool = async (next: string[], busyKey: string): Promise<boolean> => {
     setBusy(busyKey);
-    setConfirmDel(null);
+    // Вопрос «Удалить?» стоит со спиннером, пока удаление идёт; любое другое
+    // действие снимает его сразу.
+    if (!busyKey.startsWith("del:")) setConfirmDel(null);
     setError(null);
     try {
-      setPool(await proxiesSet(next));
+      const saved = await proxiesSet(next);
+      // Вместе с новым пулом: иначе вопрос на миг встал бы на соседнюю
+      // строку (номер удалённого прокси теперь у неё).
+      setConfirmDel(null);
+      setPool(saved);
       await refresh();
       await refreshPoolPing();
       // Бэкенд перемапил индексы назначений по URL - перечитываем их состояние.
@@ -258,6 +265,7 @@ export function Proxies() {
       setBackups((await proxyBackupsGet().catch(() => null)) ?? {});
       return true;
     } catch (e) {
+      setConfirmDel(null);
       setError(String(e));
       return false;
     } finally {
@@ -353,7 +361,6 @@ export function Proxies() {
 
   const handleRemove = async (i: number) => {
     if (!pool || pool.length === 0) return;
-    setConfirmDel(null);
     await applyPool(pool.filter((_, k) => k !== i), `del:${i}`);
   };
 
@@ -381,6 +388,10 @@ export function Proxies() {
 
   const stateFor = (url: string) => proxies.find((p) => p.url === url);
 
+  /** IP прокси для строки - с портом, если тот же IP в пуле не один. */
+  const shownOf = (url: string) =>
+    (pool ?? []).filter((u) => hostOnly(u) === hostOnly(url)).length > 1 ? hostPort(url) : hostOnly(url);
+
   // Модель строк пула - общая для всех трёх вариантов вида.
   const rows: PoolRow[] = (pool ?? []).map((url, i) => {
     const st = stateFor(url);
@@ -390,20 +401,24 @@ export function Proxies() {
     const pinnedHere = SERVICES.filter((s) => assignments[s.id] === i).map((s) => s.name);
     const myBackups = backups[url] ?? [];
     const cover = st?.coveredBy !== undefined ? proxies[st.coveredBy] : undefined;
+    const next = i === 0 ? pool![1] : undefined;
     const confirm =
       confirmDel !== i
         ? undefined
-        : pool!.length === 1
-          ? "Последний прокси - мост остановится, Claude останется без сети"
-          : `Удалить прокси?${pinnedHere.length ? ` ${pinnedHere.join(", ")} перейдут на «Авто».` : ""}${
-              myBackups.length ? ` Резервы (${myBackups.length}) удалятся вместе с ним.` : ""
-            }`;
+        : proxyDeleteAsk({
+            self: { tag: labels[url], shown: shownOf(url) },
+            next: next ? { tag: labels[next], shown: shownOf(next) } : undefined,
+            last: pool!.length === 1,
+            primary: i === 0,
+            pinned: pinnedHere,
+            backups: myBackups.length,
+          });
     return {
       url,
       i,
       primary: i === 0,
       tag: labels[url] || undefined,
-      shown: pool!.filter((u) => hostOnly(u) === host).length > 1 ? key : host,
+      shown: shownOf(url),
       host,
       countryCode: g?.country_code ?? undefined,
       countryName: g?.country_name ?? undefined,

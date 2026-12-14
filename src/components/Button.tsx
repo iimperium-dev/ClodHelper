@@ -1,7 +1,7 @@
 import { type ButtonHTMLAttributes, forwardRef } from "react";
 import { cn } from "../lib/cn";
 
-type Variant = "primary" | "secondary" | "ghost" | "danger";
+type Variant = "primary" | "secondary" | "ghost" | "danger" | "secondary-danger";
 type Size = "sm" | "md";
 
 interface Props extends ButtonHTMLAttributes<HTMLButtonElement> {
@@ -41,6 +41,9 @@ export const Button = forwardRef<HTMLButtonElement, Props>(function Button(
           "text-vb-silver-dim hover:text-vb-silver hover:bg-vb-surface-2/60",
         variant === "danger" &&
           "bg-vb-loss/10 text-vb-loss border border-vb-loss/30 hover:bg-vb-loss/15 hover:border-vb-loss/50",
+        // Ответ «Убрать» / «Удалить» в вопросе: спокойная кнопка формы, красный - только текст.
+        variant === "secondary-danger" &&
+          "bg-vb-surface-2 text-vb-loss border border-vb-border hover:border-vb-border-strong hover:bg-vb-surface-2/80",
         className,
       )}
     >
