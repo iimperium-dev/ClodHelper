@@ -94,7 +94,8 @@ test("приложения: окно настроек - убрать в два �
   await dialog.getByText("Убрать из списка").click();
   await ask(page).getByRole("button", { name: "Убрать" }).click();
   await expect(dialog).toBeHidden();
-  await expect(page.getByText("Telegram", { exact: true })).toHaveCount(0);
+  // Убранный Telegram - снова только среди найденных, не в списке.
+  await expect(page.locator('[data-app-id="telegram"]')).toHaveCount(0);
   expect(errors).toEqual([]);
 });
 

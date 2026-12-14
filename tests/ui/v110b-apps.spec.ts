@@ -2,10 +2,11 @@ import { expect, test, type Page } from "@playwright/test";
 
 /*
   1.1.0: встроенные приложения - только установленные. Строки VS Code,
-  Antigravity, Codex, Telegram и других встроенных показываются, только если
-  программа стоит на компьютере. Claude Desktop - всегда (главная программа),
-  свои приложения - как были. Строки, сохранённые в настройках прежней
-  версией, остаются там же, но в интерфейс не попадают (apps::shown_profiles).
+  Antigravity, Codex, Telegram, Claude Desktop и других встроенных
+  показываются, только если программа стоит на компьютере. Свои приложения -
+  как были. Строки, сохранённые в настройках прежней версией, остаются там же,
+  но в интерфейс не попадают (apps::shown_profiles). Без Claude Desktop
+  «Claude Code в терминале» - отдельной строкой на странице.
   Стенд: ?gone - VS Code и Antigravity не установлены, хотя сохранены
   включёнными и со своим прокси; ?gone=claude - и Claude Desktop не установлен.
 */
@@ -50,25 +51,27 @@ for (const platform of ["win", "mac"] as const) {
   });
 }
 
-test("Claude Desktop не установлен: его строка остаётся, остальных без программы нет", async ({ page }) => {
+test("Claude Desktop не установлен: его строки нет, как и остальных без программы", async ({ page }) => {
   const errors = await open(page, "gone=claude&platform=win");
   await go(page, "Приложения");
-  const claude = row(page, "claude-desktop");
-  await expect(claude).toBeVisible();
-  await expect(claude.getByText("Не установлен")).toBeVisible();
+  await expect(row(page, "codex")).toBeVisible();
+  await expect(row(page, "claude-desktop")).toHaveCount(0);
+  await expect(page.locator('[data-found-id="claude-desktop"]')).toHaveCount(0);
+  await expect(page.getByText("Не установлен")).toHaveCount(0);
   await expect(row(page, "vscode")).toHaveCount(0);
   await expect(row(page, "antigravity")).toHaveCount(0);
   expect(errors).toEqual([]);
 });
 
-test("Claude Desktop не установлен: у строки есть шестерёнка - там «Claude Code в терминале»", async ({ page }) => {
+test("Claude Desktop не установлен: «Claude Code в терминале» - строкой на странице, режим меняется", async ({ page }) => {
   const errors = await open(page, "gone=claude&platform=win");
   await go(page, "Приложения");
-  const claude = row(page, "claude-desktop");
-  // «Открыть» без программы нет, а настройки есть: на них ведёт «Готово» мастера.
-  await expect(claude.getByRole("button", { name: "Открыть" })).toHaveCount(0);
-  await claude.getByRole("button", { name: "Настройки - Claude Desktop" }).click();
-  await expect(page.getByRole("dialog").getByText("Claude Code в терминале и VS Code")).toBeVisible();
+  const code = page.getByTestId("code-mode-row");
+  await expect(code).toBeVisible();
+  await expect(code.getByRole("radio", { name: "Только AI" })).toBeChecked();
+  await code.getByRole("radio", { name: "Всё" }).click();
+  await expect(code.getByRole("radio", { name: "Всё" })).toBeChecked();
+  await expect(code).toContainText("Сохранено");
   expect(errors).toEqual([]);
 });
 
@@ -100,7 +103,7 @@ test("без ?gone всё как раньше: VS Code и Antigravity стоят
 /*
   Трей сам не показывает не установленные (TrayLaunch.launchable), поэтому по
   ряду значков новый фильтр не отличить. Проверяем и то, что трей получает:
-  в apps_list строк без программы нет, Claude Desktop - есть и без программы.
+  в apps_list строк без программы нет, и Claude Desktop тоже.
 */
 test("трей: в ряду запуска и в списке, который он получает, нет программ, которых нет на компьютере", async ({ page }) => {
   const errors: string[] = [];
@@ -119,7 +122,7 @@ test("трей: в ряду запуска и в списке, который о
   const ids = list.map((a) => a.id);
   expect(ids).not.toContain("vscode");
   expect(ids).not.toContain("antigravity");
-  expect(list.find((a) => a.id === "claude-desktop")?.installed).toBe(false);
+  expect(ids).not.toContain("claude-desktop");
   expect(errors).toEqual([]);
 });
 

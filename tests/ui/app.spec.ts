@@ -452,8 +452,10 @@ test("Telegram без связи из-за защиты - видно в стро
   await expect(ask.getByText("Снимется «Не пускать мимо прокси»")).toBeVisible();
   await expect(row).toHaveCount(1);
   await ask.getByRole("button", { name: "Убрать" }).click();
-  await expect(row).toHaveCount(0);
-  await page.getByRole("button", { name: "Добавить" }).click();
+  // Строки в списке нет, программа снова среди найденных (1.1.0: «Есть на компьютере»).
+  await expect(page.locator('[data-app-id="telegram"]')).toHaveCount(0);
+  await expect(page.getByTestId("found-apps").locator('[data-found-id="telegram"]')).toBeVisible();
+  await page.getByRole("button", { name: "Добавить", exact: true }).click();
   await page.getByPlaceholder("Название программы").fill("teleg");
   await page.getByRole("option").filter({ hasText: "Telegram" }).getByRole("button").click();
   await expect(row).toBeVisible();
@@ -470,9 +472,9 @@ test("windows: убранный Telegram находится поиском и в
   await row.click({ button: "right" });
   await page.getByRole("menuitem", { name: "Убрать из списка" }).click();
   await page.getByRole("group", { name: "Подтверждение" }).getByRole("button", { name: "Убрать" }).click();
-  await expect(row).toHaveCount(0);
+  await expect(page.locator('[data-app-id="telegram"]')).toHaveCount(0);
   // Раньше окно поиска отбрасывало его: путь совпадал с убранной строкой.
-  await page.getByRole("button", { name: "Добавить" }).click();
+  await page.getByRole("button", { name: "Добавить", exact: true }).click();
   await page.getByPlaceholder("Название программы").fill("teleg");
   const option = page.getByRole("option").filter({ hasText: "Telegram" });
   await expect(option).toBeVisible();

@@ -28,6 +28,17 @@
   до настройки и идёт напрямую (строка предлагает перезапуск).
   ?wizenablefail=claude|terminal|browser|telegram|vscode|codex|... (можно через запятую) - включение этой
   строки не выходит (тексты как у программы), window.__enableHeal = true - «Повторить» пройдёт.
+  С ?fresh найденные программы ещё не выбраны (hidden), а задачи автозапуска моста нет, пока
+  wizard_install не прошёл шаг «task» (как в жизни: «Мост не запустится сам» после мастера быть не должно).
+  Выбор программ (1.1.0): Clod Helper сам ничего в «Приложения» не добавляет. По умолчанию всё на стенде
+  выбрано (строки видны). ?apps=none - ничего не выбрано (новый человек после мастера, всё пропустил):
+  пустой список и «Есть на компьютере»; ?apps=some - выбраны Claude Desktop, VS Code и Chrome, остальное
+  найдено; ?apps=upgraded - обновился с 1.0.0: Telegram, который 1.0.0 добавила сама, ушёл в «Есть на
+  компьютере» (и ходит через свой прокси - на «Обзоре» о нём ни слова), Claude Desktop, Codex и Chrome
+  остались; ?apps=many - найдено много (ещё Cursor и Devin Desktop), выбран только Claude Desktop;
+  ?noicon - у Antigravity нет иконки (спокойный знак вместо буквы). apps_add_builtin - «Добавить» и
+  строка мастера: window.__appsAdded - все добавленные, __appsOn - включённые (кроме Claude Desktop и
+  Telegram: их подключают своими командами); ?addfail=<id> - добавить не вышло.
   window.__claudeConnects, __envSets, __appsOn, __telegramSetups, __browserEnables (режимы),
   __browserPicks (браузеры «только в выбранных»), __relaunched - что включалось.
   Браузер: wizard_browser по умолчанию «можно включить»; ?wizbrowser=on - уже идут через мост,
@@ -90,7 +101,7 @@
   клик - apps_launch (window.__launched), ?claudedirect - вопрос «Перезапустить». Окно трея 332x460.
   ?aitools - в «Приложениях» ещё Cursor и Devin Desktop (бывший Windsurf), папка AI.
   ?gone - VS Code и Antigravity не установлены, но сохранены в настройках (включены, свой прокси): как бэкенд,
-  стенд не отдаёт их в apps_list, строк нет нигде; ?gone=claude - и Claude Desktop не установлен (его строка есть).
+  стенд не отдаёт их в apps_list, строк нет нигде; ?gone=claude - и Claude Desktop не установлен (и его строки нет).
   ?longnames - имена «Telegram Desktop» и «Yandex Browser»; ?launchslow - запуск идёт 0,7 с; window.__mockApps - список
   apps_list (можно дописать); window.__emit("tauri://focus"|"tauri://blur") - окно трея показали / спрятали.
   Уведомление в углу (?view=toast&n=...): n=update-0.9.5 - обновление с кнопками «Обновить» и «Напомнить завтра» (update_snooze пишет в
@@ -220,7 +231,9 @@
   if (params.has("longnames")) { apps[1].name = "Telegram Desktop"; apps[2].name = "Yandex Browser"; }
   // ?aitools - стоят ещё Cursor и Windsurf (после переименования - Devin Desktop): встроенные строки.
   // ?wizfound=all (мастер) - то же: стоит всё, что мастер умеет.
-  if (params.has("aitools") || params.get("wizfound") === "all") {
+  // ?apps=many - то же: много найденных программ.
+  const appsMode = params.get("apps");
+  if (params.has("aitools") || params.get("wizfound") === "all" || appsMode === "many") {
     apps.splice(4, 0, ...(win
       ? [
           app("cursor", "Cursor", "exe_flag", true, "C:\\Users\\u\\AppData\\Local\\Programs\\cursor\\Cursor.exe"),
@@ -248,8 +261,22 @@
     const a = apps.find((x) => x.id === id);
     if (params.has(q) && a) Object.assign(a, { installed: false, location: null });
   }
-  // Как apps::statuses: встроенной строки без программы в интерфейсе нет, кроме Claude Desktop.
-  const shownApps = (list) => list.filter((a) => a.installed || !a.builtin || a.id === "claude-desktop");
+  // Выбор программ: hidden - найдена, но не выбрана (в «Есть на компьютере»). Clod Helper сам
+  // ничего в список не добавляет: выбранное - только то, что человек выбрал (см. шапку: ?apps, ?fresh).
+  const chooseOnly = (ids) => {
+    for (const a of apps) if (a.builtin) Object.assign(a, ids.includes(a.id) ? { hidden: false } : { hidden: true, enabled: false });
+  };
+  const dropOwn = () => {
+    const i = apps.findIndex((a) => a.id === "custom-1");
+    if (i >= 0) apps.splice(i, 1);
+  };
+  if (appsMode === "none") { chooseOnly([]); dropOwn(); }
+  if (appsMode === "some") chooseOnly(["claude-desktop", "vscode"]);
+  if (appsMode === "upgraded") chooseOnly(["claude-desktop", "codex"]);
+  if (appsMode === "many") { chooseOnly(["claude-desktop"]); dropOwn(); }
+  if (params.has("fresh")) chooseOnly([]);
+  // Как apps::statuses: встроенной строки без программы в интерфейсе нет (и у Claude Desktop тоже).
+  const shownApps = (list) => list.filter((a) => a.installed || !a.builtin);
   window.__mockApps = apps; // тест может дописать приложение и прислать tauri://focus
   const health = {
     status: "ok", version: "1.8.0", uptime_sec: 28000, listen: "127.0.0.1:8889", mode: "smart",
@@ -298,7 +325,8 @@
   };
   const APP_ICONS = Object.fromEntries(
     apps
-      .filter((a) => a.location)
+      // ?noicon - у Antigravity иконка не извлеклась.
+      .filter((a) => a.location && !(params.has("noicon") && a.id === "antigravity"))
       .map((a) => [a.location, ICO(...(APP_ICO[a.id] || ["#8aa0b4", "#4a5a6a"]))]),
   );
   // ?cause - почему не работает второй прокси (строки - как у proxies_ping и моста).
@@ -523,9 +551,26 @@
   }
   // ?ru - живая проверка страны прокси тоже говорит «Россия» (как кэш).
   if (params.has("ru")) R.check_proxy = { ...R.check_proxy, country_code: "RU", country_name: "Russia" };
+  // ?apps=none - новый человек после мастера: ничего не подключено, Claude Desktop, Codex и
+  // Telegram открыты напрямую. ?apps=upgraded - Telegram (не выбран) ходит через свой прокси.
+  if (appsMode === "none") {
+    R.claude_proxy_status = {
+      policy: { configured: false, managed: false, conflict: null, proxy_url: null, pac_configured: false, notice: null, auto_restore: false },
+      bridge_ready: true, bridge_error: null, network_enforced: false,
+    };
+    const direct = { "claude-desktop": 4, codex: 3, telegram: 2 };
+    R.apps_traffic = R.apps_traffic.map((t) => (t.id in direct ? { ...t, via_bridge: 0, direct: direct[t.id] } : t));
+    R.telegram_status = { ...R.telegram_status, via_bridge: 0, direct: 2 };
+  }
+  if (appsMode === "upgraded") {
+    R.apps_traffic = R.apps_traffic.map((t) => (t.id === "telegram" ? { ...t, via_bridge: 0, direct: 0, other_proxy: "127.0.0.1:1442" } : t));
+    R.telegram_status = { ...R.telegram_status, via_bridge: 0, direct: 0 };
+  }
   // Тесты подменяют ответы: page.addInitScript(() => { window.__mockOverrides = {...} }).
   Object.assign(R, window.__mockOverrides || {});
   if (params.has("fresh")) {
+    // Задачи автозапуска моста ещё нет: её ставит wizard_install (шаг «task»).
+    R.bridge_task_status = { registered: false, state: null };
     R.settings_get = { proxy_url: null };
     R.shim_script_path = null;
     R.shim_status = { running: false };
@@ -977,8 +1022,10 @@
           const rest = leak.services.split(",").filter((x) => x && x !== guard);
           leak = { enabled: rest.length > 0, services: rest.join(","), auto_restore: rest.length > 0, verified: rest.includes("claude") ? true : null };
         }
-        const a = apps.find((x) => x.id === args.id);
-        if (a) a.hidden = true;
+        // Встроенная снова только найдена (в «Есть на компьютере»), своя убирается насовсем.
+        const i = apps.findIndex((x) => x.id === args.id);
+        if (i >= 0 && apps[i].builtin) Object.assign(apps[i], { hidden: true, enabled: false });
+        else if (i >= 0) apps.splice(i, 1);
         return shownApps(apps);
       }
       // Как бэкенд: убранные из списка (и встроенные) тоже находятся, выбор
@@ -990,7 +1037,7 @@
       }
       if (cmd === "apps_add_custom") {
         const a = apps.find((x) => x.hidden && x.location === args.exePath);
-        if (a) a.hidden = false;
+        if (a) Object.assign(a, a.builtin && a.id !== "claude-desktop" && a.id !== "telegram" ? { hidden: false, enabled: true } : { hidden: false });
         else apps.push(app(`custom-${apps.length + 1}`, args.name, "custom", false, args.exePath));
         return structuredClone(shownApps(apps));
       }
@@ -1350,14 +1397,19 @@
         R.claude_proxy_status.policy = { ...R.claude_proxy_status.policy, configured: true, managed: true, proxy_url: "http://127.0.0.1:8890" };
         return { ok: true, running, error: null };
       }
-      // Мастер: программа выбрана - ведём её через прокси (профиль включён).
-      if (cmd === "wizard_app_on") {
-        (window.__appsOn ||= []).push(args.id);
+      // Строка мастера и «Добавить» в «Есть на компьютере»: найденная программа - в список
+      // (как apps::choose). Программы, которые Clod Helper открывает через прокси, ещё и включены.
+      if (cmd === "apps_add_builtin") {
+        const own = args.id === "claude-desktop" || args.id === "telegram";
+        (window.__appsAdded ||= []).push(args.id);
+        if (!own) (window.__appsOn ||= []).push(args.id);
         await wait(params.has("still") ? 30 : 250);
-        if (failsOn(args.id)) throw "Не получилось сохранить настройки. Повторите или включите в «Приложениях»";
-        const a = apps.find((x) => x.id === args.id);
-        if (a) Object.assign(a, { enabled: true, hidden: false });
-        return null;
+        if (params.get("addfail") === args.id || (!own && failsOn(args.id)))
+          throw "Не получилось сохранить настройки. Повторите или включите в «Приложениях»";
+        const a = apps.find((x) => x.id === args.id && x.builtin && x.installed);
+        if (!a) throw "Программа не найдена на компьютере";
+        Object.assign(a, own ? { hidden: false } : { hidden: false, enabled: true });
+        return structuredClone(shownApps(apps));
       }
       if (cmd === "telemetry_ui_error") {
         window.__uiErrors.push({ msg: args.msg, stack: args.stack });
@@ -1376,6 +1428,8 @@
         const wizfail = params.get("wizfail");
         for (const ph of ["bridge", "task", "presets", "test"]) {
           await wait(step);
+          // Шаг «task» прошёл - задача автозапуска моста стоит (ниже - отказы на этом шаге).
+          if (ph === "test") R.bridge_task_status = { registered: true, state: "Running" };
           if (ph === "bridge" && wizfail === "bridge") {
             throw "Файл моста занят другой программой. Подождите минуту и нажмите «Повторить». Не поможет - перезагрузите компьютер.";
           }
