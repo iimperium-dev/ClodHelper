@@ -664,7 +664,11 @@ fn describe(
 ) -> String {
     match state {
         BridgeState::Down => {
-            if shim::manually_stopped() {
+            // «Вернуть как было» держит мост остановленным тем же флагом, что
+            // «Остановить», но человек отключал программу, а не мост.
+            if crate::restore::is_off() {
+                "Clod Helper отключён".into()
+            } else if shim::manually_stopped() {
                 "Clod Helper - мост остановлен вручную".into()
             } else {
                 "Clod Helper - мост не работает!".into()

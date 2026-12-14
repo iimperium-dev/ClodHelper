@@ -77,19 +77,20 @@ function inlineList(parts: RestorePart[]): string {
 
 /**
   Что дальше, когда программа отключена: удалить или включить снова. Мастер
-  возвращает мост, переменные и Claude Desktop - про остальное, что было
-  снято, сказать отдельно.
+  возвращает мост, переменные, «Сайты во всех браузерах» (если в системе нет
+  чужого прокси) и Claude Desktop. Прокси в настройках отдельных браузеров
+  («Всегда через мост», «только в выбранных») и открытие при входе он не
+  возвращает - про них сказать отдельно.
 */
 function afterOff(removed: RestorePart[], shortcuts: boolean, allRemoved: boolean): string[] {
   const out: string[] = [];
   if (shortcuts) out.push("Ярлыки с «(proxy)» в названии без программы не работают, их можно удалить");
   if (allRemoved) out.push("Программу можно удалить обычным способом");
-  out.push("«Включить снова» откроет мастер: он подключит мост, терминал и Claude Desktop");
-  const sites = removed.includes("system_pac") || removed.includes("browsers");
+  out.push("«Включить снова» откроет мастер: он подключит мост, терминал, сайты в браузерах и Claude Desktop");
+  const browsers = removed.includes("browsers");
   const login = removed.includes("autostart");
-  if (sites && login) out.push("Мастер не включает сайты в браузерах и открытие при входе: они в «Сайтах» и «Настройках»");
-  else if (sites) out.push("Мастер не включает сайты в браузерах: они в разделе «Сайты»");
-  else if (login) out.push("Мастер не включает открытие при входе: оно в «Настройках»");
+  if (browsers) out.push("Прокси в настройках браузеров мастер не возвращает: они в «Приложениях» и «Сайтах»");
+  if (login) out.push("Открытие при входе мастер не включает: оно в «Настройках»");
   return out;
 }
 

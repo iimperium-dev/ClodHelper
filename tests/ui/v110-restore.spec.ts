@@ -70,11 +70,12 @@ test("отключить: подтверждение, итог по частям
   await expect(result.getByText(/В Telegram выключите прокси/)).toBeVisible();
   await expect(result.getByText("Ярлыки с «(proxy)» в названии без программы не работают, их можно удалить")).toBeVisible();
   await expect(result.getByText("Программу можно удалить обычным способом")).toBeVisible();
-  // Мастер возвращает не всё - сказано честно.
-  await expect(result.getByText("«Включить снова» откроет мастер: он подключит мост, терминал и Claude Desktop")).toBeVisible();
+  // Мастер возвращает не всё - сказано честно. Сайты во всех браузерах он включает сам.
   await expect(
-    result.getByText("Мастер не включает сайты в браузерах и открытие при входе: они в «Сайтах» и «Настройках»"),
+    result.getByText("«Включить снова» откроет мастер: он подключит мост, терминал, сайты в браузерах и Claude Desktop"),
   ).toBeVisible();
+  await expect(result.getByText("Открытие при входе мастер не включает: оно в «Настройках»")).toBeVisible();
+  await expect(result.getByText(/Мастер не включает сайты/)).toHaveCount(0);
   await expect(result.getByRole("button", { name: "Повторить" })).toHaveCount(0);
 
   // Сверху окна - спокойная полоса с возвратом.
@@ -190,8 +191,10 @@ test("уже отключена: полоса и «Включить снова»
   await expect(card(page).getByText("Ничего не меняет в системе, мост не запускается")).toBeVisible();
   await expect(card(page).getByText("Программу можно удалить обычным способом")).toBeVisible();
   await expect(card(page).getByText("Ярлыки с «(proxy)» в названии без программы не работают, их можно удалить")).toBeVisible();
-  await expect(card(page).getByText("«Включить снова» откроет мастер: он подключит мост, терминал и Claude Desktop")).toBeVisible();
-  await expect(card(page).getByText("Мастер не включает сайты в браузерах и открытие при входе: они в «Сайтах» и «Настройках»")).toBeVisible();
+  await expect(
+    card(page).getByText("«Включить снова» откроет мастер: он подключит мост, терминал, сайты в браузерах и Claude Desktop"),
+  ).toBeVisible();
+  await expect(card(page).getByText("Открытие при входе мастер не включает: оно в «Настройках»")).toBeVisible();
 
   await banner(page).getByRole("button", { name: "Включить снова" }).click();
   await expect(page.getByRole("heading", { name: "Вставьте прокси" })).toBeVisible();

@@ -3,8 +3,8 @@
 //! Снимает всё, что программа поставила в систему, - каждую часть её
 //! обычной функцией выключения:
 //!   - с правами администратора, одним окном (Windows - UAC, macOS - пароль):
-//!     политика Claude Desktop, защита от утечек, политика браузеров и
-//!     прежний killswitch;
+//!     защита от утечек, прежний killswitch, политика Claude Desktop и
+//!     политика браузеров;
 //!   - без прав: системная автонастройка прокси («Сайты во всех браузерах»),
 //!     переменные прокси, открытие программы при входе, мост и задача его
 //!     автозапуска.
@@ -12,7 +12,10 @@
 //! Порядок важен. Сначала - то, что требует прав. Если человек отказал в
 //! окне или часть не снялась, остальное не трогаем: политика Claude и
 //! браузеров ведёт в мост, защита закрывает прямой выход, и без моста эти
-//! программы остались бы совсем без сети. Так же с переменными прокси: не
+//! программы остались бы совсем без сети. Внутри окна сначала снимаются
+//! защита и старая блокировка, политики - только если они снялись: иначе
+//! Claude Desktop без политики пошёл бы напрямую и упёрся в защиту (см.
+//! `admin_steps`). Так же с переменными прокси: не
 //! снялись - мост не останавливаем, иначе терминал и редактор кода остались
 //! бы без сети. «Сайты во всех браузерах» мост не держат: без моста браузеры
 //! не получают сценарий настройки и идут напрямую.
@@ -53,8 +56,11 @@ pub enum Part {
 }
 
 impl Part {
-    /// С правами администратора, одним окном.
-    const ADMIN: [Part; 4] = [Part::ClaudePolicy, Part::LeakGuard, Part::Browsers, Part::Killswitch];
+    /// С правами администратора, одним окном, по порядку: сначала то, что
+    /// закрывает прямой выход, потом политики, которые ведут в мост.
+    const ADMIN: [Part; 4] = [Part::LeakGuard, Part::Killswitch, Part::ClaudePolicy, Part::Browsers];
+    /// Закрывают прямой выход: пока они на месте, политики не снимаются.
+    const BLOCKERS: [Part; 2] = [Part::LeakGuard, Part::Killswitch];
     /// Без прав, до остановки моста.
     const BEFORE_STOP: [Part; 2] = [Part::SystemPac, Part::Env];
     /// Без прав, после проверки переменных, по порядку: мост
@@ -64,7 +70,7 @@ impl Part {
     /// Все без прав, по порядку.
     const USER: [Part; 5] = [Part::SystemPac, Part::Env, Part::Autostart, Part::Bridge, Part::Task];
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Part::ClaudePolicy => "claude_policy",
             Part::LeakGuard => "leak_guard",
@@ -175,6 +181,31 @@ pub(crate) enum Admin {
     Failed(String),
 }
 
+/// Политика оставлена: сначала должна сняться блокировка прямого выхода.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const KEPT_BEHIND_BLOCKER: &str =
+    "Оставлено: не снялась защита от утечек, без этой настройки приложение осталось бы без сети";
+
+/// Части окна прав по порядку (`Part::ADMIN`): защита от утечек и старая
+/// блокировка, потом политики Claude Desktop и браузеров. Блокировка не
+/// снялась - политики не трогаем: без них Claude Desktop и браузеры пошли бы
+/// напрямую и упёрлись в неё, а так ходят через мост, который остаётся
+/// работать. Итог по частям: None - без ошибки. Чистая логика для
+/// elevated-процесса (elevate.rs), сами выключения - в `off`. На macOS
+/// окно - одна команда оболочки с тем же порядком (`mac::shell`).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn admin_steps(parts: &[Part], mut off: impl FnMut(Part) -> Result<(), String>) -> Vec<(Part, Option<String>)> {
+    let mut blocked = false;
+    let mut out = Vec::new();
+    for part in Part::ADMIN.into_iter().filter(|p| parts.contains(p)) {
+        let blocker = Part::BLOCKERS.contains(&part);
+        let result = if blocker || !blocked { off(part) } else { Err(KEPT_BEHIND_BLOCKER.into()) };
+        blocked |= blocker && result.is_err();
+        out.push((part, result.err()));
+    }
+    out
+}
+
 /// Система, с которой работает отключение. Настоящая - `System`; в тестах -
 /// подмена, без единого системного вызова.
 pub(crate) trait Host {
@@ -237,8 +268,17 @@ pub(crate) fn run(host: &dyn Host) -> Report {
         report.cancelled = outcome == Admin::Cancelled;
         // Отказ в окне - ничего не менялось, перечитывать нечего.
         let after = (!report.cancelled).then(|| host.scan());
+        // Окно отработало, а защита или старая блокировка осталась -
+        // политики, которые тоже остались, не «не вышло», а оставлены: без
+        // них приложение упёрлось бы в блокировку (`admin_steps`).
+        let blocker_left = matches!(outcome, Admin::Ran(_))
+            && after.as_ref().is_some_and(|a| Part::BLOCKERS.iter().any(|b| admin.contains(b) && a.has(*b)));
         for part in admin {
             let left = after.as_ref().map_or(true, |a| a.has(part));
+            if left && blocker_left && !Part::BLOCKERS.contains(&part) {
+                report.steps.push(Step { part, state: StepState::Kept, error: None });
+                continue;
+            }
             let error = match (&outcome, &after) {
                 _ if !left => None,
                 (Admin::Cancelled, _) => None,
@@ -275,15 +315,20 @@ pub(crate) fn run(host: &dyn Host) -> Report {
     }
 
     // Отметка - до остановки моста: watchdog не должен поднять мост (и
-    // заново поставить задачу) посреди отключения. Не сохранилась -
-    // отключение всё равно идёт (в этом запуске программы отметка есть),
-    // окно скажет.
+    // заново поставить задачу) посреди отключения. В ней мост, задача и
+    // открытие при входе - пока как оставшиеся: закроют программу до второй
+    // записи - после перезапуска полоса скажет «не всё снято», а не
+    // «ничего не меняет». Не сохранилась - отключение всё равно идёт (в
+    // этом запуске программы отметка есть), окно скажет.
     report.off = true;
-    let mut saved = host.mark_off(&parts_in(&report, StepState::Done), &parts_in(&report, StepState::Failed));
+    let mut left = parts_in(&report, StepState::Failed);
+    left.extend(stop.iter().copied());
+    let mut saved = host.mark_off(&parts_in(&report, StepState::Done), &left);
     if !stop.is_empty() {
         turn_off_all(host, &stop, &mut report);
-        // Итог - в отметку. Первая запись уже держит мост остановленным,
-        // так что ошибка здесь важна, только если не вышло и тогда.
+        // Итог - в отметку. Первая запись уже держит мост остановленным (и
+        // честно считает его оставшимся), так что ошибка здесь важна, только
+        // если не вышло и тогда.
         let again = host.mark_off(&parts_in(&report, StepState::Done), &parts_in(&report, StepState::Failed));
         if saved.is_err() {
             saved = again;
@@ -438,8 +483,40 @@ fn state() -> RestoreState {
     let mut state = store().state();
     if state.off {
         state.shortcuts = proxy_shortcuts();
+        // Отметка помнит итог последнего отключения, а система могла
+        // измениться и без нас: переменные включили в «Приложениях», задачу
+        // поставила старая версия программы, программу закрыли посреди
+        // отключения. Что видно дёшево - в оставшееся (только для показа, в
+        // файл не пишется): полоса не скажет «ничего не меняет», когда это
+        // неправда, а «Снять остатки» это снимет.
+        for part in still_on() {
+            if !state.left.contains(&part) {
+                state.left.push(part);
+                state.removed.retain(|p| *p != part);
+            }
+        }
     }
     state
+}
+
+/// Что из частей без прав сейчас включено (дешёвые признаки, без окна прав
+/// и без перечитывания политик).
+fn still_on() -> Vec<Part> {
+    let settings = crate::settings::load();
+    let mut on = Vec::new();
+    if env_on_bridge() || settings.env_paused || settings.proxy_env_ours {
+        on.push(Part::Env);
+    }
+    if APP.get().is_some_and(|app| crate::autostart::get(app).is_ok_and(|s| s.enabled)) {
+        on.push(Part::Autostart);
+    }
+    if crate::shim::port_alive() {
+        on.push(Part::Bridge);
+    }
+    if crate::tasks::is_registered() || legacy_autostart().is_some() {
+        on.push(Part::Task);
+    }
+    on
 }
 
 fn emit() {
@@ -586,6 +663,18 @@ impl Host for System {
             // Намерение в настройках - вслед за фактом.
             let _ = crate::settings::set_killswitch(false);
         }
+        // Режим «Сайты только в выбранных браузерах» держится на их политиках.
+        // Политик не осталось - и режима нет: иначе «Включить снова» решит,
+        // что браузеры уже настроены, и не тронет их.
+        if plan.parts.contains(&Part::Browsers) && crate::settings::load().sites_scope_selected {
+            let pac_left = BROWSERS.iter().any(|d| {
+                crate::browser_policy::status(d)
+                    .map_or(true, |st| st.configured && st.server == crate::browser_policy::PAC_SERVER)
+            });
+            if !pac_left {
+                let _ = crate::settings::set_sites_scope_selected(false);
+            }
+        }
         outcome
     }
 
@@ -656,8 +745,10 @@ fn admin_os(plan: &AdminPlan) -> Admin {
 /// у части - null или текст ошибки.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn parse_elevated(payload: &str) -> Result<Vec<(Part, String)>, String> {
-    let v: serde_json::Value =
-        serde_json::from_str(payload.trim()).map_err(|e| format!("Некорректный ответ операции: {e}"))?;
+    let v: serde_json::Value = serde_json::from_str(payload.trim()).map_err(|e| {
+        tracing::warn!("вернуть как было: итог операции с правами не разобран: {e}");
+        "Операция не вернула итог. Нажмите «Отключить» ещё раз: программа проверит, что снято".to_string()
+    })?;
     if v["ok"] != true {
         return Err(v["error"].as_str().unwrap_or("Не удалось выполнить с правами администратора").to_string());
     }
@@ -714,12 +805,13 @@ mod mac {
         let disable = |tag: &str, script: &str, arg: &str| {
             format!("/usr/bin/printf '{tag} '; /bin/echo {} | /usr/bin/base64 -D | /bin/sh -s -- Disable{arg}; /bin/echo; ", b64(script))
         };
+        // Порядок - как `Part::ADMIN`: сначала защита, потом политики.
         let mut shell = String::new();
-        if plan.parts.contains(&Part::ClaudePolicy) {
-            shell.push_str(&disable(Part::ClaudePolicy.name(), POLICY, ""));
-        }
         if plan.parts.contains(&Part::LeakGuard) {
             shell.push_str(&disable(Part::LeakGuard.name(), GUARD, ""));
+        }
+        if plan.parts.contains(&Part::ClaudePolicy) {
+            shell.push_str(&disable(Part::ClaudePolicy.name(), POLICY, ""));
         }
         if plan.parts.contains(&Part::Browsers) {
             for domain in plan.browsers.iter().filter(|d| BROWSERS.contains(&d.as_str())) {
@@ -883,10 +975,10 @@ mod tests {
     }
 
     const ALL: [Part; 9] = [
-        Part::ClaudePolicy,
         Part::LeakGuard,
-        Part::Browsers,
         Part::Killswitch,
+        Part::ClaudePolicy,
+        Part::Browsers,
         Part::SystemPac,
         Part::Env,
         Part::Autostart,
@@ -920,7 +1012,12 @@ mod tests {
         assert_eq!(plans[0].browsers, ["com.google.Chrome"]);
         assert!(r.claude_running);
         let marks = fake.marks.borrow();
-        assert_eq!(marks[0].0, [Part::ClaudePolicy, Part::LeakGuard, Part::Browsers, Part::Killswitch, Part::SystemPac, Part::Env]);
+        assert_eq!(marks[0].0, [Part::LeakGuard, Part::Killswitch, Part::ClaudePolicy, Part::Browsers, Part::SystemPac, Part::Env]);
+        assert_eq!(
+            marks[0].1,
+            [Part::Autostart, Part::Bridge, Part::Task],
+            "до остановки моста он, задача и открытие при входе в отметке - как оставшиеся"
+        );
         assert_eq!(marks.last().unwrap(), &(ALL.to_vec(), Vec::new()), "в отметке итог: снято всё");
     }
 
@@ -933,8 +1030,8 @@ mod tests {
         assert_eq!(
             states(&r),
             [
-                (Part::ClaudePolicy, StepState::Failed),
                 (Part::LeakGuard, StepState::Failed),
+                (Part::ClaudePolicy, StepState::Failed),
                 (Part::Env, StepState::Kept),
                 (Part::Bridge, StepState::Kept),
                 (Part::Task, StepState::Kept),
@@ -946,21 +1043,80 @@ mod tests {
 
     #[test]
     fn part_left_after_the_window_blocks_the_rest_with_its_reason() {
+        // Защита не снялась - окно не трогает политику Claude (admin_steps):
+        // она оставлена, а не «не вышло», мост работает дальше.
         let mut fake = Fake::with(&[Part::ClaudePolicy, Part::LeakGuard, Part::Bridge]);
-        fake.admin = Some(Admin::Ran(vec![(Part::LeakGuard, "Не удалось снять правила брандмауэра.".into())]));
-        fake.admin_keeps = vec![Part::LeakGuard];
+        fake.admin = Some(Admin::Ran(vec![
+            (Part::LeakGuard, "Не удалось снять правила брандмауэра.".into()),
+            (Part::ClaudePolicy, KEPT_BEHIND_BLOCKER.into()),
+        ]));
+        fake.admin_keeps = vec![Part::LeakGuard, Part::ClaudePolicy];
         let r = run(&fake);
         assert!(!r.cancelled && !r.off);
         assert_eq!(
             states(&r),
             [
-                (Part::ClaudePolicy, StepState::Done),
                 (Part::LeakGuard, StepState::Failed),
+                (Part::ClaudePolicy, StepState::Kept),
                 (Part::Bridge, StepState::Kept),
             ]
         );
-        assert_eq!(r.steps[1].error.as_deref(), Some("Не удалось снять правила брандмауэра."));
+        assert_eq!(r.steps[0].error.as_deref(), Some("Не удалось снять правила брандмауэра."));
+        assert_eq!(r.steps[1].error, None);
         assert!(!fake.log().contains(&"mark".to_string()));
+
+        // Политика всё же снялась (macOS: скрипты не ждут друг друга) - так и
+        // сказано, остальное всё равно стоит.
+        let mut fake = Fake::with(&[Part::ClaudePolicy, Part::LeakGuard, Part::Bridge]);
+        fake.admin = Some(Admin::Ran(vec![(Part::LeakGuard, "x".into())]));
+        fake.admin_keeps = vec![Part::LeakGuard];
+        let r = run(&fake);
+        assert!(!r.off);
+        assert_eq!(
+            states(&r),
+            [(Part::LeakGuard, StepState::Failed), (Part::ClaudePolicy, StepState::Done), (Part::Bridge, StepState::Kept)]
+        );
+    }
+
+    #[test]
+    fn one_window_removes_blockers_first_and_keeps_policies_behind_them() {
+        let all = [Part::ClaudePolicy, Part::Browsers, Part::LeakGuard, Part::Killswitch];
+        let mut calls = Vec::new();
+        let steps = admin_steps(&all, |p| {
+            calls.push(p);
+            Ok(())
+        });
+        assert_eq!(calls, [Part::LeakGuard, Part::Killswitch, Part::ClaudePolicy, Part::Browsers]);
+        assert!(steps.iter().all(|(_, e)| e.is_none()));
+
+        // Защита не снялась: политики не трогаются, по ним - почему.
+        let mut calls = Vec::new();
+        let steps = admin_steps(&all, |p| {
+            calls.push(p);
+            if p == Part::LeakGuard { Err("брандмауэр".into()) } else { Ok(()) }
+        });
+        assert_eq!(calls, [Part::LeakGuard, Part::Killswitch], "старую блокировку всё равно снимаем");
+        assert_eq!(
+            steps,
+            [
+                (Part::LeakGuard, Some("брандмауэр".to_string())),
+                (Part::Killswitch, None),
+                (Part::ClaudePolicy, Some(KEPT_BEHIND_BLOCKER.to_string())),
+                (Part::Browsers, Some(KEPT_BEHIND_BLOCKER.to_string())),
+            ]
+        );
+
+        // Старая блокировка не снялась - то же. Без блокировок - сразу политики.
+        let steps = admin_steps(&[Part::Killswitch, Part::ClaudePolicy], |p| {
+            if p == Part::Killswitch { Err("x".into()) } else { Ok(()) }
+        });
+        assert_eq!(steps[1], (Part::ClaudePolicy, Some(KEPT_BEHIND_BLOCKER.to_string())));
+        let mut calls = Vec::new();
+        admin_steps(&[Part::Browsers, Part::ClaudePolicy], |p| {
+            calls.push(p);
+            Ok(())
+        });
+        assert_eq!(calls, [Part::ClaudePolicy, Part::Browsers]);
     }
 
     #[test]
@@ -970,8 +1126,9 @@ mod tests {
         fake.read_errors = vec![(Part::ClaudePolicy, "Запись владения политикой Claude повреждена".into())];
         let r = run(&fake);
         assert!(!r.off && !r.cancelled);
-        assert_eq!(r.steps[0].error.as_deref(), Some("Запись владения политикой Claude повреждена"));
-        assert_eq!(r.steps[1].error.as_deref(), Some("Не удалось запросить права администратора: нет файла"));
+        assert_eq!(states(&r), [(Part::LeakGuard, StepState::Failed), (Part::ClaudePolicy, StepState::Failed)]);
+        assert_eq!(r.steps[0].error.as_deref(), Some("Не удалось запросить права администратора: нет файла"));
+        assert_eq!(r.steps[1].error.as_deref(), Some("Запись владения политикой Claude повреждена"));
 
         // Окно отработало без ошибки, а часть осталась - общий текст.
         let mut fake = Fake::with(&[Part::LeakGuard]);
@@ -1039,7 +1196,7 @@ mod tests {
         assert_eq!(
             *fake.marks.borrow(),
             [
-                (vec![Part::Env], vec![Part::SystemPac]),
+                (vec![Part::Env], vec![Part::SystemPac, Part::Bridge, Part::Task]),
                 (vec![Part::Env, Part::Bridge], vec![Part::SystemPac, Part::Task]),
             ],
             "в отметке - что осталось: полоса и «Настройки» скажут после перезапуска"
@@ -1203,7 +1360,9 @@ mod tests {
             parse_elevated(r#"{"ok":false,"status":null,"error":"Нужны права администратора."}"#).unwrap_err(),
             "Нужны права администратора."
         );
-        assert!(parse_elevated("not json").is_err());
+        let broken = parse_elevated("not json").unwrap_err();
+        assert!(broken.starts_with("Операция не вернула итог"), "{broken}");
+        assert!(!broken.is_ascii() && !broken.contains("line"), "без английского текста разбора: {broken}");
     }
 
     #[test]
@@ -1221,6 +1380,9 @@ mod tests {
         for tag in ["'claude_policy '", "'leak_guard '", "'browsers '"] {
             assert!(shell.contains(tag), "{tag}");
         }
+        let at = |tag: &str| shell.find(tag).unwrap();
+        assert!(at("'leak_guard '") < at("'claude_policy '"), "сначала защита, потом политика");
+        assert!(at("'claude_policy '") < at("'browsers '"));
         let only_guard = mac::shell(&AdminPlan { parts: vec![Part::LeakGuard], browsers: Vec::new() });
         assert_eq!(only_guard.matches("Disable").count(), 1);
     }

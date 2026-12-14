@@ -246,32 +246,43 @@ fn perform(request: &Request, admin: bool) -> Result<serde_json::Value, String> 
             if !admin {
                 return Err("Нужны права администратора.".into());
             }
-            // Сбой одной части не мешает остальным. Итог по частям: null -
-            // без ошибки; вызывающий всё равно перечитывает состояние сам.
-            let part = |r: Result<(), String>| r.err().map_or(serde_json::Value::Null, serde_json::Value::String);
-            let mut out = serde_json::Map::new();
-            if *claude_policy {
-                let r = with_mutex(
+            // Порядок и пропуски - restore::admin_steps: сначала защита и
+            // старая блокировка, политики - только если они снялись. Итог по
+            // частям: null - без ошибки; вызывающий всё равно перечитывает
+            // состояние сам.
+            use crate::restore::Part;
+            let mut parts = Vec::new();
+            for (on, part) in [
+                (*leak_guard, Part::LeakGuard),
+                (*killswitch, Part::Killswitch),
+                (*claude_policy, Part::ClaudePolicy),
+                (!browsers.is_empty(), Part::Browsers),
+            ] {
+                if on {
+                    parts.push(part);
+                }
+            }
+            let steps = crate::restore::admin_steps(&parts, |part| match part {
+                Part::LeakGuard => crate::leak_guard::apply_elevated("", &[]).map(|_| ()),
+                Part::Killswitch => crate::firewall::apply_elevated(&[]),
+                Part::ClaudePolicy => with_mutex(
                     "Global\\ClodHelper.ClaudeProxyPolicy",
                     "Другая операция с политикой Claude ещё выполняется.",
                     || crate::claude_policy::apply(&crate::win::HiveStore::machine(), "Disable"),
-                );
-                out.insert("claude_policy".into(), part(r.map(|_| ())));
-            }
-            if *leak_guard {
-                out.insert("leak_guard".into(), part(crate::leak_guard::apply_elevated("", &[]).map(|_| ())));
-            }
-            if !browsers.is_empty() {
-                let r = with_mutex(
+                )
+                .map(|_| ()),
+                Part::Browsers => with_mutex(
                     "Global\\ClodHelper.BrowserProxyPolicy",
                     "Другая операция с политикой браузера ещё выполняется.",
                     || crate::browser_policy::apply(&crate::win::HiveStore::machine(), &[], browsers, ""),
-                );
-                out.insert("browsers".into(), part(r.map(|_| ())));
-            }
-            if *killswitch {
-                out.insert("killswitch".into(), part(crate::firewall::apply_elevated(&[])));
-            }
+                )
+                .map(|_| ()),
+                _ => Ok(()),
+            });
+            let out: serde_json::Map<String, serde_json::Value> = steps
+                .into_iter()
+                .map(|(part, error)| (part.name().to_string(), error.map_or(serde_json::Value::Null, serde_json::Value::String)))
+                .collect();
             Ok(serde_json::Value::Object(out))
         }
     }
