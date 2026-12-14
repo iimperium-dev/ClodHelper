@@ -9,6 +9,7 @@ import { openCheckSteps } from "../components/CheckSteps";
 import { Button } from "../components/Button";
 import { UpdateBanner } from "../components/UpdateBanner";
 import { SettingsTransfer } from "../components/SettingsTransfer";
+import { RestoreCard } from "../components/RestoreCard";
 import { useStatus } from "../lib/status";
 import { autostartGet, autostartSet, bridgeTaskRegister, openLoginItems, openWindowsSecurity } from "../lib/api";
 import { fadeInUp, staggerContainer } from "../lib/motion";
@@ -221,6 +222,11 @@ export function Settings() {
       {/* ── Перенос на другой компьютер: редкое действие, внизу ── */}
       <motion.div variants={fadeInUp}>
         <SettingsTransfer />
+      </motion.div>
+
+      {/* ── Отключить и вернуть как было: самое редкое, в самом низу ── */}
+      <motion.div variants={fadeInUp}>
+        <RestoreCard onDone={() => void load()} />
       </motion.div>
       <ReportDialog open={reportOpen} onClose={() => setReportOpen(false)} returnFocusTo={reportBtn} />
     </motion.div>

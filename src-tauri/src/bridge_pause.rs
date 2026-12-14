@@ -253,6 +253,12 @@ fn resume_now() -> Result<(), String> {
 /// автообновления моста - они проверяют `active()`).
 pub fn init(app: &AppHandle) {
     let _ = APP.set(app.clone());
+    // Программа отключена («Вернуть как было», restore::init - раньше):
+    // пауза не нужна, а её таймер запустил бы мост и включил программу.
+    if crate::restore::is_off() {
+        remove_file();
+        return;
+    }
     let Some(saved) = load_file() else { return };
     match restore_decision(&saved, now_ms(), boot_time()) {
         Restore::Keep { resume_at, since } => {

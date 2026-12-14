@@ -33,6 +33,7 @@ mod net_bypass;
 mod proxy;
 mod reach;
 mod regval;
+mod restore;
 mod settings;
 mod settings_transfer;
 mod shim;
@@ -320,6 +321,9 @@ pub fn run() {
             shop::shop_remember,
             shop::shop_meta_get,
             shop::shop_renew,
+            // «Отключить и вернуть как было»
+            restore::restore_state,
+            restore::restore_run,
         ])
         .setup(|app| {
             // PATH из login-шелла - в фоне; запуски node/npm ждут его барьер.
@@ -347,6 +351,10 @@ pub fn run() {
                 app.handle(),
                 commands::resolve_resource(app.handle(), shim::BRIDGE_EXE).ok(),
             );
+            // Программу отключили кнопкой «Вернуть как было» - мост не
+            // поднимать, пока человек не включит её снова (и пауза моста
+            // тоже: её таймер запустил бы мост).
+            restore::init(app.handle());
             // Пауза моста с прошлого запуска - до watchdog и автообновления
             // моста: они не должны поднять мост на паузе.
             bridge_pause::init(app.handle());
@@ -354,14 +362,18 @@ pub fn run() {
 
             // Миграция старых установок: .vbs в Startup → задача Планировщика
             // с автоперезапуском. Фоново - PS-вызовы медленные, UI не ждёт.
-            std::thread::spawn(tasks::migrate_from_startup_vbs);
+            if !restore::is_off() {
+                std::thread::spawn(tasks::migrate_from_startup_vbs);
+            }
             // Ярлыки Claude Desktop прежних версий запускали powershell.exe.
             #[cfg(target_os = "windows")]
             std::thread::spawn(apps::migrate_claude_shortcuts);
 
             // Мост обновляется вместе с приложением: встроенный новее
             // установленного - тихо заменить (перезапуск моста ~1 с).
-            {
+            // Отключённую программу не трогаем: перезапуск моста включил бы
+            // её снова (задача могла остаться, если её не удалось снять).
+            if !restore::is_off() {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     commands::auto_update_bridge(handle).await;
