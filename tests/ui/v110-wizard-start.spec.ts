@@ -369,7 +369,7 @@ test("мастер: список - первый основной, остальн
   await openWizard(page);
   // Поле ввода при вставке меняет переводы строк на пробелы.
   await page.getByLabel("Строка прокси").fill(`${PROXY} 1.2.3.5:8000:u2:p2 1.2.3.6:8000:u3:p3`);
-  const result = page.locator("#wizard-proxy-result");
+  const result = page.locator("#wizard-proxy-parsed");
   await expect(result.getByText("185.68.187.138")).toBeVisible();
   await expect(result.getByText("user", { exact: true })).toBeVisible();
   await expect(page.getByText("Формат неоднозначный")).toHaveCount(0);
@@ -398,7 +398,7 @@ test("мастер: галочку «запасные» сняли - пул не
 test("мастер: две строки «ip:port» - два прокси, не логин с паролем", async ({ page }) => {
   await openWizard(page);
   await page.getByLabel("Строка прокси").fill("1.2.3.4:8000 1.2.3.5:8000");
-  const result = page.locator("#wizard-proxy-result");
+  const result = page.locator("#wizard-proxy-parsed");
   await expect(result.getByText("1.2.3.4")).toBeVisible();
   await expect(result.getByText("Логин")).toHaveCount(0);
   await expect(page.getByText("Формат неоднозначный")).toHaveCount(0);
@@ -422,7 +422,7 @@ test("мастер: вставка списка из буфера (перево�
   await input.focus();
   await page.keyboard.press("Control+V");
   await expect(input).toHaveValue("IP: 185.68.187.138 Порт: 8000 Логин: user Пароль: pass");
-  await expect(page.locator("#wizard-proxy-result").getByText("185.68.187.138")).toBeVisible();
+  await expect(page.locator("#wizard-proxy-parsed").getByText("185.68.187.138")).toBeVisible();
   await expect(page.getByText("Финляндия")).toBeVisible();
 });
 

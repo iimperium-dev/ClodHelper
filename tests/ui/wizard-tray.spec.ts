@@ -111,11 +111,14 @@ async function noScroll(page: Page) {
   const m = await page.evaluate(() => {
     const main = document.querySelector("main")!;
     const footer = document.querySelector("main .sticky")!.getBoundingClientRect();
-    const sw = [...document.querySelectorAll('main [role="switch"]')].at(-1)!.closest("li")!.getBoundingClientRect();
-    return { sh: main.scrollHeight, ch: main.clientHeight, gap: footer.top - sw.bottom };
+    // Последний блок содержимого шага (над подвалом) не уходит под подвал.
+    const step = document.querySelector("main .wizard-enter")!;
+    const last = [...step.children].filter((e) => !e.classList.contains("sticky") && e.getBoundingClientRect().height > 0).at(-1)!;
+    return { sh: main.scrollHeight, ch: main.clientHeight, gap: footer.top - last.getBoundingClientRect().bottom };
   });
   expect(m.sh).toBeLessThanOrEqual(m.ch);
-  expect(m.gap).toBeGreaterThanOrEqual(6);
+  // Нижний блок стоит прямо над подвалом (распорка отодвигает его вниз), отступ 12 px держит сам подвал.
+  expect(m.gap).toBeGreaterThanOrEqual(0);
 }
 
 for (const [name, q] of [["macOS", ""], ["Windows", "&platform=win"]] as const) {
@@ -135,8 +138,8 @@ for (const [name, q] of [["macOS", ""], ["Windows", "&platform=win"]] as const) 
 }
 
 // Проверка не прошла (прокси молчит, неверный пароль) или прокси в России:
-// причина, «Другой прокси» и переключатели помещаются без прокрутки, а
-// переключатели не уходят под подвал.
+// причина, «Другой прокси» и строка «Автообновление и отчёты» помещаются без
+// прокрутки, а строка не уходит под подвал.
 for (const [name, q, heading] of [
   ["прокси молчит", "&platform=win&wizfail", "Прокси не прошёл проверку"],
   ["неверный пароль", "&platform=win&wizfail=auth", "Прокси не прошёл проверку"],
@@ -182,7 +185,6 @@ test("Windows: «Закреплено» изумрудного цвета", asyn
   await page.getByRole("button", { name: "Закрепить значок" }).click();
   const done = page.getByRole("button", { name: "Закреплено" });
   await expect(done).toBeVisible();
-  const c = await done.evaluate((el) => getComputedStyle(el).color);
   const emerald = await page.evaluate(() => {
     const s = document.createElement("span");
     s.style.color = "var(--color-vb-emerald)";
@@ -191,7 +193,8 @@ test("Windows: «Закреплено» изумрудного цвета", asyn
     s.remove();
     return v;
   });
-  expect(c).toBe(emerald);
+  // Цвет меняется плавно (160 мс) - ждём конца перехода.
+  await expect.poll(() => done.evaluate((el) => getComputedStyle(el).color)).toBe(emerald);
 });
 
 test("?pinfail и ?pinmissing: в обоих подсказках значок стрелки", async ({ page }) => {

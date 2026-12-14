@@ -29,19 +29,29 @@ async function openReport(page: Page, query = "") {
   return { btn, dialog };
 }
 
-test("мастер: три переключателя включены и записаны, выключение пишется", async ({ page }) => {
+test("мастер: три переключателя в листе, включены и записаны, выключение пишется", async ({ page }) => {
   await page.goto("/mock.html?still&fresh&platform=win");
   await page.getByLabel("Строка прокси").fill("185.68.187.138:8000:user:pass");
   await page.getByRole("button", { name: "Дальше" }).click();
   await page.getByRole("button", { name: "Пропустить" }).click({ timeout: 10_000 });
   await expect(page.getByRole("heading", { name: "Clod Helper готов" })).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByRole("button", { name: "Открыть Clod Helper" })).toBeFocused();
+  // Переключатели - в листе за строкой «Автообновление и отчёты».
+  await page.getByRole("button", { name: "Автообновление и отчёты" }).click();
   for (const n of ["Обновлять автоматически", "Отправлять отчёты об ошибках", "Отправлять анонимную статистику"]) {
     await expect(page.getByRole("switch", { name: n })).toHaveAttribute("aria-checked", "true");
   }
   expect(await privacy(page)).toEqual({ auto_update: true, crash_reports: true, usage_stats: true });
-  await expect(page.getByRole("button", { name: "Открыть Clod Helper" })).toBeFocused();
   await page.getByRole("switch", { name: "Отправлять отчёты об ошибках" }).click();
   expect(await privacy(page)).toEqual({ auto_update: true, crash_reports: false, usage_stats: true });
+  // Сводка: отчёты ещё уходят (статистика включена).
+  await expect(page.getByRole("button", { name: "Автообновление и отчёты" })).toHaveAccessibleDescription(
+    "обновляется сама, отчёты отправляются",
+  );
+  await page.getByRole("switch", { name: "Отправлять анонимную статистику" }).click();
+  await expect(page.getByRole("button", { name: "Автообновление и отчёты" })).toHaveAccessibleDescription(
+    "обновляется сама, отчёты выключены",
+  );
 });
 
 test("настройки: группы по порядку, обновление и отчёты в одном блоке", async ({ page }) => {
@@ -163,23 +173,40 @@ test("ошибка интерфейса уходит в отчёт", async ({ pa
     .toContainEqual(expect.stringContaining("тестовая ошибка интерфейса"));
 });
 
-test("мастер на 700x580: все три переключателя и кнопка видны без прокрутки", async ({ page }) => {
-  await page.setViewportSize({ width: 700, height: 580 });
-  await page.goto("/mock.html?still&fresh&platform=win");
-  await page.getByLabel("Строка прокси").fill("185.68.187.138:8000:user:pass");
-  await page.getByRole("button", { name: "Дальше" }).click();
-  await page.getByRole("button", { name: "Пропустить" }).click({ timeout: 10_000 });
-  await expect(page.getByRole("heading", { name: "Clod Helper готов" })).toBeVisible({ timeout: 10_000 });
-  for (const n of ["Обновлять автоматически", "Отправлять отчёты об ошибках", "Отправлять анонимную статистику"]) {
-    await expect(page.getByRole("switch", { name: n })).toBeInViewport({ ratio: 1 });
-  }
-  const open = page.getByRole("button", { name: "Открыть Clod Helper" });
-  await expect(open).toBeInViewport({ ratio: 1 });
-  // Третий переключатель не прячется под панелью с кнопкой.
-  const last = (await page.getByRole("switch", { name: "Отправлять анонимную статистику" }).boundingBox())!;
-  const btn = (await open.boundingBox())!;
-  expect(last.y + last.height).toBeLessThan(btn.y);
-});
+for (const [w, h] of [
+  [700, 580],
+  [600, 520],
+] as const) {
+  test(`мастер на ${w}x${h}: лист «Автообновление и отчёты» целиком в окне, без прокрутки`, async ({ page }) => {
+    await page.setViewportSize({ width: w, height: h });
+    await page.goto("/mock.html?still&fresh&platform=win");
+    await page.getByLabel("Строка прокси").fill("185.68.187.138:8000:user:pass");
+    await page.getByRole("button", { name: "Дальше" }).click();
+    await page.getByRole("button", { name: "Пропустить" }).click({ timeout: 10_000 });
+    await expect(page.getByRole("heading", { name: "Clod Helper готов" })).toBeVisible({ timeout: 10_000 });
+    const peek = page.getByRole("button", { name: "Автообновление и отчёты" });
+    await expect(peek).toBeInViewport({ ratio: 1 });
+    await peek.click();
+    await expect(peek).toHaveAttribute("aria-expanded", "true");
+    const sheet = page.getByRole("group", { name: "Автообновление и отчёты" });
+    await expect(sheet).toBeVisible();
+    for (const n of ["Обновлять автоматически", "Отправлять отчёты об ошибках", "Отправлять анонимную статистику"]) {
+      await expect(sheet.getByRole("switch", { name: n })).toBeInViewport({ ratio: 1 });
+    }
+    const open = page.getByRole("button", { name: "Открыть Clod Helper" });
+    await expect(open).toBeInViewport({ ratio: 1 });
+    // Лист растёт вверх от строки и ничего не сдвигает: прокрутки нет, кнопка на месте.
+    await page.waitForTimeout(400);
+    const box = (await sheet.boundingBox())!;
+    const btn = (await peek.boundingBox())!;
+    expect(box.y + box.height).toBeLessThan(btn.y);
+    expect(await page.evaluate(() => document.querySelector("main")!.scrollHeight <= document.querySelector("main")!.clientHeight)).toBe(true);
+    // Щелчок мимо закрывает лист.
+    await page.mouse.click(w - 10, 60);
+    await expect(sheet).toHaveCount(0);
+    await expect(peek).toHaveAttribute("aria-expanded", "false");
+  });
+}
 
 test("отчёт: лимит 2000 символов и счётчик после 1600", async ({ page }) => {
   const { dialog } = await openReport(page);
@@ -223,6 +250,7 @@ test("мастер: первые шаги не пишут переключате
   await expect.poll(() => noticeSeen(page)).toBe(true);
   expect((await writes(page)).map((w) => w.key).sort()).toEqual(["auto_update", "crash_reports", "usage_stats"]);
   // Выбор человека пишется при каждом щелчке.
+  await page.getByRole("button", { name: "Автообновление и отчёты" }).click();
   await page.getByRole("switch", { name: "Отправлять анонимную статистику" }).click();
   expect((await writes(page)).at(-1)).toEqual({ key: "usage_stats", on: false });
 });
@@ -339,6 +367,10 @@ test("мастер не перезаписывает выбор, который 
   await page.getByRole("button", { name: "Дальше" }).click();
   await page.getByRole("button", { name: "Пропустить" }).click({ timeout: 10_000 });
   await expect(page.getByRole("heading", { name: "Clod Helper готов" })).toBeVisible({ timeout: 15_000 });
+  // Сводка в свёрнутом виде говорит правду: отчёты включены, статистика - нет.
+  const peek = page.getByRole("button", { name: "Автообновление и отчёты" });
+  await expect(peek).toHaveAccessibleDescription("обновляется сама, отчёты отправляются");
+  await peek.click();
   await expect(page.getByRole("switch", { name: "Отправлять анонимную статистику" })).toHaveAttribute("aria-checked", "false");
   await page.waitForTimeout(1800);
   expect(await writes(page)).toEqual([]);

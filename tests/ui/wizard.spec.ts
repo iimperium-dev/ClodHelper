@@ -22,7 +22,7 @@ async function openWizard(page: Page, query = "") {
 const privacy = (page: Page) => page.evaluate(() => (window as unknown as { __privacy: () => Record<string, boolean> }).__privacy());
 const autoUpdate = (page: Page) => page.evaluate(() => (window as unknown as { __autoUpdate: () => boolean | null }).__autoUpdate());
 
-test("мастер: прокси, выбор, готово - три переключателя включены по умолчанию", async ({ page }) => {
+test("мастер: прокси, выбор, готово - три переключателя в строке «Автообновление и отчёты», включены по умолчанию", async ({ page }) => {
   const errors = collectErrors(page);
   await openWizard(page);
   await expect(page.getByText("Шаг 1 из 3")).toBeVisible();
@@ -49,8 +49,16 @@ test("мастер: прокси, выбор, готово - три перекл
   const open = page.getByRole("button", { name: "Открыть Clod Helper" });
   await expect(open).toBeFocused();
 
-  // Автообновление: включено и уже записано при старте установки.
+  // Переключатели спрятаны в одну строку со сводкой: всё включено.
+  const peek = page.getByRole("button", { name: "Автообновление и отчёты" });
+  await expect(peek).toHaveAttribute("aria-expanded", "false");
+  await expect(peek).toHaveAccessibleDescription("обновляется сама, отчёты отправляются");
+  await expect(page.getByRole("switch")).toHaveCount(0);
+  await peek.click();
+  // Открыли - фокус на первом переключателе.
   const sw = page.getByRole("switch", { name: "Обновлять автоматически" });
+  await expect(sw).toBeFocused();
+  // Автообновление: включено и уже записано при старте установки.
   await expect(sw).toHaveAttribute("aria-checked", "true");
   expect(await autoUpdate(page)).toBe(true);
   await sw.click();
@@ -64,6 +72,11 @@ test("мастер: прокси, выбор, готово - три перекл
   await stats.click();
   await expect(stats).toHaveAttribute("aria-checked", "false");
   expect(await privacy(page)).toEqual({ auto_update: false, crash_reports: true, usage_stats: false });
+  // Esc закрывает лист, фокус - обратно на строку, сводка обновилась.
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("switch")).toHaveCount(0);
+  await expect(peek).toBeFocused();
+  await expect(peek).toHaveAccessibleDescription("обновление вручную, отчёты отправляются");
 
   await open.click();
   await expect(page.getByRole("heading", { name: "Вставьте прокси" })).toHaveCount(0);

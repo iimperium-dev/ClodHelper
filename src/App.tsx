@@ -30,6 +30,7 @@ import { SHOP_KEY_EVENT } from "./lib/shopClaim";
 import { addBackups } from "./lib/wizardProxy";
 import { useWizardInstall } from "./lib/wizardInstall";
 import { NO_PICKS, type Outcome, type Picks } from "./lib/wizardChoices";
+import type { ChipGeo } from "./wizard/ui";
 import { REWIZARD_EVENT, askShowRestore, openRewizard, useSwitchedOff } from "./lib/restore";
 import { useTrayProxyIntent } from "./lib/trayIntent";
 import { listen } from "@tauri-apps/api/event";
@@ -227,6 +228,8 @@ function App() {
     usage_stats: true,
   });
   const [wizProxyUrl, setWizProxyUrl] = useState<string | null>(null);
+  // Страна и задержка из проверки на шаге прокси: фишка в строке шага 2-3.
+  const [wizChip, setWizChip] = useState<ChipGeo | null>(null);
   // Остальные прокси из вставленного в мастер списка: в пул после установки.
   const [wizBackups, setWizBackups] = useState<string[]>([]);
   // Какие запасные дописал прошлый проход мастера: после «Другой прокси»
@@ -495,9 +498,20 @@ function App() {
     content = (
       <>
         <div className="flex h-screen w-screen flex-col overflow-hidden">
-          <Titlebar bell={false} />
+          <Titlebar
+            bell={false}
+            title={
+              <>
+                Настройка <span className="font-medium text-vb-fg">Clod Helper</span>
+              </>
+            }
+          />
           <div className="min-h-0 flex-1">
-            <WizardShell step={step}>
+            {/* Проверка через мост не прошла - фишку со страной и задержкой не показываем. */}
+            <WizardShell
+              step={step}
+              chip={wizInstall.state.kind === "ok" && !wizInstall.state.result.test.ok ? null : wizChip}
+            >
               <PageBoundary>
               <Suspense fallback={<LoadingScreen label="Загружаю…" />}>
                 {step === "proxy" && (
@@ -524,8 +538,9 @@ function App() {
                           }
                         : undefined
                     }
-                    onNext={(url, backups) => {
+                    onNext={(url, backups, chip) => {
                       setWizProxyUrl(url);
+                      setWizChip(chip ?? null);
                       setWizBackups(backups);
                       installWith(url, backups);
                       setStep("apps");
@@ -551,6 +566,7 @@ function App() {
                     result={wizInstall.state.result}
                     outcomes={wizOutcomes}
                     proxyUrl={wizProxyUrl}
+                    chipShown={!!wizChip && wizInstall.state.result.test.ok}
                     onBack={() => toWizProxy(true)}
                     privacy={wizPrivacy}
                     onPrivacy={(key, on) => {

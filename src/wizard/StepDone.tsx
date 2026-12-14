@@ -1,20 +1,21 @@
 import { useEffect, useRef, useState } from "react";
-import { AlertTriangle, ArrowLeft, ArrowRight, Check, Globe, Loader2, RotateCw, SquareTerminal } from "lucide-react";
+import { AlertTriangle, ArrowRight, Globe, RotateCw, SquareTerminal } from "lucide-react";
 import { checkProxy, claudeReach, shimTest } from "../lib/api";
 import { causeOf } from "../lib/proxyCause";
 import { hostPort, loadGeoCache, saveGeoCache } from "../lib/proxyGeo";
 import { countryName } from "../lib/shopClaim";
 import { AppIcon } from "../components/AppTile";
-import { Button } from "../components/Button";
 import { CountryFlag } from "../components/CountryFlag";
-import { PrivacySwitches } from "../components/PrivacySwitches";
 import { useProgramIcons } from "../components/ProgramIcon";
 import { WizardFooter, WizardTitle } from "../components/WizardShell";
+import { PrivacyPeek } from "./PrivacyPeek";
 import { TrayLegend, TrayPicture, TrayPinControl, useTrayPin } from "./TrayHint";
 import { WizardReport } from "./WizardReport";
 import { useFailureCause } from "./failureCause";
+import { BackLink, DrawCheck, Spinner, WizButton, blockDelay, keepDash, rise } from "./ui";
 import { BROWSER_ID, type Outcome } from "../lib/wizardChoices";
 import type { AppView, PrivacyKey, ProxyCheckResult, ReachResult, ShimTestResult, WizardInstallResult } from "../lib/types";
+import { cn } from "../lib/cn";
 import { isMac, osName } from "../lib/platform";
 
 interface Props {
@@ -23,6 +24,8 @@ interface Props {
   outcomes: Outcome[];
   /** Прокси из первого шага: по нему ищем причину провала и страну выхода. */
   proxyUrl?: string | null;
+  /** Страна и задержка уже видны в строке шага (фишка): в строке здоровья страну не повторяем. */
+  chipShown?: boolean;
   /** Автообновление, отчёты и статистика: по умолчанию включены, человек может снять. */
   privacy: Record<PrivacyKey, boolean>;
   onPrivacy: (key: PrivacyKey, on: boolean) => void;
@@ -37,16 +40,19 @@ export const NOTHING_ON = "Ничего не включено. Включить 
 /*
   Шаг 3: коротко, что включено и что всё работает. «Работает» - по
   настоящей проверке через мост (wizard_install), а не по выбранным
-  переключателям. Прошла - строка «Прокси работает», флаг страны выхода и
-  открывается ли сайт Claude (claude_reach), IP не показываем; сайт не
-  открывается - причина строкой ниже. Не прошла - причина из проверки прокси
-  (proxies_ping) и «Другой прокси», «Проверить снова», «Сообщить о проблеме»;
-  ничего нового при этом не включалось (шаг выбора ждёт рабочий прокси).
-  Что не включилось на прошлом шаге - одной рамкой: где включить и
-  «Сообщить о проблеме». Здесь же - три тихих переключателя (автообновление,
-  отчёты, статистика). Окна 700x580 и 600x520 - без прокрутки.
+  переключателям. Прошла - галочки «Прокси работает» и «Сайт Claude
+  открывается» (claude_reach); страна выхода - в фишке строки шага, IP не
+  показываем; сайт не открывается - причина строкой ниже. Не прошла -
+  причина из проверки прокси (proxies_ping) и «Другой прокси», «Проверить
+  снова», «Сообщить о проблеме»; ничего нового при этом не включалось.
+  Что включено: до 4 программ - столбиком с заметкой справа, 5-6 - в две
+  колонки, больше - в три. Что не включилось - одной тихой рамкой.
+  Внизу, у подвала, - что будет дальше: автозапуск, значок у часов и
+  «Закрепить значок». Автообновление и отчёты - одна тихая строка в
+  подвале, переключатели - в листе по нажатию. 700x580 и 600x520 - без
+  прокрутки.
 */
-export function StepDone({ result, outcomes, proxyUrl, privacy, onPrivacy, onFinish, onBack }: Props) {
+export function StepDone({ result, outcomes, proxyUrl, chipShown, privacy, onPrivacy, onFinish, onBack }: Props) {
   const [test, setTest] = useState<ShimTestResult>(result.test);
   const [rechecking, setRechecking] = useState(false);
   // Каждая проверка заново ищет причину и заново спрашивает сайт Claude.
@@ -92,6 +98,8 @@ export function StepDone({ result, outcomes, proxyUrl, privacy, onPrivacy, onFin
       ? `Мастер: сайт Claude через прокси не открывается. ${reachText ?? ""}`
       : `Мастер: не включилось: ${missed.map((m) => `${m.name} - ${m.note}`).join("; ")}`;
   const browserLater = on.some((o) => o.id === BROWSER_ID && /перезапуск/.test(o.note));
+  // Сколько колонок у списка: заметки справа помещаются, только пока программ не больше четырёх.
+  const cols = on.length <= 4 ? 1 : on.length <= 6 ? 2 : 3;
 
   return (
     <>
@@ -99,95 +107,130 @@ export function StepDone({ result, outcomes, proxyUrl, privacy, onPrivacy, onFin
         {title}
       </WizardTitle>
 
-      {ok && <Health geo={geo} reach={reach} />}
+      {ok && <Health geo={chipShown ? null : geo} reach={reach} />}
       {/* Сначала строка здоровья, под ней - почему сайт Claude не открывается. */}
-      {reachText && <p className="mt-1 max-w-[62ch] text-[12px] leading-snug text-vb-silver-dim">{reachText}</p>}
+      {reachText && (
+        <p className="wz-fade mt-1 max-w-[62ch] pl-[23px] text-[12.5px] leading-snug text-vb-silver-dim">{reachText}</p>
+      )}
 
       {/* В узком окне (600x520) отступы плотнее: девять программ и рамка «Не включилось» без прокрутки. */}
-      <section aria-label="Что включено" className="mt-4 max-[639px]:mt-3">
+      <section aria-label="Что включено" className="mt-[22px] max-[639px]:mt-4">
         {on.length ? (
           <>
-            <p className="text-[12px] text-vb-silver-dim">
+            <p {...rise(blockDelay(1))} className="wz-in text-[12px] text-vb-silver-faint">
               {/* Проверка не прошла: включённое раньше заработает, когда заработает прокси. */}
               {ok ? "Через прокси идут" : "Включено, заработает с рабочим прокси"}
             </p>
-            {/* Строкой с переносом: девять программ занимают две строки и на 600x520. */}
-            <ul className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1.5">
-              {on.map((o) => (
-                <li key={o.id} className="flex min-w-0 max-w-full items-center gap-2 text-[13px] text-vb-fg">
-                  <ItemIcon o={o} icon={o.location ? (icons[o.location] ?? undefined) : undefined} />
-                  <span className="truncate">{o.name}</span>
-                </li>
-              ))}
+            <ul
+              className={cn(
+                "mt-1.5",
+                cols === 1 ? "flex flex-col" : cols === 2 ? "grid grid-cols-2 gap-x-6" : "grid grid-cols-3 gap-x-5",
+              )}
+            >
+              {on.map((o, i) => {
+                const note = cols === 1 && !(o.id === BROWSER_ID && browserLater) ? keepDash(o.note) : "";
+                return (
+                  <li
+                    key={o.id}
+                    {...rise(blockDelay(2 + i))}
+                    className="wz-in flex h-[30px] min-w-0 items-center gap-2.5 max-[639px]:h-[28px]"
+                  >
+                    <ItemIcon o={o} icon={o.location ? (icons[o.location] ?? undefined) : undefined} />
+                    <span title={cols > 1 ? o.name : undefined} className="truncate text-[13.5px] text-vb-fg">
+                      {o.name}
+                    </span>
+                    {note && (
+                      <span title={note} className="ml-auto min-w-0 truncate pl-4 text-[12px] text-vb-silver-faint">
+                        {note}
+                      </span>
+                    )}
+                  </li>
+                );
+              })}
             </ul>
             {browserLater && (
-              <p className="mt-1.5 text-[12px] text-vb-silver-dim">Выбранные браузеры подхватят прокси после перезапуска</p>
+              <p className="mt-1 text-[12px] text-vb-silver-dim">Выбранные браузеры подхватят прокси после перезапуска</p>
             )}
           </>
         ) : (
-          <p className="text-[13px] leading-relaxed text-vb-silver">{NOTHING_ON}</p>
+          <div {...rise(blockDelay(1))} className="wz-in flex flex-wrap items-center gap-x-3 gap-y-2">
+            <p className="text-[14px] leading-relaxed text-vb-silver">{NOTHING_ON}</p>
+            {!needOther && (
+              <WizButton size="sm" variant="secondary" onClick={() => onFinish("apps")}>
+                Открыть «Приложения»
+              </WizButton>
+            )}
+          </div>
         )}
         {missed.length > 0 && (
           <Missed missed={missed} onOpen={onFinish} report={needOther ? null : reportText.trim()} />
         )}
       </section>
 
+      {/* Что будет дальше - внизу, у подвала. */}
+      <div aria-hidden className="min-h-5 flex-1 max-[639px]:min-h-3" />
+
       {/* Не вышло - экран о причине: значок в трее покажем, когда всё заработает. */}
-      {!needOther && (
-        <div className="mt-4 flex items-center gap-3 border-t border-vb-border/60 pt-3 max-[639px]:mt-2.5 max-[639px]:pt-2">
-          <div className="min-w-0 flex-1 text-[13px] leading-snug text-vb-silver">
-            Clod Helper включается сам при входе в {osName}
-            {/* В узком окне (600 px) - только эта строка: «Готово» без прокрутки. */}
-            <div className="max-[639px]:hidden">
+      {!needOther ? (
+        <div {...rise(blockDelay(3 + on.length))} className="wz-in border-t border-vb-border/62 pt-3.5 max-[639px]:pt-2.5">
+          <div className="flex items-start gap-5">
+            <div className="min-w-0 flex-1">
+              <p className="text-[13px] leading-[18px] text-vb-silver">Clod Helper включается сам при входе в {osName}</p>
               <TrayLegend />
             </div>
+            {/* macOS: рисунок строки меню - справа от текста. В узком окне (600 px) рисунка нет. */}
+            {isMac && (
+              <div className="shrink-0 pt-0.5 max-[639px]:hidden">
+                <TrayPicture mac />
+              </div>
+            )}
           </div>
-          <div className="shrink-0 max-[639px]:hidden">
-            <TrayPicture mac={isMac} />
-          </div>
+          {/* Windows: «Закрепить значок» и рисунок угла панели задач - одной строкой. */}
+          {!isMac && (
+            <div className="mt-2 flex items-center justify-between gap-5 max-[639px]:mt-1.5">
+              <TrayPinControl pin={tray.pin} run={tray.run} msg={tray.msg} onGone={() => finishRef.current?.focus()} />
+              <div className="shrink-0 max-[639px]:hidden">
+                <TrayPicture mac={false} />
+              </div>
+            </div>
+          )}
         </div>
+      ) : (
+        // Подвал занят «Другой прокси» и «Сообщить о проблеме»: строка приватности - над ним.
+        <PrivacyPeek values={privacy} onChange={onPrivacy} className="wz-fade self-start" />
       )}
-
-      <div className="mt-3 border-t border-vb-border/60 pt-2.5 max-[639px]:mt-2 max-[639px]:pt-1.5">
-        <PrivacySwitches quiet idPrefix="wizard" values={privacy} onChange={onPrivacy} />
-      </div>
 
       <WizardFooter
         left={
           needOther && onBack ? (
             <>
-              <Button variant="ghost" size="sm" onClick={onBack} disabled={rechecking} className="-ml-3">
-                <ArrowLeft className="h-3.5 w-3.5" aria-hidden />
+              <BackLink onClick={onBack} disabled={rechecking}>
                 Другой прокси
-              </Button>
+              </BackLink>
               <WizardReport text={reportText.trim()} />
             </>
-          ) : (
-            <TrayPinControl pin={tray.pin} run={tray.run} msg={tray.msg} onGone={() => finishRef.current?.focus()} />
+          ) : needOther ? null : (
+            <PrivacyPeek values={privacy} onChange={onPrivacy} />
           )
         }
       >
         {needOther && (
-          <Button variant="secondary" onClick={() => void recheck()} disabled={rechecking}>
-            {rechecking ? (
-              <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
-            ) : (
-              <RotateCw className="h-4 w-4" aria-hidden />
-            )}
+          <WizButton variant="secondary" onClick={() => void recheck()} disabled={rechecking} aria-busy={rechecking}>
+            {rechecking ? <Spinner size={15} /> : <RotateCw className="h-4 w-4" aria-hidden />}
             Проверить снова
-          </Button>
+          </WizButton>
         )}
-        <Button ref={finishRef} onClick={() => onFinish()} autoFocus>
+        <WizButton ref={finishRef} onClick={() => onFinish()} autoFocus>
           Открыть Clod Helper
           <ArrowRight className="h-4 w-4" aria-hidden />
-        </Button>
+        </WizButton>
       </WizardFooter>
     </>
   );
 }
 
 /**
- * Что не включилось - одной рамкой: где включить (браузер - в «Сайтах»,
+ * Что не включилось - одной тихой рамкой: где включить (браузер - в «Сайтах»,
  * остальное - в «Приложениях»), «Открыть» и «Сообщить о проблеме».
  */
 function Missed({ missed, onOpen, report }: { missed: Outcome[]; onOpen: (to: AppView) => void; report: string | null }) {
@@ -195,9 +238,9 @@ function Missed({ missed, onOpen, report }: { missed: Outcome[]; onOpen: (to: Ap
   const where = sites === missed.length ? "«Сайтах»" : sites ? "«Приложениях» и «Сайтах»" : "«Приложениях»";
   const to: AppView = sites === missed.length ? "sites" : "apps";
   return (
-    <div className="mt-3 flex items-center gap-3 rounded-lg border border-vb-warn/25 bg-vb-warn/[0.05] px-3 py-2 max-[639px]:mt-2 max-[639px]:py-1.5">
-      <AlertTriangle className="h-4 w-4 shrink-0 text-vb-warn" aria-hidden />
-      <p className="min-w-0 flex-1 text-[12px] leading-snug text-vb-silver">
+    <div className="wz-fade mt-3 flex items-center gap-3 rounded-[10px] border border-vb-border px-3 py-2 max-[639px]:mt-2 max-[639px]:py-1.5">
+      <AlertTriangle className="h-[15px] w-[15px] shrink-0 text-vb-warn" strokeWidth={2} aria-hidden />
+      <p className="min-w-0 flex-1 text-[12.5px] leading-snug text-vb-silver">
         Не включилось: {missed.map((m) => m.name).join(", ")}. Включить можно в {where}.
         {report && (
           <>
@@ -206,50 +249,53 @@ function Missed({ missed, onOpen, report }: { missed: Outcome[]; onOpen: (to: Ap
           </>
         )}
       </p>
-      <Button size="sm" variant="secondary" onClick={() => onOpen(to)}>
+      <WizButton size="sm" variant="secondary" onClick={() => onOpen(to)}>
         Открыть
-      </Button>
+      </WizButton>
     </div>
   );
 }
 
-/** Одна строка «работает»: прокси на связи, страна выхода, открывается ли сайт Claude. Без IP. */
+/*
+  Строка здоровья: прокси на связи и открывается ли сайт Claude - галочки
+  рисуются по очереди. Страна - только если её нет в фишке строки шага. Без IP.
+*/
 function Health({ geo, reach }: { geo: ProxyCheckResult | null; reach: ReachResult | "unknown" | null }) {
   return (
-    <p className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-vb-silver" role="status">
-      <span className="flex items-center gap-1.5">
-        <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-vb-emerald" />
+    <div
+      role="status"
+      {...rise(blockDelay(0))}
+      className="wz-in mt-3 flex flex-wrap items-center gap-x-5 gap-y-1 text-[13.5px] text-vb-silver"
+    >
+      <span className="flex items-center gap-2">
+        <DrawCheck size={15} delay={200} />
         Прокси работает
       </span>
       {geo?.country_code && (
-        <span className="flex items-center gap-1.5 text-vb-silver-dim">
+        <span className="flex items-center gap-1.5 text-vb-silver-dim [&_img]:!h-[11px] [&_img]:!w-[15px]">
           <CountryFlag code={geo.country_code} />
           {countryName(geo.country_code) ?? geo.country_name}
         </span>
       )}
       {/* Проверить не вышло - не пугаем и не выдумываем успех: просто молчим. */}
-      {reach !== "unknown" && (
-        <span className="flex items-center gap-1.5 text-vb-silver-dim">
-          <span aria-hidden className="text-vb-silver-faint">·</span>
-          {reach === null ? (
-            <>
-              <Loader2 className="h-3 w-3 animate-spin" aria-hidden />
-              Проверяю сайт Claude…
-            </>
-          ) : reach.ok ? (
-            <>
-              <Check className="h-3.5 w-3.5 text-vb-emerald" aria-hidden />
-              Сайт Claude открывается
-            </>
-          ) : (
-            <>
-              <AlertTriangle className="h-3.5 w-3.5 text-vb-warn" aria-hidden />
-              Сайт Claude не открывается
-            </>
-          )}
-        </span>
-      )}
-    </p>
+      {reach !== "unknown" &&
+        (reach === null ? (
+          <span className="flex items-center gap-2 text-vb-silver-dim">
+            <Spinner size={13} />
+            Проверяю сайт Claude…
+          </span>
+        ) : reach.ok ? (
+          <span className="flex items-center gap-2">
+            <DrawCheck size={15} delay={260} />
+            Сайт Claude открывается
+          </span>
+        ) : (
+          <span className="flex items-center gap-2">
+            <AlertTriangle className="h-[15px] w-[15px] text-vb-warn" strokeWidth={2} aria-hidden />
+            Сайт Claude не открывается
+          </span>
+        ))}
+    </div>
   );
 }
 
@@ -257,12 +303,12 @@ function ItemIcon({ o, icon }: { o: Outcome; icon?: string }) {
   if (o.glyph) {
     const G = o.glyph === "terminal" ? SquareTerminal : Globe;
     return (
-      <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[22%] bg-vb-surface-2 text-vb-silver">
+      <span className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-[22%] bg-vb-surface-2 text-vb-silver shadow-[inset_0_0_0_1px_var(--color-vb-border)]">
         <G className="h-3 w-3" aria-hidden />
       </span>
     );
   }
-  return <AppIcon name={o.name} icon={icon} size={20} />;
+  return <AppIcon name={o.name} icon={icon} size={22} />;
 }
 
 /** Открывается ли сайт Claude через мост. null - ещё проверяем, "unknown" - проверить не вышло. */

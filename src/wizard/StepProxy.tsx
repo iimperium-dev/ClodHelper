@@ -1,10 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { AnimatePresence, motion } from "framer-motion";
-import { AlertTriangle, ArrowRight, ArrowUpDown, Check, Loader2, RotateCw, ShoppingBag } from "lucide-react";
-import { Button } from "../components/Button";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
+import { AlertTriangle, ArrowRight, ArrowUpDown, RotateCw, ShoppingBag } from "lucide-react";
 import { PromoBanner } from "../components/PromoBanner";
-import { CountryFlag } from "../components/CountryFlag";
-import { WizardFooter, WizardTitle } from "../components/WizardShell";
+import { CHIP_LAYOUT_ID, WizardFooter, WizardTitle } from "../components/WizardShell";
 import { isParseReject, parseProxyInput, type ParsedProxy } from "../lib/proxyParse";
 import { countryName, hostPortOf, openShopKey, shopKeyFrom } from "../lib/shopClaim";
 import {
@@ -17,6 +15,8 @@ import {
   type QuickVerdict,
 } from "../lib/wizardProxy";
 import { cn } from "../lib/cn";
+import { isMac } from "../lib/platform";
+import { DrawCheck, Measure, ProxyChip, Spinner, WizButton, blockDelay, chipOf, rise, type ChipGeo } from "./ui";
 
 /** Инструкция «Свой прокси» на сайте проекта. */
 const OWN_PROXY_GUIDE = "https://clodhelper.com/proxy/";
@@ -36,8 +36,9 @@ interface Props {
   /** Вернулись назад в том же проходе мастера: прежняя строка в поле.
       Мастер открыт заново («Включить снова», купленный прокси) - строка не восстанавливается. */
   restore?: boolean;
-  /** backups - остальные прокси из вставленного списка: в пул запасными после установки. */
-  onNext: (url: string, backups: string[]) => void;
+  /** backups - остальные прокси из вставленного списка: в пул запасными после установки.
+      chip - страна и задержка из проверки (фишка в строке шага 2-3), без IP. */
+  onNext: (url: string, backups: string[], chip?: ChipGeo | null) => void;
   /** «Сначала очистка»: открыть программу на «Инструментах» без прокси. */
   onSkipToTools?: () => void;
   /** «Отмена»: мастер открыт «Включить снова» из отключённой программы -
@@ -45,13 +46,16 @@ interface Props {
   onCancel?: () => void;
 }
 
-// Новый итог проявляется сразу, прежний уходит без задержки: кнопки в
-// подвале и строка итога меняются одновременно.
+const EXPO = [0.16, 1, 0.3, 1] as const;
+const QUINT = [0.22, 1, 0.36, 1] as const;
+
+// Новый итог проявляется, прежний уходит быстро (110 мс): кнопки в подвале и
+// строка итога меняются почти одновременно.
 const fade = {
-  initial: { opacity: 0, y: 2 },
-  animate: { opacity: 1, y: 0 },
-  exit: { opacity: 0, transition: { duration: 0 } },
-  transition: { duration: 0.16 },
+  initial: { opacity: 0 },
+  animate: { opacity: 1 },
+  exit: { opacity: 0, transition: { duration: 0.11 } },
+  transition: { duration: 0.2, ease: QUINT },
 };
 
 /** Что мешает идти дальше: проверка не прошла или прокси в России. */
@@ -63,20 +67,29 @@ function problemOf(v: QuickVerdict | null): Problem {
   return null;
 }
 
+/** Где, скорее всего, ошибка в строке: по причине провала проверки. */
+type Field = "host" | "port" | "user" | "pass";
+function suspectsOf(cause: string | undefined): Field[] {
+  if (cause === "auth") return ["user", "pass"];
+  if (cause === "refused" || cause === "timeout") return ["host", "port"];
+  return [];
+}
+
 /*
   Шаг 1: прокси.
   Одно поле, любой формат (тот же parseProxyInput, что в разделе «Прокси»,
   и ключ из магазина). Проверка начинается сразу: по вставке и Enter без
-  паузы, при наборе руками - после паузы. Итог - одной строкой:
-  «Прокси работает» с флагом страны и задержкой (IP не показываем), или
-  одна причина и один совет. Пока идёт проверка, главная кнопка - тихая
-  «Проверяю…»: Enter и «Дальше» ждут итога и ведут дальше, только если
-  прокси работает. Не прошла или прокси в России - остаёмся на шаге, дальше
-  ведёт только тихая «Всё равно дальше» (быстрая проверка бывает неправа,
-  настоящая будет при настройке). Схемы в строке нет и по HTTP не вышло -
-  тихо пробует SOCKS5 и подставляет его. Вставили список - первый основной,
-  остальные можно взять запасными. Ошибки разбора при наборе руками - после
-  паузы, а не на каждом знаке.
+  паузы, при наборе руками - после паузы. Разбор раскрывается в той же
+  панели под полем. Итог - одной строкой под панелью: «Прокси работает» и
+  фишка со страной и задержкой (IP не показываем), или одна причина и один
+  совет; вероятные виновники в разборе помечены. Пока идёт проверка, по
+  нижнему краю панели ползёт тонкая линия, а «Дальше» недоступна: Enter
+  ждёт итога и ведёт дальше, только если прокси работает. Не прошла или
+  прокси в России - остаёмся на шаге, дальше ведёт только тихая «Всё равно
+  дальше» (быстрая проверка бывает неправа, настоящая будет при настройке).
+  Схемы в строке нет и по HTTP не вышло - тихо пробует SOCKS5 и подставляет
+  его. Вставили список - первый основной, остальные можно взять запасными.
+  Ошибки разбора при наборе руками - после паузы, а не на каждом знаке.
 */
 export function StepProxy({ initialUrl, restore = false, onNext, onSkipToTools, onCancel }: Props) {
   const [restored] = useState(() => (restore && initialUrl && lastSubmit?.url === initialUrl ? lastSubmit : null));
@@ -114,11 +127,14 @@ export function StepProxy({ initialUrl, restore = false, onNext, onSkipToTools, 
   const checkUrl = useRef<string | null>(null);
   // Идущая проверка: «Дальше» до её конца ждёт её, а не запускает вторую.
   const running = useRef<{ url: string; promise: Promise<QuickCheck> } | null>(null);
+  // Какая проверка правда ушла в сеть (а не ждёт паузы набора): для линии прогресса.
+  const [started, setStarted] = useState<{ url: string; n: number } | null>(null);
   const startCheck = (p: ParsedProxy, again = false): Promise<QuickCheck> => {
     let r = running.current;
     if (again || r?.url !== p.url) {
       r = { url: p.url, promise: quickCheck(p) };
       running.current = r;
+      setStarted((s) => ({ url: p.url, n: (s?.n ?? 0) + 1 }));
     }
     const mine = r;
     void mine.promise.then((q) => {
@@ -152,11 +168,13 @@ export function StepProxy({ initialUrl, restore = false, onNext, onSkipToTools, 
   const done = check.state === "done" && check.url === parsed?.url ? check.q : null;
   const verdict = done ? quickVerdict(done, !!parsed?.schemeGiven) : null;
   const geo = verdict?.kind === "ok" ? verdict.result : null;
+  const chip = chipOf(geo);
   // Схему не указали, а прокси оказался SOCKS5: дальше идёт его адрес.
   const socksUrl = done?.socksUrl;
   const problem = problemOf(verdict);
+  const suspects = problem?.kind === "fail" ? suspectsOf(done?.result?.cause) : [];
   // Проверяем снова адрес, который не прошёл: подвал остаётся подвалом
-  // провала, главная кнопка ждёт («Проверяю…»), а не ведёт дальше.
+  // провала, главная кнопка ждёт, а не ведёт дальше.
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
   useEffect(() => {
     if (!verdict || !parsed) return;
@@ -174,7 +192,7 @@ export function StepProxy({ initialUrl, restore = false, onNext, onSkipToTools, 
   const backups = parsed ? backupUrls(parsed, rest, !!socksUrl) : [];
   const overflow = parsed ? backupsOf(parsed, rest).length > backups.length : false;
 
-  // Enter раньше конца проверки: ждём её («Проверяю…»).
+  // Enter раньше конца проверки: ждём её (на «Дальше» - кольцо).
   const [waiting, setWaiting] = useState(false);
   const alive = useRef(true);
   useEffect(() => {
@@ -201,14 +219,15 @@ export function StepProxy({ initialUrl, restore = false, onNext, onSkipToTools, 
       setWaiting(false);
       if (checkUrl.current !== p.url) return;
     }
-    if (!force && q && problemOf(quickVerdict(q, !!p.schemeGiven))) {
+    const v = q ? quickVerdict(q, !!p.schemeGiven) : null;
+    if (!force && problemOf(v)) {
       inputRef.current?.focus();
       return;
     }
     const socks = q?.socksUrl;
     const url = socks ?? p.url;
     lastSubmit = { url, input, useBackups: useBackupsNow.current, swapped };
-    onNext(url, useBackupsNow.current ? backupUrls(p, rest, !!socks) : []);
+    onNext(url, useBackupsNow.current ? backupUrls(p, rest, !!socks) : [], v?.kind === "ok" ? chipOf(v.result) : null);
   };
   const recheck = () => {
     if (!parsed || checking) return;
@@ -230,195 +249,222 @@ export function StepProxy({ initialUrl, restore = false, onNext, onSkipToTools, 
   const unparsed = hasInput && !parsed && !shopKey && settled;
   // Подвал провала: проверка не прошла (или проверяем её снова), прокси в России.
   const held = !waiting && (problem !== null || recheckingFail);
+  const warnEdge = problem !== null || unparsed || (needsReview && settled && !!parsed);
+  // Линия прогресса по краю панели: идёт - пока проверка правда в сети.
+  const line: LinePhase = !parsed
+    ? "idle"
+    : checking
+      ? started?.url === parsed.url
+        ? "run"
+        : "idle"
+      : problem
+        ? "end"
+        : "ok";
 
   return (
     <>
       <WizardTitle sub="Строку от продавца - целиком, в любом формате. Проверю её сразу.">Вставьте прокси</WizardTitle>
 
-      <div className="mt-5">
+      <div {...rise(blockDelay(0))} className="wz-in mt-[22px]">
         <label htmlFor="wizard-proxy" className="sr-only">
           Строка прокси
         </label>
-        <input
-          ref={inputRef}
-          id="wizard-proxy"
-          type="text"
-          spellCheck={false}
-          autoCapitalize="off"
-          autoCorrect="off"
-          autoComplete="off"
-          value={input}
-          readOnly={waiting}
-          onPaste={() => {
-            pasted.current = true;
-          }}
-          onChange={(e) => {
-            const value = e.target.value;
-            const paste = pasted.current;
-            pasted.current = false;
-            pastedInput.current = paste ? value : null;
-            setInput(value);
-            setSwapped(false);
-            window.clearTimeout(settleTimer.current);
-            if (paste) {
-              setSettled(true);
-            } else {
-              setSettled(false);
-              settleTimer.current = window.setTimeout(() => setSettled(true), TYPING_PAUSE_MS);
-            }
-          }}
-          onBlur={settleNow}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") primary();
-          }}
-          aria-invalid={unparsed}
-          aria-describedby="wizard-proxy-result"
-          placeholder="1.2.3.4:8000:логин:пароль или ключ из магазина"
+        <div
           className={cn(
-            "w-full rounded-xl border bg-vb-surface px-4 py-3 font-mono text-[14px] text-vb-fg outline-none",
-            "placeholder:text-vb-silver-faint transition-colors duration-150",
-            unparsed
-              ? "border-vb-warn/50 focus:border-vb-warn/70"
-              : "border-vb-border hover:border-vb-border-strong focus:border-vb-emerald/60",
+            "relative overflow-hidden rounded-[12px] border bg-vb-surface shadow-[inset_0_1px_0_oklch(100%_0_0/0.03)]",
+            "transition-[border-color] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]",
+            warnEdge ? "border-vb-warn/30" : "border-vb-border hover:border-vb-border-strong focus-within:border-vb-emerald/45 focus-within:hover:border-vb-emerald/45",
           )}
-          autoFocus
-        />
+        >
+          <div className="flex h-[52px] items-center gap-3 px-4">
+            <input
+              ref={inputRef}
+              id="wizard-proxy"
+              type="text"
+              spellCheck={false}
+              autoCapitalize="off"
+              autoCorrect="off"
+              autoComplete="off"
+              value={input}
+              readOnly={waiting}
+              onPaste={() => {
+                pasted.current = true;
+              }}
+              onChange={(e) => {
+                const value = e.target.value;
+                const paste = pasted.current;
+                pasted.current = false;
+                pastedInput.current = paste ? value : null;
+                setInput(value);
+                setSwapped(false);
+                window.clearTimeout(settleTimer.current);
+                if (paste) {
+                  setSettled(true);
+                } else {
+                  setSettled(false);
+                  settleTimer.current = window.setTimeout(() => setSettled(true), TYPING_PAUSE_MS);
+                }
+              }}
+              onBlur={settleNow}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") primary();
+              }}
+              aria-invalid={unparsed}
+              aria-describedby="wizard-proxy-result"
+              placeholder="1.2.3.4:8000:логин:пароль или ключ из магазина"
+              className={cn(
+                "h-full min-w-0 flex-1 bg-transparent font-mono text-[14.5px] text-vb-fg caret-vb-emerald",
+                "outline-none placeholder:text-vb-silver-faint focus-visible:outline-none",
+              )}
+              autoFocus
+            />
+            <AnimatePresence initial={false}>
+              {!hasInput && (
+                <motion.span
+                  key="keys"
+                  aria-hidden
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0, transition: { duration: 0.12 } }}
+                  className="flex shrink-0 items-center gap-1"
+                >
+                  <Kbd>{isMac ? "⌘" : "Ctrl"}</Kbd>
+                  <Kbd>V</Kbd>
+                </motion.span>
+              )}
+            </AnimatePresence>
+          </div>
+
+          {/* Разбор строки - в той же панели, раскрывается по высоте. */}
+          <AnimatePresence initial={false}>
+            {hasInput && (shopKey || parsed) && (
+              <Unfold key="parsed">
+                <div id="wizard-proxy-parsed" className="border-t border-vb-border/62 px-4 pt-3 pb-[13px]">
+                  {shopKey ? (
+                    <div className="flex items-center gap-2.5">
+                      <ShoppingBag className="h-4 w-4 shrink-0 text-vb-silver" aria-hidden />
+                      <div className="min-w-0">
+                        <p className="text-[13px] font-medium text-vb-fg">Ключ из магазина</p>
+                        <p className="text-[12px] text-vb-silver-dim">По «Дальше» программа получит купленный прокси</p>
+                      </div>
+                    </div>
+                  ) : parsed ? (
+                    <>
+                      {/* Неоднозначный формат - подсказка рядом с «Поменять местами», ниже: появляясь
+                          при уходе из поля, она не сдвигает кнопку из-под нажатия. */}
+                      {needsReview && !ambiguous && settled && (
+                        <p className="mb-2 text-[12px] text-vb-warn">Не до конца уверен в разборе - проверьте поля</p>
+                      )}
+                      {/* Две пары в строке и в узком окне: таблица не вырастает вдвое. */}
+                      <dl className="grid grid-cols-[auto_minmax(0,1fr)_auto_minmax(0,1fr)] items-baseline gap-x-3.5 gap-y-[7px]">
+                        <Cell i={0} label="Адрес" warn={suspects.includes("host")}>
+                          <span className="truncate">{parsed.host}</span>
+                        </Cell>
+                        <Cell i={1} label="Порт" warn={suspects.includes("port")}>
+                          <span className="tnum">{parsed.port}</span>
+                        </Cell>
+                        {parsed.username !== undefined && (
+                          <>
+                            <Cell i={2} label="Логин" warn={suspects.includes("user")}>
+                              <span className="truncate">{parsed.username}</span>
+                            </Cell>
+                            <Cell i={3} label="Пароль" warn={suspects.includes("pass")}>
+                              {parsed.password ? "····" : <span className="font-sans text-[12px] text-vb-warn">пусто</span>}
+                            </Cell>
+                          </>
+                        )}
+                      </dl>
+                      {ambiguous && (
+                        <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1">
+                          <WizButton variant="secondary" size="sm" onClick={() => setSwapped((v) => !v)}>
+                            <ArrowUpDown className="h-3 w-3" aria-hidden />
+                            Поменять местами
+                          </WizButton>
+                          {settled && (
+                            <span className="text-[12px] text-vb-warn">Формат неоднозначный - проверьте, где адрес, а где логин</span>
+                          )}
+                        </div>
+                      )}
+                    </>
+                  ) : null}
+                </div>
+              </Unfold>
+            )}
+          </AnimatePresence>
+
+          <ProgressLine phase={line} run={started?.n ?? 0} />
+        </div>
       </div>
 
-      {/* Разбор строки и итог проверки - живой ответ под полем, объявляется читалкой. */}
-      <div id="wizard-proxy-result" aria-live="polite" className="mt-3 min-h-[20px]">
-        {hasInput &&
-          (shopKey ? (
-            <div className="flex items-center gap-2.5 rounded-xl border border-vb-border bg-vb-surface px-4 py-3">
-              <ShoppingBag className="h-4 w-4 shrink-0 text-vb-emerald" aria-hidden />
-              <div className="min-w-0">
-                <p className="text-[13px] font-medium text-vb-fg">Ключ из магазина</p>
-                <p className="text-[12px] text-vb-silver-dim">По «Дальше» программа получит купленный прокси</p>
-              </div>
-            </div>
-          ) : parsed ? (
-            <div
-              className={cn(
-                "rounded-xl border px-4 py-3",
-                needsReview && settled ? "border-vb-warn/35 bg-vb-warn/[0.05]" : "border-vb-border bg-vb-surface",
-              )}
-            >
-              {/* Неоднозначный формат - подсказка рядом с «Поменять местами», ниже: появляясь
-                  при уходе из поля, она не сдвигает кнопку из-под нажатия. */}
-              {needsReview && !ambiguous && settled && (
-                <p className="mb-2 text-[12px] text-vb-warn">Не до конца уверен в разборе - проверьте поля</p>
-              )}
-              {/* Две пары в строке и в узком окне: таблица не вырастает вдвое. */}
-              <dl className="grid grid-cols-[auto_minmax(0,1fr)_auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-[12px]">
-                <dt className="text-vb-silver-faint">Адрес</dt>
-                <dd className="truncate font-mono text-vb-fg">{parsed.host}</dd>
-                <dt className="text-vb-silver-faint">Порт</dt>
-                <dd className="tnum font-mono text-vb-fg">{parsed.port}</dd>
-                {parsed.username !== undefined && (
-                  <>
-                    <dt className="text-vb-silver-faint">Логин</dt>
-                    <dd className="truncate font-mono text-vb-fg">{parsed.username}</dd>
-                    <dt className="text-vb-silver-faint">Пароль</dt>
-                    <dd>
-                      {parsed.password ? (
-                        <span className="font-mono text-vb-fg">····</span>
-                      ) : (
-                        <span className="text-vb-warn">пусто</span>
-                      )}
-                    </dd>
-                  </>
-                )}
-              </dl>
-              {ambiguous && (
-                <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1">
-                  <button
-                    type="button"
-                    onClick={() => setSwapped((v) => !v)}
-                    className="flex items-center gap-1.5 rounded-lg border border-vb-border px-2.5 py-1 text-[12px] font-medium text-vb-silver transition-[background-color,border-color,transform] duration-150 hover:border-vb-border-strong hover:bg-vb-surface-2 active:scale-[0.97]"
-                  >
-                    <ArrowUpDown className="h-3 w-3" aria-hidden />
-                    Поменять местами
-                  </button>
-                  {settled && (
-                    <span className="text-[12px] text-vb-warn">Формат неоднозначный - проверьте, где адрес, а где логин</span>
-                  )}
-                </div>
-              )}
-
-              {/* Итог проверки: одна строка, у ошибки - одна причина и один совет. */}
-              <div className="mt-3 min-h-[22px] border-t border-vb-border/60 pt-3">
-                <AnimatePresence mode="wait" initial={false}>
-                  {!verdict ? (
-                    <motion.p
-                      key="checking"
-                      {...fade}
-                      className="flex items-center gap-2 text-[13px] text-vb-silver-dim"
-                    >
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
-                      Проверяю…
-                    </motion.p>
-                  ) : problem?.kind === "fail" ? (
-                    <motion.div key={problem.reason} {...fade} className="text-[13px]">
-                      <p className="flex items-start gap-1.5 font-medium text-vb-warn">
-                        <AlertTriangle className="mt-px h-4 w-4 shrink-0" aria-hidden />
-                        {problem.reason}
-                      </p>
-                      <p className="mt-0.5 pl-[22px] text-[12px] text-vb-silver-dim">{problem.hint}</p>
-                    </motion.div>
-                  ) : problem?.kind === "ru" ? (
-                    <motion.div key="ru" {...fade} className="text-[13px]">
-                      <p className="flex items-start gap-1.5 font-medium text-vb-warn">
-                        <AlertTriangle className="mt-px h-4 w-4 shrink-0" aria-hidden />
-                        Прокси в России - Claude через него не откроется
-                      </p>
-                      <p className="mt-0.5 pl-[22px] text-[12px] text-vb-silver-dim">Нужен зарубежный прокси</p>
-                    </motion.div>
-                  ) : verdict.kind === "ok" ? (
-                    <motion.div key="ok" {...fade} className="text-[13px]">
-                      <p className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                        <span className="flex items-center gap-1.5 font-medium text-vb-fg">
-                          <Check className="h-4 w-4 text-vb-emerald" strokeWidth={2.5} aria-hidden />
-                          Прокси работает
-                        </span>
-                        {geo?.country_code && (
-                          <span className="flex items-center gap-1.5 text-vb-silver">
-                            <CountryFlag code={geo.country_code} />
-                            {countryName(geo.country_code) ?? geo.country_name}
-                          </span>
-                        )}
-                        {geo?.latency_ms != null && (
-                          <span className="tnum text-vb-silver-faint">{geo.latency_ms} мс</span>
-                        )}
-                      </p>
-                      {socksUrl && <p className="mt-1 pl-[22px] text-[12px] text-vb-silver-dim">Определил: это SOCKS5-прокси</p>}
-                    </motion.div>
-                  ) : (
-                    <motion.p key="unknown" {...fade} className="text-[12px] text-vb-silver-dim">
-                      {verdict.kind === "unknown" ? verdict.text : null}
-                    </motion.p>
-                  )}
-                </AnimatePresence>
-              </div>
-            </div>
-          ) : !settled ? null : parseError ? (
-            <p className="text-[12px] text-vb-warn">{parseError}</p>
-          ) : (
-            <p className="text-[12px] text-vb-warn">
-              Не получилось разобрать. Подойдёт, например,{" "}
-              <span className="font-mono text-vb-silver">1.2.3.4:8000:login:pass</span> или{" "}
-              <span className="font-mono text-vb-silver">login:pass@1.2.3.4:8000</span>
-            </p>
-          ))}
+      {/* Итог проверки - живой ответ под панелью, объявляется читалкой. */}
+      <div id="wizard-proxy-result" aria-live="polite" className="mt-3 min-h-[26px]">
+        {hasInput && !shopKey && (
+          <AnimatePresence mode="wait" initial={false}>
+            {parsed ? (
+              !verdict ? (
+                <motion.div key="checking" exit={{ opacity: 0, transition: { duration: 0.11 } }}>
+                  <Checking />
+                </motion.div>
+              ) : problem?.kind === "fail" ? (
+                <motion.div key={problem.reason} {...fade}>
+                  <Trouble reason={problem.reason} hint={problem.hint} />
+                </motion.div>
+              ) : problem?.kind === "ru" ? (
+                <motion.div key="ru" {...fade}>
+                  <Trouble reason="Прокси в России - Claude через него не откроется" hint="Нужен зарубежный прокси" />
+                </motion.div>
+              ) : verdict.kind === "ok" ? (
+                <motion.div key="ok" {...fade}>
+                  <div className="flex min-h-[26px] flex-wrap items-center gap-x-3 gap-y-1.5">
+                    <span className="flex items-center gap-2 text-[13.5px] font-medium text-vb-fg">
+                      <DrawCheck size={16} />
+                      Прокси работает
+                    </span>
+                    {chip && (
+                      <ProxyChip
+                        chip={chip}
+                        name={chip.country_code ? (countryName(chip.country_code) ?? geo?.country_name ?? null) : null}
+                        layoutId={CHIP_LAYOUT_ID}
+                        enter="appear"
+                      />
+                    )}
+                  </div>
+                  {socksUrl && <p className="mt-1 pl-6 text-[12.5px] text-vb-silver-dim">Определил: это SOCKS5-прокси</p>}
+                </motion.div>
+              ) : (
+                <motion.p key="unknown" {...fade} className="pt-1 text-[12.5px] leading-snug text-vb-silver-dim">
+                  {verdict.kind === "unknown" ? verdict.text : null}
+                </motion.p>
+              )
+            ) : !settled ? null : parseError ? (
+              <motion.div key={`err-${parseError}`} {...fade}>
+                <Trouble reason={parseError} />
+              </motion.div>
+            ) : (
+              <motion.div key="unparsed" {...fade}>
+                <Trouble
+                  reason="Не получилось разобрать"
+                  hint={
+                    <>
+                      Подойдёт, например, <span className="font-mono text-vb-silver">1.2.3.4:8000:login:pass</span> или{" "}
+                      <span className="font-mono text-vb-silver">login:pass@1.2.3.4:8000</span>
+                    </>
+                  }
+                />
+              </motion.div>
+            )}
+          </AnimatePresence>
+        )}
       </div>
 
       {/* Остальные прокси из вставленного списка. */}
       {hasInput && !shopKey && backups.length > 0 && (
-        <label className="mt-3 flex cursor-pointer items-start gap-2.5 rounded-lg px-1 py-1 text-[13px] text-vb-silver">
+        <label className="wz-fade mt-3 flex cursor-pointer items-start gap-2.5 py-1 text-[13px] text-vb-silver">
           <input
             type="checkbox"
             checked={useBackups}
             onChange={(e) => setUseBackups(e.target.checked)}
-            className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--color-vb-emerald)]"
+            className="mt-0.5 h-[15px] w-[15px] shrink-0 accent-[var(--color-vb-emerald)]"
           />
           <span className="min-w-0">
             {backups.length === 1
@@ -437,7 +483,11 @@ export function StepProxy({ initialUrl, restore = false, onNext, onSkipToTools, 
       )}
 
       {/* Предложение из админки «в мастере» (например, купить готовый прокси). Нет - ничего. */}
-      {!hasInput && <PromoBanner place="setup" className="mt-4" />}
+      {!hasInput && (
+        <div {...rise(blockDelay(1))} className="wz-in">
+          <PromoBanner place="setup" className="mt-4" />
+        </div>
+      )}
 
       <WizardFooter
         left={
@@ -458,60 +508,195 @@ export function StepProxy({ initialUrl, restore = false, onNext, onSkipToTools, 
         }
       >
         {onCancel && (
-          <Button variant="ghost" onClick={onCancel}>
+          <WizButton variant="ghost" onClick={onCancel}>
             Отмена
-          </Button>
+          </WizButton>
         )}
         {held ? (
           <>
             {/* Быстрая проверка бывает неправа: настоящая пройдёт при настройке. */}
-            <Button variant="ghost" onClick={() => void submit(true)}>
+            <WizButton variant="ghost" onClick={() => void submit(true)}>
               Всё равно дальше
-            </Button>
+            </WizButton>
             {problem?.kind !== "ru" && (
-              <Button onClick={recheck} disabled={recheckingFail} aria-busy={recheckingFail}>
-                {recheckingFail ? (
-                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
-                ) : (
-                  <RotateCw className="h-4 w-4" aria-hidden />
-                )}
-                {recheckingFail ? "Проверяю…" : "Проверить снова"}
-              </Button>
+              <WizButton onClick={recheck} disabled={recheckingFail} aria-busy={recheckingFail}>
+                {recheckingFail ? <Spinner size={15} /> : <RotateCw className="h-4 w-4" aria-hidden />}
+                Проверить снова
+              </WizButton>
             )}
           </>
         ) : (
-          <Button
+          <WizButton
             onClick={primary}
             disabled={(!parsed && !shopKey) || ((checking || waiting) && !shopKey)}
-            aria-busy={checking || waiting}
+            aria-busy={(checking || waiting) && !shopKey}
           >
-            {(checking || waiting) && !shopKey ? (
-              <>
-                <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
-                Проверяю…
-              </>
-            ) : (
-              <>
-                Дальше
-                <ArrowRight className="h-4 w-4" aria-hidden />
-              </>
-            )}
-          </Button>
+            Дальше
+            {waiting && !shopKey ? <Spinner size={15} /> : <ArrowRight className="h-4 w-4" aria-hidden />}
+          </WizButton>
         )}
       </WizardFooter>
     </>
   );
 }
 
-/** Тихая ссылка подвала: вопрос серым, ответ серебром, подчёркивание - при наведении. */
-function FooterLink({ lead, children, onClick }: { lead: string; children: React.ReactNode; onClick: () => void }) {
+/** Клавиши «Ctrl V» в пустом поле: тихая подсказка, как вставить. */
+function Kbd({ children }: { children: ReactNode }) {
+  return (
+    <kbd className="flex h-5 min-w-5 items-center justify-center rounded-[5px] bg-vb-bg/40 px-1.5 font-sans text-[11px] leading-none text-vb-silver-faint shadow-[inset_0_0_0_1px_var(--color-vb-border)]">
+      {children}
+    </kbd>
+  );
+}
+
+/** Разбор раскрывается по высоте из поля (320 мс), при «Уменьшить движение» - сразу. */
+function Unfold({ children }: { children: ReactNode }) {
+  const reduce = useReducedMotion();
+  return (
+    <motion.div
+      initial={reduce ? { opacity: 0 } : { height: 0, opacity: 0 }}
+      animate={reduce ? { opacity: 1 } : { height: "auto", opacity: 1 }}
+      exit={reduce ? { opacity: 0, transition: { duration: 0 } } : { height: 0, opacity: 0, transition: { duration: 0.2, ease: QUINT } }}
+      transition={reduce ? { duration: 0.12 } : { height: { duration: 0.32, ease: EXPO }, opacity: { duration: 0.2, ease: QUINT } }}
+      className="overflow-hidden"
+    >
+      {children}
+    </motion.div>
+  );
+}
+
+/** Пара «подпись - значение» разбора. warn - вероятный виновник провала: значение и точка цвета warn. */
+function Cell({ i, label, warn, children }: { i: number; label: string; warn?: boolean; children: ReactNode }) {
+  const reduce = useReducedMotion();
+  const enter = {
+    initial: reduce ? { opacity: 0 } : { opacity: 0, y: 4 },
+    animate: { opacity: 1, y: 0 },
+    transition: { duration: 0.24, delay: reduce ? 0 : i * 0.044, ease: QUINT },
+  };
+  return (
+    <>
+      <motion.dt {...enter} className="flex items-center gap-1.5 text-[12px] text-vb-silver-faint">
+        {label}
+        <span
+          aria-hidden
+          className={cn("h-1 w-1 rounded-full bg-vb-warn transition-opacity duration-[220ms]", warn ? "opacity-100" : "opacity-0")}
+        />
+      </motion.dt>
+      <motion.dd
+        {...enter}
+        transition={{ ...enter.transition, delay: reduce ? 0 : i * 0.044 + 0.022 }}
+        className={cn(
+          "flex min-w-0 font-mono text-[12.5px] transition-colors duration-[220ms]",
+          warn ? "text-vb-warn" : "text-vb-fg",
+        )}
+      >
+        {children}
+      </motion.dd>
+    </>
+  );
+}
+
+/** Проблема одной строкой: знак warn, причина (fg 500) и совет ниже, с отступом. */
+function Trouble({ reason, hint }: { reason: string; hint?: ReactNode }) {
+  const reduce = useReducedMotion();
+  return (
+    <div className="pt-0.5">
+      <p className="flex items-start gap-2 text-[13.5px] font-medium leading-[20px] text-vb-fg">
+        <AlertTriangle className="mt-[2.5px] h-[15px] w-[15px] shrink-0 text-vb-warn" strokeWidth={2} aria-hidden />
+        {reason}
+      </p>
+      {hint && (
+        <motion.p
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          transition={{ duration: 0.2, delay: reduce ? 0 : 0.06, ease: QUINT }}
+          className="mt-0.5 pl-[23px] text-[12.5px] leading-snug text-vb-silver-dim"
+        >
+          {hint}
+        </motion.p>
+      )}
+    </div>
+  );
+}
+
+/*
+  «Проверяю…»: появляется через 120 мс (быстрые проверки не мигают). Дольше
+  1,5 с - справа тихий счётчик секунд: меняется только текст.
+*/
+function Checking() {
+  const [t0] = useState(() => performance.now());
+  const [secs, setSecs] = useState<number | null>(null);
+  useEffect(() => {
+    let tick = 0;
+    const start = window.setTimeout(() => {
+      const upd = () => setSecs((performance.now() - t0) / 1000);
+      upd();
+      tick = window.setInterval(upd, 100);
+    }, 1500);
+    return () => {
+      window.clearTimeout(start);
+      window.clearInterval(tick);
+    };
+  }, [t0]);
+  return (
+    <p
+      className="wz-fade flex min-h-[26px] items-center gap-2 text-[13.5px] text-vb-silver-dim"
+      style={{ "--wz-d": "120ms" } as React.CSSProperties}
+    >
+      <Spinner size={14} />
+      Проверяю…
+      {secs !== null && <Measure className="ml-auto" value={secs.toFixed(1).replace(".", ",")} unit="с" />}
+    </p>
+  );
+}
+
+type LinePhase = "idle" | "run" | "ok" | "end";
+
+/*
+  Тонкая линия прогресса по нижнему краю панели. Не петля: растёт по
+  p = 0.9(1 - e^(-t/1.2 с)) и не доходит до конца раньше ответа. Ответ -
+  дотягивается до конца за 180 мс и гаснет. «Уменьшить движение» - линии нет.
+*/
+const ASYMPTOTE = (x: number) => (1 - Math.exp(-10 * x)) / (1 - Math.exp(-10));
+function ProgressLine({ phase, run }: { phase: LinePhase; run: number }) {
+  const reduce = useReducedMotion();
+  if (reduce) return null;
+  const target =
+    phase === "run"
+      ? { scaleX: 0.9, opacity: 1 }
+      : phase === "idle"
+        ? { scaleX: 0, opacity: 0 }
+        : { scaleX: 1, opacity: 0 };
+  const transition =
+    phase === "run"
+      ? { scaleX: { duration: 12, ease: ASYMPTOTE }, opacity: { duration: 0.16 } }
+      : phase === "idle"
+        ? { duration: 0 }
+        : { scaleX: { duration: 0.18, ease: QUINT }, opacity: { duration: 0.4, delay: 0.38, ease: "linear" as const } };
+  return (
+    <motion.span
+      key={run}
+      aria-hidden
+      className={cn(
+        "pointer-events-none absolute inset-x-0 bottom-0 block h-px origin-left",
+        phase === "end" ? "bg-vb-warn" : "bg-vb-emerald",
+      )}
+      initial={{ scaleX: 0, opacity: 0 }}
+      animate={target}
+      transition={transition}
+    />
+  );
+}
+
+/** Тихая ссылка подвала: вопрос серым, ответ серебром, при наведении светлеет. */
+function FooterLink({ lead, children, onClick }: { lead: string; children: ReactNode; onClick: () => void }) {
   return (
     <button
       type="button"
       onClick={onClick}
-      className="group rounded text-left text-[12px] text-vb-silver-dim transition-colors hover:text-vb-silver"
+      className="group rounded text-left text-[12px] leading-[18px] text-vb-silver-faint transition-colors duration-[160ms] hover:text-vb-silver-dim"
     >
-      {lead} <span className="text-vb-silver underline-offset-2 group-hover:underline">{children}</span>
+      {lead} <span className="text-vb-silver transition-colors duration-[160ms] group-hover:text-vb-fg">{children}</span>
     </button>
   );
 }
