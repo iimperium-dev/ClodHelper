@@ -28,6 +28,8 @@ export function useProxyInput() {
     },
     toggleSwap: () => setSwapped((v) => !v),
     parsed,
+    /** Вставили список: сколько прокси в нём после первого (добавится только первый). */
+    more: base?.rest?.length ?? 0,
     /** Есть второй вариант разбора - пользователь должен выбрать. */
     ambiguous: !!base?.alt,
     error,
@@ -221,6 +223,13 @@ export function ProxyInputField({
                     </motion.button>
                   )}
                 </div>
+                {input.more > 0 && (
+                  <p className="mt-2 text-[12px] text-vb-silver-dim">
+                    {input.more === 1
+                      ? "Из двух прокси добавлю первый, второй вставьте отдельно"
+                      : `Из списка добавлю первый, остальные ${input.more} вставьте по одному`}
+                  </p>
+                )}
               </>
             ) : error ? (
               <p className="flex items-center gap-1.5 text-[12px] text-vb-warn">

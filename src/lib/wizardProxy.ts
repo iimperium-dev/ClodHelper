@@ -2,6 +2,7 @@
   Шаг мастера «Вставьте прокси»: быстрая проверка с понятной причиной и
   запасные прокси из вставленного списка. Здесь - логика без интерфейса.
 */
+import { invoke } from "@tauri-apps/api/core";
 import { checkProxy, proxiesGet, proxiesSet } from "./api";
 import type { ParsedProxy } from "./proxyParse";
 import { hostPortOf } from "./shopClaim";
@@ -14,6 +15,19 @@ export interface QuickCheck {
   result: ProxyCheckResult | null;
   /** Схемы в строке не было, по HTTP прокси не ответил, а по SOCKS5 - да: его адрес. */
   socksUrl?: string;
+  /** SOCKS5 пробовали, и он тоже не ответил. */
+  socksTried?: boolean;
+}
+
+/** Ждать быструю проверку по «Дальше» не дольше: HTTP и SOCKS5 по 10 с - это край. */
+export const QUICK_CHECK_WAIT_MS = 12_000;
+
+/**
+ * Проверка ещё идёт, а человек уже нажал «Дальше»: ждём её, но не дольше
+ * QUICK_CHECK_WAIT_MS. Не дождались - null.
+ */
+export function waitQuickCheck(q: Promise<QuickCheck>, ms = QUICK_CHECK_WAIT_MS): Promise<QuickCheck | null> {
+  return Promise.race([q, new Promise<null>((r) => window.setTimeout(() => r(null), ms))]);
 }
 
 export const toSocks = (url: string) => url.replace(/^http:\/\//i, "socks5://");
@@ -36,7 +50,7 @@ export async function quickCheck(p: ParsedProxy): Promise<QuickCheck> {
   const socks = await checkProxy(socksUrl).catch(() => null);
   // Ответил по SOCKS5 или отказал в пароле по SOCKS5 - значит, это он.
   if (socks && (socks.reachable || socks.cause === "auth")) return { result: socks, socksUrl };
-  return { result };
+  return { result, socksTried: true };
 }
 
 /** Подпись под строкой, когда страну узнать не вышло. warn - знаем, что не так. */
@@ -55,6 +69,8 @@ export function quickCheckNote(q: QuickCheck, schemeGiven: boolean): { text: str
       return { text: "Прокси не ответил за 10 секунд. Проверьте адрес или попробуйте позже", warn: true };
     case "protocol":
       if (schemeGiven) return { text: "Прокси отвечает по другому протоколу - проверьте, HTTP это или SOCKS5", warn: true };
+      // Пробовали и HTTP, и SOCKS5 - настоящая проверка тоже не пройдёт.
+      if (q.socksTried) return { text: "На этом порту не отвечает ни HTTP-, ни SOCKS5-прокси - проверьте порт", warn: true };
   }
   // Сервис проверки бывает недоступен или ограничивает запросы.
   return { text: "Быстрая проверка не ответила - не страшно, настоящая будет на следующем шаге", warn: false };
@@ -63,12 +79,15 @@ export function quickCheckNote(q: QuickCheck, schemeGiven: boolean): { text: str
 /**
  * Запасные из списка: без повторов основного и друг друга. Тот же сервер с
  * тем же логином, но другим протоколом («HTTP: …» и «SOCKS5: …» в одном
- * письме) - не запасной.
+ * письме) - не запасной. Без логина или пароля в пул не берём: программа
+ * отклонит весь список (то же правило, что в proxy::parse). Сомнительный
+ * разбор - тоже нет: его некому проверить.
  */
 export function backupsOf(first: ParsedProxy, rest: ParsedProxy[]): ParsedProxy[] {
   const scheme = (p: ParsedProxy) => p.url.slice(0, p.url.indexOf("://"));
   const out: ParsedProxy[] = [];
   for (const p of rest) {
+    if (!p.username || !p.password || p.confidence !== "high") continue;
     const same = (q: ParsedProxy) =>
       hostPortOf(q.url) === hostPortOf(p.url) ||
       (q.host === p.host && q.username === p.username && scheme(q) !== scheme(p));
@@ -97,11 +116,16 @@ export function withBackups(pool: string[], backups: string[]): string[] {
 /**
  * Мастер поставил основной прокси - запасные дописываются в пул (мост
  * перезапускается с новым списком). Пул не прочитался - ничего не трогаем.
+ * Не вышло - запись в журнал интерфейса: мастер из-за этого не встаёт.
  */
 export async function addBackups(backups: string[]): Promise<void> {
   if (!backups.length) return;
-  const pool = await proxiesGet();
-  if (!pool.length) return;
-  const next = withBackups(pool, backups);
-  if (next.length > pool.length) await proxiesSet(next);
+  try {
+    const pool = await proxiesGet();
+    if (!pool.length) return;
+    const next = withBackups(pool, backups);
+    if (next.length > pool.length) await proxiesSet(next);
+  } catch (e) {
+    void invoke("ui_log", { level: "warn", message: `мастер: запасные прокси не добавились: ${String(e)}` }).catch(() => {});
+  }
 }

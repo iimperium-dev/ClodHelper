@@ -123,6 +123,14 @@ fn cause_of(timeout: bool, connect: bool, chain: &str) -> Option<&'static str> {
     {
         return Some("protocol");
     }
+    // SOCKS5-сервер ответил, но сайт проверки не открыл («general server
+    // failure», «connection not allowed», «host unreachable») или не
+    // разрешилось имя сайта: сервер-то отвечает. reqwest такие ошибки тоже
+    // относит к соединению, поэтому отсекаем их до «refused».
+    let socks_tcp = c.contains("failed to create underlying connection");
+    if (c.contains("socks error") && !socks_tcp) || c.contains("error resolving for socks proxy") {
+        return None;
+    }
     if connect {
         return Some("refused");
     }
@@ -257,6 +265,11 @@ mod tests {
 
     /// SOCKS5 с логином: приветствие, логин-пароль, CONNECT - до запроса.
     fn socks_handshake(s: &mut TcpStream, accept: bool) -> bool {
+        socks_handshake_reply(s, accept, 0)
+    }
+
+    /// То же, а на CONNECT - ответ rep (0 - успех, 1 - «general server failure»).
+    fn socks_handshake_reply(s: &mut TcpStream, accept: bool, rep: u8) -> bool {
         let mut b = [0u8; 512];
         if s.read(&mut b).unwrap_or(0) < 2 || b[0] != 5 {
             return false;
@@ -269,8 +282,8 @@ mod tests {
         }
         let _ = s.write_all(&[1, 0]);
         let _ = s.read(&mut b);
-        let _ = s.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80]);
-        true
+        let _ = s.write_all(&[5, rep, 0, 1, 127, 0, 0, 1, 0, 80]);
+        rep == 0
     }
 
     fn reply_json(s: &mut TcpStream) {
@@ -291,7 +304,27 @@ mod tests {
         assert_eq!(cause_of(false, false, "hyper: connection closed before message completed"), Some("protocol"));
         assert_eq!(cause_of(false, true, "SOCKS error: failed parsing server response"), Some("protocol"));
         assert_eq!(cause_of(false, true, "tcp connect error: No connection could be made (os error 10061)"), Some("refused"));
+        assert_eq!(
+            cause_of(false, true, "error connecting to socks proxy | SOCKS error: failed to create underlying connection | tcp connect error"),
+            Some("refused")
+        );
+        // SOCKS5-сервер ответил, но сайт не открыл - это не «сервер не отвечает».
+        assert_eq!(cause_of(false, true, "error connecting to socks proxy | SOCKS error: general server failure"), None);
+        assert_eq!(cause_of(false, true, "error connecting to socks proxy | SOCKS error: host unreachable"), None);
+        assert_eq!(cause_of(false, true, "error resolving for socks proxy | dns error"), None);
         assert_eq!(cause_of(false, false, "что-то другое"), None);
+    }
+
+    /// SOCKS5 принял логин, а на CONNECT ответил «general server failure» -
+    /// сервер отвечает, причина неизвестна (не «проверьте адрес и порт»).
+    #[tokio::test]
+    async fn socks_server_failure_is_not_refused() {
+        let port = serve(|mut s| {
+            socks_handshake_reply(&mut s, true, 1);
+        });
+        let r = check_local(format!("socks5://u:p@127.0.0.1:{port}")).await;
+        assert!(!r.reachable);
+        assert_eq!(r.cause, None, "{r:?}");
     }
 
     /// HTTP-прокси ответил 407 - «не принял логин или пароль».

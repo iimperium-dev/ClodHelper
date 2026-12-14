@@ -22,7 +22,8 @@
   parseProxyInput - первый, остальные в rest. Поле ввода type=text при
   вставке меняет переводы строк на пробелы, поэтому разбор идёт по словам:
   «1.2.3.4:8000 1.2.3.5:8000» - два прокси, а «1.2.3.4:8000 login:pass» -
-  один с логином.
+  один с логином. «;», «,» и «|» бывают в паролях: по ним слово делится,
+  только если иначе не разобрать или так выходит список прокси.
 */
 
 type Scheme = "http" | "https" | "socks5";
@@ -177,14 +178,56 @@ function labelOf(tok: string): { kind: Kind; word: string; value: string } | nul
 }
 
 const CYRILLIC = /[а-яё]/i;
-/** Кавычки вокруг строки из письма. */
-const QUOTES = /^[«»"“”„`]+|[«»"“”„`]+$/g;
+
+/** Кавычки вокруг строки из письма: открывающая и какие закрывающие к ней. */
+const QUOTE_PAIRS: Record<string, string> = { "«": "»", '"': '"', "“": "”“", "„": "“”", "”": "”", "`": "`" };
+const QUOTE_CHARS = /[«»"“”„`]/;
+
+/** Снять кавычки, только если они парные с обеих сторон: «"pass"» - pass, а «pass"» - как есть. */
+function unquote(s: string): string {
+  while (s.length >= 2 && QUOTE_PAIRS[s[0]]?.includes(s[s.length - 1])) s = s.slice(1, -1).trim();
+  return s;
+}
+
+/** Разделители в списке без пробелов: «a;b», «a,b», «a|b». */
+const DELIMS = /[;,|]+/;
+const DELIM_EDGE = /^[;,|]|[;,|]$/;
+const proxyItem = (it: Item) => it.t === "full" || it.t === "hp";
+
+/**
+ * Слово без пробелов. Разделители «;», «,» и «|» бывают и в пароле, поэтому
+ * слово сначала разбирается целиком. Делится по ним, только если так
+ * выходит список прокси («a;b», «a,» в конце) или целиком не разобралось
+ * («1.2.3.4:8000|user|pass»). Строки с @ и схемой не делятся вовсе.
+ */
+function chunkItems(tok: string): Item[] {
+  const whole = classify(tok);
+  if (!DELIMS.test(tok)) return whole;
+  const solid = whole.every((it) => it.t !== "word");
+  if (solid && (tok.includes("@") || tok.includes("://"))) return whole;
+  const parts = tok
+    .split(DELIMS)
+    .map(unquote)
+    .filter(Boolean)
+    .map((p) => classify(p));
+  const items = parts.flat();
+  if (solid) {
+    const list =
+      (parts.length > 1 || DELIM_EDGE.test(tok)) &&
+      parts.every((its) => its.length > 0 && its.every((it) => proxyItem(it) || it.t === "cred" || it.t === "scheme"));
+    return list ? items : whole;
+  }
+  return items.some((it) => proxyItem(it) || it.t === "cred") ? items : whole;
+}
+
+/** Значение после подписи: «Порт: 8000,» - запятая из перечисления, не данные. */
+const labelValue = (v: string) => unquote(v.replace(/[;,|]+$/, ""));
 
 function itemsOf(text: string): Item[] {
-  const toks = text
-    .split(/[\s;,|]+/)
-    .map((t) => t.replace(QUOTES, ""))
-    .filter(Boolean);
+  // Вся вставка в кавычках: «"1.2.3.4:8000 user:pass"».
+  const inner = unquote(text);
+  const body = QUOTE_CHARS.test(inner) ? text : inner;
+  const toks = body.split(/\s+/).map(unquote).filter(Boolean);
   // «Login:abc» без пробела - подпись, только если подписей в тексте
   // хотя бы две разных (иначе это может быть логин:пароль).
   const kinds = new Set(toks.map((t) => labelOf(t)?.kind).filter(Boolean));
@@ -193,13 +236,13 @@ function itemsOf(text: string): Item[] {
   for (let i = 0; i < toks.length; i++) {
     const lab = labelOf(toks[i]);
     if (lab && (lab.value === "" || labeled || CYRILLIC.test(lab.word))) {
-      let value = lab.value;
+      let value = labelValue(lab.value);
       // «Порт: 8000» - значение следующим словом (если это не новая подпись).
-      if (!value && i + 1 < toks.length && labelOf(toks[i + 1])?.value !== "") value = toks[++i];
+      if (!value && i + 1 < toks.length && labelOf(toks[i + 1])?.value !== "") value = labelValue(toks[++i]);
       if (value) items.push({ t: "label", kind: lab.kind, value });
       continue;
     }
-    items.push(...classify(toks[i]));
+    items.push(...chunkItems(toks[i]));
   }
   return items;
 }
@@ -348,6 +391,9 @@ function assemble(items: Item[]): { proxies: ParsedProxy[]; error?: string } {
   let words: string[] = [];
   // «SOCKS5:» или «Тип: SOCKS5» - для этого и следующих прокси.
   let sticky = undefined as Scheme | undefined;
+  // «IP: 1.2.3.4:1080:u:p» без протокола в самой строке: «Тип: SOCKS5»
+  // следом относится к нему.
+  let labeledFull = -1;
 
   const close = () => {
     const r = cur;
@@ -360,9 +406,13 @@ function assemble(items: Item[]): { proxies: ParsedProxy[]; error?: string } {
     proxies.push(scheme ? withScheme(p, scheme) : p);
   };
   const open = (labeled = false): Rec => (cur ??= { inherit: sticky, labeled });
-  const setScheme = (s: Scheme) => {
+  const setScheme = (s: Scheme, fromLabel = false) => {
     sticky = s;
     if (cur?.labeled && !cur.scheme) cur.scheme = s;
+    else if (fromLabel && !cur && labeledFull >= 0 && labeledFull === proxies.length - 1) {
+      proxies[labeledFull] = withScheme(proxies[labeledFull], s);
+    }
+    labeledFull = -1;
   };
 
   for (const it of items) {
@@ -407,7 +457,7 @@ function assemble(items: Item[]): { proxies: ParsedProxy[]; error?: string } {
         const v = it.value;
         if (it.kind === "scheme") {
           const s = schemeOf(v.replace(/[()]/g, ""));
-          if (s) setScheme(s);
+          if (s) setScheme(s, true);
           break;
         }
         if (it.kind === "host") {
@@ -417,7 +467,8 @@ function assemble(items: Item[]): { proxies: ParsedProxy[]; error?: string } {
             for (const x of classify(v)) {
               if (x.t !== "full") continue;
               close();
-              proxies.push(x.p);
+              proxies.push(x.p.schemeGiven || !sticky ? x.p : withScheme(x.p, sticky));
+              labeledFull = x.p.schemeGiven ? -1 : proxies.length - 1;
             }
             break;
           }

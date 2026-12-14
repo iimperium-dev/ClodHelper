@@ -7,11 +7,18 @@ import { CountryFlag } from "../components/CountryFlag";
 import { WizardFooter, WizardTitle } from "../components/WizardShell";
 import { isParseReject, parseProxyInput, type ParsedProxy } from "../lib/proxyParse";
 import { hostPortOf, openShopKey, shopKeyFrom } from "../lib/shopClaim";
-import { backupsOf, backupUrls, quickCheck, quickCheckNote, type QuickCheck } from "../lib/wizardProxy";
+import { backupsOf, backupUrls, quickCheck, quickCheckNote, waitQuickCheck, type QuickCheck } from "../lib/wizardProxy";
 import { cn } from "../lib/cn";
 
 /** Инструкция «Свой прокси» на сайте проекта. */
 const OWN_PROXY_GUIDE = "https://clodhelper.com/proxy/";
+
+/**
+ * Что было в поле по «Дальше». Вернулись с установки («Другой прокси») с тем
+ * же адресом - в поле снова исходная строка: без схемы SOCKS5 определится
+ * заново, запасные из списка на месте.
+ */
+let lastSubmit: { url: string; input: string; useBackups: boolean } | null = null;
 
 interface Props {
   initialUrl: string | null;
@@ -35,12 +42,14 @@ const fade = {
   блокирует «Дальше»: настоящая проверка соединения - на шаге настройки.
   Но причину она называет: неверный пароль, закрытый порт, таймаут. Схемы в
   строке нет и по HTTP не вышло - тихо пробует SOCKS5 и подставляет его.
+  Поэтому без схемы «Дальше» до конца проверки ждёт её (до 12 с).
   Вставили список - первый прокси основной, остальные можно взять запасными.
   Enter в поле = «Дальше». Ссылки «Нет прокси?» и «Сначала очистка» - тихо
   в подвале слева, чтобы не спорить с полем ввода.
 */
 export function StepProxy({ initialUrl, onNext, onSkipToTools }: Props) {
-  const [input, setInput] = useState(initialUrl ?? "");
+  const [restored] = useState(() => (initialUrl && lastSubmit?.url === initialUrl ? lastSubmit : null));
+  const [input, setInput] = useState(restored?.input ?? initialUrl ?? "");
   const [swapped, setSwapped] = useState(false);
 
   // Ключ из магазина: вместо разбора - окно покупки, прокси вернётся в поле.
@@ -58,20 +67,29 @@ export function StepProxy({ initialUrl, onNext, onSkipToTools }: Props) {
     { state: "idle" } | { state: "checking" } | { state: "done"; url: string; q: QuickCheck }
   >({ state: "idle" });
   const checkUrl = useRef<string | null>(null);
+  // Идущая проверка: «Дальше» до её конца ждёт её, а не запускает вторую.
+  const running = useRef<{ url: string; promise: Promise<QuickCheck> } | null>(null);
+  const startCheck = (p: ParsedProxy): Promise<QuickCheck> => {
+    let r = running.current;
+    if (r?.url !== p.url) {
+      r = { url: p.url, promise: quickCheck(p) };
+      running.current = r;
+    }
+    void r.promise.then((q) => {
+      if (checkUrl.current === p.url) setCheck({ state: "done", url: p.url, q });
+    });
+    return r.promise;
+  };
   useEffect(() => {
     if (!parsed) {
       checkUrl.current = null;
       setCheck({ state: "idle" });
       return;
     }
-    const url = parsed.url;
-    checkUrl.current = url;
+    const p = parsed;
+    checkUrl.current = p.url;
     setCheck({ state: "checking" });
-    const t = window.setTimeout(() => {
-      void quickCheck(parsed).then((q) => {
-        if (checkUrl.current === url) setCheck({ state: "done", url, q });
-      });
-    }, 700);
+    const t = window.setTimeout(() => void startCheck(p), 700);
     return () => window.clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [parsed?.url]);
@@ -84,14 +102,41 @@ export function StepProxy({ initialUrl, onNext, onSkipToTools }: Props) {
   const note = done ? quickCheckNote(done, !!parsed?.schemeGiven) : null;
 
   // Вставили список: остальные - запасными (по умолчанию да, в пуле до 5).
-  const [useBackups, setUseBackups] = useState(true);
+  const [useBackups, setUseBackups] = useState(restored?.useBackups ?? true);
+  const useBackupsNow = useRef(useBackups);
+  useBackupsNow.current = useBackups;
   const rest = parsedBase?.rest ?? [];
   const backups = parsed ? backupUrls(parsed, rest, !!socksUrl) : [];
   const overflow = parsed ? backupsOf(parsed, rest).length > backups.length : false;
 
-  const submit = () => {
-    if (shopKey) openShopKey(shopKey);
-    else if (parsed) onNext(socksUrl ?? parsed.url, useBackups ? backups : []);
+  // «Дальше» раньше конца проверки: ждём её («Проверяю…»).
+  const [waiting, setWaiting] = useState(false);
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+
+  const submit = async () => {
+    if (shopKey) return openShopKey(shopKey);
+    if (!parsed || waiting) return;
+    const p = parsed;
+    let q = done;
+    // Схемы в строке нет, а проверка ещё не сказала, HTTP это или SOCKS5:
+    // без неё SOCKS5-прокси ушёл бы в установку как http:// и не заработал.
+    if (!q && !p.schemeGiven) {
+      setWaiting(true);
+      q = await waitQuickCheck(startCheck(p));
+      if (!alive.current) return;
+      setWaiting(false);
+      if (checkUrl.current !== p.url) return;
+    }
+    const socks = q?.socksUrl;
+    const url = socks ?? p.url;
+    lastSubmit = { url, input, useBackups: useBackupsNow.current };
+    onNext(url, useBackupsNow.current ? backupUrls(p, rest, !!socks) : []);
   };
   const hasInput = !!input.trim();
 
@@ -113,12 +158,13 @@ export function StepProxy({ initialUrl, onNext, onSkipToTools }: Props) {
           autoCorrect="off"
           autoComplete="off"
           value={input}
+          readOnly={waiting}
           onChange={(e) => {
             setInput(e.target.value);
             setSwapped(false);
           }}
           onKeyDown={(e) => {
-            if (e.key === "Enter") submit();
+            if (e.key === "Enter") void submit();
           }}
           aria-invalid={hasInput && !parsed && !shopKey}
           aria-describedby="wizard-proxy-result"
@@ -290,9 +336,18 @@ export function StepProxy({ initialUrl, onNext, onSkipToTools }: Props) {
           </>
         }
       >
-        <Button onClick={submit} disabled={!parsed && !shopKey}>
-          Дальше
-          <ArrowRight className="h-4 w-4" aria-hidden />
+        <Button onClick={() => void submit()} disabled={!parsed && !shopKey} aria-busy={waiting}>
+          {waiting ? (
+            <>
+              <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+              Проверяю…
+            </>
+          ) : (
+            <>
+              Дальше
+              <ArrowRight className="h-4 w-4" aria-hidden />
+            </>
+          )}
         </Button>
       </WizardFooter>
     </>

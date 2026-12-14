@@ -152,6 +152,52 @@ test.describe("разбор строки прокси", () => {
     expect(one("http://u:p%40ss@1.2.3.4:8000")).toMatchObject({ password: "p@ss", url: "http://u:p%40ss@1.2.3.4:8000" });
   });
 
+  test("«|», «;» и «,» в пароле - часть пароля, а не разделитель", () => {
+    for (const pass of ["pa|ss", "pa;ss", "pa,ss"]) {
+      for (const raw of [
+        `1.2.3.4:8000:user:${pass}`,
+        `http://user:${pass}@1.2.3.4:8000`,
+        `user:${pass}@1.2.3.4:8000`,
+        `1.2.3.4:8000 user:${pass}`,
+        `1.2.3.4 8000 user ${pass}`,
+        `Логин: user Пароль: ${pass} IP: 1.2.3.4 Порт: 8000`,
+      ]) {
+        const p = one(raw);
+        expect({ raw, user: p.username, pass: p.password, rest: p.rest }).toEqual({ raw, user: "user", pass, rest: undefined });
+        expect(p.confidence, raw).toBe("high");
+      }
+    }
+    // Кавычка только с одной стороны - часть пароля; парные - снимаются.
+    expect(one('1.2.3.4:8000:user:pass"').password).toBe('pass"');
+    expect(one('"1.2.3.4:8000:user:pass"').password).toBe("pass");
+    expect(one('"1.2.3.4:8000 user:pass"').url).toBe("http://user:pass@1.2.3.4:8000");
+    expect(urls('"1.2.3.4:8000:u:p" "1.2.3.5:8000:u:p"')).toEqual(["http://u:p@1.2.3.4:8000", "http://u:p@1.2.3.5:8000"]);
+  });
+
+  test("«|», «;» и «,» как разделители", () => {
+    // Поля одной строки.
+    expect(urls("1.2.3.4:8000|user|pass")).toEqual(["http://user:pass@1.2.3.4:8000"]);
+    expect(urls("1.2.3.4:8000;user;pass")).toEqual(["http://user:pass@1.2.3.4:8000"]);
+    // Список через запятую или точку с запятой.
+    const two = ["http://u1:p1@1.2.3.4:8000", "http://u2:p2@1.2.3.5:8000"];
+    expect(urls("1.2.3.4:8000:u1:p1, 1.2.3.5:8000:u2:p2")).toEqual(two);
+    expect(urls("1.2.3.4:8000:u1:p1,1.2.3.5:8000:u2:p2")).toEqual(two);
+    expect(urls("1.2.3.4:8000:u1:p1; 1.2.3.5:8000:u2:p2")).toEqual(two);
+    expect(urls("1.2.3.4:8000, 1.2.3.5:8000")).toEqual(["http://1.2.3.4:8000", "http://1.2.3.5:8000"]);
+    // Поля с подписями через запятую.
+    expect(urls("IP: 1.2.3.4, Порт: 8000, Логин: user, Пароль: pass")).toEqual(["http://user:pass@1.2.3.4:8000"]);
+  });
+
+  test("протокол из подписи доходит и до «IP: <строка прокси>»", () => {
+    expect(urls("SOCKS5: 1.2.3.4:1080:u:p\nIP: 1.2.3.5:1080:u:p")).toEqual(["socks5://u:p@1.2.3.4:1080", "socks5://u:p@1.2.3.5:1080"]);
+    expect(one("IP: 1.2.3.4:1080:u:p\nТип: SOCKS5")).toMatchObject({ url: "socks5://u:p@1.2.3.4:1080", schemeGiven: true });
+    expect(urls("Тип: SOCKS5 IP: 1.2.3.4:1080:u:p")).toEqual(["socks5://u:p@1.2.3.4:1080"]);
+    expect(urls("IP: 1.2.3.4:8000:u:p Тип: HTTP IP: 1.2.3.5:1080:u:p Тип: SOCKS5")).toEqual([
+      "http://u:p@1.2.3.4:8000",
+      "socks5://u:p@1.2.3.5:1080",
+    ]);
+  });
+
   test("запасные: до 4, без того же сервера другим протоколом, SOCKS5 - как у основного", () => {
     const list = (raw: string) => {
       const p = one(raw);
@@ -171,6 +217,9 @@ test.describe("разбор строки прокси", () => {
     expect(backupUrls(gate.first, gate.rest, false)).toEqual(["http://u:p@gate.example.com:10002"]);
     const socks = list("1.2.3.4:1080:u:p 1.2.3.5:1080:u:p https://u:p@1.2.3.6:443");
     expect(backupUrls(socks.first, socks.rest, true)).toEqual(["socks5://u:p@1.2.3.5:1080", "https://u:p@1.2.3.6:443"]);
+    // Без логина или пароля программа отклонит весь пул - такие не берём.
+    const partial = list("1.2.3.4:8000:u:p 1.2.3.5:8000:u2:p2 1.2.3.6:8000 1.2.3.7:8000:u3");
+    expect(backupUrls(partial.first, partial.rest, false)).toEqual(["http://u2:p2@1.2.3.5:8000"]);
 
     const b = ["http://u:p@1.2.3.5:8000", "http://u:p@1.2.3.6:8000", "http://u:p@1.2.3.7:8000", "http://u:p@1.2.3.8:8000"];
     expect(withBackups(["http://u:p@1.2.3.4:8000"], b)).toEqual(["http://u:p@1.2.3.4:8000", ...b]);
@@ -243,6 +292,46 @@ test("мастер: схемы нет, по HTTP не вышло - тихо пр
   expect(errors).toEqual([]);
 });
 
+test("мастер: «Дальше» сразу после вставки - ждёт проверку и всё равно находит SOCKS5", async ({ page }) => {
+  const errors = collectErrors(page);
+  await openWizard(page, "&pcheck=socks");
+  await page.getByLabel("Строка прокси").fill(PROXY);
+  // Не ждём «Finland»: человек нажал «Дальше», пока проверка ещё не началась.
+  await page.getByRole("button", { name: "Дальше" }).click();
+  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 10_000 });
+  expect(await read<string[]>(page, "__wizInstalls")).toEqual(["socks5://user:pass@185.68.187.138:8000"]);
+  expect(errors).toEqual([]);
+});
+
+test("мастер: «Дальше» со схемой в строке - проверку не ждёт", async ({ page }) => {
+  await openWizard(page, "&pcheck=socks");
+  await page.getByLabel("Строка прокси").fill("http://user:pass@185.68.187.138:8000");
+  await page.getByRole("button", { name: "Дальше" }).click();
+  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 10_000 });
+  expect(await read<string[]>(page, "__wizInstalls")).toEqual(["http://user:pass@185.68.187.138:8000"]);
+});
+
+test("мастер: ни HTTP, ни SOCKS5 не ответили - не «не страшно», а про порт", async ({ page }) => {
+  await openWizard(page, "&pcheck=protocol");
+  await page.getByLabel("Строка прокси").fill(PROXY);
+  await expect(page.getByText("На этом порту не отвечает ни HTTP-, ни SOCKS5-прокси - проверьте порт")).toBeVisible();
+  await expect(page.getByText(NOT_SCARY)).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Дальше" })).toBeEnabled();
+});
+
+test("мастер: вернулись с установки - в поле исходная строка, SOCKS5 и запасные на месте", async ({ page }) => {
+  await openWizard(page, "&pcheck=socks&wizfail");
+  const raw = `${PROXY} 1.2.3.5:8000:u2:p2`;
+  await page.getByLabel("Строка прокси").fill(raw);
+  await expect(page.getByText("Это SOCKS5-прокси, настроил")).toBeVisible();
+  await page.getByRole("checkbox", { name: /Добавить второй как запасной/ }).uncheck();
+  await page.getByRole("button", { name: "Дальше" }).click();
+  await page.getByRole("button", { name: "Другой прокси" }).click();
+  await expect(page.getByLabel("Строка прокси")).toHaveValue(raw);
+  await expect(page.getByText("Это SOCKS5-прокси, настроил")).toBeVisible();
+  await expect(page.getByRole("checkbox", { name: /Добавить второй как запасной/ })).not.toBeChecked();
+});
+
 test("мастер: SOCKS5 не принял пароль - так и пишет, адрес socks5", async ({ page }) => {
   await openWizard(page, "&pcheck=socksauth");
   await page.getByLabel("Строка прокси").fill(PROXY);
@@ -298,7 +387,16 @@ test("мастер: две строки «ip:port» - два прокси, не 
   await expect(result.getByText("1.2.3.4")).toBeVisible();
   await expect(result.getByText("Логин")).toHaveCount(0);
   await expect(page.getByText("Формат неоднозначный")).toHaveCount(0);
+  // Второй без логина и пароля - в запасные его не взять.
+  await expect(page.getByRole("checkbox")).toHaveCount(0);
+});
+
+test("мастер: запасной без пароля не предлагается, остальные - да", async ({ page }) => {
+  await openWizard(page);
+  await page.getByLabel("Строка прокси").fill(`${PROXY} 1.2.3.5:8000:u2:p2 1.2.3.6:8000`);
   await expect(page.getByRole("checkbox", { name: /Добавить второй как запасной/ })).toBeChecked();
+  await expect(page.getByText("1.2.3.5:8000", { exact: true })).toBeVisible();
+  await expect(page.getByText("1.2.3.6:8000")).toHaveCount(0);
 });
 
 test("мастер: вставка списка из буфера (переводы строк поле меняет на пробелы)", async ({ page, context }) => {
@@ -311,4 +409,18 @@ test("мастер: вставка списка из буфера (перево�
   await expect(input).toHaveValue("IP: 185.68.187.138 Порт: 8000 Логин: user Пароль: pass");
   await expect(page.locator("#wizard-proxy-result").getByText("185.68.187.138")).toBeVisible();
   await expect(page.getByText("Finland")).toBeVisible();
+});
+
+test("страница «Прокси»: вставили список - честно говорит, что добавит только первый", async ({ page }) => {
+  await page.goto("/mock.html?still&platform=win");
+  await expect(page.getByText("Мост активен").first()).toBeVisible({ timeout: 20_000 });
+  await page.getByRole("tab", { name: "Прокси" }).click();
+  await page.getByRole("button", { name: "Добавить" }).click();
+  const field = page.getByLabel("Адрес прокси");
+  await field.fill("185.12.34.56:8000:u:p");
+  await expect(page.getByText(/добавлю первый/)).toHaveCount(0);
+  await field.fill("185.12.34.56:8000:u:p 185.12.34.57:8000:u:p");
+  await expect(page.getByText("Из двух прокси добавлю первый, второй вставьте отдельно")).toBeVisible();
+  await field.fill("185.12.34.56:8000:u:p 185.12.34.57:8000:u:p 185.12.34.58:8000:u:p");
+  await expect(page.getByText("Из списка добавлю первый, остальные 2 вставьте по одному")).toBeVisible();
 });
