@@ -175,6 +175,14 @@ fn add_custom_blocking(name: String, exe_path: String) -> Result<Vec<AppProfileS
         let saved = settings::set_profiles(s.app_profiles)?;
         return Ok(apps::statuses(&saved.app_profiles));
     }
+    // Программа уже в списке встроенной строкой: Cursor или Windsurf
+    // появляются сами, когда их поставили, - пока был открыт поиск, окно
+    // могло их ещё не показать. Вторая строка с тем же файлом не нужна.
+    if s.app_profiles.iter().any(|p| {
+        p.builtin && !p.hidden && apps::profile_file(p).is_some_and(|f| apps::same_path(&f, &exe_path))
+    }) {
+        return Ok(apps::statuses(&s.app_profiles));
+    }
     // Новое своё приложение - только настоящий файл.
     if !std::path::Path::new(&exe_path).exists() {
         return Err("Файл не найден по указанному пути".into());
