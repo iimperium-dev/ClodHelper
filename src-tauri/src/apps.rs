@@ -180,13 +180,160 @@ pub const CURSOR_ID: &str = "cursor";
 /// Windsurf. С 02.06.2026 называется Devin Desktop: обновление переименовало
 /// программу в Devin.exe (Devin.app), запись установщика - «Devin».
 pub const WINDSURF_ID: &str = "windsurf";
-/// Встроенная строка, которая есть только у тех, у кого программа найдена:
-/// все встроенные, кроме Claude Desktop. У кого программы нет, строки
-/// «Не установлен» нет. Поставят позже - строка появится при следующем
-/// чтении настроек. Claude Desktop - главная программа: его строка есть
-/// всегда, в ней же предложение его поставить.
+/// Встроенная строка, которая ложится в настройки, только когда программа
+/// найдена: все встроенные, кроме Claude Desktop. Строка Claude Desktop
+/// лежит всегда (на неё опираются запуск, ярлык и проверки), но и она, как
+/// любая встроенная, в список «Приложений» сама не попадает: найденные
+/// программы ложатся убранными (`hidden`) и предлагаются в мастере и в
+/// «Есть на компьютере». В список - только по выбору человека (`choose`).
 pub fn only_when_found(p: &AppProfile) -> bool {
     p.builtin && p.id != crate::claude_desktop::PROFILE_ID
+}
+
+/// Человек выбрал встроенную программу: строка мастера, «Добавить» в
+/// «Приложениях», подключение Claude Desktop или Telegram. Строка - в
+/// списке. Программы, которые Clod Helper открывает через прокси, ещё и
+/// включены: за ними следит bypass_watch. У Claude Desktop и Telegram своё
+/// подключение (политика, окно прокси), флаг им не нужен - как и раньше.
+/// Один путь для мастера и «Приложений»: `commands::apps_add_builtin`,
+/// `settings::choose_app`.
+pub fn choose(list: &mut [AppProfile], id: &str) -> Result<(), String> {
+    let p = list
+        .iter_mut()
+        .find(|p| p.id == id && p.builtin)
+        .ok_or_else(|| "Программа не найдена на компьютере".to_string())?;
+    p.hidden = false;
+    if p.id != crate::claude_desktop::PROFILE_ID && p.id != TELEGRAM_ID {
+        p.enabled = true;
+    }
+    Ok(())
+}
+
+/// Убрать из списка: встроенная прячется и снова предлагается в «Есть на
+/// компьютере», своя удаляется. Встроенная выключается: убранная программа
+/// не выбрана, уведомлений о ней нет.
+pub fn unchoose(list: &mut Vec<AppProfile>, id: &str) {
+    if let Some(p) = list.iter_mut().find(|p| p.id == id && p.builtin) {
+        p.hidden = true;
+        p.enabled = false;
+    } else {
+        list.retain(|p| p.id != id);
+    }
+}
+
+/// Добавить найденную встроенную программу в список (`choose`), если она
+/// правда стоит на компьютере.
+pub fn add_builtin(list: &mut [AppProfile], id: &str) -> Result<(), String> {
+    let found = list.iter().find(|p| p.id == id && p.builtin).is_some_and(|p| profile_installed(p).0);
+    if !found {
+        return Err("Программа не найдена на компьютере".into());
+    }
+    choose(list, id)
+}
+
+/// Есть ли ярлык «<имя> (proxy)», который делает Clod Helper: на рабочем
+/// столе или в меню «Пуск» (macOS - в «Программах»).
+pub fn has_proxy_shortcut(name: &str) -> bool {
+    let file = format!("{name} (proxy).{SHORTCUT_EXT}");
+    #[cfg(target_os = "windows")]
+    let menu = start_menu_programs();
+    #[cfg(not(target_os = "windows"))]
+    let menu = dirs::home_dir().map(|h| h.join("Applications"));
+    [desktop_dir(), menu].into_iter().flatten().any(|d| d.join(&file).exists())
+}
+
+// ─── Переход на выбор программ (1.1.0) ───────────────────────────
+//
+// До 1.1.0 найденные встроенные программы сами ложились в «Приложения»
+// видимыми. Один раз при обновлении строки, которые человек не трогал,
+// становятся невыбранными: уходят в «Есть на компьютере». Что он включал,
+// настраивал или чем пользовался - остаётся как было. Сомневаемся - оставляем.
+
+/// Следы использования встроенных программ: собираются до блокировки
+/// настроек (соединения, политика Claude, защита от утечек - это команды
+/// системы) и не зовут чтение настроек с пресетами.
+#[derive(Debug, Default, Clone)]
+pub struct UseFacts {
+    /// Программы, у которых сейчас есть соединения через мост.
+    pub via_bridge: Vec<String>,
+    /// Программы, открытые сейчас.
+    pub running: Vec<String>,
+    /// Программы с ярлыком «(proxy)».
+    pub shortcuts: Vec<String>,
+    /// Политика прокси Claude Desktop стоит.
+    pub claude_policy: bool,
+    /// Защита от утечек закрывает Telegram прямой выход («Подключить»).
+    pub telegram_guard: bool,
+    /// Окно прокси в Telegram уже показывали (кнопка или автоподсказка).
+    pub telegram_prompted: bool,
+    /// Включён патч региона Antigravity.
+    pub antigravity_patch: bool,
+    /// Группы сервисов, за которыми человек закрепил прокси.
+    pub assigned_groups: Vec<String>,
+}
+
+impl UseFacts {
+    /// Собрать по сохранённым строкам (без поиска программ).
+    pub fn collect(s: &crate::settings::Settings) -> Self {
+        let rows: Vec<AppProfile> =
+            s.app_profiles.iter().filter(|p| p.builtin && !p.hidden).cloned().collect();
+        let live = crate::traffic::snapshot(&rows);
+        let ids = |f: &dyn Fn(&crate::traffic::AppTraffic) -> bool| {
+            live.iter().filter(|t| f(t)).map(|t| t.id.clone()).collect::<Vec<_>>()
+        };
+        UseFacts {
+            via_bridge: ids(&|t| t.via_bridge > 0),
+            running: ids(&|t| t.running),
+            shortcuts: rows.iter().filter(|p| has_proxy_shortcut(&p.name)).map(|p| p.id.clone()).collect(),
+            // Политику не прочитать - не знаем: оставляем строку.
+            claude_policy: rows.iter().any(|p| p.id == crate::claude_desktop::PROFILE_ID)
+                && crate::claude_policy::status().map_or(true, |st| st.configured),
+            telegram_guard: crate::leak_guard::guards("telegram"),
+            telegram_prompted: s.telegram_prompted,
+            antigravity_patch: crate::settings::antigravity_patch_on(s),
+            assigned_groups: s.proxy_assignments.keys().cloned().collect(),
+        }
+    }
+
+    /// Человек пользовался этой встроенной строкой (или мы не уверены).
+    pub fn used(&self, p: &AppProfile) -> bool {
+        let has = |list: &[String]| list.iter().any(|x| x == &p.id);
+        let group = match p.id.as_str() {
+            crate::claude_desktop::PROFILE_ID => Some("anthropic"),
+            "codex" => Some("openai"),
+            TELEGRAM_ID => Some("telegram"),
+            "antigravity" => Some("antigravity"),
+            _ => None,
+        };
+        p.enabled
+            || p.proxy.is_some()
+            || p.full_proxy.is_some()
+            || has(&self.via_bridge)
+            || has(&self.shortcuts)
+            || group.is_some_and(|g| self.assigned_groups.iter().any(|x| x == g))
+            || match p.id.as_str() {
+                crate::claude_desktop::PROFILE_ID => self.claude_policy,
+                // Окно прокси показывали, а Telegram сейчас закрыт: подключил
+                // ли его человек, не узнать - оставляем.
+                TELEGRAM_ID => self.telegram_guard || (self.telegram_prompted && !has(&self.running)),
+                "antigravity" => self.antigravity_patch,
+                _ => false,
+            }
+    }
+}
+
+/// Один раз при обновлении: встроенные строки, которые сами легли в список и
+/// которыми человек не пользовался, - невыбранные (`hidden`). Свои
+/// приложения и уже убранные не трогаем. true - что-то поменялось.
+pub fn hide_unchosen(list: &mut [AppProfile], used: &dyn Fn(&AppProfile) -> bool) -> bool {
+    let mut changed = false;
+    for p in list.iter_mut().filter(|p| p.builtin && !p.hidden) {
+        if !used(p) {
+            p.hidden = true;
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Редактор на основе VS Code (Cursor, Windsurf): запуск как у VS Code -
@@ -797,10 +944,12 @@ pub(crate) fn desktop_shortcut_path(name: &str) -> Option<PathBuf> {
     Some(desktop_dir()?.join(format!("{name} (proxy).{SHORTCUT_EXT}")))
 }
 
-/// Видна ли строка в интерфейсе: свои приложения и Claude Desktop - всегда,
-/// остальные встроенные - пока программа стоит на компьютере.
+/// Знает ли интерфейс о строке: свои приложения - всегда, встроенные (и
+/// Claude Desktop) - пока программа стоит на компьютере. Строк «Не
+/// установлен» нет. Выбрана ли программа или только найдена («Есть на
+/// компьютере»), интерфейс решает по `hidden`.
 fn shown(p: &AppProfile, installed: bool) -> bool {
-    installed || !only_when_found(p)
+    installed || !p.builtin
 }
 
 /// Профили, которые видит интерфейс («Приложения», мастер, трей, «Кто
@@ -811,7 +960,7 @@ fn shown(p: &AppProfile, installed: bool) -> bool {
 pub fn shown_profiles(profiles: Vec<AppProfile>) -> Vec<AppProfile> {
     profiles
         .into_iter()
-        .filter(|p| !only_when_found(p) || profile_installed(p).0)
+        .filter(|p| !p.builtin || profile_installed(p).0)
         .collect()
 }
 
@@ -2405,10 +2554,11 @@ mod search_tests {
         }
     }
 
-    /// В интерфейс не попадает встроенная, чьей программы нет; Claude Desktop
-    /// и свои приложения видны и без программы (у них «Не установлен»).
+    /// В интерфейс не попадает встроенная, чьей программы нет - и Claude
+    /// Desktop тоже (строк «Не установлен» нет). Свои приложения видны и без
+    /// программы: их человек добавил сам.
     #[test]
-    fn missing_builtin_hidden_from_ui_claude_and_own_stay() {
+    fn missing_builtin_hidden_from_ui_own_stays() {
         let here = std::env::current_exe().unwrap().to_string_lossy().to_string();
         let gone = if cfg!(windows) { r"C:\nowhere-clod\Editor.exe" } else { "/nowhere-clod/Editor.app" };
         // Ид без своего поиска на диске: «стоит ли» решает только сохранённый путь.
@@ -2416,16 +2566,16 @@ mod search_tests {
         let missing = profile("test-gone", true, Some(gone.into()));
         let no_path = profile("test-none", true, None);
         let own_gone = profile("custom-7", false, Some(gone.into()));
-        let mut claude = profile(crate::claude_desktop::PROFILE_ID, true, None);
-        claude.name = "Claude Desktop".into();
 
         assert!(shown(&installed, true));
         assert!(!shown(&missing, false));
         assert!(shown(&own_gone, false));
-        assert!(shown(&claude, false), "Claude Desktop - всегда");
+        let mut claude = profile(crate::claude_desktop::PROFILE_ID, true, None);
+        claude.name = "Claude Desktop".into();
+        assert!(!shown(&claude, false), "Claude Desktop без программы - тоже нет строки");
 
-        let all = vec![installed, missing, no_path, own_gone, claude];
-        let want = ["test-editor", "custom-7", crate::claude_desktop::PROFILE_ID];
+        let all = vec![installed, missing, no_path, own_gone];
+        let want = ["test-editor", "custom-7"];
         let st = statuses(&all);
         assert_eq!(st.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), want);
         assert!(st[0].installed && !st[1].installed);
@@ -2433,6 +2583,58 @@ mod search_tests {
         assert_eq!(visible.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), want);
         // Сам профиль не трогается: выбор человека остаётся в настройках.
         assert!(all[1].enabled && all[1].proxy == Some(1));
+    }
+
+    /// Выбрать найденную программу - один путь для мастера и «Добавить»:
+    /// строка в списке; программы, которые открываются через прокси, ещё и
+    /// включены. Убрать - снова только найдена. Своя убирается насовсем.
+    #[test]
+    fn choose_and_unchoose_builtin() {
+        let here = std::env::current_exe().unwrap().to_string_lossy().to_string();
+        let gone = if cfg!(windows) { r"C:\nowhere-clod\Editor.exe" } else { "/nowhere-clod/Editor.app" };
+        let found = |id: &str| {
+            let mut p = profile(id, true, Some(here.clone()));
+            p.enabled = false;
+            p.hidden = true;
+            p.proxy = None;
+            p
+        };
+        let mut missing = profile("test-gone", true, Some(gone.into()));
+        missing.hidden = true;
+        let mut list = vec![
+            found("test-editor"),
+            found(TELEGRAM_ID),
+            found(crate::claude_desktop::PROFILE_ID),
+            missing,
+            profile("custom-1", false, Some(here.clone())),
+        ];
+        add_builtin(&mut list, "test-editor").unwrap();
+        assert!(!list[0].hidden && list[0].enabled);
+        choose(&mut list, TELEGRAM_ID).unwrap();
+        choose(&mut list, crate::claude_desktop::PROFILE_ID).unwrap();
+        assert!(!list[1].hidden && !list[1].enabled, "Telegram подключают в нём самом");
+        assert!(!list[2].hidden && !list[2].enabled, "Claude Desktop - политикой");
+        assert!(add_builtin(&mut list, "test-gone").is_err(), "программы нет на компьютере");
+        assert!(list[3].hidden);
+        assert!(add_builtin(&mut list, "custom-1").is_err(), "своё добавляют поиском");
+        assert!(add_builtin(&mut list, "nope").is_err());
+
+        unchoose(&mut list, "test-editor");
+        assert!(list[0].hidden && !list[0].enabled, "снова в «Есть на компьютере»");
+        unchoose(&mut list, "custom-1");
+        assert!(list.iter().all(|p| p.id != "custom-1"));
+    }
+
+    /// Переход 1.1.0: прячутся только встроенные видимые строки без следов.
+    #[test]
+    fn hide_unchosen_touches_only_visible_builtins() {
+        let here = std::env::current_exe().unwrap().to_string_lossy().to_string();
+        let mut list = vec![profile("vscode", true, Some(here.clone())), profile("custom-1", false, None)];
+        list[0].enabled = false;
+        list[0].proxy = None;
+        assert!(hide_unchosen(&mut list, &|_| false));
+        assert!(list[0].hidden && !list[1].hidden);
+        assert!(!hide_unchosen(&mut list, &|_| false), "второй раз менять нечего");
     }
 
     /// Telegram из Microsoft Store: exe в папке пакета - по манифесту, без

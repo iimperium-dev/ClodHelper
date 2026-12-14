@@ -233,22 +233,6 @@ mod tests {
         assert_eq!(step_plan(facts(manual)).note.as_deref(), Some(BROWSER_FOREIGN));
     }
 
-    /// Программа на шаге мастера: включается только выбранная, Claude
-    /// Desktop и Telegram - своими командами, неизвестный id - ошибка.
-    #[test]
-    fn app_on_marks_only_the_chosen_program() {
-        let mut list = crate::apps::builtin_presets();
-        assert!(list.iter().all(|p| !p.enabled));
-        let cursor = list.iter().position(|p| p.id == "cursor").expect("Cursor есть среди встроенных");
-        list[cursor].hidden = true;
-        mark_app_on(&mut list, "cursor").unwrap();
-        assert!(list[cursor].enabled && !list[cursor].hidden, "выбранную программу вернули в список и включили");
-        assert_eq!(list.iter().filter(|p| p.enabled).count(), 1, "остальные не тронуты");
-        for id in ["claude-desktop", "telegram", "nope"] {
-            assert!(mark_app_on(&mut list, id).is_err(), "{id}");
-        }
-    }
-
     /// Тексты строки браузера - одной строкой, без точки в конце (как строки рядом).
     #[test]
     fn browser_texts_fit_one_line() {
@@ -815,28 +799,3 @@ pub async fn wizard_connect_claude(app: AppHandle) -> Result<WizardClaudeConnect
     Ok(WizardClaudeConnect { ok: r.is_ok(), running, error: r.err() })
 }
 
-/// Шаг мастера «Что пустить через прокси»: программа включена - Clod Helper
-/// следит, чтобы она шла через прокси (bypass_watch подскажет, если её
-/// открыли мимо), и считает её подключённой. Перезапуск открытой программы
-/// через мост - отдельно (apps_relaunch). Claude Desktop и Telegram
-/// подключаются своими командами (wizard_connect_claude, telegram_setup).
-fn mark_app_on(list: &mut [AppProfile], id: &str) -> Result<(), String> {
-    if id == crate::claude_desktop::PROFILE_ID || id == "telegram" {
-        return Err(format!("{id} подключается своей командой"));
-    }
-    let p = list.iter_mut().find(|p| p.id == id).ok_or_else(|| "Программа не найдена".to_string())?;
-    p.enabled = true;
-    p.hidden = false;
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn wizard_app_on(id: String) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
-        let mut s = settings::load_with_presets();
-        mark_app_on(&mut s.app_profiles, &id)?;
-        settings::set_profiles(s.app_profiles).map(|_| ())
-    })
-    .await
-    .map_err(|e| format!("Внутренняя ошибка: {e}"))?
-}

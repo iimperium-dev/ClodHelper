@@ -316,9 +316,10 @@ pub fn collect(s: &Settings, with_secrets: bool) -> Data {
     Data { proxies, assignments, sites, apps, sites_bypass }
 }
 
-/// Встроенное приложение настроено человеком (иначе в файл не нужно).
+/// Встроенное приложение выбрано или настроено человеком (иначе в файл не
+/// нужно: найденные программы ложатся невыбранными сами).
 fn builtin_changed(p: &AppProfile) -> bool {
-    p.enabled || p.hidden || p.proxy.is_some() || p.full_proxy.is_some()
+    p.enabled || !p.hidden || p.proxy.is_some() || p.full_proxy.is_some()
 }
 
 /// Файл целиком: заголовок, данные и подпись.
@@ -501,6 +502,8 @@ pub fn apply(s: &mut Settings, d: &Data, mode: Mode, exists: &dyn Fn(&str) -> bo
                         p.full_proxy = a.full_proxy;
                     } else {
                         p.enabled |= a.enabled;
+                        // Выбрана в файле - выбрана и здесь.
+                        p.hidden &= a.hidden;
                         p.proxy = p.proxy.or(proxy);
                         p.full_proxy = p.full_proxy.or(a.full_proxy);
                     }

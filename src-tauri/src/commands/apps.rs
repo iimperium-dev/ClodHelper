@@ -164,23 +164,29 @@ pub async fn apps_add_custom(
 
 fn add_custom_blocking(name: String, exe_path: String) -> Result<Vec<AppProfileStatus>, String> {
     let mut s = settings::load_with_presets();
-    // Программа уже есть, но убрана из списка (в т.ч. встроенная) - вернуть.
-    // Путь сверяем с тем, где она стоит сейчас: поиск отдаёт путь из «Пуска»
-    // или реестра, у встроенной он мог быть сохранён иначе или не сохранён.
+    // Программа уже есть, но не выбрана или убрана (в т.ч. встроенная, которую
+    // Clod Helper нашёл сам) - вернуть в список тем же путём, что «Добавить»
+    // в «Есть на компьютере». Путь сверяем с тем, где она стоит сейчас: поиск
+    // отдаёт путь из «Пуска» или реестра, у встроенной он мог быть сохранён
+    // иначе или не сохранён.
     if let Some(p) = s.app_profiles.iter_mut().find(|p| {
         p.hidden
             && (p.exe_path.as_deref().is_some_and(|e| apps::same_path(e, &exe_path))
                 || apps::profile_file(p).is_some_and(|f| apps::same_path(&f, &exe_path))
                 || apps::profile_store_id(p).is_some_and(|id| id.eq_ignore_ascii_case(&exe_path)))
     }) {
-        p.hidden = false;
+        if p.builtin {
+            let id = p.id.clone();
+            apps::choose(&mut s.app_profiles, &id)?;
+        } else {
+            p.hidden = false;
+        }
         let saved = settings::set_profiles(s.app_profiles)?;
         return Ok(apps::statuses(&saved.app_profiles));
     }
-    // Программа уже в списке встроенной строкой: встроенные (VS Code,
-    // Cursor, Telegram и другие) появляются сами, когда их поставили, - пока
-    // был открыт поиск, окно могло их ещё не показать. Вторая строка с тем
-    // же файлом не нужна.
+    // Программа уже в списке встроенной строкой (её выбрали в мастере или
+    // в другом окне, пока был открыт поиск). Вторая строка с тем же файлом
+    // не нужна.
     if s.app_profiles.iter().any(|p| {
         p.builtin && !p.hidden && apps::profile_file(p).is_some_and(|f| apps::same_path(&f, &exe_path))
     }) {
@@ -218,8 +224,24 @@ fn add_custom_blocking(name: String, exe_path: String) -> Result<Vec<AppProfileS
     Ok(apps::statuses(&saved.app_profiles))
 }
 
-/// Убрать приложение из списка (встроенные прячутся, свои удаляются); у
-/// браузера заодно снимается политика «Всегда через мост».
+/// Добавить найденную встроенную программу в список: строка мастера «Что
+/// пустить через прокси» и «Добавить» в «Есть на компьютере» - один путь
+/// (apps::add_builtin). Подключение (окно прокси Telegram, политика Claude
+/// Desktop, перезапуск через мост) - следом своими командами.
+#[tauri::command]
+pub async fn apps_add_builtin(id: String) -> Result<Vec<AppProfileStatus>, String> {
+    blocking(move || -> Result<Vec<AppProfileStatus>, String> {
+        let mut s = settings::load_with_presets();
+        apps::add_builtin(&mut s.app_profiles, &id)?;
+        let saved = settings::set_profiles(s.app_profiles)?;
+        Ok(apps::statuses(&saved.app_profiles))
+    })
+    .await?
+}
+
+/// Убрать приложение из списка (встроенные прячутся и снова предлагаются в
+/// «Есть на компьютере», свои удаляются); у браузера заодно снимается
+/// политика «Всегда через мост».
 #[tauri::command]
 pub async fn apps_remove(id: String) -> Result<Vec<AppProfileStatus>, String> {
     // Браузер с политикой «Всегда через мост»: убрать из списка = снять и её,
@@ -248,12 +270,9 @@ pub async fn apps_remove(id: String) -> Result<Vec<AppProfileStatus>, String> {
     }
     blocking(move || -> Result<Vec<AppProfileStatus>, String> {
         let mut s = settings::load_with_presets();
-        // Встроенный не удаляем (пресеты пересеялись бы при запуске) - прячем.
-        if let Some(p) = s.app_profiles.iter_mut().find(|p| p.id == id && p.builtin) {
-            p.hidden = true;
-        } else {
-            s.app_profiles.retain(|p| p.id != id);
-        }
+        // Встроенный не удаляем (пресеты пересеялись бы при запуске) - прячем
+        // и выключаем: он снова только найден, не выбран.
+        apps::unchoose(&mut s.app_profiles, &id);
         let saved = settings::set_profiles(s.app_profiles)?;
         Ok(apps::statuses(&saved.app_profiles))
     })

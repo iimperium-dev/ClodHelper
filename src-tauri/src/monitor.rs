@@ -373,10 +373,8 @@ fn run(app: AppHandle, h: TrayHandles) {
         let switched_off = (tick % LATENCY_EVERY_TICKS == 6 || tick % BYPASS_EVERY_TICKS == 4)
             && crate::restore::is_off();
 
-        // Telegram мимо моста → один раз сами открываем его окно прокси.
-        if tick % LATENCY_EVERY_TICKS == 6 && listening && !switched_off {
-            crate::telegram::auto_prompt_once();
-        }
+        // Окно прокси Telegram сами не открываем: только когда человек
+        // выбрал Telegram в мастере или в «Приложениях».
 
         // Подключённое приложение открылось мимо прокси (например, система
         // сама открыла его после перезагрузки) - уведомление с перезапуском.

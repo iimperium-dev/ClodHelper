@@ -91,6 +91,11 @@ pub struct Settings {
     /// автоподсказка) - сами больше не открываем, решает пользователь.
     #[serde(default)]
     pub telegram_prompted: bool,
+    /// Версия перехода на выбор программ (`APPS_CHOICE_V`). Меньше - один раз
+    /// при чтении настроек встроенные строки, которыми человек не
+    /// пользовался, уходят из списка «Приложений» в «Есть на компьютере».
+    #[serde(default)]
+    pub apps_choice_v: u8,
     /// Раскладка «Приложений»: вид и папки с порядком (UI хранит как есть,
     /// бэкенд не интерпретирует). None - умная раскладка по умолчанию.
     #[serde(default)]
@@ -910,13 +915,46 @@ pub fn load_with_presets() -> Settings {
     // Поиск установленных приложений - до блокировки: остальные чтения
     // настроек (опрос статусов, окна) не должны ждать детекта.
     let presets = crate::apps::builtin_presets();
+    // Переход на выбор программ: следы использования (соединения, политика,
+    // ярлыки) - тоже до блокировки и только пока переход не сделан.
+    let facts = load_checked()
+        .ok()
+        .filter(|s| s.apps_choice_v < APPS_CHOICE_V && s.app_profiles.iter().any(|p| p.builtin && !p.hidden))
+        .map(|s| crate::apps::UseFacts::collect(&s));
     let _g = SETTINGS_LOCK.lock().ok();
     // Нечитаемый файл: отдаём умолчания, но на диск ничего не пишем.
     let Ok(mut s) = load_checked() else { return Settings::default() };
-    if merge_presets(&mut s.app_profiles, presets) {
+    let mut changed = false;
+    if s.apps_choice_v < APPS_CHOICE_V {
+        match &facts {
+            Some(f) => changed |= migrate_apps_choice(&mut s, &|p| f.used(p)),
+            // Прятать нечего (новый человек) - только флаг.
+            None if !s.app_profiles.iter().any(|p| p.builtin && !p.hidden) => {
+                changed |= migrate_apps_choice(&mut s, &|_| true)
+            }
+            // Следы не собраны (файл поменялся между чтениями) - в другой раз.
+            None => {}
+        }
+    }
+    changed |= merge_presets(&mut s.app_profiles, presets);
+    if changed {
         let _ = save(&s);
     }
     s
+}
+
+/// Текущая версия перехода на выбор программ (`Settings::apps_choice_v`).
+pub const APPS_CHOICE_V: u8 = 1;
+
+/// Один раз: до 1.1.0 найденные встроенные программы сами ложились в список
+/// «Приложений». Те, которыми человек не пользовался (`used` - см.
+/// apps::UseFacts), становятся невыбранными: уходят в «Есть на компьютере».
+/// Свои приложения, убранные и использованные строки - как были. Флаг
+/// ставится и при пустом списке: новые люди перехода не ждут.
+fn migrate_apps_choice(s: &mut Settings, used: &dyn Fn(&AppProfile) -> bool) -> bool {
+    crate::apps::hide_unchosen(&mut s.app_profiles, used);
+    s.apps_choice_v = APPS_CHOICE_V;
+    true
 }
 
 /// Merge detected presets without filesystem access so migrations can be checked
@@ -1002,28 +1040,19 @@ fn merge_presets_with(
             {
                 continue;
             }
+            // Найденная программа в список «Приложений» сама не попадает:
+            // ложится невыбранной, её предлагают мастер и «Есть на
+            // компьютере». В список - по выбору человека (apps::choose).
+            // Claude Desktop - так же. Если человек уже добавил эту программу
+            // как свою, его строка и её настройки остаются как были.
             let mut preset = preset;
-            // Человек уже добавил эту программу как свою (до встроенной):
-            // вторая строка с тем же файлом не нужна. Встроенная ложится
-            // убранной - его строка и её настройки остаются как были.
-            if same_program_added(profiles, &preset) {
-                preset.hidden = true;
-            }
+            preset.hidden = true;
+            preset.enabled = false;
             profiles.push(preset);
             changed = true;
         }
     }
     changed
-}
-
-/// Среди своих приложений уже есть программа с тем же файлом, что у пресета.
-fn same_program_added(profiles: &[AppProfile], preset: &AppProfile) -> bool {
-    let Some(exe) = preset.exe_path.as_deref() else { return false };
-    let norm = |s: &str| s.trim_end_matches(['/', '\\']).to_string();
-    profiles.iter().any(|p| {
-        !p.builtin
-            && p.exe_path.as_deref().is_some_and(|e| crate::apps::same_path(&norm(e), &norm(exe)))
-    })
 }
 
 /// Заменить список профилей целиком (UI прислал новое состояние enabled/добавил своё).
@@ -1657,6 +1686,7 @@ mod tests {
         assert_eq!(profiles[2].id, crate::claude_desktop::PROFILE_ID);
         assert!(profiles[2].builtin);
         assert!(!profiles[2].enabled);
+        assert!(profiles[2].hidden, "Claude Desktop сам в список не попадает");
         assert!(!merge_presets(&mut profiles, presets));
         assert_eq!(profiles.len(), 3);
     }
@@ -1704,7 +1734,8 @@ mod tests {
         assert!(merge_presets(&mut profiles, vec![codex, tg]));
         let ids: Vec<&str> = profiles.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, [crate::claude_desktop::PROFILE_ID, "codex", crate::apps::TELEGRAM_ID]);
-        assert!(profiles.iter().all(|p| !p.enabled && !p.hidden));
+        // Найденные - невыбранные: в «Есть на компьютере», не в списке.
+        assert!(profiles.iter().all(|p| !p.enabled && p.hidden));
     }
 
     /// У людей с 1.0.0 строка Antigravity уже лежит в настройках, хотя
@@ -1791,7 +1822,7 @@ mod tests {
         let cursor = r"C:\Users\Иван\AppData\Local\Programs\cursor\Cursor.exe";
         assert!(merge_presets(&mut profiles, vec![editor(crate::apps::CURSOR_ID, Some(cursor), true)]));
         assert_eq!(profiles.len(), 1);
-        assert!(!profiles[0].hidden);
+        assert!(profiles[0].hidden && !profiles[0].enabled, "найдена, но не выбрана");
         // Удалили программу: в настройках строка остаётся, прячет её интерфейс.
         assert!(!merge_presets(&mut profiles, vec![editor(crate::apps::CURSOR_ID, None, true)]));
         assert_eq!(profiles.len(), 1);
@@ -1808,12 +1839,106 @@ mod tests {
         assert_eq!(serde_json::to_value(&profiles[0]).unwrap(), serde_json::to_value(&own).unwrap());
         assert!(profiles[1].hidden, "встроенная ложится убранной, своя строка остаётся");
         assert!(!merge_presets(&mut profiles, vec![preset]));
+    }
 
-        // Другой файл - обычная видимая строка.
-        let mut profiles = vec![own];
-        let other = editor(crate::apps::WINDSURF_ID, Some(r"C:\Users\u\AppData\Local\Programs\Windsurf\Devin.exe"), true);
-        assert!(merge_presets(&mut profiles, vec![other]));
-        assert!(!profiles[1].hidden);
+    fn tg_row(enabled: bool) -> AppProfile {
+        let mut p = editor(crate::apps::TELEGRAM_ID, Some(r"D:\Telegram Desktop\Telegram.exe"), true);
+        p.enabled = enabled;
+        p
+    }
+
+    /// Обновление с 1.0.0: строки, которые легли сами и которых человек не
+    /// касался, уходят в «Есть на компьютере». Что включал, настраивал, чем
+    /// пользовался - как было. Свои и уже убранные строки не трогаются.
+    #[test]
+    fn upgrade_hides_only_untouched_builtins() {
+        let mut claude = claude_preset(LaunchKind::Msix, Some(r"C:\WindowsApps\Claude\Claude.exe"), None);
+        claude.hidden = false;
+        let vscode = editor("vscode", Some(r"C:\VS\Code.exe"), true);
+        let mut codex = editor("codex", None, true);
+        codex.enabled = true;
+        let mut antigravity = editor("antigravity", Some(r"C:\AG\Antigravity.exe"), true);
+        antigravity.proxy = Some(1);
+        let cursor = editor(crate::apps::CURSOR_ID, Some(r"C:\Cursor\Cursor.exe"), true);
+        let mut removed = editor(crate::apps::WINDSURF_ID, Some(r"C:\W\Devin.exe"), true);
+        removed.hidden = true;
+        let own = editor("custom-1", Some(r"C:\Tools\x.exe"), false);
+        let mut s = Settings {
+            app_profiles: vec![claude, vscode, codex, antigravity, cursor, removed, tg_row(false), own.clone()],
+            ..Default::default()
+        };
+        // Политики Claude нет, через мост сейчас идёт только Cursor.
+        let facts = crate::apps::UseFacts { via_bridge: vec![crate::apps::CURSOR_ID.into()], ..Default::default() };
+        assert!(migrate_apps_choice(&mut s, &|p| facts.used(p)));
+        assert_eq!(s.apps_choice_v, APPS_CHOICE_V);
+        let chosen: Vec<&str> = s.app_profiles.iter().filter(|p| !p.hidden).map(|p| p.id.as_str()).collect();
+        assert_eq!(chosen, ["codex", "antigravity", crate::apps::CURSOR_ID, "custom-1"]);
+        // Кроме «убрано» ничего не меняется: включение и прокси на месте.
+        let ag = s.app_profiles.iter().find(|p| p.id == "antigravity").unwrap();
+        assert_eq!(ag.proxy, Some(1));
+        assert!(s.app_profiles.iter().find(|p| p.id == "codex").unwrap().enabled);
+        assert_eq!(serde_json::to_value(s.app_profiles.last().unwrap()).unwrap(), serde_json::to_value(&own).unwrap());
+    }
+
+    /// Следы использования: политика Claude, ярлык «(proxy)», защита от
+    /// утечек Telegram, закреплённый прокси сервиса, патч Antigravity.
+    #[test]
+    fn upgrade_keeps_rows_with_traces_of_use() {
+        use crate::apps::UseFacts;
+        let claude = {
+            let mut c = claude_preset(LaunchKind::Msix, Some(r"C:\WindowsApps\Claude\Claude.exe"), None);
+            c.hidden = false;
+            c
+        };
+        let none = UseFacts::default();
+        assert!(!none.used(&claude), "Claude Desktop без политики - не выбран");
+        assert!(UseFacts { claude_policy: true, ..Default::default() }.used(&claude));
+        assert!(UseFacts { assigned_groups: vec!["anthropic".into()], ..Default::default() }.used(&claude));
+        let vscode = editor("vscode", Some(r"C:\VS\Code.exe"), true);
+        assert!(!none.used(&vscode));
+        assert!(UseFacts { shortcuts: vec!["vscode".into()], ..Default::default() }.used(&vscode));
+        let ag = editor("antigravity", Some(r"C:\AG\Antigravity.exe"), true);
+        assert!(UseFacts { antigravity_patch: true, ..Default::default() }.used(&ag));
+        assert!(!UseFacts { antigravity_patch: true, ..Default::default() }.used(&vscode));
+        let mut full = vscode.clone();
+        full.full_proxy = Some(true);
+        assert!(none.used(&full), "«весь трафик» настраивал человек");
+
+        // Telegram: защита от утечек - подключён. Окно прокси показывали, а
+        // Telegram закрыт - не узнать, подключил ли: оставляем. Открыт и
+        // идёт мимо моста - не подключал.
+        let tg = tg_row(false);
+        assert!(!none.used(&tg));
+        assert!(UseFacts { telegram_guard: true, ..Default::default() }.used(&tg));
+        assert!(UseFacts { telegram_prompted: true, ..Default::default() }.used(&tg));
+        let open = UseFacts { telegram_prompted: true, running: vec![crate::apps::TELEGRAM_ID.into()], ..Default::default() };
+        assert!(!open.used(&tg));
+        assert!(UseFacts { via_bridge: vec![crate::apps::TELEGRAM_ID.into()], ..open }.used(&tg));
+    }
+
+    /// Переход - один раз: флаг стоит, в настройках 1.0.0 его нет. Новые
+    /// люди (пустой список) тоже получают флаг. Новая программа после
+    /// перехода ложится невыбранной, выбранные строки остаются.
+    #[test]
+    fn upgrade_runs_once() {
+        let mut s = Settings::default();
+        assert!(migrate_apps_choice(&mut s, &|_| false));
+        assert_eq!(s.apps_choice_v, APPS_CHOICE_V);
+
+        let old: Settings = serde_json::from_str(r#"{"telegram_prompted": true}"#).unwrap();
+        assert_eq!(old.apps_choice_v, 0, "в настройках 1.0.0 флага нет");
+        assert!(old.telegram_prompted, "поле старых версий читается как раньше");
+
+        let mut s = Settings { app_profiles: vec![tg_row(false)], ..Default::default() };
+        assert!(migrate_apps_choice(&mut s, &|_| false));
+        assert!(s.app_profiles[0].hidden);
+        crate::apps::choose(&mut s.app_profiles, crate::apps::TELEGRAM_ID).unwrap();
+        assert!(!s.app_profiles[0].hidden, "выбор человека");
+        let cursor = editor(crate::apps::CURSOR_ID, Some(r"C:\Cursor\Cursor.exe"), true);
+        assert!(merge_presets(&mut s.app_profiles, vec![cursor]));
+        assert!(!s.app_profiles[0].hidden && s.app_profiles[1].hidden);
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.apps_choice_v, APPS_CHOICE_V, "флаг сохраняется: второй раз не прячем");
     }
 
     #[test]
