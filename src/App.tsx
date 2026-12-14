@@ -29,6 +29,7 @@ import { AutoUpdateOffer } from "./components/AutoUpdateOffer";
 import { ShopClaimDialog, type ShopClaimState } from "./components/ShopClaimDialog";
 import { SHOP_KEY_EVENT } from "./lib/shopClaim";
 import { addBackups } from "./lib/wizardProxy";
+import { needsAppsStep } from "./lib/wizardApps";
 import { REWIZARD_EVENT, askShowRestore, openRewizard, useSwitchedOff } from "./lib/restore";
 import { useTrayProxyIntent } from "./lib/trayIntent";
 import { listen } from "@tauri-apps/api/event";
@@ -240,11 +241,12 @@ function App() {
     setStep("proxy");
   }, []);
   const [wizResult, setWizResult] = useState<WizardInstallResult | null>(null);
-  // Claude Desktop и Codex: чего нет - шаг «Приложения» предложит поставить.
+  // Нет Claude Desktop - шаг «Приложения» предложит его поставить (Codex
+  // там только строкой «Уже есть», если стоит: lib/wizardApps).
   // Проверяется при входе в мастер (сколько шагов в шапке) и ещё раз после
   // установки моста (человек мог поставить что-то, пока вводил прокси).
   const [wizApps, setWizApps] = useState<WizardApps | null>(null);
-  const needApps = !!wizApps && (!wizApps.claude || !wizApps.codex);
+  const needApps = !!wizApps && needsAppsStep(wizApps);
   const wizSteps: WizardStep[] = needApps ? ["proxy", "install", "apps", "done"] : ["proxy", "install", "done"];
   // Мастер пропущен кнопкой «Сначала очистка»: программа открыта без прокси,
   // сверху полоса «Прокси ещё не добавлен» с возвратом в мастер.
@@ -530,7 +532,7 @@ function App() {
                         .then((now) => {
                           if (wizRun.current !== run) return;
                           if (now) setWizApps(now);
-                          setStep(now && (!now.claude || !now.codex) ? "apps" : "done");
+                          setStep(now && needsAppsStep(now) ? "apps" : "done");
                         });
                     }}
                   />

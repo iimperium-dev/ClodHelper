@@ -140,12 +140,14 @@ pub async fn apps_open_extension(id: String, ext_id: String) -> Result<(), Strin
     .map_err(|e| format!("Внутренняя ошибка: {e}"))?;
 }
 
-/// Через мост ли идёт каждое приложение - по живым соединениям.
+/// Через мост ли идёт каждое приложение - по живым соединениям. Только
+/// строки, которые видит интерфейс (как apps_list): иначе «Кто использует
+/// прокси» каждый раз видел бы незнакомый id и перечитывал список.
 #[tauri::command]
 pub async fn apps_traffic() -> Result<Vec<crate::traffic::AppTraffic>, String> {
     tokio::task::spawn_blocking(|| {
         let s = settings::load_with_presets();
-        crate::traffic::snapshot(&s.app_profiles)
+        crate::traffic::snapshot(&apps::shown_profiles(s.app_profiles))
     })
     .await
     .map_err(|e| format!("Внутренняя ошибка: {e}"))
@@ -175,9 +177,10 @@ fn add_custom_blocking(name: String, exe_path: String) -> Result<Vec<AppProfileS
         let saved = settings::set_profiles(s.app_profiles)?;
         return Ok(apps::statuses(&saved.app_profiles));
     }
-    // Программа уже в списке встроенной строкой: Cursor или Windsurf
-    // появляются сами, когда их поставили, - пока был открыт поиск, окно
-    // могло их ещё не показать. Вторая строка с тем же файлом не нужна.
+    // Программа уже в списке встроенной строкой: встроенные (VS Code,
+    // Cursor, Telegram и другие) появляются сами, когда их поставили, - пока
+    // был открыт поиск, окно могло их ещё не показать. Вторая строка с тем
+    // же файлом не нужна.
     if s.app_profiles.iter().any(|p| {
         p.builtin && !p.hidden && apps::profile_file(p).is_some_and(|f| apps::same_path(&f, &exe_path))
     }) {
@@ -380,9 +383,11 @@ pub async fn apps_create_shortcut(
 #[tauri::command]
 pub async fn privacy_check() -> Result<crate::privacy::PrivacyReport, String> {
     let leaking = tokio::task::spawn_blocking(|| {
-        let s = settings::load_with_presets();
-        let traffic = crate::traffic::snapshot(&s.app_profiles);
-        s.app_profiles
+        // Те же строки, что в «Приложениях»: имени программы, которой нет
+        // на компьютере, в итоге проверки не бывает.
+        let profiles = apps::shown_profiles(settings::load_with_presets().app_profiles);
+        let traffic = crate::traffic::snapshot(&profiles);
+        profiles
             .iter()
             .filter(|p| !p.hidden)
             .filter(|p| {

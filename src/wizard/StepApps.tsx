@@ -5,6 +5,7 @@ import { Button } from "../components/Button";
 import { WizardFooter, WizardTitle } from "../components/WizardShell";
 import { wizardApps, wizardConnectClaude, wizardOpenStore } from "../lib/api";
 import type { WizardAppId, WizardApps, WizardClaude } from "../lib/types";
+import { wizardAppIds } from "../lib/wizardApps";
 import { cn } from "../lib/cn";
 import { isMac } from "../lib/platform";
 
@@ -30,20 +31,23 @@ export const WIZARD_APPS_POLL_MS = 3000;
 */
 type Row = "have" | "missing" | "wait" | "connect" | "ok" | "soft";
 
-const APPS: { id: WizardAppId; name: string; what: string }[] = [
+const ALL_APPS: { id: WizardAppId; name: string; what: string }[] = [
   { id: "claude", name: "Claude Desktop", what: "Приложение Claude от Anthropic" },
   { id: "codex", name: "ChatGPT Codex", what: "Приложение Codex от OpenAI" },
 ];
 
 /*
-  Шаг «Приложения» - только если Claude Desktop или Codex нет на компьютере.
+  Шаг «Приложения» - только если Claude Desktop нет на компьютере.
   «Установить» открывает Microsoft Store (на Mac - страницу загрузки), мастер
   сам замечает установку: опрос раз в несколько секунд и при возврате в окно.
   Нашлось - «Установлено», Claude Desktop сразу подключается к мосту, и когда
   ставить больше нечего, мастер идёт дальше сам. Всё можно пропустить.
+  Codex - строкой «Уже есть», только если он стоит: встроенные программы,
+  которых нет на компьютере, нигде не показываются (lib/wizardApps).
 */
 export function StepApps({ initial, onClaude, onDone }: Props) {
   const reduce = useReducedMotion();
+  const [shown] = useState(() => ALL_APPS.filter(({ id }) => wizardAppIds(initial).includes(id)));
   const [rows, setRows] = useState<Record<WizardAppId, Row>>({
     claude: initial.claude ? "have" : "missing",
     codex: initial.codex ? "have" : "missing",
@@ -94,7 +98,7 @@ export function StepApps({ initial, onClaude, onDone }: Props) {
   }, [waiting, check]);
 
   // Ставить больше нечего и всё, что ставили здесь, готово - дальше сам.
-  const settled = APPS.every(({ id }) => rows[id] === "have" || rows[id] === "ok" || rows[id] === "soft");
+  const settled = shown.every(({ id }) => rows[id] === "have" || rows[id] === "ok" || rows[id] === "soft");
   useEffect(() => {
     if (!settled || !installedHere.current) return;
     const t = window.setTimeout(onDone, 1400);
@@ -112,18 +116,23 @@ export function StepApps({ initial, onClaude, onDone }: Props) {
   };
 
   const store = isMac ? "с сайта разработчика" : "из Microsoft Store";
-  const anyMissing = APPS.some(({ id }) => rows[id] === "missing" || rows[id] === "wait");
+  const anyMissing = shown.some(({ id }) => rows[id] === "missing" || rows[id] === "wait");
+  const both = shown.length > 1;
 
   return (
     <>
       <WizardTitle
-        sub={`Clod Helper подключит их к мосту. Каких нет, можно поставить сейчас ${store}. Мастер сам заметит, когда установка закончится.`}
+        sub={
+          both
+            ? `Clod Helper подключит их к мосту. Каких нет, можно поставить сейчас ${store}. Мастер сам заметит, когда установка закончится.`
+            : `«Установить» откроет ${isMac ? "сайт разработчика" : "Microsoft Store"}. Мастер сам заметит установку и подключит Claude Desktop к мосту.`
+        }
       >
-        Claude Desktop и Codex
+        {both ? "Claude Desktop и Codex" : "Поставьте Claude Desktop"}
       </WizardTitle>
 
       <ul className="mt-5 divide-y divide-vb-border/60 rounded-xl border border-vb-border bg-vb-surface">
-        {APPS.map(({ id, name, what }) => {
+        {shown.map(({ id, name, what }) => {
           const r = rows[id];
           return (
             <li key={id} className="flex min-h-[60px] items-center gap-3 px-4 py-3" data-app={id}>

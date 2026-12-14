@@ -2,8 +2,9 @@ import { expect, test, type Page } from "@playwright/test";
 
 /*
   Мастер и приложения на стенде mock.html: Claude Desktop подключается на
-  обеих ОС, недостающие Claude Desktop и Codex мастер предлагает поставить
-  и ждёт установку. ?noclaude / ?nocodex - их нет; window.__install(id) -
+  обеих ОС, недостающий Claude Desktop мастер предлагает поставить и ждёт
+  установку. Codex не предлагает: встроенные программы, которых нет на
+  компьютере, нигде не показываются. ?noclaude / ?nocodex - их нет; window.__install(id) -
   установка закончилась; window.__opened - какие магазины открывались;
   ?claudeerr - не подключился; ?claudeopen - был открыт.
 */
@@ -64,7 +65,7 @@ test("Claude Desktop не подключился: мастер идёт даль
   await expect(page.getByRole("button", { name: "Открыть Claude" })).toHaveCount(0);
 });
 
-test("нет обоих: «Установить» открывает магазин, «Жду установку…», затем «Установлено» и дальше сам", async ({ page }) => {
+test("нет обоих: шаг только про Claude Desktop, «Установить» открывает магазин, «Жду установку…», дальше сам", async ({ page }) => {
   const errors = collectErrors(page);
   await throughInstall(page, "&platform=win&noclaude&nocodex&wizhold");
   // На шаге установки Claude Desktop пропущен честно. Стенд держит шаг, пока
@@ -72,23 +73,18 @@ test("нет обоих: «Установить» открывает магаз�
   await expect(page.getByText("Claude Desktop не установлен")).toBeVisible({ timeout: 10_000 });
   await expect(page.getByRole("progressbar", { name: "Ход настройки" })).toHaveAttribute("aria-valuenow", "100", { timeout: 10_000 });
   await page.evaluate(() => (window as unknown as W).__wizRelease());
-  await expect(page.getByRole("heading", { name: "Claude Desktop и Codex" })).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByRole("heading", { name: "Поставьте Claude Desktop" })).toBeVisible({ timeout: 10_000 });
   await expect(page.getByText("Шаг 3 из 4")).toBeVisible();
+  // Codex нет на компьютере - его строки нет, поставить его мастер не предлагает.
+  await expect(page.locator("[data-app=codex]")).toHaveCount(0);
 
   const claude = page.locator("[data-app=claude]");
-  const codex = page.locator("[data-app=codex]");
   await claude.getByRole("button", { name: "Установить" }).click();
   await expect(claude.getByText("Жду установку…")).toBeVisible();
-  await codex.getByRole("button", { name: "Установить" }).click();
-  await expect(codex.getByText("Жду установку…")).toBeVisible();
-  expect(await opened(page)).toEqual(["claude", "codex"]);
+  expect(await opened(page)).toEqual(["claude"]);
   // Пока ставится - можно пропустить.
   await expect(page.getByRole("button", { name: "Пропустить" })).toBeVisible();
 
-  await install(page, "codex");
-  await expect(codex.getByText("Установлено")).toBeVisible({ timeout: 8_000 });
-  // Claude ещё ставится - мастер ждёт.
-  await expect(claude.getByText("Жду установку…")).toBeVisible();
   await install(page, "claude");
   await expect(claude.getByText("Установлено и подключено")).toBeVisible({ timeout: 8_000 });
   // Ставить больше нечего - «Готово» само.
@@ -99,19 +95,19 @@ test("нет обоих: «Установить» открывает магаз�
 });
 
 test("установка замечается и при возврате в окно, не только по таймеру", async ({ page }) => {
-  await throughInstall(page, "&platform=win&nocodex");
-  const codex = page.locator("[data-app=codex]");
-  await codex.getByRole("button", { name: "Установить" }).click({ timeout: 10_000 });
-  await install(page, "codex");
+  await throughInstall(page, "&platform=win&noclaude");
+  const claude = page.locator("[data-app=claude]");
+  await claude.getByRole("button", { name: "Установить" }).click({ timeout: 10_000 });
+  await install(page, "claude");
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-  await expect(codex.getByText("Установлено")).toBeVisible({ timeout: 1_500 });
+  await expect(claude.getByText("Установлено и подключено")).toBeVisible({ timeout: 1_500 });
 });
 
-test("пропуск: Codex не ставим, Claude Desktop уже есть", async ({ page }) => {
+test("нет только Codex: шага «Приложения» нет, поставить его мастер не предлагает", async ({ page }) => {
   await throughInstall(page, "&platform=win&nocodex");
-  await expect(page.locator("[data-app=claude]").getByText("Уже есть")).toBeVisible({ timeout: 10_000 });
-  await page.getByRole("button", { name: "Пропустить" }).click();
-  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText("Шаг 3 из 3")).toBeVisible();
+  await expect(page.locator("[data-app=codex]")).toHaveCount(0);
   expect(await opened(page)).toEqual([]);
 });
 

@@ -916,7 +916,17 @@ pub fn load_with_presets() -> Settings {
 
 /// Merge detected presets without filesystem access so migrations can be checked
 /// independently of the installed apps and the user's saved proxy settings.
+/// Единственный вопрос к диску - цел ли сохранённый путь встроенной (`exists`).
 fn merge_presets(profiles: &mut Vec<AppProfile>, presets: Vec<AppProfile>) -> bool {
+    merge_presets_with(profiles, presets, &|p| std::path::Path::new(p).exists())
+}
+
+/// `merge_presets` с подставной проверкой «есть ли файл» (для тестов).
+fn merge_presets_with(
+    profiles: &mut Vec<AppProfile>,
+    presets: Vec<AppProfile>,
+    exists: &dyn Fn(&str) -> bool,
+) -> bool {
     let mut changed = false;
     let before = profiles.len();
     profiles.retain(|p| !crate::apps::OBSOLETE_IDS.contains(&p.id.as_str()));
@@ -949,20 +959,41 @@ fn merge_presets(profiles: &mut Vec<AppProfile>, presets: Vec<AppProfile>) -> bo
                 changed = true;
                 continue;
             }
+            // Строка пришла переносом настроек с другой системы (Codex на
+            // Windows - пакет Store, на Mac - обычная программа): запуск и
+            // имена процессов - как у этой системы. Иначе поставленная
+            // программа так и не находилась бы, и строка не появилась бы.
+            if existing.kind != preset.kind {
+                existing.kind = preset.kind.clone();
+                existing.process_names = preset.process_names.clone();
+                changed = true;
+            }
             // Профиль уже есть - обновим только автодетект-поля (путь/AppID могли
             // появиться если приложение поставили позже), сохранив enabled.
             if existing.exe_path.is_none() && preset.exe_path.is_some() {
                 existing.exe_path = preset.exe_path.clone();
                 changed = true;
             }
+            // Сохранённого файла больше нет, а поиск нашёл программу в другом
+            // месте: Telegram из Microsoft Store после обновления живёт в папке
+            // новой версии, программу могли переставить. Путь у встроенных
+            // только из поиска - берём найденный, выбор человека остаётся.
+            if let (Some(saved), Some(found)) = (&existing.exe_path, &preset.exe_path) {
+                if saved != found && !exists(saved) {
+                    existing.exe_path = Some(found.clone());
+                    changed = true;
+                }
+            }
             if existing.app_id.is_none() && preset.app_id.is_some() {
                 existing.app_id = preset.app_id.clone();
                 changed = true;
             }
         } else {
-            // Cursor, Windsurf - только когда программа стоит на компьютере.
+            // Встроенные (кроме Claude Desktop) - только когда программа
+            // стоит на компьютере. Уже сохранённые строки выше не удаляются:
+            // их прячет от интерфейса apps::shown_profiles.
             if preset.exe_path.is_none() && preset.app_id.is_none()
-                && crate::apps::SEED_WHEN_FOUND.contains(&preset.id.as_str())
+                && crate::apps::only_when_found(&preset)
             {
                 continue;
             }
@@ -1634,6 +1665,107 @@ mod tests {
         }
     }
 
+    /// Все встроенные, кроме Claude Desktop, ложатся в настройки, только
+    /// когда программа найдена (у Codex на Windows - по AppID пакета).
+    #[test]
+    fn builtins_seed_only_when_installed_claude_always() {
+        let mut codex = editor("codex", None, true);
+        codex.kind = LaunchKind::Msix;
+        let missing = vec![
+            claude_preset(LaunchKind::Msix, None, None),
+            editor("vscode", None, true),
+            codex.clone(),
+            editor("antigravity", None, true),
+            editor(crate::apps::CURSOR_ID, None, true),
+            editor(crate::apps::WINDSURF_ID, None, true),
+            editor(crate::apps::TELEGRAM_ID, None, true),
+        ];
+        let mut profiles = Vec::new();
+        assert!(merge_presets(&mut profiles, missing.clone()));
+        let ids: Vec<&str> = profiles.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, [crate::claude_desktop::PROFILE_ID], "строка без программы - только у Claude Desktop");
+        assert!(!merge_presets(&mut profiles, missing));
+
+        // Поставили позже - строка появляется при следующем чтении.
+        codex.app_id = Some("OpenAI.Codex_2p2nqsd0c76g0!App".into());
+        let tg = editor(crate::apps::TELEGRAM_ID, Some(r"D:\Telegram Desktop\Telegram.exe"), true);
+        assert!(merge_presets(&mut profiles, vec![codex, tg]));
+        let ids: Vec<&str> = profiles.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, [crate::claude_desktop::PROFILE_ID, "codex", crate::apps::TELEGRAM_ID]);
+        assert!(profiles.iter().all(|p| !p.enabled && !p.hidden));
+    }
+
+    /// У людей с 1.0.0 строка Antigravity уже лежит в настройках, хотя
+    /// программы нет. Её не удаляем и не меняем: интерфейс её прячет, а
+    /// поставят программу - вернётся со своим выбором.
+    #[test]
+    fn saved_builtin_without_program_kept_as_is() {
+        let mut saved = editor("antigravity", None, true);
+        saved.enabled = true;
+        saved.proxy = Some(2);
+        saved.full_proxy = Some(true);
+        let mut profiles = vec![claude_preset(LaunchKind::Msix, None, None), saved.clone()];
+        let before = serde_json::to_value(&profiles).unwrap();
+        assert!(!merge_presets(&mut profiles, vec![editor("antigravity", None, true)]));
+        assert_eq!(serde_json::to_value(&profiles).unwrap(), before, "настройки на диске не трогаются");
+
+        let exe = r"C:\Users\u\AppData\Local\Programs\Antigravity\Antigravity.exe";
+        assert!(merge_presets(&mut profiles, vec![editor("antigravity", Some(exe), true)]));
+        let ag = &profiles[1];
+        assert_eq!(ag.exe_path.as_deref(), Some(exe));
+        assert!(ag.enabled && ag.proxy == Some(2) && ag.full_proxy == Some(true), "выбор человека остаётся");
+    }
+
+    /// Telegram из Microsoft Store: сохранённый путь ведёт в папку прежней
+    /// версии и после обновления пропадает. Строка берёт найденный путь,
+    /// выбор человека остаётся. Пока сохранённый файл цел - путь не трогаем.
+    #[test]
+    fn builtin_path_refreshed_when_saved_file_is_gone() {
+        let old = r"C:\Program Files\WindowsApps\TelegramMessengerLLP.TelegramDesktop_6.2.0.0_x64__t4vj0pshhgkwm\Telegram.exe";
+        let new = r"C:\Program Files\WindowsApps\TelegramMessengerLLP.TelegramDesktop_6.3.4.0_x64__t4vj0pshhgkwm\Telegram.exe";
+        let mut saved = editor(crate::apps::TELEGRAM_ID, Some(old), true);
+        saved.enabled = true;
+        saved.proxy = Some(2);
+        let found = || vec![editor(crate::apps::TELEGRAM_ID, Some(new), true)];
+
+        // Прежний файл на месте (например, второй Telegram) - ничего не меняем.
+        let mut profiles = vec![saved.clone()];
+        assert!(!merge_presets_with(&mut profiles, found(), &|_| true));
+        assert_eq!(profiles[0].exe_path.as_deref(), Some(old));
+
+        // Прежнего файла нет - путь найденный, включение и прокси - как были.
+        assert!(merge_presets_with(&mut profiles, found(), &|p| p != old));
+        assert_eq!(profiles[0].exe_path.as_deref(), Some(new));
+        assert!(profiles[0].enabled && profiles[0].proxy == Some(2));
+        assert!(!merge_presets_with(&mut profiles, found(), &|p| p != old), "второй раз менять нечего");
+
+        // Поиск ничего не нашёл - сохранённый путь не стираем.
+        let mut profiles = vec![saved];
+        assert!(!merge_presets_with(&mut profiles, vec![editor(crate::apps::TELEGRAM_ID, None, true)], &|_| false));
+        assert_eq!(profiles[0].exe_path.as_deref(), Some(old));
+    }
+
+    /// Перенос настроек с Mac на Windows: строка Codex пришла обычной
+    /// программой, а здесь он из Microsoft Store. Когда Codex поставят,
+    /// строка берёт способ запуска этой системы - иначе он не нашёлся бы.
+    #[test]
+    fn imported_builtin_takes_this_system_launch_kind() {
+        let mut from_mac = editor("codex", None, true);
+        from_mac.process_names = vec!["Codex".into(), "codex".into(), "node".into()];
+        from_mac.enabled = true;
+        let mut profiles = vec![from_mac];
+        let mut here = editor("codex", None, true);
+        here.kind = LaunchKind::Msix;
+        here.app_id = Some("OpenAI.Codex_2p2nqsd0c76g0!App".into());
+        here.process_names = vec!["ChatGPT.exe".into(), "codex.exe".into()];
+        assert!(merge_presets(&mut profiles, vec![here.clone()]));
+        assert_eq!(profiles[0].kind, LaunchKind::Msix);
+        assert_eq!(profiles[0].app_id, here.app_id);
+        assert_eq!(profiles[0].process_names, here.process_names);
+        assert!(profiles[0].enabled, "выбор человека остаётся");
+        assert!(!merge_presets(&mut profiles, vec![here]), "второй раз менять нечего");
+    }
+
     #[test]
     fn cursor_and_windsurf_appear_only_when_installed() {
         let mut profiles = Vec::new();
@@ -1648,7 +1780,7 @@ mod tests {
         assert!(merge_presets(&mut profiles, vec![editor(crate::apps::CURSOR_ID, Some(cursor), true)]));
         assert_eq!(profiles.len(), 1);
         assert!(!profiles[0].hidden);
-        // Удалили программу: строка остаётся, как у остальных встроенных.
+        // Удалили программу: в настройках строка остаётся, прячет её интерфейс.
         assert!(!merge_presets(&mut profiles, vec![editor(crate::apps::CURSOR_ID, None, true)]));
         assert_eq!(profiles.len(), 1);
     }

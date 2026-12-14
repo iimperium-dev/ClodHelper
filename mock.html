@@ -73,6 +73,8 @@
   Трей, быстрый запуск: ряд значков берётся из apps_list (по умолчанию 6 приложений, в ряду 3 + «Ещё 3»);
   клик - apps_launch (window.__launched), ?claudedirect - вопрос «Перезапустить». Окно трея 332x460.
   ?aitools - в «Приложениях» ещё Cursor и Devin Desktop (бывший Windsurf), папка AI.
+  ?gone - VS Code и Antigravity не установлены, но сохранены в настройках (включены, свой прокси): как бэкенд,
+  стенд не отдаёт их в apps_list, строк нет нигде; ?gone=claude - и Claude Desktop не установлен (его строка есть).
   ?longnames - имена «Telegram Desktop» и «Yandex Browser»; ?launchslow - запуск идёт 0,7 с; window.__mockApps - список
   apps_list (можно дописать); window.__emit("tauri://focus"|"tauri://blur") - окно трея показали / спрятали.
   Уведомление в углу (?view=toast&n=...): n=update-0.9.5 - обновление с кнопками «Обновить» и «Напомнить завтра» (update_snooze пишет в
@@ -196,6 +198,16 @@
           app("windsurf", "Devin Desktop", "exe_flag", true, "/Applications/Devin.app"),
         ]));
   }
+  // ?gone - VS Code и Antigravity не установлены, но их строки сохранены в настройках (как у
+  // людей с 1.0.0: включены, свой прокси). ?gone=claude - ещё и Claude Desktop не установлен.
+  if (params.has("gone")) {
+    for (const a of apps) {
+      if (a.id === "vscode" || a.id === "antigravity") Object.assign(a, { installed: false, location: null, enabled: true, proxy: 1 });
+      if (a.id === "claude-desktop" && params.get("gone") === "claude") Object.assign(a, { installed: false, location: null });
+    }
+  }
+  // Как apps::statuses: встроенной строки без программы в интерфейсе нет, кроме Claude Desktop.
+  const shownApps = (list) => list.filter((a) => a.installed || !a.builtin || a.id === "claude-desktop");
   window.__mockApps = apps; // тест может дописать приложение и прислать tauri://focus
   const health = {
     status: "ok", version: "1.8.0", uptime_sec: 28000, listen: "127.0.0.1:8889", mode: "smart",
@@ -706,7 +718,14 @@
       // ?noapps - ни одно приложение не запущено.
       // ?poolfail - список прокси не читается, пока window.__poolFailOff не true.
       if (cmd === "proxies_get" && params.has("poolfail") && !window.__poolFailOff) throw "Не удалось прочитать настройки";
-      if (cmd === "apps_list") window.__appsListCalls = (window.__appsListCalls || 0) + 1;
+      if (cmd === "apps_list") {
+        window.__appsListCalls = (window.__appsListCalls || 0) + 1;
+        return structuredClone(shownApps(R.apps_list));
+      }
+      // ?gone=claude - Claude Desktop не установлен, значит и не запущен.
+      if (cmd === "apps_traffic" && params.get("gone") === "claude" && !params.has("trafficfail")) {
+        return R.apps_traffic.map((t) => (t.id === "claude-desktop" ? { ...t, running: false, via_bridge: 0 } : t));
+      }
       if (cmd === "apps_traffic") {
         if (params.has("trafficfail") && !window.__trafficFailOff) throw "Не удалось прочитать соединения";
         if (params.has("noapps")) return R.apps_traffic.map((t) => ({ ...t, running: false }));
@@ -875,7 +894,7 @@
         }
         const a = apps.find((x) => x.id === args.id);
         if (a) a.hidden = true;
-        return apps;
+        return shownApps(apps);
       }
       // Как бэкенд: убранные из списка (и встроенные) тоже находятся, выбор
       // возвращает их в список.
@@ -888,7 +907,7 @@
         const a = apps.find((x) => x.hidden && x.location === args.exePath);
         if (a) a.hidden = false;
         else apps.push(app(`custom-${apps.length + 1}`, args.name, "custom", false, args.exePath));
-        return structuredClone(apps);
+        return structuredClone(shownApps(apps));
       }
       // Инструменты → очистка Claude и архив чатов.
       if (cmd === "claude_wipe_scan") {
@@ -933,7 +952,7 @@
         await new Promise((r) => setTimeout(r, 500));
         const a = R.apps_list.find((x) => x.id === args.id);
         if (a) { a.proxy = args.proxy; if (args.fullProxy !== null) a.full_proxy = args.fullProxy; }
-        return structuredClone(R.apps_list);
+        return structuredClone(shownApps(R.apps_list));
       }
       if (cmd === "proxy_assignments_set") { await new Promise((r) => setTimeout(r, 500)); R.proxy_assignments_get = args.assignments; return null; }
       // ?claudedirect - Claude Desktop открыт без прокси: «Открыть» отвечает предложением

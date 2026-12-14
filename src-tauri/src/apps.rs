@@ -158,8 +158,7 @@ pub fn builtin_presets() -> Vec<AppProfile> {
             id: TELEGRAM_ID.into(),
             name: "Telegram".into(),
             kind: LaunchKind::ExeFlag,
-            exe_path: crate::macos::find_app(&["Telegram.app", "Telegram Desktop.app"])
-                .map(|p| p.to_string_lossy().to_string()),
+            exe_path: find_telegram_exe().map(|p| p.to_string_lossy().to_string()),
             app_id: None,
             process_names: vec!["Telegram".into()],
             enabled: false,
@@ -181,10 +180,14 @@ pub const CURSOR_ID: &str = "cursor";
 /// Windsurf. С 02.06.2026 называется Devin Desktop: обновление переименовало
 /// программу в Devin.exe (Devin.app), запись установщика - «Devin».
 pub const WINDSURF_ID: &str = "windsurf";
-/// Встроенные, которые попадают в список, только когда программа найдена:
-/// у кого её нет, лишняя строка «Не установлен» не появляется. Поставят
-/// позже - строка появится при следующем чтении настроек.
-pub const SEED_WHEN_FOUND: &[&str] = &[CURSOR_ID, WINDSURF_ID];
+/// Встроенная строка, которая есть только у тех, у кого программа найдена:
+/// все встроенные, кроме Claude Desktop. У кого программы нет, строки
+/// «Не установлен» нет. Поставят позже - строка появится при следующем
+/// чтении настроек. Claude Desktop - главная программа: его строка есть
+/// всегда, в ней же предложение его поставить.
+pub fn only_when_found(p: &AppProfile) -> bool {
+    p.builtin && p.id != crate::claude_desktop::PROFILE_ID
+}
 
 /// Редактор на основе VS Code (Cursor, Windsurf): запуск как у VS Code -
 /// с флагом прокси на общий умный вход. Через прокси идут адреса сервиса
@@ -323,6 +326,12 @@ fn cached_detect(id: &'static str, detect: impl FnOnce() -> Option<PathBuf>) -> 
     found
 }
 
+/// Telegram на macOS - обычный бандл.
+#[cfg(not(target_os = "windows"))]
+pub fn find_telegram_exe() -> Option<PathBuf> {
+    crate::macos::find_app(&["Telegram.app", "Telegram Desktop.app"])
+}
+
 /// На Mac Codex поставляется внутри десктопного ChatGPT.app.
 #[cfg(not(target_os = "windows"))]
 fn find_codex_app() -> Option<PathBuf> {
@@ -454,13 +463,40 @@ pub fn builtin_presets() -> Vec<AppProfile> {
     ]
 }
 
+/// Пакет Telegram Desktop из Microsoft Store (PackageFamilyName
+/// TelegramMessengerLLP.TelegramDesktop_t4vj0pshhgkwm).
+#[cfg(target_os = "windows")]
+const TELEGRAM_STORE_PACKAGE: &str = "TelegramMessengerLLP.TelegramDesktop";
+
+/// Telegram.exe в папке пакета Store: путь из его манифеста, иначе в корне.
+#[cfg(target_os = "windows")]
+fn telegram_in_store_package(root: &Path, manifest: Option<&str>) -> PathBuf {
+    let rel = manifest
+        .and_then(|xml| crate::win::manifest_app_in(xml, "Telegram.exe"))
+        .map(|(exe, _)| exe)
+        .unwrap_or_else(|| "Telegram.exe".into());
+    root.join(rel)
+}
+
+/// Telegram из Microsoft Store - по реестру пакетов пользователя. Записей
+/// установщика и обработчика tg:// в HKCU у него нет, а сохранённый путь
+/// ведёт в папку версии и пропадает после обновления из Store: без этого
+/// он находился бы, только пока запущен.
+#[cfg(target_os = "windows")]
+fn telegram_store_exe() -> Option<PathBuf> {
+    crate::win::store_packages(TELEGRAM_STORE_PACKAGE).into_iter().find_map(|p| {
+        let xml = std::fs::read_to_string(p.root.join("AppxManifest.xml")).ok();
+        Some(telegram_in_store_package(&p.root, xml.as_deref())).filter(|exe| exe.is_file())
+    })
+}
+
 /// Telegram Desktop на Windows. Сначала дешёвое: запись установщика (своя
-/// папка вроде D:\Telegram Desktop), обычные папки, обработчик ссылок tg://;
-/// затем «Приложения и возможности» и запущенный Telegram.exe (переносная
-/// копия). Обработчик tg:// перезаписывает каждый запущенный Telegram, и при
-/// втором аккаунте (копия exe под другим именем) он указывает на копию -
-/// поэтому от него берём только Telegram.exe. Кэш 30 с: детект идёт при
-/// каждом чтении настроек.
+/// папка вроде D:\Telegram Desktop), обычные папки, обработчик ссылок tg://,
+/// пакет Microsoft Store; затем «Приложения и возможности» и запущенный
+/// Telegram.exe (переносная копия). Обработчик tg:// перезаписывает каждый
+/// запущенный Telegram, и при втором аккаунте (копия exe под другим именем)
+/// он указывает на копию - поэтому от него берём только Telegram.exe. Кэш
+/// 30 с: детект идёт при каждом чтении настроек.
 #[cfg(target_os = "windows")]
 pub fn find_telegram_exe() -> Option<PathBuf> {
     use std::sync::Mutex;
@@ -480,6 +516,7 @@ pub fn find_telegram_exe() -> Option<PathBuf> {
                 .find(|p| p.is_file())
         })
         .or_else(|| telegram_link_handler().filter(|p| is_telegram_exe_name(p)))
+        .or_else(telegram_store_exe)
         .or_else(|| {
             crate::win::uninstall_entries()
                 .into_iter()
@@ -702,6 +739,8 @@ fn profile_installed(p: &AppProfile) -> (bool, Option<String>) {
                     // Сохранённый Windsurf.exe пропадает после переименования в Devin.exe.
                     CURSOR_ID => find_cursor_exe().map(|x| x.to_string_lossy().to_string()),
                     WINDSURF_ID => find_windsurf_exe().map(|x| x.to_string_lossy().to_string()),
+                    // Telegram переставили в другую папку: строка не пропадает.
+                    TELEGRAM_ID => find_telegram_exe().map(|x| x.to_string_lossy().to_string()),
                     #[cfg(not(target_os = "windows"))]
                     "codex" => find_codex_app().map(|x| x.to_string_lossy().to_string()),
                     _ => None,
@@ -709,13 +748,9 @@ fn profile_installed(p: &AppProfile) -> (bool, Option<String>) {
             (path.is_some(), path)
         }
         LaunchKind::Msix => {
-            let id = p.app_id.clone().or_else(|| {
-                if p.id == "codex" {
-                    find_codex_app_id()
-                } else {
-                    None
-                }
-            });
+            // Codex: сохранённый AppID остаётся и после удаления программы,
+            // поэтому стоит ли пакет - каждый раз по реестру пакетов.
+            let id = if p.id == "codex" { find_codex_app_id() } else { p.app_id.clone() };
             (id.is_some(), id)
         }
     }
@@ -774,16 +809,37 @@ pub(crate) fn desktop_shortcut_path(name: &str) -> Option<PathBuf> {
     Some(desktop_dir()?.join(format!("{name} (proxy).{SHORTCUT_EXT}")))
 }
 
-/// Собрать статус всех профилей для UI.
+/// Видна ли строка в интерфейсе: свои приложения и Claude Desktop - всегда,
+/// остальные встроенные - пока программа стоит на компьютере.
+fn shown(p: &AppProfile, installed: bool) -> bool {
+    installed || !only_when_found(p)
+}
+
+/// Профили, которые видит интерфейс («Приложения», мастер, трей, «Кто
+/// использует прокси», проверка приватности): встроенных, чьей программы нет
+/// на компьютере, нет. Из настроек они не удаляются: у людей с прежних
+/// версий такая строка уже сохранена со своим выбором (включение, прокси).
+/// Поставят программу снова - строка вернётся такой, какой была.
+pub fn shown_profiles(profiles: Vec<AppProfile>) -> Vec<AppProfile> {
+    profiles
+        .into_iter()
+        .filter(|p| !only_when_found(p) || profile_installed(p).0)
+        .collect()
+}
+
+/// Собрать статус профилей для UI - только видимых (см. `shown_profiles`).
 pub fn statuses(profiles: &[AppProfile]) -> Vec<AppProfileStatus> {
     profiles
         .iter()
-        .map(|p| {
+        .filter_map(|p| {
             let (installed, location) = profile_installed(p);
+            if !shown(p, installed) {
+                return None;
+            }
             let desktop_shortcut = desktop_shortcut_path(&p.name)
                 .map(|x| x.exists())
                 .unwrap_or(false);
-            AppProfileStatus {
+            Some(AppProfileStatus {
                 id: p.id.clone(),
                 name: p.name.clone(),
                 kind: p.kind.clone(),
@@ -796,7 +852,7 @@ pub fn statuses(profiles: &[AppProfile]) -> Vec<AppProfileStatus> {
                 location,
                 desktop_shortcut,
                 process_names: p.process_names.clone(),
-            }
+            })
         })
         .collect()
 }
@@ -2308,7 +2364,7 @@ mod search_tests {
             assert!(!full_proxy_of(p));
             assert_eq!(service_group_of(p), None);
             assert!(p.process_names.iter().any(|n| n.starts_with("node")), "агент в терминале - node");
-            assert!(SEED_WHEN_FOUND.contains(&id));
+            assert!(only_when_found(p));
         }
         let cursor = presets.iter().find(|p| p.id == CURSOR_ID).unwrap();
         assert_eq!(cursor.name, "Cursor");
@@ -2325,6 +2381,86 @@ mod search_tests {
         assert_eq!(windsurf_name(Some(Path::new(r"C:\Programs\Windsurf\Devin.exe"))), "Devin Desktop");
         assert_eq!(windsurf_name(Some(Path::new("/Applications/Devin.app"))), "Devin Desktop");
         assert_eq!(windsurf_name(None), "Devin Desktop");
+    }
+
+    /// Строка только у тех, у кого программа стоит: все встроенные, кроме
+    /// Claude Desktop (главная программа, в его строке есть установка).
+    #[test]
+    fn builtins_only_when_found_except_claude() {
+        let presets = builtin_presets();
+        for p in &presets {
+            assert_eq!(only_when_found(p), p.id != crate::claude_desktop::PROFILE_ID, "{}", p.id);
+        }
+        for id in ["vscode", "codex", "antigravity", CURSOR_ID, WINDSURF_ID, TELEGRAM_ID] {
+            assert!(presets.iter().any(|p| p.id == id), "{id} - встроенный пресет");
+        }
+        let mut own = presets[0].clone();
+        own.id = "custom-1".into();
+        own.builtin = false;
+        own.kind = LaunchKind::Custom;
+        assert!(!only_when_found(&own), "своё приложение - как было");
+    }
+
+    fn profile(id: &str, builtin: bool, exe: Option<String>) -> AppProfile {
+        AppProfile {
+            id: id.into(),
+            name: id.into(),
+            kind: if builtin { LaunchKind::ExeFlag } else { LaunchKind::Custom },
+            exe_path: exe,
+            app_id: None,
+            process_names: Vec::new(),
+            enabled: true,
+            builtin,
+            hidden: false,
+            proxy: Some(1),
+            full_proxy: None,
+        }
+    }
+
+    /// В интерфейс не попадает встроенная, чьей программы нет; Claude Desktop
+    /// и свои приложения видны и без программы (у них «Не установлен»).
+    #[test]
+    fn missing_builtin_hidden_from_ui_claude_and_own_stay() {
+        let here = std::env::current_exe().unwrap().to_string_lossy().to_string();
+        let gone = if cfg!(windows) { r"C:\nowhere-clod\Editor.exe" } else { "/nowhere-clod/Editor.app" };
+        // Ид без своего поиска на диске: «стоит ли» решает только сохранённый путь.
+        let installed = profile("test-editor", true, Some(here));
+        let missing = profile("test-gone", true, Some(gone.into()));
+        let no_path = profile("test-none", true, None);
+        let own_gone = profile("custom-7", false, Some(gone.into()));
+        let mut claude = profile(crate::claude_desktop::PROFILE_ID, true, None);
+        claude.name = "Claude Desktop".into();
+
+        assert!(shown(&installed, true));
+        assert!(!shown(&missing, false));
+        assert!(shown(&own_gone, false));
+        assert!(shown(&claude, false), "Claude Desktop - всегда");
+
+        let all = vec![installed, missing, no_path, own_gone, claude];
+        let want = ["test-editor", "custom-7", crate::claude_desktop::PROFILE_ID];
+        let st = statuses(&all);
+        assert_eq!(st.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), want);
+        assert!(st[0].installed && !st[1].installed);
+        let visible = shown_profiles(all.clone());
+        assert_eq!(visible.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), want);
+        // Сам профиль не трогается: выбор человека остаётся в настройках.
+        assert!(all[1].enabled && all[1].proxy == Some(1));
+    }
+
+    /// Telegram из Microsoft Store: exe в папке пакета - по манифесту, без
+    /// него (повреждён, не читается) - в корне пакета.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn telegram_exe_in_store_package() {
+        let root = Path::new(r"C:\Program Files\WindowsApps\TelegramMessengerLLP.TelegramDesktop_6.3.4.0_x64__t4vj0pshhgkwm");
+        let xml = r#"<Package><Applications>
+            <Application Id="Telegram.TelegramDesktop.Store" Executable="Telegram.exe" EntryPoint="Windows.FullTrustApplication">
+            </Application></Applications></Package>"#;
+        assert_eq!(telegram_in_store_package(root, Some(xml)), root.join("Telegram.exe"));
+        let nested = xml.replace(r#"Executable="Telegram.exe""#, r#"Executable="app\Telegram.exe""#);
+        assert_eq!(telegram_in_store_package(root, Some(&nested)), root.join(r"app\Telegram.exe"));
+        assert_eq!(telegram_in_store_package(root, None), root.join("Telegram.exe"));
+        assert!(TELEGRAM_STORE_PACKAGE.starts_with("TelegramMessengerLLP."));
     }
 
     #[test]
