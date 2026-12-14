@@ -2,8 +2,8 @@ import { expect, test, type Page } from "@playwright/test";
 
 /*
   Мастер 1.1.0: конец настройки без тупиков.
-  - Браузер: фаза «Направляю claude.ai и chatgpt.com в браузере через мост»,
-    на «Готово» - строка о браузере (?wizbrowser=foreign|err - не подключён).
+  - Браузер мастер сам не включает: фазы нет, на «Готово» - строка с кнопкой
+    «Включить» (?wizbrowser=foreign - чужой прокси, без кнопки; подробно - v110b-browser-ask).
   - «Готово» честно: новые окна терминала идут через мост, VS Code - после перезапуска целиком.
   - Проверка через мост не прошла (?wizfail, &wizfail=auth): причина из
     проверки прокси, «Другой прокси», «Проверить снова», «Сообщить о проблеме».
@@ -45,10 +45,11 @@ async function start(page: Page, query: string) {
 const calls = (page: Page, key: "__winSecurity" | "__loginItems") =>
   page.evaluate((k) => ((window as unknown as W)[k] ?? []).length, key);
 
-test("установка: фаза браузера и честная строка о защите от утечек", async ({ page }) => {
+test("установка: без фазы браузера и честная строка о защите от утечек", async ({ page }) => {
   const errors = collectErrors(page);
   await start(page, "&platform=win&wizhold");
-  await expect(page.getByText("Направляю claude.ai и chatgpt.com в браузере через мост")).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByText("Готовлю профили приложений")).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByText(/в браузере через мост/)).toHaveCount(0);
   await expect(
     page.getByText("Вместе с ним включается защита от утечек: к Claude все программы ходят только через мост"),
   ).toBeVisible();
@@ -59,13 +60,15 @@ test("установка: фаза браузера и честная строк
   expect(errors).toEqual([]);
 });
 
-test("«Готово»: браузер, честно про открытые окна, флаг страны и «Claude открывается»", async ({ page }) => {
+test("«Готово»: браузер спрашивает, честно про открытые окна, флаг страны и «Claude открывается»", async ({ page }) => {
   const errors = collectErrors(page);
   await start(page, "&platform=win");
   await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 15_000 });
   await expect(page.getByText("Новые окна терминала идут через мост. VS Code закройте целиком и откройте снова")).toBeVisible();
   await expect(page.getByText("уже идут через мост")).toHaveCount(0);
-  await expect(page.getByText("Браузер: claude.ai и chatgpt.com идут через мост")).toBeVisible();
+  await expect(page.getByText("Сайты claude.ai и chatgpt.com в браузере")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Включить" })).toBeVisible();
+  await expect(page.getByText("Браузер: claude.ai и chatgpt.com идут через мост")).toHaveCount(0);
   await expect(page.getByText("Claude открывается")).toBeVisible();
   await expect(page.getByRole("img", { name: "FI" })).toBeVisible();
   await expect(page.getByText("185.68.187.138", { exact: true })).toBeVisible();
@@ -76,11 +79,10 @@ test("«Готово»: браузер, честно про открытые о�
 });
 
 test("чужой прокси в системе: браузер не тронут, на «Готово» сказано почему", async ({ page }) => {
-  await start(page, "&platform=win&wizbrowser=foreign&wizhold");
-  await expect(page.getByText("Браузер оставил как есть")).toBeVisible({ timeout: 10_000 });
-  await release(page);
-  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 10_000 });
-  await expect(page.getByText("В системе уже есть другой прокси, браузер оставлен как есть")).toBeVisible();
+  await start(page, "&platform=win&wizbrowser=foreign");
+  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText("В системе уже есть другой прокси, браузер не трогаю. Включить можно в «Сайтах»")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Включить" })).toHaveCount(0);
   await expect(page.getByText("Браузер: claude.ai и chatgpt.com идут через мост")).toHaveCount(0);
 });
 
@@ -164,7 +166,7 @@ test("ошибка не про антивирус: без «Безопаснос
 test("Claude Desktop не подключился: на «Готово» видна причина", async ({ page }) => {
   await start(page, "&platform=win&claudeerr");
   await expect(page.getByRole("heading", { name: "Почти готово" })).toBeVisible({ timeout: 15_000 });
-  await expect(page.getByText("В окне Windows не дали разрешения, Claude Desktop остался как был.")).toBeVisible();
+  await expect(page.getByText("В окне Windows не дали разрешения, Claude Desktop остался как был")).toBeVisible();
   await page.getByRole("button", { name: "Сообщить о проблеме" }).click();
   await expect(page.getByRole("dialog").getByRole("textbox").first()).toHaveValue(/Claude Desktop не подключился\. В окне Windows не дали разрешения/);
 });

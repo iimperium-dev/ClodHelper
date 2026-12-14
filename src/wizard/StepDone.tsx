@@ -1,7 +1,28 @@
 import { useEffect, useRef, useState } from "react";
 import { motion, useReducedMotion } from "framer-motion";
-import { AlertTriangle, AppWindow, ArrowLeft, ArrowRight, Check, Globe, Loader2, Monitor, Power, RotateCw } from "lucide-react";
-import { appsLaunch, appsRelaunch, checkProxy, claudeReach, proxiesPing, shimTest } from "../lib/api";
+import {
+  AlertTriangle,
+  AppWindow,
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  Globe,
+  Loader2,
+  Monitor,
+  Power,
+  RotateCw,
+  SquareTerminal,
+} from "lucide-react";
+import {
+  appsLaunch,
+  appsRelaunch,
+  checkProxy,
+  claudeReach,
+  proxiesPing,
+  shimTest,
+  wizardBrowser,
+  wizardBrowserEnable,
+} from "../lib/api";
 import { isRestartOffer } from "../lib/launch";
 import { causeOf } from "../lib/proxyCause";
 import { hostPort, loadGeoCache, saveGeoCache } from "../lib/proxyGeo";
@@ -18,6 +39,7 @@ import type {
   ProxyCheckResult,
   ReachResult,
   ShimTestResult,
+  WizardBrowser,
   WizardClaude,
   WizardInstallResult,
 } from "../lib/types";
@@ -128,13 +150,13 @@ export function StepDone({ result, proxyUrl, privacy, onPrivacy, onFinish, onBac
             <TrayLegend />
           </Row>
         )}
-        <Row icon={<Globe className={cn("h-4 w-4", result.env_on ? "text-vb-emerald" : "text-vb-warn")} aria-hidden />}>
+        <Row icon={<SquareTerminal className={cn("h-4 w-4", result.env_on ? "text-vb-emerald" : "text-vb-warn")} aria-hidden />}>
           {result.env_on
             ? // VS Code и его терминалы помнят старое окружение, пока не закрыть его целиком.
               "Новые окна терминала идут через мост. VS Code закройте целиком и откройте снова"
-            : "Терминал пока идёт напрямую. Включить его можно в «Приложениях», в настройках Claude Desktop (шестерёнка)"}
-          {!needOther && <BrowserLine result={result} />}
+            : "Терминал пока идёт напрямую. Включить: «Приложения», Claude Desktop, шестерёнка"}
         </Row>
+        {!needOther && <BrowserRow />}
         <ClaudeRow
           claude={result.claude}
           error={result.claude_error ?? null}
@@ -162,7 +184,13 @@ export function StepDone({ result, proxyUrl, privacy, onPrivacy, onFinish, onBac
               <TrayPinControl pin={tray.pin} run={tray.run} msg={tray.msg} onGone={() => finishRef.current?.focus()} />
               {/* «Почти готово» из-за Claude Desktop: причину тоже можно отправить. */}
               {claudeErr && (
-                <WizardReport text={`Мастер: Claude Desktop не подключился. ${result.claude_error ?? ""}`.trim()} />
+                <WizardReport
+                  text={
+                    result.claude_error?.startsWith("Claude Desktop не подключился")
+                      ? `Мастер: ${result.claude_error}`
+                      : `Мастер: Claude Desktop не подключился. ${result.claude_error ?? ""}`.trim()
+                  }
+                />
               )}
             </>
           )
@@ -286,20 +314,80 @@ function ReachNode({ reach }: { reach: ReachResult | null }) {
   );
 }
 
-/** Браузер: сайты Claude и ChatGPT через мост или почему нет. */
-function BrowserLine({ result }: { result: WizardInstallResult }) {
-  if (!result.browser) return null; // старая программа без этой фазы
-  if (result.browser === "ok") {
-    return (
-      <span className="mt-0.5 block text-[12px] text-vb-silver-faint">
-        Браузер: claude.ai и chatgpt.com идут через мост
-      </span>
-    );
-  }
+/** Браузер не подключить, а причина неизвестна (команда не ответила). */
+const BROWSER_LATER = "Браузер не подключён. Включить можно в «Сайтах»";
+const BROWSER_FAILED = "Браузер не подключился. Попробуйте ещё раз или включите в «Сайтах»";
+
+/** Текст ошибки из программы - как есть, если он для человека; иначе общий. */
+function browserError(e: unknown): string {
+  const t = String(e).replace(/^Error:\s*/i, "").trim();
+  return /[а-яё]/i.test(t) && !/os error|not found|command/i.test(t) ? t : BROWSER_FAILED;
+}
+
+/*
+  Браузер: сайты claude.ai и chatgpt.com через мост. Мастер его сам не
+  включает, а спрашивает. «Включить» - тот же режим, что в «Сайтах»: только
+  в выбранных браузерах, если он выбран там (вернёт те же браузеры, что были
+  до «Вернуть как было»), иначе «Во всех браузерах». Включать нельзя (в
+  системе чужой прокси) - одна строка почему, без кнопки. Все тексты - в одну
+  строку: экран «Готово» тесный.
+*/
+function BrowserRow() {
+  const [plan, setPlan] = useState<WizardBrowser | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  // Включили сейчас: выбранным браузерам нужен перезапуск, системную настройку браузеры подхватывают сами.
+  const [justOn, setJustOn] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    void wizardBrowser()
+      .then((p) => alive && setPlan(p))
+      .catch(() => alive && setPlan({ state: "blocked", mode: "all", note: BROWSER_LATER }));
+    return () => {
+      alive = false;
+    };
+  }, []);
+  const enable = async () => {
+    setBusy(true);
+    setErr(null);
+    try {
+      const p = await wizardBrowserEnable();
+      setPlan(p);
+      setJustOn(p.state === "on");
+    } catch (e) {
+      setErr(browserError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const on = plan?.state === "on";
+  const offer = plan?.state === "offer";
+  const selected = plan?.mode === "selected";
+  const text = !plan
+    ? "Сайты claude.ai и chatgpt.com в браузере"
+    : on
+      ? justOn && selected
+        ? "Браузер: claude.ai и chatgpt.com идут через мост после его перезапуска"
+        : "Браузер: claude.ai и chatgpt.com идут через мост"
+      : offer
+        ? (err ?? (selected ? "Сайты claude.ai и chatgpt.com в выбранных браузерах" : "Сайты claude.ai и chatgpt.com в браузере"))
+        : (plan.note ?? BROWSER_LATER);
   return (
-    <span className={cn("mt-0.5 block text-[12px]", result.browser === "err" ? "text-vb-warn" : "text-vb-silver-faint")}>
-      {result.browser_note ?? "Браузер не подключился. Включить можно в «Сайтах», «Во всех браузерах»."}
-    </span>
+    <Row
+      icon={<Globe className={cn("h-4 w-4", on ? "text-vb-emerald" : err ? "text-vb-warn" : "text-vb-silver-dim")} aria-hidden />}
+      action={
+        offer && (
+          <Button size="sm" variant="secondary" onClick={() => void enable()} disabled={busy}>
+            {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />}
+            Включить
+          </Button>
+        )
+      }
+    >
+      <span aria-live="polite" className={cn(!plan && "text-vb-silver-faint", err && offer && "text-vb-warn")}>
+        {text}
+      </span>
+    </Row>
   );
 }
 
@@ -360,7 +448,7 @@ function ClaudeRow({
   onConnect,
 }: {
   claude: WizardClaude;
-  /** Почему не подключился - строкой под текстом. */
+  /** Почему не подключился - вместо общей строки. */
   error: string | null;
   running: boolean;
   onConnect: () => void;
@@ -389,8 +477,8 @@ function ClaudeRow({
           </Button>
         }
       >
-        Claude Desktop пока идёт напрямую. Подключите его в «Приложениях»
-        {error && <span className="mt-0.5 block text-[12px] text-vb-silver-dim">{error}</span>}
+        {/* Причина сама называет Claude Desktop (claude_error_text): одна строка вместо двух. */}
+        {error ?? "Claude Desktop пока идёт напрямую. Подключите его в «Приложениях»"}
       </Row>
     );
   }

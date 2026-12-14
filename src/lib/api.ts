@@ -42,6 +42,7 @@ import type {
   WizardInstallResult,
   WizardApps,
   WizardAppId,
+  WizardBrowser,
   SiteEntry,
   SitesStatus,
   SiteRoute,
@@ -77,6 +78,16 @@ export function wizardOpenStore(app: WizardAppId): Promise<void> {
 /** Мастер: подключить только что поставленный Claude Desktop. ok false - не вышло, error - почему. */
 export function wizardConnectClaude(): Promise<{ ok: boolean; running: boolean; error?: string | null }> {
   return invoke<{ ok: boolean; running: boolean; error?: string | null }>("wizard_connect_claude");
+}
+
+/** «Готово»: сайты claude.ai и chatgpt.com в браузере - через мост, можно включить или нельзя. */
+export function wizardBrowser(): Promise<WizardBrowser> {
+  return invoke<WizardBrowser>("wizard_browser");
+}
+
+/** «Включить» на «Готово»: тот же режим, что выбран в «Сайтах». Ошибка - текст для человека. */
+export function wizardBrowserEnable(): Promise<WizardBrowser> {
+  return invoke<WizardBrowser>("wizard_browser_enable");
 }
 
 /** macOS: открыть «Объекты входа» в Системных настройках. */

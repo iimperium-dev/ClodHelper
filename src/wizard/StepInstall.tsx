@@ -22,9 +22,7 @@ const PHASES: { id: string; label: string }[] = [
   { id: "bridge", label: "Устанавливаю мост" },
   { id: "task", label: "Включаю автозапуск" },
   { id: "env", label: "Направляю терминал и VS Code через мост" },
-  // Браузер: сайты Claude и ChatGPT через мост («Во всех браузерах»). Чужой
-  // прокси в системе мастер не трогает - фаза пропускается.
-  { id: "browser", label: "Направляю claude.ai и chatgpt.com в браузере через мост" },
+  // Браузер мастер сам не трогает: про него спрашивает «Готово».
   { id: "presets", label: "Готовлю профили приложений" },
   // Claude Desktop: одна просьба системы (Windows - окно разрешения, macOS -
   // пароль). Нет Claude Desktop - фаза пропускается, следующий шаг предложит
@@ -40,18 +38,16 @@ const PHASES: { id: string; label: string }[] = [
 ];
 
 /** Фазы, ошибка которых не останавливает установку. */
-const SOFT = new Set(["env", "browser", "claude"]);
+const SOFT = new Set(["env", "claude"]);
 
 /** Пропущенная фаза: почему её нет. */
 const SKIPPED: Record<string, string> = {
   claude: "Claude Desktop не установлен",
-  browser: "Браузер оставил как есть",
 };
 
 /** Где включить нефатальную фазу потом. */
 const LATER: Record<string, string> = {
   env: "Не включилось, можно позже: «Приложения», Claude Desktop, шестерёнка",
-  browser: "Не включилось, можно позже: «Сайты», «Во всех браузерах»",
   claude: "Не подключился, можно позже: «Приложения», Claude Desktop, «Подключить»",
 };
 

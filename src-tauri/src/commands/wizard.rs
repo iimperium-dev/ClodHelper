@@ -28,12 +28,6 @@ pub struct WizardInstallResult {
     /// Включилось ли системное проксирование (env). false - не фатально,
     /// режим включается в «Приложениях» → Claude Desktop → ⚙.
     pub env_on: bool,
-    /// Браузер («Во всех браузерах»: системная автонастройка прокси): "ok" -
-    /// сайты AI-сервисов идут через мост, "skip" - не включали (причина в
-    /// browser_note), "err" - не вышло.
-    pub browser: &'static str,
-    /// Почему браузер не подключён - одной строкой для «Готово».
-    pub browser_note: Option<String>,
     /// Claude Desktop: "ok" - подключён к мосту, "err" - не вышло (отказ в
     /// окне системы, чужая политика), "absent" - не установлен.
     pub claude: &'static str,
@@ -177,33 +171,96 @@ mod tests {
 
     #[test]
     fn claude_errors_are_human() {
-        assert!(claude_error_text("Мост Claude не отвечает на порту 8890").starts_with("Мост ещё не запустился"));
-        let policy = "Claude Desktop уже настроен на другой прокси. Clod Helper эту настройку не трогает.";
-        assert_eq!(claude_error_text(policy), policy);
-        // Мост запущен, но не подтвердил режим - это не «ещё не запустился».
+        let late = claude_error_text("Мост Claude не отвечает на порту 8890");
+        assert!(late.starts_with("Мост ещё запускается"), "{late}");
+        // Тексты чужой настройки (claude_policy.rs и claude-proxy-policy.sh) - короче, тем же смыслом.
+        let foreign = claude_error_text("Claude Desktop уже настроен на другой прокси. Clod Helper эту настройку не трогает.");
+        assert!(foreign.contains("другой прокси") && foreign.contains("не трогаю"), "{foreign}");
+        let pac = claude_error_text(
+            "Claude Desktop уже получает прокси из сценария настройки, обычно его ставит компания. Clod Helper эту настройку не трогает.",
+        );
+        assert!(pac.contains("другой настройки"), "{pac}");
+        let changed = claude_error_text(
+            "Настройку прокси Claude Desktop поменяла другая программа или администратор. Clod Helper её не трогает.",
+        );
+        assert!(changed.contains("другая программа"), "{changed}");
+        // Отказ в окне прав - как есть, без точки в конце (как строки рядом).
+        let denied = claude_error_text("В окне Windows не дали разрешения, Claude Desktop остался как был.");
+        assert_eq!(denied, "В окне Windows не дали разрешения, Claude Desktop остался как был");
+        assert_eq!(claude_error_text("Пароль Mac не ввели, Claude Desktop остался как был."), "Пароль Mac не ввели, Claude Desktop остался как был");
+        // Мост запущен, но не подтвердил режим - это не «ещё запускается».
         let mode = claude_error_text("Мост Claude не подтвердил режим без прямых соединений. Обновите мост и проверьте HTTP-прокси.");
-        assert!(!mode.contains("не запустился"), "{mode}");
+        assert!(!mode.contains("запускается"), "{mode}");
         let other = claude_error_text("Не удалось обновить мост: os error 32");
         assert_eq!(other, mode);
-        // Совет «Подключите в «Приложениях»» уже есть в строке над причиной.
-        assert!(!other.contains("os error") && !other.contains("«Приложениях»"), "{other}");
+        let copy = claude_error_text("Не получилось сохранить копию прежней настройки Claude Desktop. Ничего не изменено.");
+        assert_eq!(copy, mode, "длинная причина - общей строкой");
+        // «Готово» показывает причину вместо общей строки: она называет Claude
+        // Desktop, «Подключить» - кнопка рядом, и всё помещается в одну строку.
+        for t in [&late, &foreign, &pac, &changed, &denied, &mode] {
+            assert!(t.contains("Claude Desktop") && !t.contains("«Приложениях»") && !t.contains("os error"), "{t}");
+            assert!(t.chars().count() <= CLAUDE_TEXT_MAX && !t.ends_with('.'), "{t}");
+        }
     }
 
-    /// Браузер: чужой прокси или сценарий в системе мастер не заменяет.
+    fn facts(conf: crate::system_pac::ProxyConf) -> BrowserFacts {
+        BrowserFacts { selected: false, on: false, chosen: Vec::new(), conf: Ok(conf), switched_off: false, other_service: Ok(false) }
+    }
+
+    /// Браузер: мастер спрашивает, а чужой прокси или сценарий в системе не заменяет.
     #[test]
-    fn browser_left_alone_when_system_has_foreign_proxy() {
+    fn browser_offer_and_foreign_proxy() {
         use crate::system_pac::ProxyConf;
         let clean = ProxyConf { flags: 1 | 8, ..Default::default() };
-        assert!(browser_plan(&clean, false, false).is_ok(), "автоопределение Windows - не чужая настройка");
+        let plan = browser_plan(&facts(clean.clone()));
+        assert_eq!((plan.state, plan.mode, plan.note), ("offer", "all", None), "автоопределение Windows - не чужая настройка");
+        // Наш сценарий уже стоит - спрашивать нечего.
         let ours = ProxyConf::ours(crate::system_pac::PAC_BASE);
-        assert!(browser_plan(&ours, false, false).is_ok());
+        assert_eq!(browser_plan(&BrowserFacts { on: true, ..facts(ours) }).state, "on");
         let manual = ProxyConf { flags: 1 | 2, server: Some("127.0.0.1:2080".into()), ..Default::default() };
-        assert!(browser_plan(&manual, false, false).unwrap_err().contains("другой прокси"));
+        let plan = browser_plan(&facts(manual));
+        assert_eq!(plan.state, "blocked");
+        assert!(plan.note.as_deref().is_some_and(|n| n.contains("другой прокси") && n.contains("«Сайтах»")), "{plan:?}");
         let corp = ProxyConf { flags: 1 | 4, pac_url: Some("http://corp/wpad.dat".into()), ..Default::default() };
-        assert!(browser_plan(&corp, false, false).unwrap_err().contains("«Сайтах»"));
-        assert!(browser_plan(&clean, true, false).is_err(), "режим «только в выбранных» не трогаем");
-        // Отключённую программу («Вернуть как было») мастер сам не включает.
-        assert_eq!(browser_plan(&clean, false, true), Err(BROWSER_LATER));
+        assert_eq!(browser_plan(&facts(corp)).note.as_deref(), Some(BROWSER_FOREIGN));
+        // macOS: своя настройка у другой сети - тоже чужой прокси; не прочиталось - не трогаем.
+        assert_eq!(browser_plan(&BrowserFacts { other_service: Ok(true), ..facts(clean.clone()) }).note.as_deref(), Some(BROWSER_FOREIGN));
+        assert_eq!(browser_plan(&BrowserFacts { other_service: Err("x".into()), ..facts(clean.clone()) }).state, "blocked");
+        assert_eq!(browser_plan(&BrowserFacts { conf: Err("x".into()), ..facts(clean.clone()) }).note.as_deref(), Some(BROWSER_LATER));
+        // Отключённую программу («Вернуть как было») не включаем: мост не запущен.
+        assert_eq!(browser_plan(&BrowserFacts { switched_off: true, ..facts(clean) }).note.as_deref(), Some(BROWSER_LATER));
+    }
+
+    /// «Только в выбранных»: кнопка включает этот режим и те браузеры, что
+    /// были выбраны до «Вернуть как было».
+    #[test]
+    fn browser_selected_mode_returns_saved_browsers() {
+        use crate::system_pac::ProxyConf;
+        let clean = ProxyConf { flags: 1, ..Default::default() };
+        let scope = [("com.google.Chrome", "off"), ("com.microsoft.Edge", "conflict"), ("com.brave.Browser", "off")];
+        let saved = vec!["com.google.Chrome".to_string(), "com.microsoft.Edge".to_string()];
+        // Edge с чужой политикой не трогаем, Brave не был выбран.
+        let chosen = chosen_browsers(&scope, &saved);
+        assert_eq!(chosen, ["com.google.Chrome"]);
+        let plan = browser_plan(&BrowserFacts { selected: true, chosen, ..facts(clean.clone()) });
+        assert_eq!((plan.state, plan.mode), ("offer", "selected"));
+        // Включать некого - одна строка, куда идти.
+        assert!(chosen_browsers(&scope, &[]).is_empty());
+        let plan = browser_plan(&BrowserFacts { selected: true, ..facts(clean.clone()) });
+        assert_eq!((plan.state, plan.note.as_deref()), ("blocked", Some(SCOPE_EMPTY)));
+        // Политика уже стоит - режим работает.
+        assert_eq!(browser_plan(&BrowserFacts { selected: true, on: true, ..facts(clean) }).state, "on");
+    }
+
+    /// Тексты «Готово» - одной строкой, без точки в конце (как строки рядом).
+    #[test]
+    fn browser_texts_fit_one_line() {
+        for t in [BROWSER_LATER, BROWSER_FOREIGN, SCOPE_EMPTY, BRIDGE_NOT_READY, BROWSER_CANCELLED, BROWSER_FAILED] {
+            assert!(t.chars().count() <= 80 && !t.ends_with('.'), "{t}");
+        }
+        assert_eq!(browser_error_text("Запрос прав администратора отменён"), BROWSER_CANCELLED);
+        assert_eq!(browser_error_text("Запрос пароля отменён"), BROWSER_CANCELLED);
+        assert_eq!(browser_error_text("WinINet: os error 5"), BROWSER_FAILED);
     }
 
     /// macOS: своя настройка у любой сетевой службы - по выводу networksetup.
@@ -248,16 +305,34 @@ pub(crate) async fn connect_claude(app: &AppHandle) -> Result<(), String> {
 /// политики (чужой прокси, отказ в окне прав) уже для человека и называют
 /// Claude Desktop. Мост только что перезапущен и может ещё подниматься;
 /// прочие ошибки (режим моста, обновление моста, реестр) - технические.
-/// Совет «Подключите в «Приложениях»» уже стоит в строке над причиной.
+/// «Готово» показывает причину вместо общей строки «пока идёт напрямую»,
+/// поэтому каждая называет Claude Desktop; где подключить - кнопка рядом.
+/// Строка - одна (CLAUDE_TEXT_MAX знаков): экран «Готово» без прокрутки.
+/// Длинные тексты чужой настройки - короче, тем же смыслом.
 fn claude_error_text(e: &str) -> String {
-    if e.starts_with("Мост Claude не отвечает") {
-        return "Мост ещё не запустился. Попробуйте через минуту.".into();
+    let short = if e.starts_with("Мост Claude не отвечает") {
+        Some("Мост ещё запускается. Подключите Claude Desktop через минуту")
+    } else if e.contains("сценария настройки") {
+        Some("Claude Desktop уже берёт прокси из другой настройки, её не трогаю")
+    } else if e.contains("поменяла другая программа") {
+        Some("Настройку Claude Desktop поменяла другая программа, её не трогаю")
+    } else if e.contains("настроен на другой прокси") {
+        Some("Claude Desktop уже настроен на другой прокси, его не трогаю")
+    } else {
+        None
+    };
+    if let Some(s) = short {
+        return s.into();
     }
-    if e.contains("Claude Desktop") {
-        return e.to_string();
+    let own = e.trim().trim_end_matches('.');
+    if own.contains("Claude Desktop") && own.chars().count() <= CLAUDE_TEXT_MAX {
+        return own.into();
     }
-    "Подключение не удалось. Если повторится, сообщите о проблеме.".into()
+    "Claude Desktop не подключился. Если повторится, сообщите о проблеме".into()
 }
+
+/// Длина причины на «Готово», чтобы она шла одной строкой рядом с кнопкой.
+const CLAUDE_TEXT_MAX: usize = 68;
 
 /// Понятная причина, по которой не установился файл моста. Сырой текст -
 /// в журнал (для отчёта), человеку - что случилось и что делать.
@@ -413,21 +488,15 @@ pub async fn wizard_install(
     .unwrap_or(false);
     step("env", if env_on { "ok" } else { "err" });
 
-    // 4) Браузер: сайты AI-сервисов через мост («Во всех браузерах»). Без
-    //    этого Claude Desktop и Claude Code просят войти, а страница входа в
-    //    браузере из России не открывается. Чужой прокси в системе не трогаем.
-    step("browser", "start");
-    let (browser, browser_note) = tokio::task::spawn_blocking(connect_browser)
-        .await
-        .unwrap_or(("err", Some(BROWSER_LATER.to_string())));
-    step("browser", browser);
+    // Браузер мастер сам не включает: на «Готово» он спрашивает
+    // (wizard_browser, wizard_browser_enable).
 
-    // 5) Пресеты профилей приложений - чтобы раздел «Приложения» был готов.
+    // 4) Пресеты профилей приложений - чтобы раздел «Приложения» был готов.
     step("presets", "start");
     let _ = tokio::task::spawn_blocking(settings::load_with_presets).await;
     step("presets", "ok");
 
-    // 6) Claude Desktop: штатный прокси Claude - одна системная просьба
+    // 5) Claude Desktop: штатный прокси Claude - одна системная просьба
     //    (Windows - окно разрешения, macOS - пароль) прямо в мастере, а не
     //    поиск кнопки потом. Отмена или конфликт не фатальны: в «Приложениях»
     //    будет «Подключить». Нет Claude Desktop - следующий шаг мастера
@@ -451,40 +520,199 @@ pub async fn wizard_install(
     // (закрывая прямой выход) - и тот оставался без связи, если человек не
     // нажал «Подключить» в окне Telegram или прокси ему был не нужен.
 
-    // 7) Честная проверка: реальный запрос через мост, не зелёный pill.
+    // 6) Честная проверка: реальный запрос через мост, не зелёный pill.
     step("test", "start");
     tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
     let test = shim::test().await;
     step("test", if test.ok { "ok" } else { "err" });
 
-    Ok(WizardInstallResult { test, env_on, browser, browser_note, claude, claude_error, claude_running })
+    Ok(WizardInstallResult { test, env_on, claude, claude_error, claude_running })
 }
 
-/// Браузер не подключился - где включить потом.
-const BROWSER_LATER: &str = "Браузер не подключился. Включить можно в «Сайтах», «Во всех браузерах».";
+// ─── «Готово»: сайты claude.ai и chatgpt.com в браузере ─────────
+//
+// Мастер браузер сам не включает, а спрашивает на «Готово» кнопкой
+// «Включить». Кнопка - тот же механизм, что переключатель в «Сайтах»:
+// режим «только в выбранных браузерах», если он выбран там (браузеры - с
+// политикой PAC моста или запомненные «Вернуть как было»), иначе «Во всех
+// браузерах». Тексты - одной строкой: экран «Готово» тесный.
 
-/// Можно ли мастеру включить «Во всех браузерах». Err - почему нет, одной
-/// строкой для «Готово». Чужой прокси или сценарий настройки в системе
-/// (VPN, программа обхода блокировок, настройка компании) мастер не
-/// заменяет сам: это решение человека, а сценарий компании после замены не
-/// работал бы как запасной путь. Режим «только в выбранных» тоже не трогаем.
-/// Программа отключена («Вернуть как было») - тоже нет: снимает отметку
-/// только запуск моста, а без него сценарий настройки браузеру некому отдать.
-fn browser_plan(conf: &crate::system_pac::ProxyConf, selected_only: bool, switched_off: bool) -> Result<(), &'static str> {
-    if switched_off {
-        return Err(BROWSER_LATER);
-    }
-    if selected_only {
-        return Err("Браузеры настроены раньше в «Сайтах», мастер их не трогал.");
-    }
-    if conf.foreign().is_some() {
-        return Err(BROWSER_FOREIGN);
-    }
-    Ok(())
+/// Браузер на «Готово».
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WizardBrowser {
+    /// "on" - сайты уже идут через мост, "offer" - можно включить кнопкой,
+    /// "blocked" - включать нельзя, почему - в note.
+    pub state: &'static str,
+    /// Что включает кнопка: "all" - «Во всех браузерах», "selected" - только
+    /// в выбранных браузерах (их политикой: Windows спросит разрешение,
+    /// macOS - пароль).
+    pub mode: &'static str,
+    pub note: Option<String>,
 }
+
+/// Браузер не подключить: где включить потом.
+const BROWSER_LATER: &str = "Браузер не подключён. Включить можно в «Сайтах»";
 
 /// В системе чужой прокси или сценарий - браузер мастер не трогает.
-const BROWSER_FOREIGN: &str = "В системе уже есть другой прокси, браузер оставлен как есть. Включить можно в «Сайтах».";
+const BROWSER_FOREIGN: &str = "В системе уже есть другой прокси, браузер не трогаю. Включить можно в «Сайтах»";
+
+/// Режим «только в выбранных», а включать некого.
+const SCOPE_EMPTY: &str = "Браузеры для сайтов не выбраны. Выбрать можно в «Сайтах»";
+
+/// Вход сайтов моста ещё не слушает: сценарий настройки браузеру некому отдать.
+const BRIDGE_NOT_READY: &str = "Мост ещё запускается. Нажмите «Включить» через минуту";
+
+/// Отказ в окне прав (режим «только в выбранных»).
+const BROWSER_CANCELLED: &str = "Разрешение не дано, браузеры остались как были";
+
+/// Включить не вышло: подробности - в журнал.
+const BROWSER_FAILED: &str = "Браузер не подключился. Попробуйте ещё раз или включите в «Сайтах»";
+
+/// Что известно о системе для ответа на «Готово» - отдельно от решения,
+/// чтобы решение проверялось тестом.
+struct BrowserFacts {
+    /// В «Сайтах» выбран режим «только в выбранных браузерах».
+    selected: bool,
+    /// Выбранный режим уже работает: наш сценарий в системе или политика
+    /// PAC моста хотя бы у одного браузера.
+    on: bool,
+    /// «Только в выбранных»: какие браузеры включит кнопка.
+    chosen: Vec<String>,
+    /// Системные настройки прокси (основная сеть).
+    conf: Result<crate::system_pac::ProxyConf, String>,
+    /// Программа отключена («Вернуть как было»).
+    switched_off: bool,
+    /// macOS: своя настройка прокси у какой-то сетевой службы.
+    other_service: Result<bool, String>,
+}
+
+/// Что показать на «Готово». Чужой прокси или сценарий настройки в системе
+/// (VPN, программа обхода блокировок, настройка компании) мастер не
+/// заменяет: это решение человека, а сценарий компании после замены не
+/// работал бы как запасной путь. Программа отключена - тоже нет: снимает
+/// отметку только запуск моста, а без него сценарий браузеру некому отдать.
+fn browser_plan(f: &BrowserFacts) -> WizardBrowser {
+    let mode = if f.selected { "selected" } else { "all" };
+    let answer = |state: &'static str, note: Option<&str>| WizardBrowser { state, mode, note: note.map(String::from) };
+    if f.switched_off {
+        return answer("blocked", Some(BROWSER_LATER));
+    }
+    if f.on {
+        return answer("on", None);
+    }
+    let Ok(conf) = &f.conf else {
+        return answer("blocked", Some(BROWSER_LATER));
+    };
+    match (&f.other_service, conf.foreign()) {
+        (Ok(true), _) | (_, Some(_)) => return answer("blocked", Some(BROWSER_FOREIGN)),
+        (Err(_), None) => return answer("blocked", Some(BROWSER_LATER)),
+        (Ok(false), None) => {}
+    }
+    if f.selected && f.chosen.is_empty() {
+        return answer("blocked", Some(SCOPE_EMPTY));
+    }
+    answer("offer", None)
+}
+
+/// «Только в выбранных»: кого включить - запомненные браузеры, у которых
+/// сейчас нет ни нашей, ни чужой политики. `scope` - (домен, состояние) из
+/// «Сайтов».
+fn chosen_browsers(scope: &[(&str, &str)], saved: &[String]) -> Vec<String> {
+    scope
+        .iter()
+        .filter(|(domain, state)| *state == "off" && saved.iter().any(|s| s == domain))
+        .map(|(domain, _)| domain.to_string())
+        .collect()
+}
+
+fn browser_facts() -> BrowserFacts {
+    let s = settings::load();
+    let conf = crate::system_pac::read();
+    let (on, chosen) = if s.sites_scope_selected {
+        let scope = super::scope_browsers();
+        let pairs: Vec<(&str, &str)> = scope.iter().map(|b| (b.domain, b.state)).collect();
+        (pairs.iter().any(|(_, st)| *st == "pac"), chosen_browsers(&pairs, &s.sites_scope_saved))
+    } else {
+        (conf.as_ref().is_ok_and(|c| c.is_ours()), Vec::new())
+    };
+    #[cfg(target_os = "macos")]
+    let other_service = if on { Ok(false) } else { mac_any_service_foreign() };
+    #[cfg(not(target_os = "macos"))]
+    let other_service = Ok(false);
+    if let Err(e) = conf.as_ref() {
+        tracing::warn!("мастер: настройки прокси системы не читаются: {e}");
+    }
+    if let Err(e) = other_service.as_ref() {
+        tracing::warn!("мастер: настройки прокси сетей macOS не читаются: {e}");
+    }
+    BrowserFacts { selected: s.sites_scope_selected, on, chosen, conf, switched_off: crate::restore::is_off(), other_service }
+}
+
+/// «Готово»: идут ли сайты claude.ai и chatgpt.com в браузере через мост и
+/// можно ли включить это кнопкой.
+#[tauri::command]
+pub async fn wizard_browser() -> WizardBrowser {
+    tokio::task::spawn_blocking(|| browser_plan(&browser_facts())).await.unwrap_or(WizardBrowser {
+        state: "blocked",
+        mode: "all",
+        note: Some(BROWSER_LATER.into()),
+    })
+}
+
+/// «Включить» на «Готово». Ok - новое состояние (в том числе «нельзя», если
+/// система изменилась после показа кнопки), Err - не вышло, можно повторить.
+#[tauri::command]
+pub async fn wizard_browser_enable() -> Result<WizardBrowser, String> {
+    tokio::task::spawn_blocking(enable_browser)
+        .await
+        .map_err(|e| {
+            tracing::warn!("мастер: включение браузера оборвалось: {e}");
+            BROWSER_FAILED.to_string()
+        })?
+}
+
+fn enable_browser() -> Result<WizardBrowser, String> {
+    let facts = browser_facts();
+    let plan = browser_plan(&facts);
+    if plan.state != "offer" {
+        return Ok(plan);
+    }
+    // Сценарий настройки браузерам отдаёт вход сайтов моста: без него
+    // браузер спрашивал бы закрытый порт и шёл напрямую.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    while !crate::tasks::sites_listener_up() {
+        if std::time::Instant::now() >= deadline {
+            tracing::warn!("мастер: вход сайтов моста не открылся, браузер не подключаю");
+            return Err(BRIDGE_NOT_READY.into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+    let done = if facts.selected {
+        super::scope_apply(true, &facts.chosen).map(|_| ())
+    } else {
+        crate::system_pac::enable().map(|_| ())
+    };
+    if let Err(e) = done {
+        tracing::warn!("мастер: браузер не подключился: {e}");
+        return Err(browser_error_text(&e).into());
+    }
+    let after = browser_plan(&browser_facts());
+    if after.state == "on" {
+        Ok(after)
+    } else {
+        tracing::warn!("мастер: браузер включали, но режим не подтвердился: {after:?}");
+        Err(BROWSER_FAILED.into())
+    }
+}
+
+/// Ошибка включения - по-человечески: отказ в окне прав или общий совет.
+fn browser_error_text(e: &str) -> &'static str {
+    if e.contains("отменён") {
+        BROWSER_CANCELLED
+    } else {
+        BROWSER_FAILED
+    }
+}
 
 /// Значение строки «Ключ: значение» из вывода `networksetup -get...`.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -535,49 +763,6 @@ fn mac_any_service_foreign() -> Result<bool, String> {
         }
     }
     Ok(false)
-}
-
-/// Включить «Во всех браузерах» для мастера: ("ok" | "skip" | "err", причина).
-/// Мост только что перезапущен - ждём вход сайтов (он и отдаёт сценарий PAC),
-/// иначе браузер спрашивал бы сценарий у закрытого порта.
-fn connect_browser() -> (&'static str, Option<String>) {
-    let conf = match crate::system_pac::read() {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!("мастер: настройки прокси системы не читаются: {e}");
-            return ("skip", Some(BROWSER_LATER.into()));
-        }
-    };
-    if let Err(why) = browser_plan(&conf, settings::load().sites_scope_selected, crate::restore::is_off()) {
-        return ("skip", Some(why.into()));
-    }
-    #[cfg(target_os = "macos")]
-    {
-        match mac_any_service_foreign() {
-            Ok(false) => {}
-            Ok(true) => return ("skip", Some(BROWSER_FOREIGN.into())),
-            Err(e) => {
-                tracing::warn!("мастер: настройки прокси сетей macOS не читаются: {e}");
-                return ("skip", Some(BROWSER_LATER.into()));
-            }
-        }
-    }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
-    while !crate::tasks::sites_listener_up() {
-        if std::time::Instant::now() >= deadline {
-            tracing::warn!("мастер: вход сайтов моста не открылся, браузер не подключаю");
-            return ("skip", Some(BROWSER_LATER.into()));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(300));
-    }
-    match crate::system_pac::enable() {
-        Ok(st) if st.active => ("ok", None),
-        Ok(_) => ("err", Some(BROWSER_LATER.into())),
-        Err(e) => {
-            tracing::warn!("мастер: «Во всех браузерах» не включилось: {e}");
-            ("err", Some(BROWSER_LATER.into()))
-        }
-    }
 }
 
 /// Подключение Claude Desktop из шага «Приложения».

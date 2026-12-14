@@ -29,6 +29,9 @@ interface Props {
   onNext: (url: string, backups: string[]) => void;
   /** «Сначала очистка»: открыть программу на «Инструментах» без прокси. */
   onSkipToTools?: () => void;
+  /** «Отмена»: мастер открыт «Включить снова» из отключённой программы -
+      вернуться в отключённое состояние, ничего не меняя. */
+  onCancel?: () => void;
 }
 
 const fade = {
@@ -50,7 +53,7 @@ const fade = {
   Enter в поле = «Дальше». Ссылки «Нет прокси?» и «Сначала очистка» - тихо
   в подвале слева, чтобы не спорить с полем ввода.
 */
-export function StepProxy({ initialUrl, restore = false, onNext, onSkipToTools }: Props) {
+export function StepProxy({ initialUrl, restore = false, onNext, onSkipToTools, onCancel }: Props) {
   const [restored] = useState(() => (restore && initialUrl && lastSubmit?.url === initialUrl ? lastSubmit : null));
   const [input, setInput] = useState(restored?.input ?? initialUrl ?? "");
   const [swapped, setSwapped] = useState(restored?.swapped ?? false);
@@ -339,6 +342,11 @@ export function StepProxy({ initialUrl, restore = false, onNext, onSkipToTools }
           </>
         }
       >
+        {onCancel && (
+          <Button variant="ghost" onClick={onCancel}>
+            Отмена
+          </Button>
+        )}
         <Button onClick={() => void submit()} disabled={!parsed && !shopKey} aria-busy={waiting}>
           {waiting ? (
             <>

@@ -62,7 +62,7 @@ export function restoreRun(): Promise<RestoreReport> {
   return invoke<RestoreReport>("restore_run");
 }
 
-/** Событие окна: «Включить снова» - открыть мастер с сохранённым прокси. */
+/** Событие окна: «Включить снова» - открыть мастер с сохранённым прокси («Отмена» на шаге прокси - назад, ничего не меняя). */
 export const REWIZARD_EVENT = "clod:rewizard";
 
 export function openRewizard() {

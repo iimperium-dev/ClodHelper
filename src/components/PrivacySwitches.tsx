@@ -27,7 +27,7 @@ interface Props {
   keys?: PrivacyKey[];
   /** Префикс id: на экране может быть несколько списков. */
   idPrefix?: string;
-  /** Плотнее: для мастера, где место поделено с кнопкой шага. */
+  /** Плотнее: для мастера, где место поделено с кнопкой шага. Пояснение - в той же строке. */
   dense?: boolean;
   /** Размер переключателей (в настройках sm). */
   toggleSize?: "md" | "sm";
@@ -35,8 +35,10 @@ interface Props {
 }
 
 /*
-  Три переключателя списком: заголовок и пояснение строкой ниже. Вся строка
-  кликабельна (label), пояснение связано через aria-describedby.
+  Три переключателя списком: заголовок и пояснение строкой ниже (в мастере,
+  dense, - в той же строке после заголовка: «Готово» помещается в окно без
+  прокрутки). Вся строка кликабельна (label), пояснение связано через
+  aria-describedby.
 */
 export function PrivacySwitches({ values, onChange, keys, idPrefix = "privacy", dense, toggleSize = "md", className }: Props) {
   const items = PRIVACY_ITEMS.filter((i) => !keys || keys.includes(i.key));
@@ -46,9 +48,9 @@ export function PrivacySwitches({ values, onChange, keys, idPrefix = "privacy", 
         const id = `${idPrefix}-${i.key}`;
         return (
           <li key={i.key} className={cn("flex items-center gap-3 first:pt-0 last:pb-0", dense ? "py-1.5" : "py-2")}>
-            <label htmlFor={id} className="min-w-0 flex-1 cursor-pointer">
-              <span className="block text-[13px] text-vb-fg">{i.title}</span>
-              <span id={`${id}-hint`} className="block text-[12px] leading-snug text-vb-silver-faint">
+            <label htmlFor={id} className={cn("min-w-0 flex-1 cursor-pointer", dense && "flex flex-wrap items-baseline gap-x-2")}>
+              <span className={cn("text-[13px] text-vb-fg", !dense && "block")}>{i.title}</span>
+              <span id={`${id}-hint`} className={cn("text-[12px] leading-snug text-vb-silver-faint", !dense && "block")}>
                 {i.hint}
               </span>
             </label>

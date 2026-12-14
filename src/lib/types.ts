@@ -23,17 +23,22 @@ export type WizardStep = "proxy" | "install" | "apps" | "done";
 /** Claude Desktop в мастере: подключён, не вышло, не установлен. */
 export type WizardClaude = "ok" | "err" | "absent";
 
-/** Браузер в мастере («Во всех браузерах»): подключён, не включали, не вышло. */
-export type WizardBrowser = "ok" | "skip" | "err";
+/**
+ * «Готово»: сайты claude.ai и chatgpt.com в браузере (wizard_browser).
+ * Мастер браузер сам не включает, а спрашивает кнопкой «Включить».
+ */
+export interface WizardBrowser {
+  /** on - уже идут через мост, offer - можно включить, blocked - нельзя (почему - в note). */
+  state: "on" | "offer" | "blocked";
+  /** Что включает кнопка: all - «Во всех браузерах», selected - только в выбранных (спросит права). */
+  mode: "all" | "selected";
+  note?: string | null;
+}
 
-/** Результат wizard_install: честная проверка + состояние env, браузера и Claude Desktop. */
+/** Результат wizard_install: честная проверка + состояние env и Claude Desktop. */
 export interface WizardInstallResult {
   test: ShimTestResult;
   env_on: boolean;
-  /** Нет у старой программы - считаем, что браузер не трогали. */
-  browser?: WizardBrowser;
-  /** Почему браузер не подключён - одной строкой. */
-  browser_note?: string | null;
   claude: WizardClaude;
   /** Почему Claude Desktop не подключился. */
   claude_error?: string | null;
