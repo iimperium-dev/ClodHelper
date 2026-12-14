@@ -13,6 +13,7 @@ import { removeNote } from "../lib/removeApp";
 import type { RowAction, RowStatus } from "./AppRow";
 import {
   appsCreateShortcut,
+  appsList,
   appsSettingsSet,
   leakGuardSet,
   leakGuardStatus,
@@ -80,8 +81,11 @@ function ProxyChoice({
   disabled,
   onPick,
   shown,
+  refused,
 }: {
   title: string;
+  /** Этот прокси не пускает программу (проверено соединением). */
+  refused?: boolean;
   hint?: string;
   badge?: string;
   url?: string;
@@ -141,7 +145,11 @@ function ProxyChoice({
           <span className={cn("truncate text-[13px]", selected ? "font-semibold text-vb-fg" : "text-vb-fg")}>
             {title}
           </span>
-          {hint && <span className="truncate text-[11px] text-vb-silver-faint">{hint}</span>}
+          {refused ? (
+            <span className="shrink-0 text-[11px] text-vb-warn">не пускает</span>
+          ) : (
+            hint && <span className="truncate text-[11px] text-vb-silver-faint">{hint}</span>
+          )}
           {badge && (
             <span className="shrink-0 text-[11px] text-vb-emerald/80">{badge}</span>
           )}
@@ -316,7 +324,7 @@ export function AppSettingsModal({
     askFor.current = appId;
     setRemoveError(null);
     setRemoveAsk({ note: null });
-    const note = await removeNote(appId, app?.installed ?? true);
+    const note = await removeNote(appId, app?.installed ?? true, app?.store);
     if (askFor.current === appId && note) setRemoveAsk((r) => (r ? { note } : r));
   };
   const confirmRemove = async () => {
@@ -334,9 +342,14 @@ export function AppSettingsModal({
     }
   };
 
-  const group = app ? GROUP_OF[app.id] : undefined;
+  // Программа из магазина со своей группой адресов (WhatsApp) - как сервис.
+  const group = app ? (app.store?.group ?? GROUP_OF[app.id]) : undefined;
   const current = !app ? -1 : group ? (assign[group] ?? -1) : (app.proxy ?? -1);
-  const launchable = app ? !group : false; // VS Code и свои: флаг --proxy-server
+  // Окно на движке Edge (магазин): прокси - настройкой Windows, не флагом запуска.
+  const webview = app?.store?.route === "webview";
+  const launchable = app ? !group && !webview : false; // VS Code и свои: флаг --proxy-server
+  /** Прокси, что не пускают программу (проверено соединением). */
+  const blocked = new Set(app?.store?.blocked ?? []);
   const guardOn = !!guardOf && !!guard?.enabled && guard.services.split(",").includes(guardOf.id);
 
   // Режим Claude Code вне приложения: переменные прокси (вкл/выкл) и режим
@@ -438,7 +451,8 @@ export function AppSettingsModal({
         await proxyAssignmentsSet(next);
         setAssign(next);
         setDraft(null);
-        return null;
+        // Программа из магазина: строка заново узнаёт, пускает ли её новый прокси.
+        return app.store ? await appsList() : null;
       }, "Сохранено - мост перезапущен");
     } else {
       void run(async () => {
@@ -554,6 +568,7 @@ export function AppSettingsModal({
                         badge={o.badge}
                         url={o.url}
                         shown={o.url ? shownOf(o.url) : undefined}
+                        refused={blocked.has(o.v < 0 ? 0 : o.v)}
                         geo={o.url ? geo[hostPort(o.url)] : undefined}
                         live={o.url ? liveOf(o.url) : undefined}
                         selected={o.v === selectedV}
@@ -564,6 +579,23 @@ export function AppSettingsModal({
                     </div>
                   ))}
                 </div>
+                {app.store?.forbidden && (
+                  <p className="px-3.5 pb-2.5 pt-1 text-[11px] leading-snug text-vb-warn" data-testid="store-forbidden">
+                    Этот прокси не пускает {app.name}. Выберите другой
+                  </p>
+                )}
+                {app.store?.calls_direct && app.store.state !== "unsupported" && (
+                  <p className="px-3.5 pb-2.5 pt-1 text-[11px] leading-snug text-vb-silver-faint">
+                    Сообщения через прокси. Звонки могут идти напрямую
+                  </p>
+                )}
+                {app.store?.state === "conflict" && (
+                  <p className="px-3.5 pb-2.5 pt-1 text-[11px] leading-snug text-vb-warn">
+                    {app.store.conflict === "env"
+                      ? "В Windows задана настройка для таких приложений. Прокси не включится, пока она есть"
+                      : "Другая программа уже задала настройки для таких приложений. Прокси не включится"}
+                  </p>
+                )}
               </Section>
 
               {/* Защита от утечек (брандмауэр): Claude и Telegram - включается при подключении */}

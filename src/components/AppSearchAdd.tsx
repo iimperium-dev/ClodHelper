@@ -26,6 +26,24 @@ interface Props {
 /** Ключ сравнения путей: на Windows регистр и «/» против «\» не важны. */
 const pathKey = (p: string) => (isMac ? p : p.replace(/\//g, "\\").toLowerCase());
 
+/** Подпись под найденной программой: папка, магазин Windows и что будет. */
+function subtitle(r: FoundApp): string {
+  if (r.why === "mac") return "На Mac эту программу пока нельзя пустить через прокси";
+  const store = /^[^\\/]+![^\\/]+$/.test(r.path);
+  if (!store) return r.path.replace(/[\\/][^\\/]+$/, "") || "/";
+  if (r.store === "no") return "Microsoft Store. Пока нельзя пустить через прокси";
+  if (r.store === "ask") return "Microsoft Store. Спросит разрешение Windows";
+  return "Microsoft Store";
+}
+
+/** Подсказка у программы, которую пока нельзя добавить. */
+function whyHint(r: FoundApp): string | undefined {
+  if (r.store !== "no") return undefined;
+  if (r.why === "container") return "Эта программа закрыта от прокси на компьютере. Пустить её через прокси пока нельзя";
+  if (r.why === "mac") return "На Mac эту программу пока нельзя пустить через прокси";
+  return "Пока не умею вести эту программу через прокси";
+}
+
 export function AppSearchAdd({ existing, onAdd, onClose }: Props) {
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<FoundApp[]>([]);
@@ -113,7 +131,8 @@ export function AppSearchAdd({ existing, onAdd, onClose }: Props) {
     } else if (e.key === "Enter") {
       e.preventDefault();
       const r = results[active];
-      if (r) void add(r.name, r.path);
+      // Программу, которую пока нельзя пустить через прокси, не добавляем.
+      if (r && r.store !== "no") void add(r.name, r.path);
     }
   };
 
@@ -168,30 +187,46 @@ export function AppSearchAdd({ existing, onAdd, onClose }: Props) {
             ) : (
               results.map((r, i) => {
                 const icon = r.icon ?? icons[r.path];
+                // Пока нельзя пустить через прокси: строка видна, но тихая.
+                const off = r.store === "no";
                 return (
-                  <li key={r.path} role="option" aria-selected={i === active}>
+                  <li key={r.path} role="option" aria-selected={i === active} aria-disabled={off || undefined}>
                     <button
                       type="button"
                       onMouseEnter={() => setActive(i)}
-                      onClick={() => add(r.name, r.path)}
+                      onClick={() => !off && add(r.name, r.path)}
                       disabled={busy}
+                      title={whyHint(r)}
+                      data-store={r.store}
                       className={cn(
                         "flex w-full items-center gap-3 px-3 py-2 text-left transition-colors",
-                        i === active ? "bg-vb-surface-2" : "hover:bg-vb-surface-2/60",
+                        off
+                          ? "cursor-default"
+                          : i === active
+                            ? "bg-vb-surface-2"
+                            : "hover:bg-vb-surface-2/60",
                       )}
                     >
                       {icon ? (
-                        <img src={icon} alt="" className="h-8 w-8 shrink-0" draggable={false} />
+                        <img
+                          src={icon}
+                          alt=""
+                          className={cn("h-8 w-8 shrink-0", off && "opacity-40 grayscale")}
+                          draggable={false}
+                        />
                       ) : (
                         <NoIcon size={32} />
                       )}
                       <span className="min-w-0 flex-1">
-                        <span className="block truncate text-[13px] font-medium text-vb-fg">{r.name}</span>
-                        <span className="block truncate text-[11px] text-vb-silver-faint">
-                          {/^[^\\/]+![^\\/]+$/.test(r.path)
-                            ? "Microsoft Store"
-                            : r.path.replace(/[\\/][^\\/]+$/, "") || "/"}
+                        <span
+                          className={cn(
+                            "block truncate text-[13px] font-medium",
+                            off ? "text-vb-silver-faint" : "text-vb-fg",
+                          )}
+                        >
+                          {r.name}
                         </span>
+                        <span className="block truncate text-[11px] text-vb-silver-faint">{subtitle(r)}</span>
                       </span>
                     </button>
                   </li>

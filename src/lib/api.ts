@@ -217,6 +217,14 @@ export function appsAddBuiltin(id: string): Promise<AppProfileStatus[]> {
   return invoke<AppProfileStatus[]>("apps_add_builtin", { id });
 }
 
+/**
+ * Программа из магазина с окном на движке Edge (WhatsApp): одно окно прав
+ * Windows - настройка ведёт её в мост. Отказ - ошибка «Разрешение не дано».
+ */
+export function appsStoreRouteApply(id: string): Promise<AppProfileStatus[]> {
+  return invoke<AppProfileStatus[]>("apps_store_route_apply", { id });
+}
+
 export async function appsRemove(id: string): Promise<AppProfileStatus[]> {
   return invoke<AppProfileStatus[]>("apps_remove", { id });
 }

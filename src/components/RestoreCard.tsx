@@ -26,6 +26,7 @@ const LABEL: Record<RestorePart, string> = {
   claude_policy: "Прокси в Claude Desktop",
   leak_guard: "Защита от утечек",
   browsers: "Прокси в настройках браузеров",
+  store_apps: "Прокси в программах из Microsoft Store",
   killswitch: "Старая блокировка прямого выхода",
   system_pac: "Сайты во всех браузерах",
   env: "Прокси для терминала и VS Code",
@@ -39,6 +40,7 @@ const LEFT: Record<RestorePart, string> = {
   claude_policy: "прокси в Claude Desktop",
   leak_guard: "защита от утечек",
   browsers: "прокси в настройках браузеров",
+  store_apps: "прокси в программах из Microsoft Store",
   killswitch: "старая блокировка прямого выхода",
   system_pac: "сайты во всех браузерах",
   env: "прокси для терминала и VS Code",
@@ -91,6 +93,7 @@ function afterOff(removed: RestorePart[], shortcuts: boolean, allRemoved: boolea
   const browsers = removed.includes("browsers");
   const login = removed.includes("autostart");
   if (browsers) out.push("Если у браузеров было «Всегда через мост», включите его снова в «Приложениях»");
+  if (removed.includes("store_apps")) out.push("Программам из Microsoft Store снова нужно разрешение Windows: «Разрешить» в их строке");
   if (login) out.push("Открытие при входе мастер не включает: оно в «Настройках»");
   return out;
 }
@@ -334,6 +337,7 @@ function Result({
     if (report.claude_running && done("claude_policy")) next.push("Перезапустите Claude Desktop: до перезапуска он держит прежнюю настройку");
     if (done("env")) next.push("Откройте заново терминал и редактор кода");
     if (done("browsers") || done("system_pac")) next.push("Перезапустите браузеры");
+    if (done("store_apps")) next.push("Перезапустите программы из Microsoft Store, которые шли через прокси");
     if (report.telegram) next.push("В Telegram выключите прокси в настройках соединения, если включали его там");
     const removed = [...removedBefore, ...report.steps.filter((s) => s.state === "done").map((s) => s.part)];
     next.push(...afterOff(removed, report.shortcuts, failed.length === 0));

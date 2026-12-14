@@ -25,6 +25,7 @@ import {
   appsList,
   appsRelaunch,
   appsRemove,
+  appsStoreRouteApply,
   appsTraffic,
   claudeProxyDisable,
   claudeProxyEnable,
@@ -37,6 +38,7 @@ import type {
   AppProfileStatus,
   AppTraffic,
   ClaudeProxyStatus,
+  StoreRow,
   TelegramStatus,
 } from "../lib/types";
 import { fadeInUp, staggerContainer } from "../lib/motion";
@@ -79,8 +81,10 @@ function trafficStatus(t: AppTraffic | undefined, idle: string): RowStatus {
   macOS и Windows - одна логика: соединения считаются по lsof / netstat.
 */
 export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
-  const { status: shim } = useStatus();
+  const { status: shim, pause } = useStatus();
   const bridgeDown = shim !== null && !shim.running;
+  /** Программа из магазина ждёт окна прав Windows (id строки). */
+  const [granting, setGranting] = useState<string | null>(null);
   const [apps, setApps] = useState<AppProfileStatus[] | null>(null);
   const [adding, setAdding] = useState(false);
   const [launchNote, setLaunchNote] = useState<{ id: string; text: string; restart: boolean } | null>(null);
@@ -293,7 +297,9 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
     app: AppProfileStatus,
   ): { status: RowStatus | null; action: RowAction | null; menu: RowAction[] } => {
     let r = describeInner(app);
-    if (restartPending.has(app.id) && traffic[app.id]?.running) {
+    // Окно на движке Edge с новым входом моста сначала ждёт разрешения
+    // Windows (строка сама это пишет), перезапуск - после него.
+    if (restartPending.has(app.id) && traffic[app.id]?.running && app.store?.route !== "webview") {
       r = {
         ...r,
         status: { tone: "warn", text: "Прокси сменён - перезапустите" },
@@ -323,6 +329,10 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
       label: "Перезапустить",
       run: () => after(appsRelaunch(app.id)),
     };
+    // Программа из магазина: окно на движке Edge идёт через прокси по
+    // настройке Windows, остальные - как свои программы.
+    const storeRow = app.store ? describeStore(app, app.store, t, remove) : null;
+    if (storeRow) return storeRow;
     if (app.id === CLAUDE_ID) {
       const policy = claude?.policy;
       const menu = shortcutMenu(app);
@@ -433,6 +443,116 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
     return { status: st, action: st.tone === "warn" ? relaunch : null, menu: [...shortcutMenu(app), ...remove] };
   };
 
+  /**
+   * Строка программы из магазина Windows (WhatsApp). null - обычная строка
+   * (программа на Electron или с переменными прокси). Окно на движке Edge
+   * читает прокси из настройки Windows: её ставит одно окно прав, а открытая
+   * программа подхватит её только после перезапуска - его спрашиваем.
+   */
+  const describeStore = (
+    app: AppProfileStatus,
+    s: StoreRow,
+    t: AppTraffic | undefined,
+    remove: RowAction[],
+  ): { status: RowStatus | null; action: RowAction | null; menu: RowAction[] } | null => {
+    const menu = remove;
+    if (s.route === "none" || s.state === "unsupported") {
+      return { status: { tone: "muted", text: "Пока нельзя пустить через прокси" }, action: null, menu };
+    }
+    if (s.route !== "webview" || s.state === "missing") return null;
+    const running = !!t?.running;
+    if (s.state === "conflict") {
+      return { status: { tone: "warn", text: "Мешает настройка другой программы" }, action: null, menu };
+    }
+    if (s.forbidden) {
+      return {
+        status: { tone: "warn", text: `Этот прокси не пускает ${app.name}` },
+        action: { label: "Выбрать другой", run: () => setSettingsId(app.id) },
+        menu,
+      };
+    }
+    if (s.state === "needs_apply" || s.state === "stale") {
+      // Окно прав открыто: подсказка, кнопка остаётся (со спиннером).
+      if (granting === app.id) {
+        return { status: { tone: "warn", text: "Разрешите в окне Windows" }, action: { label: "Разрешить", run: () => {} }, menu };
+      }
+      return {
+        status: { tone: "warn", text: "Нужно разрешение Windows" },
+        action: {
+          label: "Разрешить",
+          run: async () => {
+            setGranting(app.id);
+            try {
+              const list = await after(appsStoreRouteApply(app.id));
+              setApps(list);
+            } finally {
+              setGranting(null);
+            }
+            // Открытая программа держит прежнее соединение: спрашиваем перезапуск.
+            if (running) {
+              askRestart(app.id);
+              return null;
+            }
+            return `Готово. ${app.name} пойдёт через прокси при любом запуске`;
+          },
+        },
+        menu,
+      };
+    }
+    // Настройка стоит. Мост стоит - программе некуда идти.
+    if (pause.paused) {
+      return {
+        status: { tone: running ? "warn" : "muted", text: `Пока прокси на паузе, ${app.name} без связи`, wrap: true },
+        action: null,
+        menu,
+      };
+    }
+    if (bridgeDown) {
+      return {
+        status: { tone: running ? "warn" : "muted", text: `Мост остановлен, ${app.name} без связи`, wrap: true },
+        action: null,
+        menu,
+      };
+    }
+    if (!running) return { status: { tone: "ok", text: "Через прокси при любом запуске" }, action: null, menu };
+    const restart: RowAction = { label: "Перезапустить", run: () => askRestart(app.id) };
+    // Открыт до настройки: всё идёт напрямую.
+    if (t && t.via_bridge === 0 && t.direct > 0) {
+      return { status: { tone: "warn", text: "Открыт без прокси" }, action: restart, menu };
+    }
+    if (t && t.via_bridge > 0) {
+      return {
+        status: s.calls_direct
+          ? { tone: "ok", text: "Сообщения через прокси. Звонки могут идти напрямую", wrap: true }
+          : { tone: "ok", text: trafficText(t).text ?? "Через мост" },
+        action: null,
+        menu,
+      };
+    }
+    return { status: trafficStatus(t, "Через прокси при любом запуске"), action: null, menu };
+  };
+
+  // «Перезапустить» у программы из магазина - в два клика: закроется окно,
+  // в котором человек, может быть, пишет сообщение.
+  const [restartAsk, setRestartAsk] = useState<{ id: string; name: string; busy: boolean; error: string | null } | null>(
+    null,
+  );
+  const askRestart = (id: string) => {
+    const app = apps?.find((a) => a.id === id);
+    setRestartAsk({ id, name: app?.name ?? "", busy: false, error: null });
+  };
+  const confirmRestart = async () => {
+    const ask = restartAsk;
+    if (!ask || ask.busy) return;
+    setRestartAsk({ ...ask, busy: true, error: null });
+    try {
+      await after(appsRelaunch(ask.id));
+      setRestartAsk((r) => (r?.id === ask.id ? null : r));
+    } catch (e) {
+      setRestartAsk((r) => (r?.id === ask.id ? { ...r, busy: false, error: String(e) } : r));
+    }
+  };
+
   /** Убрать из списка. Ошибку отдаёт тому, кто спрашивал подтверждение. */
   const removeApp = async (id: string) => {
     try {
@@ -463,7 +583,7 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
     // Вопрос - сразу; что ещё снимется, дописываем, когда узнаем (статус
     // защиты может идти секунду: он проверяет соединение).
     setRemoveAsk({ id, name: app.name, note: null, busy: false, error: null });
-    const note = await removeNote(id, app.installed);
+    const note = await removeNote(id, app.installed, app.store);
     if (seq !== askSeq.current || !note) return;
     setRemoveAsk((r) => (r?.id === id ? { ...r, note } : r));
   };
@@ -489,7 +609,21 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
   };
   /** Вопрос на месте строки (список) или ряда плиток (сетка) - про то приложение, о котором спросили. */
   const renderConfirm = (id: string, icon: ReactNode, className: string) =>
-    removeAsk?.id === id ? (
+    restartAsk?.id === id && removeAsk?.id !== id ? (
+      <ConfirmRow
+        icon={icon}
+        text={`Перезапустить ${restartAsk.name}?`}
+        note="Окно закроется и сразу откроется через прокси"
+        wrap
+        calm
+        confirmLabel="Перезапустить"
+        busy={restartAsk.busy}
+        error={restartAsk.error}
+        onConfirm={() => void confirmRestart()}
+        onCancel={() => !restartAsk.busy && setRestartAsk(null)}
+        className={className}
+      />
+    ) : removeAsk?.id === id ? (
       <ConfirmRow
         icon={icon}
         text={`Убрать ${removeAsk.name}?`}
@@ -581,9 +715,14 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
               setStartFound({ id: builtin.id, n: Date.now() });
               return;
             }
-            setApps(await appsAddCustom(name, path));
+            const before = new Set(visible.map((a) => a.id));
+            const list = await appsAddCustom(name, path);
+            setApps(list);
             setAdding(false);
             void loadTraffic();
+            // Новая строка (или вернувшаяся из убранных) - подсветить.
+            const fresh = list.find((a) => isChosen(a) && !before.has(a.id));
+            if (fresh) setAdded({ id: fresh.id, n: -Date.now() });
           }}
           onClose={() => setAdding(false)}
         />
@@ -690,7 +829,9 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
             onRelaunch={() =>
               app ? after(appsRelaunch(app.id)).then(() => clearPending(app.id)) : Promise.resolve()
             }
-            needsRestart={!!app && restartPending.has(app.id) && !!traffic[app.id]?.running}
+            needsRestart={
+              !!app && app.store?.route !== "webview" && restartPending.has(app.id) && !!traffic[app.id]?.running
+            }
             onProxySaved={(id) => {
               if (traffic[id]?.running) setRestartPending((old) => new Set(old).add(id));
             }}

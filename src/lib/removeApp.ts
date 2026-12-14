@@ -1,4 +1,5 @@
 import { browserPolicyStatus, leakGuardStatus } from "./api";
+import type { StoreRow } from "./types";
 
 /** Приложение и его сервис защиты от прямого соединения (как guard_service_of в Rust). */
 const GUARD: Record<string, string> = { telegram: "telegram", "claude-desktop": "claude", codex: "codex" };
@@ -29,6 +30,10 @@ export async function removeConsequences(id: string): Promise<string | null> {
   сама программа никуда не денется (из списка уходит только строка).
   null - сказать нечего (программы на компьютере и так нет).
 */
-export async function removeNote(id: string, installed: boolean): Promise<string | null> {
+export async function removeNote(id: string, installed: boolean, store?: StoreRow): Promise<string | null> {
+  // Программа из магазина с настройкой Windows: её снимает одно окно прав.
+  if (store?.route === "webview" && (store.state === "ready" || store.state === "stale")) {
+    return "Windows спросит разрешение, чтобы убрать настройку прокси";
+  }
   return (await removeConsequences(id)) ?? (installed ? "Программа останется на компьютере" : null);
 }

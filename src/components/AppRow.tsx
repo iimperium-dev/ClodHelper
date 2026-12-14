@@ -20,6 +20,8 @@ import type { AppProfileStatus } from "../lib/types";
 export interface RowStatus {
   tone: "ok" | "warn" | "muted";
   text: string;
+  /** Длинная, но важная подпись (что идёт мимо прокси) - в две строки, не обрезается. */
+  wrap?: boolean;
 }
 
 /** Действие строки (главная кнопка или пункт меню «…»). */
@@ -149,15 +151,16 @@ export function AppRow({
               </div>
               <div
                 className={cn(
-                  "mt-px flex items-center gap-1 truncate text-[12px]",
+                  "mt-px flex gap-1 text-[12px]",
+                  sub.wrap ? "items-start leading-snug" : "items-center truncate",
                   sub.tone === "ok" && "text-vb-emerald",
                   sub.tone === "warn" && "text-vb-warn",
                   sub.tone === "muted" && "text-vb-silver-faint",
                 )}
               >
-                {sub.tone === "ok" && <CheckCircle2 className="h-3 w-3 shrink-0" />}
-                {sub.tone === "warn" && <AlertCircle className="h-3 w-3 shrink-0" />}
-                <span className="truncate">{sub.text}</span>
+                {sub.tone === "ok" && <CheckCircle2 className={cn("h-3 w-3 shrink-0", sub.wrap && "mt-[3px]")} />}
+                {sub.tone === "warn" && <AlertCircle className={cn("h-3 w-3 shrink-0", sub.wrap && "mt-[3px]")} />}
+                <span className={sub.wrap ? "min-w-0" : "truncate"}>{sub.text}</span>
               </div>
             </div>
 

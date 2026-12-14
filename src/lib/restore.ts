@@ -14,6 +14,7 @@ export type RestorePart =
   | "claude_policy"
   | "leak_guard"
   | "browsers"
+  | "store_apps"
   | "killswitch"
   | "system_pac"
   | "env"
@@ -58,7 +59,7 @@ export interface RestoreState {
 const NOT_OFF: RestoreState = { off: false, since: null, removed: [], left: [], shortcuts: false };
 
 /** Части, которые снимаются с правами администратора, одним окном. */
-export const ADMIN_PARTS: RestorePart[] = ["claude_policy", "leak_guard", "browsers", "killswitch"];
+export const ADMIN_PARTS: RestorePart[] = ["claude_policy", "leak_guard", "browsers", "store_apps", "killswitch"];
 
 export function restoreRun(): Promise<RestoreReport> {
   return invoke<RestoreReport>("restore_run");

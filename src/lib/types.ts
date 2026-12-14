@@ -213,6 +213,26 @@ export interface AppProfileStatus {
   location?: string;
   desktop_shortcut: boolean;
   process_names: string[];
+  /** Своя программа из магазина Windows: как идёт через прокси. */
+  store?: StoreRow;
+}
+
+/** Строка программы из магазина Windows (mirror store_apps::StoreRow). */
+export interface StoreRow {
+  /** exe - Electron, webview - окно на движке Edge (настройка Windows), env - переменные, none - нельзя. */
+  route: "exe" | "webview" | "env" | "none";
+  state: "ready" | "needs_apply" | "stale" | "conflict" | "unsupported" | "missing";
+  /** env - задана переменная движка, foreign - чужая настройка. */
+  conflict?: "env" | "foreign";
+  /** Звонки могут идти напрямую. */
+  calls_direct: boolean;
+  /** Группа адресов: прокси - назначением, как у сервисов. */
+  group?: string;
+  /** Прокси (номера в пуле), что не пускают программу. */
+  blocked: number[];
+  /** Выбранный сейчас прокси не пускает программу. */
+  forbidden: boolean;
+  why?: "container" | "no_method";
 }
 
 export type ShortcutTarget = "desktop" | "start_menu";
@@ -279,6 +299,10 @@ export interface FoundApp {
   path: string;
   /** Иконка (data-URL PNG) сразу с ответом - Windows. */
   icon?: string;
+  /** Программа из магазина: ok - добавится сразу, ask - спросит разрешение Windows, no - пока нельзя. */
+  store?: "ok" | "ask" | "no";
+  /** Почему нельзя: песочница Windows, нет способа, Mac. */
+  why?: "container" | "no_method" | "mac";
 }
 
 /** Живые соединения приложения: через мост / мимо моста. */
@@ -412,7 +436,7 @@ export interface ProxySpeed {
 }
 
 /** Группы сервисов для назначений (mirror tasks::SERVICE_GROUPS). */
-export type ServiceGroup = "anthropic" | "openai" | "google" | "antigravity" | "other_ai" | "telegram";
+export type ServiceGroup = "anthropic" | "openai" | "google" | "antigravity" | "other_ai" | "telegram" | "whatsapp";
 
 /** Внешний IP с подписью (страна, сеть). */
 export interface IpInfo {
