@@ -1318,6 +1318,44 @@ mod tests {
         assert!(!serde_json::to_string(&old).unwrap().contains("update_snooze_until"));
     }
 
+    /// Файл настроек 1.0 читается: новые поля 1.1 (переменные прокси «наши»,
+    /// долгий сбой для статистики, напоминание о сроке покупки) получают
+    /// значения по умолчанию и пустыми в файл не пишутся. Заполненные -
+    /// переживают запись и чтение.
+    #[test]
+    fn settings_from_1_0_read_and_new_fields_are_optional() {
+        let url = "http://u:p@1.2.3.4:8000";
+        let old = r#"{
+            "proxy_url": "http://u:p@1.2.3.4:8000",
+            "saved_proxy_env": {"NO_PROXY": "corp.local"},
+            "telemetry": {"last_day": "2026-12-01", "used_day": "2026-12-01"},
+            "shop_proxies": {"http://u:p@1.2.3.4:8000": {"key": "k", "expires_at": "2026-12-22T00:00:00Z", "checked_at": 100}}
+        }"#;
+        let mut s: Settings = serde_json::from_str(old).unwrap();
+        assert_eq!(s.proxy_url.as_deref(), Some(url));
+        assert!(!s.proxy_env_ours);
+        assert_eq!((s.telemetry.outage_day.as_deref(), s.telemetry.outage_acc.as_ref()), (None, None));
+        assert_eq!(s.telemetry.used_day.as_deref(), Some("2026-12-01"));
+        assert_eq!(s.shop_proxies[url].reminded, None);
+        assert_eq!(s.shop_proxies[url].checked_at, Some(100));
+        let text = serde_json::to_string(&s).unwrap();
+        for key in ["proxy_env_ours", "outage_day", "outage_acc", "reminded"] {
+            assert!(!text.contains(key), "{key} пустым в файл не пишется: {text}");
+        }
+
+        s.proxy_env_ours = true;
+        s.telemetry.outage_day = Some("2026-12-13".into());
+        s.telemetry.outage_acc = Some(("2026-12-14".into(), 1_200_000));
+        let reminded = crate::shop::Reminded { expires_at: "2026-12-22T00:00:00Z".into(), days: 3 };
+        s.shop_proxies.get_mut(url).unwrap().reminded = Some(reminded.clone());
+        let again: Settings = serde_json::from_str(&serde_json::to_string_pretty(&s).unwrap()).unwrap();
+        assert!(again.proxy_env_ours);
+        assert_eq!(again.telemetry.outage_day.as_deref(), Some("2026-12-13"));
+        assert_eq!(again.telemetry.outage_acc, Some(("2026-12-14".to_string(), 1_200_000)));
+        assert_eq!(again.shop_proxies[url].reminded, Some(reminded));
+        assert_eq!(again.saved_proxy_env, s.saved_proxy_env);
+    }
+
     #[test]
     fn broken_settings_are_backed_up_for_user_writes() {
         let dir = std::env::temp_dir().join(format!("clod-settings-test-{}", std::process::id()));
