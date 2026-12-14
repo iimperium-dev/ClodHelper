@@ -119,17 +119,21 @@ export function StepDone({ result, proxyUrl, privacy, onPrivacy, onFinish, onBac
         )}
       </div>
 
+      {/* Не вышло - экран о причине: значок в трее и браузер покажем, когда всё заработает
+          (окно 700x580 без прокрутки, переключатели не уходят под подвал). */}
       <ul className="mt-2">
-        <Row icon={<Check className="h-4 w-4 text-vb-emerald" aria-hidden />} action={<TrayPicture mac={isMac} />}>
-          Мост запускается сам при входе в {osName}
-          <TrayLegend />
-        </Row>
+        {!needOther && (
+          <Row icon={<Check className="h-4 w-4 text-vb-emerald" aria-hidden />} action={<TrayPicture mac={isMac} />}>
+            Мост запускается сам при входе в {osName}
+            <TrayLegend />
+          </Row>
+        )}
         <Row icon={<Globe className={cn("h-4 w-4", result.env_on ? "text-vb-emerald" : "text-vb-warn")} aria-hidden />}>
           {result.env_on
             ? // VS Code и его терминалы помнят старое окружение, пока не закрыть его целиком.
               "Новые окна терминала идут через мост. VS Code закройте целиком и откройте снова"
             : "Терминал пока идёт напрямую. Включить его можно в «Приложениях», в настройках Claude Desktop (шестерёнка)"}
-          <BrowserLine result={result} />
+          {!needOther && <BrowserLine result={result} />}
         </Row>
         <ClaudeRow
           claude={result.claude}
@@ -203,7 +207,8 @@ function useFailureCause(failed: boolean, proxyUrl: string | null, testError: st
       if (carrier?.state === "down") {
         const c = causeOf(carrier, { canAddSpare: false });
         // Голое «Прокси не отвечает» ничего не объясняет - говорим, что делать.
-        text = c.generic || /^Прокси не отвечает.?$/.test(c.text) ? GENERIC_CAUSE : c.text;
+        // Длинную причину - в две строки: экран итога тесный.
+        text = c.generic || /^Прокси не отвечает.?$/.test(c.text) ? GENERIC_CAUSE : (c.short ?? c.text);
       } else {
         text = testError ? `${testError.replace(/\.$/, "")}.` : GENERIC_CAUSE;
       }

@@ -121,6 +121,55 @@ for (const [name, q] of [["macOS", ""], ["Windows", "&platform=win"]] as const) 
   });
 }
 
+// Проверка не прошла (прокси молчит, неверный пароль) или прокси в России:
+// причина, «Другой прокси» и переключатели помещаются без прокрутки, а
+// переключатели не уходят под подвал.
+for (const [name, q, heading] of [
+  ["прокси молчит", "&platform=win&wizfail", "Мост установлен, но проверка не прошла"],
+  ["неверный пароль", "&platform=win&wizfail=auth", "Мост установлен, но проверка не прошла"],
+  ["прокси в России", "&platform=win&ru", "Почти готово"],
+] as const) {
+  test(`«Готово» с ошибкой (${name}) помещается в 700x580 без прокрутки`, async ({ page }) => {
+    const errors = collectErrors(page);
+    await page.setViewportSize({ width: 700, height: 580 });
+    await page.goto(`/mock.html?still&fresh${q}`);
+    const input = page.getByLabel("Строка прокси");
+    await input.fill("185.68.187.138:8000:user:pass", { timeout: 20_000 });
+    await input.press("Enter");
+    await expect(page.getByRole("heading", { name: heading })).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByText("Ищу причину…")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Сообщить о проблеме" })).toBeVisible();
+    await page.waitForTimeout(300);
+    await noScroll(page);
+    expect(errors).toEqual([]);
+  });
+}
+
+// Установка упала: заголовок и место остановки видны без прокрутки.
+for (const q of ["&wizfail=denied", "&wizfail=sac", "&wizfail=bridge"]) {
+  test(`ошибка установки (${q.slice(1)}) помещается в 700x580 с заголовком`, async ({ page }) => {
+    await page.setViewportSize({ width: 700, height: 580 });
+    await page.goto(`/mock.html?still&fresh&platform=win${q}`);
+    const input = page.getByLabel("Строка прокси");
+    await input.fill("185.68.187.138:8000:user:pass", { timeout: 20_000 });
+    await input.press("Enter");
+    await expect(page.getByRole("alert")).toBeVisible({ timeout: 15_000 });
+    await page.waitForTimeout(300);
+    const m = await page.evaluate(() => {
+      const main = document.querySelector("main")!;
+      const h = document.querySelector("main h2")!.getBoundingClientRect();
+      return { sh: main.scrollHeight, ch: main.clientHeight, top: h.top, mainTop: main.getBoundingClientRect().top };
+    });
+    expect(m.sh).toBeLessThanOrEqual(m.ch);
+    expect(m.top).toBeGreaterThanOrEqual(m.mainTop);
+    await expect(page.getByRole("heading", { name: "Настройка не закончилась" })).toBeInViewport();
+    // До каких фаз не дошли - не показаны; на какой встало - видно.
+    await expect(page.getByText("Проверяю соединение настоящим запросом")).toHaveCount(0);
+    const phases = page.getByRole("list", { name: "Что настраивается" }).getByRole("listitem");
+    await expect(phases).toHaveCount(q === "&wizfail=bridge" ? 1 : 2);
+  });
+}
+
 test("Windows: «Закреплено» изумрудного цвета", async ({ page }) => {
   await toDone(page, "&platform=win");
   await page.getByRole("button", { name: "Закрепить значок" }).click();

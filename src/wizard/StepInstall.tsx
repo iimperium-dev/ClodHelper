@@ -124,6 +124,10 @@ export function StepInstall({ proxyUrl, onBack, onDone }: Props) {
     (p) => states[p.id] === "ok" || states[p.id] === "skip" || (SOFT.has(p.id) && states[p.id] === "err"),
   ).length;
   const pct = Math.round((done / PHASES.length) * 100);
+  // Ошибка: фазы, до которых установка не дошла, не показываем - экран
+  // помещается целиком, видно, на чём всё встало.
+  const reached = PHASES.filter((p) => states[p.id] !== undefined);
+  const shown = error && reached.length ? reached : PHASES;
 
   return (
     <>
@@ -158,12 +162,12 @@ export function StepInstall({ proxyUrl, onBack, onDone }: Props) {
       </div>
 
       <ol className="mt-4" aria-label="Что настраивается">
-        {PHASES.map(({ id, label }, i) => {
+        {shown.map(({ id, label }, i) => {
           const st: PhaseState = states[id] ?? "pending";
           // env и Claude Desktop - нефатальные фазы: err здесь = «включите позже».
           const softErr = SOFT.has(id) && st === "err";
           const skipped = st === "skip";
-          const last = i === PHASES.length - 1;
+          const last = i === shown.length - 1;
           return (
             <li key={id} className="relative flex gap-3 pb-3 last:pb-0">
               {!last && (
