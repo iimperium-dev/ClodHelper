@@ -2012,12 +2012,51 @@ fn pac_fallback(query: &str) -> String {
     }
 }
 
+/// Сети сервисов для PAC: IPv4 - парой «адрес, маска» для isInNet, IPv6 -
+/// строкой «адрес/длина» (так их принимает isInNetEx и читает расширение).
+fn pac_nets() -> (Vec<(String, String)>, Vec<String>) {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for (net, len) in SERVICE_NETS {
+        match net.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V4(ip)) => {
+                let mask = std::net::Ipv4Addr::from(u32::MAX.checked_shl(32 - *len as u32).unwrap_or(0));
+                v4.push((ip.to_string(), mask.to_string()));
+            }
+            Ok(std::net::IpAddr::V6(ip)) => v6.push(format!("{ip}/{len}")),
+            Err(_) => {}
+        }
+    }
+    (v4, v6)
+}
+
+/// Начало FindProxyForURL: имя приводится к виду, в котором его сравнивает
+/// мост (normalize_host). «Claude.AI.» с точкой в конце - тот же сайт, и без
+/// этого он не совпал бы со списком и ушёл напрямую. IPv6 - без скобок.
+const PAC_HOST_NORMALIZE: &str = "host = host.toLowerCase().replace(/^\\[|\\]$/g, \"\").replace(/\\.+$/, \"\");";
+
+/// Свой компьютер и имена без точки - всегда напрямую. 127.* - только адрес
+/// целиком: имя вида «127.example.com» - обычный сайт, его решает список.
+const PAC_LOCAL: &str =
+    "if (isPlainHostName(host) || host === \"localhost\" || /^127\\.\\d+\\.\\d+\\.\\d+$/.test(host)) return \"DIRECT\";";
+
+/// Адрес IPv6 в сети вида «2607:6bc0::/48». Своя проверка, а не isInNetEx:
+/// эту функцию знают не все движки PAC. Не адрес - false.
+const PAC_IN6: &str = "function h6(a) {\n  var p = a.split(\"::\");\n  if (p.length > 2) return null;\n  \
+     var g = p[0] ? p[0].split(\":\") : [], t = p.length > 1 && p[1] ? p[1].split(\":\") : [];\n  \
+     for (var z = 8 - g.length - t.length; p.length > 1 && z > 0; z--) g.push(\"0\");\n  g = g.concat(t);\n  \
+     if (g.length !== 8) return null;\n  for (var i = 0; i < 8; i++) {\n    \
+     if (!/^[0-9a-f]{1,4}$/.test(g[i])) return null;\n    g[i] = parseInt(g[i], 16);\n  }\n  return g;\n}\n\
+     function in6(a, c) {\n  var s = c.split(\"/\"), x = h6(a), y = h6(s[0]), b = +s[1];\n  \
+     if (!x || !y || !(b >= 0 && b <= 128)) return false;\n  for (var i = 0; b > 0; i++, b -= 16) {\n    \
+     var k = b >= 16 ? 0 : 16 - b;\n    if ((x[i] >> k) !== (y[i] >> k)) return false;\n  }\n  return true;\n}\n";
+
 /// `fallback` - куда вести сайты не из списка (pac_fallback).
 fn pac_js_with(state: &State, all: bool, fallback: &str) -> String {
     let proxy = format!("PROXY {}", state.listen);
-    let local = "if (isPlainHostName(host) || host === \"localhost\" || /^127\\./.test(host)) return \"DIRECT\";";
+    let (norm, local) = (PAC_HOST_NORMALIZE, PAC_LOCAL);
     if all {
-        return format!("function FindProxyForURL(url, host) {{\n  {local}\n  return \"{proxy}\";\n}}\n");
+        return format!("function FindProxyForURL(url, host) {{\n  {norm}\n  {local}\n  return \"{proxy}\";\n}}\n");
     }
     let mut domains: Vec<String> = state
         .proxy_domains
@@ -2032,23 +2071,21 @@ fn pac_js_with(state: &State, all: bool, fallback: &str) -> String {
         .collect();
     domains.sort();
     domains.dedup();
-    // Сети сервисов (Telegram и Anthropic ходят и по IP) - только IPv4:
-    // isInNet с именем хоста резолвил бы DNS на каждом запросе.
-    let nets: Vec<(String, String)> = SERVICE_NETS
-        .iter()
-        .filter_map(|(net, len)| {
-            let ip: std::net::Ipv4Addr = net.parse().ok()?;
-            let mask = std::net::Ipv4Addr::from(u32::MAX.checked_shl(32 - *len as u32).unwrap_or(0));
-            Some((ip.to_string(), mask.to_string()))
-        })
-        .collect();
+    // Сети сервисов (Telegram и Anthropic ходят и по IP) - только для адресов
+    // без имени: isInNet с именем хоста резолвил бы DNS на каждом запросе.
+    // IPv6 проверяется до PAC_LOCAL: адрес без точек isPlainHostName считает
+    // «именем без домена». IPv6 вне этих сетей - напрямую, как и раньше.
+    let (nets, nets6) = pac_nets();
     format!(
-        "var D = {d};\nvar N = {n};\nfunction FindProxyForURL(url, host) {{\n  host = host.toLowerCase();\n  {local}\n  \
+        "var D = {d};\nvar N = {n};\nvar N6 = {n6};\n{PAC_IN6}function FindProxyForURL(url, host) {{\n  {norm}\n  \
+         if (host.indexOf(\":\") >= 0) {{\n    for (var k = 0; k < N6.length; k++) {{\n      \
+         if (in6(host, N6[k])) return \"{proxy}\";\n    }}\n  }}\n  {local}\n  \
          for (var i = 0; i < D.length; i++) {{\n    if (host === D[i] || dnsDomainIs(host, \".\" + D[i])) return \"{proxy}\";\n  }}\n  \
          if (/^\\d+\\.\\d+\\.\\d+\\.\\d+$/.test(host)) {{\n    for (var j = 0; j < N.length; j++) {{\n      \
          if (isInNet(host, N[j][0], N[j][1])) return \"{proxy}\";\n    }}\n  }}\n  return \"{fallback}\";\n}}\n",
         d = serde_json::to_string(&domains).unwrap_or_else(|_| "[]".into()),
         n = serde_json::to_string(&nets).unwrap_or_else(|_| "[]".into()),
+        n6 = serde_json::to_string(&nets6).unwrap_or_else(|_| "[]".into()),
     )
 }
 
@@ -4226,6 +4263,12 @@ mod tests {
         assert!(pac.contains("\"PROXY 127.0.0.1:8887\""));
         assert!(!pac.contains("; DIRECT"), "без фолбэка: упавший мост не раскрывает IP");
         assert!(pac.contains("[\"149.154.160.0\",\"255.255.240.0\"]"), "сети Telegram /20");
+        // IPv6-сети - отдельным списком N6 в виде «адрес/длина», а в N
+        // по-прежнему только IPv4: N так же читает расширение браузера.
+        assert!(pac.contains("var N6 = [\"2607:6bc0::/48\",\"2001:b28:f23d::/48\","), "{pac}");
+        assert!(pac.contains(",\"2a0a:f280::/32\"];"), "{pac}");
+        let n_line = pac.lines().find(|l| l.starts_with("var N = ")).unwrap();
+        assert!(!n_line.contains(':'), "в N только IPv4: {n_line}");
         // «Подсмотреть»: весь трафик через вход сайтов, кроме локального.
         let all = pac_js(&st, true);
         assert!(all.contains("return \"PROXY 127.0.0.1:8887\";") && !all.contains("var D"));
@@ -4266,6 +4309,95 @@ mod tests {
         let plain = test_state(RoutingPolicy::Rules, Vec::new());
         let out = single_request(Arc::new(plain), "GET /proxy.pac HTTP/1.1\r\nHost: x\r\n\r\n".into()).await;
         assert!(String::from_utf8_lossy(&out).starts_with("HTTP/1.1 404"));
+    }
+
+    /// PAC в настоящем движке JavaScript решает так же, как мост: имена с
+    /// точкой в конце, IPv6-сети сервисов, «127.*» - только как адрес. Node
+    /// есть у разработчика и в сборке; нет его - проверка пропускается.
+    #[test]
+    fn pac_script_routes_like_bridge_in_js() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        // Стандартные функции PAC, как в браузерах. DNS не нужен: в isInNet
+        // сценарий моста передаёт только адреса.
+        const PAC_STD: &str = "function isPlainHostName(h) { return h.indexOf('.') < 0; }\n\
+             function dnsDomainIs(h, d) { return h.length >= d.length && h.substring(h.length - d.length) === d; }\n\
+             function isInNet(ip, net, mask) {\n  \
+             var n = function (a) { return a.split('.').reduce(function (s, x) { return s * 256 + +x; }, 0); };\n  \
+             var m = n(mask);\n  return ((n(ip) & m) >>> 0) === ((n(net) & m) >>> 0);\n}\n";
+        let run = |pac: String, cases: &[(&str, &str)]| -> Option<Vec<String>> {
+            let hosts: Vec<&str> = cases.iter().map(|c| c.0).collect();
+            let script = format!(
+                "{PAC_STD}{pac}\nconsole.log(JSON.stringify({}.map(function (h) {{ return FindProxyForURL('http://' + h + '/', h); }})));\n",
+                serde_json::to_string(&hosts).unwrap()
+            );
+            let mut child =
+                Command::new("node").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
+            child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "node: {}", String::from_utf8_lossy(&out.stderr));
+            Some(serde_json::from_slice(&out.stdout).unwrap())
+        };
+        let mut st = sites_state(RoutingPolicy::Sites, r#"{"sites":[{"domains":["yt.invalid"]}]}"#);
+        st.listen = "127.0.0.1:8887".into();
+        let (p, fb) = ("PROXY 127.0.0.1:8887", "SOCKS5 127.0.0.1:988");
+        let cases: &[(&str, &str)] = &[
+            ("api.anthropic.com", p),
+            ("Anthropic.COM.", p),
+            ("api.anthropic.com.", p),
+            ("www.yt.invalid.", p),
+            ("127.yt.invalid", p),
+            ("notanthropic.com", fb),
+            ("example.org.", fb),
+            ("160.79.104.10", p),
+            ("160.79.112.1", fb),
+            ("2607:6bc0::10", p),
+            ("[2607:6bc0::10]", p),
+            ("2001:b28:f23d:f001::a", p),
+            ("2a0a:f280:1::1", p),
+            ("2607:6bc1::1", "DIRECT"),
+            ("::1", "DIRECT"),
+            ("localhost.", "DIRECT"),
+            ("127.0.0.1", "DIRECT"),
+            ("intranet", "DIRECT"),
+        ];
+        let Some(got) = run(pac_js_with(&st, false, fb), cases) else {
+            eprintln!("node не найден - проверка PAC в движке JS пропущена");
+            return;
+        };
+        for ((host, want), got) in cases.iter().zip(&got) {
+            assert_eq!(got, want, "{host}");
+        }
+        assert_eq!(got.len(), cases.len());
+        // «Подсмотреть»: всё в мост, кроме своего компьютера.
+        let all: &[(&str, &str)] = &[("example.org", p), ("localhost.", "DIRECT"), ("127.0.0.1", "DIRECT"), ("::1", "DIRECT")];
+        let got = run(pac_js_with(&st, true, fb), all).unwrap();
+        for ((host, want), got) in all.iter().zip(&got) {
+            assert_eq!(got, want, "{host}");
+        }
+    }
+
+    /// Имя с точкой в конце («claude.ai.») - тот же сайт: мост ведёт его
+    /// через прокси, как и без точки, и в CONNECT, и в обычном HTTP.
+    #[tokio::test]
+    async fn trailing_dot_names_follow_the_lists() {
+        for (policy, request) in [
+            (RoutingPolicy::Rules, "CONNECT API.ai.invalid.:443 HTTP/1.1\r\nHost: API.ai.invalid.:443\r\n\r\n"),
+            (RoutingPolicy::Rules, "GET http://ai.invalid./x HTTP/1.1\r\nHost: ai.invalid.\r\n\r\n"),
+            (RoutingPolicy::Sites, "CONNECT www.yt.invalid.:443 HTTP/1.1\r\nHost: www.yt.invalid.:443\r\n\r\n"),
+        ] {
+            let (addr, accepted) =
+                scripted_proxy(vec![Some(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nup")]).await;
+            let mut st = test_state(policy, vec![parse_upstream(&format!("http://{addr}")).unwrap()]);
+            st.proxy_domains = vec!["ai.invalid".into()];
+            st.sites.set(parse_sites(r#"{"sites":[{"domains":["yt.invalid"]}]}"#).unwrap());
+            let st = Arc::new(st);
+            let out = single_request(st.clone(), request.into()).await;
+            let text = String::from_utf8_lossy(&out);
+            assert!(text.ends_with("up"), "{request}: {text}");
+            assert_eq!(accepted.load(Ordering::Relaxed), 1, "{request}");
+            assert_eq!(st.via_direct.load(Ordering::Relaxed), 0, "{request}");
+        }
     }
 
     #[test]
