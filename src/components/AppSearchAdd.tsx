@@ -6,6 +6,7 @@ import { appsIcons, appsSearch } from "../lib/api";
 import type { FoundApp } from "../lib/types";
 import { cn } from "../lib/cn";
 import { isMac } from "../lib/platform";
+import { NoIcon } from "./AppTile";
 
 interface Props {
   /** Пути приложений, уже видных в списке, - их не предлагаем. Убранные
@@ -182,9 +183,7 @@ export function AppSearchAdd({ existing, onAdd, onClose }: Props) {
                       {icon ? (
                         <img src={icon} alt="" className="h-8 w-8 shrink-0" draggable={false} />
                       ) : (
-                        <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-vb-surface-2 text-[13px] font-semibold text-vb-silver">
-                          {r.name.slice(0, 1).toUpperCase()}
-                        </span>
+                        <NoIcon size={32} />
                       )}
                       <span className="min-w-0 flex-1">
                         <span className="block truncate text-[13px] font-medium text-vb-fg">{r.name}</span>

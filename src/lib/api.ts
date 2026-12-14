@@ -82,11 +82,6 @@ export function wizardBrowserEnable(mode?: "all" | "selected", browsers?: string
   return invoke<WizardBrowser>("wizard_browser_enable", { mode: mode ?? null, browsers: browsers ?? null });
 }
 
-/** Мастер: программа выбрана - Clod Helper ведёт её через прокси и подскажет, если её откроют мимо. */
-export function wizardAppOn(id: string): Promise<void> {
-  return invoke<void>("wizard_app_on", { id });
-}
-
 /** macOS: открыть «Объекты входа» в Системных настройках. */
 export function openLoginItems(): Promise<void> {
   return invoke<void>("open_login_items");
@@ -211,6 +206,15 @@ export async function appsAddCustom(
   exePath: string,
 ): Promise<AppProfileStatus[]> {
   return invoke<AppProfileStatus[]>("apps_add_custom", { name, exePath });
+}
+
+/**
+ * Добавить найденную программу в список: строка мастера и «Добавить» в «Есть
+ * на компьютере» - один путь. Подключение (окно прокси Telegram, Claude
+ * Desktop, перезапуск через мост) - следом своими командами (lib/addApp.ts).
+ */
+export function appsAddBuiltin(id: string): Promise<AppProfileStatus[]> {
+  return invoke<AppProfileStatus[]>("apps_add_builtin", { id });
 }
 
 export async function appsRemove(id: string): Promise<AppProfileStatus[]> {

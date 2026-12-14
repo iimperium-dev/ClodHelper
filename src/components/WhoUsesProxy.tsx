@@ -5,6 +5,7 @@ import type { AppProfileStatus, AppTraffic } from "../lib/types";
 import { AppIcon } from "./AppTile";
 import { cn } from "../lib/cn";
 import { connections, trafficText } from "../lib/trafficText";
+import { isChosen } from "../lib/appChoice";
 
 /** Как часто спрашивать соединения: столько же, сколько приходит снимок моста. */
 const POLL_MS = 5_000;
@@ -53,7 +54,9 @@ function describe(app: AppProfileStatus, t: AppTraffic, icon?: string): Item {
 /*
   «Приложения сейчас» на «Обзоре»: запущенные приложения из списка -
   значок, имя, число соединений. Идущие мимо прокси - жёлтые и первыми,
-  причина в подсказке, в доступном имени и строкой под рядом.
+  причина в подсказке, в доступном имени и строкой под рядом. Только то,
+  что человек выбрал: о найденных, но не выбранных программах (Telegram
+  со своим прокси и т.п.) здесь ни слова.
 */
 /** После «Имя:» причина идёт со строчной, если это обычное слово, а не название вроде «SOTA VPN». */
 function afterColon(text: string | null): string {
@@ -118,10 +121,10 @@ export function WhoUsesProxy({ onOpenApps }: { onOpenApps: (appId?: string) => v
       .catch(() => {});
   }, [apps]);
 
+  const chosen = apps?.filter(isChosen) ?? null;
   const items: Item[] | null =
-    apps && traffic
-      ? apps
-          .filter((a) => !a.hidden)
+    chosen && traffic
+      ? chosen
           .flatMap((a) => {
             const t = traffic.find((x) => x.id === a.id);
             return t?.running ? [describe(a, t, a.location ? icons[a.location] : undefined)] : [];
@@ -188,9 +191,22 @@ export function WhoUsesProxy({ onOpenApps }: { onOpenApps: (appId?: string) => v
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
               transition={fade}
-              className="flex h-7 items-center text-[12px] text-vb-silver-faint"
+              className="flex h-7 items-center gap-2 text-[12px] text-vb-silver-faint"
             >
-              Приложения из списка сейчас не запущены
+              {chosen?.length ? (
+                "Приложения из списка сейчас не запущены"
+              ) : (
+                <>
+                  Приложения пока не выбраны
+                  <button
+                    type="button"
+                    onClick={() => onOpenApps()}
+                    className="rounded-md px-1.5 py-0.5 text-vb-silver transition-colors hover:text-vb-fg"
+                  >
+                    Выбрать
+                  </button>
+                </>
+              )}
             </motion.p>
           )}
           {mode === "chips" && (

@@ -47,10 +47,6 @@ interface Props {
   confirm?: ReactNode;
 }
 
-/** У Claude Desktop шестерёнка есть и без установки: в его настройках -
-    «Claude Code в терминале» (на неё ссылается «Готово» мастера). */
-const CLAUDE_ID = "claude-desktop";
-
 /*
   Строка приложения - одна для всех (Claude, Telegram, VS Code, свои):
   логотип, имя, ОДНА строка статуса по живым соединениям, ОДНА кнопка -
@@ -105,8 +101,9 @@ export function AppRow({
 
   const kindLabel =
     app.kind === "msix" ? "Microsoft Store" : app.kind === "custom" ? "Своё приложение" : "Приложение";
+  // Встроенных программ без установки в списке нет; своя, чей файл пропал, - так и пишем.
   const sub: RowStatus = !app.installed
-    ? { tone: "muted", text: "Не установлен" }
+    ? { tone: "muted", text: "Файл программы не найден" }
     : (status ?? { tone: "muted", text: kindLabel });
 
   return (
@@ -166,7 +163,7 @@ export function AppRow({
 
             {editing ? (
               <GripVertical className="h-4 w-4 shrink-0 cursor-grab text-vb-silver-faint" aria-hidden />
-            ) : (app.installed || app.id === CLAUDE_ID) && (
+            ) : (app.installed || !app.builtin) && (
               <div className="flex shrink-0 items-center gap-1">
                 {!app.installed ? null : action ? (
                   <Button size="sm" variant="secondary" onClick={() => run(action.run)} disabled={busy}>

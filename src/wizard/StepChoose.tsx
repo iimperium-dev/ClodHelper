@@ -13,26 +13,21 @@ import {
 } from "lucide-react";
 import {
   appsList,
-  appsRelaunch,
   appsTraffic,
   claudeProxyStatus,
   globalProxyEnv,
   openWindowsSecurity,
   setGlobalProxyEnv,
   sitesScopeGet,
-  telegramSetup,
   telegramStatus,
-  wizardAppOn,
   wizardBrowser,
   wizardBrowserEnable,
-  wizardConnectClaude,
 } from "../lib/api";
+import { addFoundApp, shortRowError } from "../lib/addApp";
+import { useRefreshWhenInstalled } from "../lib/wizardInstall";
 import {
   BROWSER_ID,
-  CLAUDE_ID,
   NO_PICKS,
-  OPEN_FROM_APP,
-  TELEGRAM_ID,
   TERMINAL_ID,
   buildChoices,
   scopeChoices,
@@ -76,22 +71,6 @@ const ADVANCE_MS = 900;
 
 /** Текст ошибки из программы - без «Error:». */
 const human = (e: unknown) => String(e).replace(/^Error:\s*/i, "").trim();
-
-/** Ошибка в строке - одной строкой: полный текст программы бывает в три строки. */
-const ROW_ERROR_MAX = 52;
-const ROW_ERROR: Record<string, string> = {
-  [CLAUDE_ID]: "Claude Desktop не подключился",
-  [TERMINAL_ID]: "Переменные прокси не записались",
-  [BROWSER_ID]: "Браузер не подключился",
-  [TELEGRAM_ID]: "Telegram не подключился",
-};
-export function shortRowError(id: string, full: string): string {
-  if (id === TELEGRAM_ID && /«Подключить»/.test(full)) return "Нажмите «Подключить» в окне Telegram и «Повторить»";
-  if (/не дали разрешения|не ввели|Разрешение не дано|отменён/i.test(full)) return "Разрешение не дано";
-  if (/уже есть другой прокси/i.test(full)) return "В системе уже есть другой прокси";
-  const t = full.replace(/\.$/, "");
-  return t.length <= ROW_ERROR_MAX ? t : (ROW_ERROR[id] ?? "Не включилась");
-}
 
 /** Первое предложение ошибки - отдельно: оно красное, остальное спокойное. */
 function splitFirst(text: string): [string, string] {
@@ -154,6 +133,9 @@ export function StepChoose({ install, proxyUrl, picks, onPicks, onBack, onRetryI
   // Мост встал: строку браузера и браузеры спрашиваем заново - система могла
   // измениться (отключённая программа снова включена, мост принимает сайты).
   const installOk = install.state.kind === "ok";
+  // Мост и автозапуск поставлены: общий статус окна - заново (иначе «Обзор»
+  // после мастера считал бы, что мост не запустится сам).
+  useRefreshWhenInstalled(install.state.kind === "ok" ? install.state.result : null);
   useEffect(() => {
     if (!installOk) return;
     let alive = true;
@@ -189,13 +171,6 @@ export function StepChoose({ install, proxyUrl, picks, onPicks, onBack, onRetryI
     };
   }, []);
 
-  /** Программа открыта сейчас (перечитываем перед включением: её могли открыть или закрыть). */
-  const trafficNow = async (id: string, fallback?: boolean) => {
-    const t = (await appsTraffic().catch(() => null))?.find((x) => x.id === id);
-    if (!t) return { running: !!fallback, through: false };
-    return { running: t.running, through: t.running && t.via_bridge > 0 && t.direct === 0 };
-  };
-
   /** Включить одну строку. Ответ - итог одной строкой; ошибка - причина. */
   const enableOne = async (c: Choice): Promise<string> => {
     const note = (n: string) => setRow(c.id, { s: "run", note: n });
@@ -204,18 +179,6 @@ export function StepChoose({ install, proxyUrl, picks, onPicks, onBack, onRetryI
         await setGlobalProxyEnv();
         // VS Code и его терминалы помнят старое окружение, пока не закрыть его целиком.
         return "Новые окна терминала идут через прокси";
-      case CLAUDE_ID: {
-        // Подключение Claude Desktop включает и защиту от утечек - говорим честно.
-        if (!c.configured) {
-          note(`${isMac ? "Введите пароль Mac" : "Разрешите в окне Windows"}. Включится и защита от утечек`);
-        }
-        const r = await wizardConnectClaude();
-        if (!r.ok) throw r.error ?? "Claude Desktop не подключился. Подключить можно в «Приложениях»";
-        if (!r.running) return "Откроется через прокси";
-        note("Перезапускаю Claude…");
-        await appsRelaunch(CLAUDE_ID);
-        return "Перезапущен через прокси";
-      }
       case BROWSER_ID: {
         const selected = picks.browserMode === "selected" && chips.length > 0;
         if (selected) note(isMac ? "Введите пароль Mac в окне системы" : "Разрешите в окне Windows");
@@ -223,19 +186,10 @@ export function StepChoose({ install, proxyUrl, picks, onPicks, onBack, onRetryI
         if (p.state !== "on") throw p.note ?? "Браузер не подключён. Включить можно в «Сайтах»";
         return selected ? "Пойдут через прокси после перезапуска браузера" : "claude.ai и chatgpt.com идут через прокси";
       }
-      case TELEGRAM_ID:
-        note("В окне Telegram нажмите «Подключить»");
-        await telegramSetup();
-        return "Идёт через прокси";
-      default: {
-        await wizardAppOn(c.id);
-        const now = await trafficNow(c.id, c.running);
-        if (!now.running) return OPEN_FROM_APP;
-        if (now.through) return "Идёт через прокси";
-        note("Перезапускаю…");
-        await appsRelaunch(c.id);
-        return "Перезапущен через прокси";
-      }
+      // Claude Desktop, Telegram и программы - тем же путём, что «Добавить» в
+      // «Есть на компьютере»: в список «Приложений», потом подключение.
+      default:
+        return addFoundApp(c.id, { note, running: c.running, configured: c.configured, mac: isMac });
     }
   };
 

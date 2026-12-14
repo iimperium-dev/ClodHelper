@@ -14,11 +14,8 @@ import type { RowAction, RowStatus } from "./AppRow";
 import {
   appsCreateShortcut,
   appsSettingsSet,
-  clearGlobalProxyEnv,
   leakGuardSet,
   leakGuardStatus,
-  setGlobalProxyEnv,
-  bridgeSetRouteMode,
   browserPolicySet,
   browserPolicyStatus,
   checkProxy,
@@ -37,13 +34,8 @@ import type { AppProfileStatus, BrowserPolicyStatus, LeakGuardStatus, ProxyCheck
 import { cn } from "../lib/cn";
 import { isMac } from "../lib/platform";
 import { useStatus, type ProxyState } from "../lib/status";
+import { CODE_MODES, applyCodeMode, codeModeDone, codeModeOf, type CodeMode } from "../lib/codeMode";
 
-type CodeMode = "off" | "ai" | "all";
-const CODE_MODES: { id: CodeMode; title: string; sub: string }[] = [
-  { id: "ai", title: "Через прокси только AI", sub: "Claude и другие AI - через прокси; npm, git, загрузки - напрямую, не тратя трафик прокси" },
-  { id: "all", title: "Через прокси всё", sub: "Если что-то не качается из вашей страны (Docker, часть Google Cloud и т.п.)" },
-  { id: "off", title: "Выключено", sub: "Claude Code в терминале - напрямую, без Clod Helper" },
-];
 
 /** Сервис защиты от утечек (брандмауэр: pf на macOS, Windows) по id приложения. */
 const GUARD_OF: Record<string, { id: string; sub: string }> = {
@@ -247,7 +239,6 @@ export function AppSettingsModal({
   const { env, setEnv, health, refresh, proxies } = useStatus();
   // Гео прокси - общий с экраном «Прокси» кэш; недостающее проверяем фоном.
   const [geo, setGeo] = useState<Record<string, ProxyCheckResult>>(loadGeoCache);
-  const envOn = !!env?.present && !!env.points_to_bridge;
   const envForeign = !!env?.present && !env.points_to_bridge;
   const guardOf = app ? GUARD_OF[app.id] : undefined;
 
@@ -351,20 +342,10 @@ export function AppSettingsModal({
   // Режим Claude Code вне приложения: переменные прокси (вкл/выкл) и режим
   // общего входа моста (только AI / всё). Через него ходят только программы,
   // понимающие системный прокси, - остальные приложения он не трогает.
-  const codeMode: CodeMode | null = !env ? null : !envOn ? "off" : health?.mode === "all" ? "all" : "ai";
+  const codeMode = codeModeOf(env, health);
   const pickCodeMode = (m: CodeMode) => {
     if (m === codeMode) return;
-    void run(async () => {
-      if (m === "off") {
-        setEnv(await clearGlobalProxyEnv());
-        return null;
-      }
-      if (!envOn) setEnv(await setGlobalProxyEnv());
-      if ((health?.mode === "all") !== (m === "all")) await bridgeSetRouteMode(m === "all" ? "all" : "smart");
-      // Полное обновление статуса может идти секунды - не держим окно занятым.
-      void refresh();
-      return null;
-    }, m === "off" ? "Выключено - новые окна терминала пойдут напрямую" : "Сохранено - действует в новых окнах терминала");
+    void run(() => applyCodeMode(m, { env, health, setEnv, refresh }).then(() => null), codeModeDone(m));
   };
 
   const toggleGuard = () => {
@@ -538,7 +519,7 @@ export function AppSettingsModal({
                         : "text-vb-silver-faint",
                   )}
                 >
-                  {status?.text ?? (app.installed ? "" : "Не установлен")}
+                  {status?.text ?? (app.installed ? "" : "Файл программы не найден")}
                 </div>
               </div>
               <button

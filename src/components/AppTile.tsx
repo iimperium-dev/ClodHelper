@@ -1,16 +1,37 @@
 import { useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { Minus, Settings } from "lucide-react";
+import { AppWindow, Minus, Settings } from "lucide-react";
 import { cn } from "../lib/cn";
 import type { RowStatus } from "./AppRow";
 
-/** Иконка приложения: настоящая иконка программы, иначе - первая буква имени. */
+/**
+ * Иконки нет (не извлеклась из программы): спокойный знак окна программы
+ * на тихой плитке того же размера, а не буква имени.
+ */
+export function NoIcon({ size, dim, className }: { size: number; dim?: boolean; className?: string }) {
+  return (
+    <span
+      aria-hidden
+      data-no-icon
+      style={{ width: size, height: size }}
+      className={cn(
+        "flex shrink-0 items-center justify-center rounded-[22%] bg-vb-surface-2 text-vb-silver-faint",
+        dim && "opacity-50",
+        className,
+      )}
+    >
+      <AppWindow style={{ width: size * 0.56, height: size * 0.56 }} strokeWidth={1.6} />
+    </span>
+  );
+}
+
+/** Иконка приложения: настоящая иконка программы, иначе - спокойный знак (NoIcon). */
 export function AppIcon({
-  name,
   icon,
   size = 32,
   dim,
 }: {
+  /** Имя программы (иконка без подписи - имя рядом в строке). */
   name: string;
   icon?: string;
   size?: number;
@@ -27,17 +48,7 @@ export function AppIcon({
       />
     );
   }
-  return (
-    <span
-      style={{ width: size, height: size, fontSize: size * 0.42 }}
-      className={cn(
-        "flex shrink-0 items-center justify-center rounded-[22%] bg-vb-surface-2 font-semibold text-vb-silver",
-        dim && "opacity-50",
-      )}
-    >
-      {name.slice(0, 1).toUpperCase()}
-    </span>
-  );
+  return <NoIcon size={size} dim={dim} />;
 }
 
 /**

@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { motion } from "framer-motion";
-import { LayoutGrid, List, Loader2, Plus } from "lucide-react";
+import { AlertTriangle, LayoutGrid, List, Loader2, Plus, X } from "lucide-react";
 import { Button } from "../components/Button";
 import { type RowAction, type RowStatus } from "../components/AppRow";
 import { AppSearchAdd } from "../components/AppSearchAdd";
 import { AppsBoard } from "../components/AppsBoard";
 import { AppSettingsModal } from "../components/AppSettingsModal";
+import { CodeModeRow } from "../components/CodeModeRow";
+import { FoundApps } from "../components/FoundApps";
 import { LaunchNotice } from "../components/LaunchNotice";
 import { ConfirmRow } from "../components/ConfirmStrip";
 import { removeNote } from "../lib/removeApp";
@@ -42,6 +44,9 @@ import { isMac } from "../lib/platform";
 import { cn } from "../lib/cn";
 import { trafficText } from "../lib/trafficText";
 import { useStatus } from "../lib/status";
+import { foundApps, isChosen } from "../lib/appChoice";
+import { addFoundApp, addLine, shortRowError } from "../lib/addApp";
+import { ALREADY } from "../lib/wizardChoices";
 
 /** Статус по соединениям: раз в 5с, после действия - чаще (ждём переключения). */
 const TRAFFIC_POLL_MS = 5_000;
@@ -63,11 +68,14 @@ function trafficStatus(t: AppTraffic | undefined, idle: string): RowStatus {
 }
 
 /*
-  Приложения: один список одинаковых строк. У каждой - статус по ЖИВЫМ
-  соединениям (через мост / мимо моста) и одна кнопка, если что-то не так.
-  Claude Desktop и Telegram - такие же строки; их настройка - та же кнопка
-  «Подключить», а не отдельные панели. macOS и Windows - одна логика:
-  соединения считаются по lsof / netstat.
+  Приложения: сверху - то, что человек выбрал, один список одинаковых строк.
+  У каждой - статус по ЖИВЫМ соединениям (через мост / мимо моста) и одна
+  кнопка, если что-то не так. Claude Desktop и Telegram - такие же строки;
+  их настройка - та же кнопка «Подключить», а не отдельные панели.
+  Ниже, тише - «Есть на компьютере»: найденные программы, которые Clod
+  Helper сам в список не добавляет. «Добавить» у каждой - тот же путь, что
+  строка мастера (lib/addApp). Своя программа - кнопкой «Добавить» вверху.
+  macOS и Windows - одна логика: соединения считаются по lsof / netstat.
 */
 export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
   const { status: shim } = useStatus();
@@ -106,7 +114,11 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
       .then((l) => setSavedLayout((l as AppsLayout | null) ?? null))
       .catch(() => setSavedLayout(null));
   }, []);
-  const visible = (apps ?? []).filter((a) => !a.hidden);
+  const visible = (apps ?? []).filter(isChosen);
+  const found = apps ? foundApps(apps) : [];
+  // Добавили из «Есть на компьютере», а подключение не вышло: программа уже в
+  // списке (там же «Подключить»), причина - здесь.
+  const [addNote, setAddNote] = useState<{ id: string; text: string } | null>(null);
   const layout = reconcile(savedLayout ?? null, visible);
   const saveTimer = useRef<number | null>(null);
   const updateLayout = (l: AppsLayout) => {
@@ -123,12 +135,17 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
   }, [editing]);
   const fastTicks = useRef(0);
 
-  // Пришли с другого экрана «к этому приложению»: прокрутить к строке и подсветить ~1.5 с.
+  // Пришли с другого экрана «к этому приложению» (или только что добавили его
+  // из «Есть на компьютере»): прокрутить к строке и подсветить ~1.5 с.
   const focusDone = useRef(-1);
+  const [added, setAdded] = useState<{ id: string; n: number } | null>(null);
+  const target = added ?? focus ?? null;
+  // Новый переход с другого экрана главнее прежней подсветки добавленного.
+  useEffect(() => setAdded(null), [focus]);
   const rowsReady = apps !== null && savedLayout !== undefined;
   useEffect(() => {
-    if (!focus || !rowsReady || focusDone.current === focus.n) return;
-    const sel = `[data-app-id="${CSS.escape(focus.id)}"]`;
+    if (!target || !rowsReady || focusDone.current === target.n) return;
+    const sel = `[data-app-id="${CSS.escape(target.id)}"]`;
     let tries = 0;
     let t = 0;
     const go = () => {
@@ -138,7 +155,7 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
         if (++tries < 10) t = window.setTimeout(go, 60);
         return;
       }
-      focusDone.current = focus.n;
+      focusDone.current = target.n;
       el.scrollIntoView({ block: "center", behavior: "smooth" });
       el.classList.remove("app-flash");
       void el.offsetWidth;
@@ -147,7 +164,7 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
     };
     t = window.setTimeout(go, 60);
     return () => window.clearTimeout(t);
-  }, [focus, rowsReady]);
+  }, [target, rowsReady]);
 
   const load = useCallback(async () => {
     setApps(await appsList().catch(() => []));
@@ -205,6 +222,48 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
     void loadSetup();
     void loadTraffic();
     return r;
+  };
+
+  /** Что будет по «Добавить» у найденной программы - те же слова, что в мастере. */
+  const foundLine = (app: AppProfileStatus) => {
+    const t = traffic[app.id];
+    if (t?.running && t.via_bridge > 0 && t.direct === 0) return ALREADY;
+    if (app.id === CLAUDE_ID && claude?.policy?.configured) {
+      return t?.running ? "Перезапустится через прокси" : "Откроется через прокси";
+    }
+    return addLine(app.id, !!t?.running, isMac);
+  };
+
+  /**
+   * «Добавить» в «Есть на компьютере»: в список, потом подключение - как в
+   * мастере. Строка переезжает в список, когда всё закончилось. Не
+   * добавилась - причина остаётся в строке; добавилась, а подключение не
+   * вышло - она уже в списке (там «Подключить»), причина - над списком.
+   */
+  const addFound = async (app: AppProfileStatus, note: (text: string) => void) => {
+    const got: { list: AppProfileStatus[] | null } = { list: null };
+    setAddNote(null);
+    try {
+      await addFoundApp(app.id, {
+        note,
+        mac: isMac,
+        running: !!traffic[app.id]?.running,
+        configured: app.id === CLAUDE_ID && !!claude?.policy?.configured,
+        onChosen: (list) => {
+          got.list = list;
+        },
+      });
+    } catch (e) {
+      if (!got.list) throw e;
+      const why = String(e).replace(/^Error:\s*/i, "").trim();
+      setAddNote({ id: app.id, text: `${app.name} в списке, но не подключился. ${why}` });
+    } finally {
+      fastTicks.current = FAST_TICKS;
+      void loadSetup();
+      void loadTraffic();
+    }
+    setApps(got.list ?? (await appsList().catch(() => apps ?? [])));
+    setAdded({ id: app.id, n: -Date.now() });
   };
 
   const shortcutMenu = (app: AppProfileStatus): RowAction[] => [
@@ -484,7 +543,12 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
               Готово
             </Button>
           ) : (
-            <Button variant="secondary" size="sm" onClick={() => setAdding((v) => !v)}>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => setAdding((v) => !v)}
+              title={adding ? undefined : "Добавить свою программу"}
+            >
               {/* Плюс поворачивается в крестик: открытый поиск закрывается той же кнопкой */}
               <Plus
                 className={cn(
@@ -511,6 +575,24 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
         />
       )}
 
+      {addNote && (
+        <div
+          role="alert"
+          className="mt-4 flex items-start gap-2.5 rounded-xl border border-vb-warn/30 bg-vb-warn/[0.06] px-3.5 py-2.5 text-[13px] leading-snug text-vb-silver"
+        >
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-vb-warn" aria-hidden />
+          <span className="min-w-0 flex-1">{addNote.text}</span>
+          <button
+            type="button"
+            onClick={() => setAddNote(null)}
+            aria-label="Скрыть"
+            className="-my-0.5 shrink-0 rounded p-1 text-vb-silver-faint hover:text-vb-silver focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-vb-emerald/50"
+          >
+            <X className="h-3.5 w-3.5" aria-hidden />
+          </button>
+        </div>
+      )}
+
       {launchNote && (
         <LaunchNotice
           key={`${launchNote.id}:${launchNote.text}`}
@@ -529,10 +611,13 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
             <Loader2 className="h-4 w-4 animate-spin" />
             Загружаю приложения…
           </div>
-        ) : apps.length === 0 ? (
-          <div className="surface-card p-8 text-center text-[13px] text-vb-silver-dim">
-            Приложений пока нет - добавьте своё через кнопку выше.
-          </div>
+        ) : visible.length === 0 ? (
+          // Ничего не выбрано: одна строка, ниже - что есть на компьютере.
+          <p className="px-1 text-[13px] leading-relaxed text-vb-silver-dim" data-testid="apps-empty">
+            {found.length
+              ? "Пока ничего не выбрано. Добавьте то, что должно идти через прокси."
+              : "Пока ничего не выбрано. Свою программу можно добавить кнопкой «Добавить»."}
+          </p>
         ) : (
           <AppsBoard
             apps={visible}
@@ -550,6 +635,19 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
           />
         )}
       </motion.section>
+
+      {found.length > 0 && !editing && (
+        <motion.div variants={fadeInUp}>
+          <FoundApps apps={found} icons={icons} line={foundLine} onAdd={addFound} short={shortRowError} />
+        </motion.div>
+      )}
+
+      {/* «Claude Code в терминале» обычно - в настройках Claude Desktop; его нет в списке - строкой здесь. */}
+      {apps !== null && !visible.some((a) => a.id === CLAUDE_ID) && !editing && (
+        <motion.div variants={fadeInUp}>
+          <CodeModeRow />
+        </motion.div>
+      )}
       {(() => {
         const app = visible.find((a) => a.id === settingsId) ?? null;
         return (
