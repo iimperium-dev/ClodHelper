@@ -61,7 +61,7 @@ test("Claude Desktop не подключился: мастер идёт даль
   await throughInstall(page, "&platform=win&claudeerr");
   await expect(page.getByRole("heading", { name: "Почти готово" })).toBeVisible({ timeout: 10_000 });
   await expect(page.getByRole("button", { name: "Подключить" })).toBeVisible();
-  await expect(page.getByText("Claude Desktop пока идёт напрямую. Подключите его в «Приложениях»")).toBeVisible();
+  await expect(page.getByText("В окне Windows не дали разрешения, Claude Desktop остался как был")).toBeVisible();
   await expect(page.getByRole("button", { name: "Открыть Claude" })).toHaveCount(0);
 });
 
@@ -126,7 +126,7 @@ test("Claude Desktop поставили, но не подключился: мо�
   await install(page, "claude");
   await expect(claude.getByText("Установлено, подключить можно в «Приложениях»")).toBeVisible({ timeout: 8_000 });
   await expect(page.getByRole("heading", { name: "Почти готово" })).toBeVisible({ timeout: 5_000 });
-  await expect(page.getByText("Claude Desktop пока идёт напрямую. Подключите его в «Приложениях»")).toBeVisible();
+  await expect(page.getByText("В окне Windows не дали разрешения, Claude Desktop остался как был")).toBeVisible();
 });
 
 test("баннер мастера до согласия: показан, но показ и нажатие никуда не ушли", async ({ page }) => {

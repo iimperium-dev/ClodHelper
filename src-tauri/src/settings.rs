@@ -219,6 +219,11 @@ pub struct Settings {
     /// (системная автонастройка). Какие выбраны - видно по их политикам.
     #[serde(default)]
     pub sites_scope_selected: bool,
+    /// Браузеры режима «только в выбранных» (домены их политик), когда сами
+    /// политики сняты кнопкой «Вернуть как было». «Включить» на «Готово»
+    /// мастера возвращает именно их; новый выбор в «Сайтах» это забывает.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sites_scope_saved: Vec<String>,
     /// Программы, которые «Сайты» не трогают (антидетект-браузеры и т.п.).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sites_bypass: Vec<crate::browser_ext::BypassApp>,
@@ -1083,6 +1088,13 @@ pub fn set_proxy_env_ours(v: bool) -> Result<Settings, String> {
 pub fn set_sites_scope_selected(selected: bool) -> Result<Settings, String> {
     with_settings(|s| {
         s.sites_scope_selected = selected;
+        Ok(())
+    })
+}
+
+pub fn set_sites_scope_saved(browsers: Vec<String>) -> Result<Settings, String> {
+    with_settings(|s| {
+        s.sites_scope_saved = browsers;
         Ok(())
     })
 }

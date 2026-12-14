@@ -504,6 +504,13 @@ fn state() -> RestoreState {
 fn still_on() -> Vec<Part> {
     let settings = crate::settings::load();
     let mut on = Vec::new();
+    // «Во всех браузерах» включили в «Сайтах», пока программа отключена
+    // (режим «только в выбранных» после «Вернуть как было» остаётся, и выбор
+    // «Во всех браузерах» сразу включает системную настройку): полоса не
+    // должна говорить «ничего не меняет в системе».
+    if settings.system_pac {
+        on.push(Part::SystemPac);
+    }
     if env_on_bridge() || settings.env_paused || settings.proxy_env_ours {
         on.push(Part::Env);
     }
@@ -658,22 +665,27 @@ impl Host for System {
     }
 
     fn admin(&self, plan: &AdminPlan) -> Admin {
+        // Режим «Сайты только в выбранных браузерах» держится на их политиках:
+        // какие браузеры выбраны - запомнить до снятия. Сам режим в настройках
+        // остаётся, и «Включить» на «Готово» мастера («Включить снова»)
+        // вернёт его с теми же браузерами.
+        if plan.parts.contains(&Part::Browsers) && crate::settings::load().sites_scope_selected {
+            let chosen: Vec<String> = BROWSERS
+                .iter()
+                .filter(|d| {
+                    crate::browser_policy::status(d)
+                        .is_ok_and(|st| st.configured && st.server == crate::browser_policy::PAC_SERVER)
+                })
+                .map(|d| d.to_string())
+                .collect();
+            if !chosen.is_empty() {
+                let _ = crate::settings::set_sites_scope_saved(chosen);
+            }
+        }
         let outcome = admin_os(plan);
         if plan.parts.contains(&Part::Killswitch) && !crate::firewall::status().active {
             // Намерение в настройках - вслед за фактом.
             let _ = crate::settings::set_killswitch(false);
-        }
-        // Режим «Сайты только в выбранных браузерах» держится на их политиках.
-        // Политик не осталось - и режима нет: иначе «Включить снова» решит,
-        // что браузеры уже настроены, и не тронет их.
-        if plan.parts.contains(&Part::Browsers) && crate::settings::load().sites_scope_selected {
-            let pac_left = BROWSERS.iter().any(|d| {
-                crate::browser_policy::status(d)
-                    .map_or(true, |st| st.configured && st.server == crate::browser_policy::PAC_SERVER)
-            });
-            if !pac_left {
-                let _ = crate::settings::set_sites_scope_selected(false);
-            }
         }
         outcome
     }

@@ -295,18 +295,25 @@ function App() {
 
   // ─── «Отключить и вернуть как было» ──────────────────────────
   // Отключено - полоса сверху; «Включить снова» - мастер с прежним прокси
-  // в поле (установка запустит мост и снимет отметку).
+  // в поле (установка запустит мост и снимет отметку). Браузер мастер сам
+  // не включает: на «Готово» спросит кнопкой «Включить».
   const switchedOff = useSwitchedOff();
+  // Мастер открыт «Включить снова»: куда вернуть «Отмена» на шаге прокси.
+  // До установки ничего не менялось - программа так и остаётся отключённой.
+  const [wizCancelTo, setWizCancelTo] = useState<AppView | null>(null);
   useEffect(() => {
-    const onRewizard = () =>
+    const onRewizard = () => {
+      const from = viewNow.current;
       void settingsGet()
         .catch(() => null)
         .then((s) => {
           setWizProxyUrl(s?.proxy_url ?? null);
           setWizFill((n) => n + 1);
           toWizProxy(false);
+          setWizCancelTo(from && from !== "wizard" ? from : "overview");
           showView("wizard");
         });
+    };
     window.addEventListener(REWIZARD_EVENT, onRewizard);
     return () => window.removeEventListener(REWIZARD_EVENT, onRewizard);
   }, [showView, toWizProxy]);
@@ -439,6 +446,7 @@ function App() {
       onClose={closeShop}
       onWizardFill={(url) => {
         closeShop();
+        setWizCancelTo(null);
         setWizProxyUrl(url);
         setWizFill((n) => n + 1);
         toWizProxy(false);
@@ -503,9 +511,21 @@ function App() {
                       // Мастер открыт из отключённой программы: прокси есть,
                       // сверху остаётся полоса «отключён», а не «прокси нет».
                       if (!switchedOff?.off) setNoProxy(true);
+                      setWizCancelTo(null);
                       prevIndex.current = NAV_ORDER.indexOf("tools");
                       showView("tools");
                     }}
+                    onCancel={
+                      wizCancelTo && switchedOff?.off
+                        ? () => {
+                            // Ничего не вызываем: система и настройки остались как были.
+                            const to = wizCancelTo;
+                            setWizCancelTo(null);
+                            prevIndex.current = NAV_ORDER.indexOf(to);
+                            showView(to);
+                          }
+                        : undefined
+                    }
                     onNext={(url, backups) => {
                       setWizProxyUrl(url);
                       setWizBackups(backups);
@@ -553,6 +573,7 @@ function App() {
                     onFinish={(to) => {
                       wizAdded.current = [];
                       setWizBack(false);
+                      setWizCancelTo(null);
                       markWizard();
                       setNoProxy(false);
                       setOfferAuto(false);
@@ -585,6 +606,7 @@ function App() {
                 size="sm"
                 onClick={() => {
                   toWizProxy(false);
+                  setWizCancelTo(null);
                   showView("wizard");
                 }}
               >

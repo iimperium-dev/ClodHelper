@@ -17,9 +17,17 @@
   пароле (407); window.__wizHeal = true - «Проверить снова» пройдёт; ?wizfail=denied -
   установка падает на запуске моста (антивирус, кнопка «Безопасность Windows»), ?wizfail=sac -
   мост не пускает Smart App Control;
-  ?wizbrowser=foreign|err - браузер не подключён: в системе чужой прокси или
-  включить не вышло; ?wizslow - фазы идут медленно, ?wizhold - после
+  ?wizslow - фазы идут медленно, ?wizhold - после
   всех фаз шаг ждёт window.__wizRelease(), чтобы тест успел прочитать строки).
+  «Готово», браузер: мастер его не включает, а спрашивает кнопкой «Включить» (wizard_browser,
+  wizard_browser_enable; window.__browserEnables - режимы нажатий). По умолчанию - «Во всех браузерах»;
+  ?wizbrowser=on - уже идут через мост, =foreign - в системе чужой прокси (без кнопки), =selected - режим
+  «только в выбранных», =empty - он выбран, но браузеров нет, =err - включить не вышло, =cancel - отказ
+  в окне прав, =gone - пока смотрели, появился чужой прокси, =fail - команды нет.
+  ?wizbrowserslow - wizard_browser отвечает через 1,5 с (macOS опрашивает каждую сеть).
+  ?noenv - переменные прокси не включились (env_on: false).
+  ?claudeerr=long - самая длинная причина, почему Claude Desktop не подключился;
+  ?claudeerr=bare - причины нет (claude_error: null), строка - запасной текст.
   window.__winSecurity - вызовы open_windows_security; ?loginapproval (macOS) - автозапуск ждёт
   разрешения в «Объектах входа», window.__loginItems - вызовы open_login_items.
   Мастер и приложения: ?noclaude / ?nocodex - их нет, шаг «Приложения» предложит
@@ -144,7 +152,8 @@
   ?restorefail - защита от утечек не снялась, отключение остановлено; ?restorepartial - переменные
   прокси не сняты, мост оставлен, отключение остановлено; ?restoreleft - отключено, но задача автозапуска
   моста осталась; ?restoreslow - команда идёт 1,5 с; ?off - программа уже отключена; ?offleft - уже
-  отключена, но задача осталась (полоса «не всё снято»). Ярлыки «<приложение> (proxy)» на стенде есть всегда.
+  отключена, но задача осталась (полоса «не всё снято»); ?restorebrowsers - сняты и политики браузеров.
+  Ярлыки «<приложение> (proxy)» на стенде есть всегда.
   window.__restoreRuns - вызовы restore_run. Запуск моста (shim_start, мастер) снимает отметку.
   Используется тестами tests/ui (Playwright).
 -->
@@ -153,8 +162,22 @@
   const win = params.get("platform") === "win";
   // ?claudeerr: почему Claude Desktop не подключился (тексты как у бэкенда).
   const CLAUDE_DENIED = win
-    ? "В окне Windows не дали разрешения, Claude Desktop остался как был."
-    : "Пароль Mac не ввели, Claude Desktop остался как был.";
+    ? "В окне Windows не дали разрешения, Claude Desktop остался как был"
+    : "Пароль Mac не ввели, Claude Desktop остался как был";
+  // ?claudeerr=long - самая длинная причина, что даёт программа (claude_error_text, до 68 знаков).
+  const CLAUDE_LONG = "Claude Desktop не подключился. Если повторится, сообщите о проблеме";
+  // «Готово», строка браузера (wizard_browser): ?wizbrowser=on|foreign|selected|empty|err|cancel|gone|fail.
+  const wizBrowser = (() => {
+    const kind = params.get("wizbrowser") ?? "";
+    const foreign = "В системе уже есть другой прокси, браузер не трогаю. Включить можно в «Сайтах»";
+    const selected = kind === "selected" || kind === "cancel" || kind === "empty";
+    const now =
+      kind === "on" ? { state: "on", mode: "all", note: null }
+      : kind === "foreign" ? { state: "blocked", mode: "all", note: foreign }
+      : kind === "empty" ? { state: "blocked", mode: "selected", note: "Браузеры для сайтов не выбраны. Выбрать можно в «Сайтах»" }
+      : { state: "offer", mode: selected ? "selected" : "all", note: null };
+    return { kind, foreign, now };
+  })();
   if (!win) {
     Object.defineProperty(navigator, "userAgent", {
       get: () => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141 Safari/537.36",
@@ -599,6 +622,8 @@
       ? restoreOff.left.map((p) => step(p))
       : [step("claude_policy"), step("leak_guard"), ...user.map((p) => step(p))];
     if (params.has("restoreleft") && !restoreOff.off) steps[6] = step("task", "failed", "Не получилось подтвердить: настройка осталась");
+    // ?restorebrowsers - у браузеров были политики («Всегда через мост» или «только в выбранных»).
+    if (params.has("restorebrowsers") && !restoreOff.off) steps.splice(2, 0, step("browsers"));
     const done = steps.filter((s) => s.state === "done").map((s) => s.part);
     const left = steps.filter((s) => s.state === "failed").map((s) => s.part);
     Object.assign(restoreOff, {
@@ -651,6 +676,8 @@
     unregisterCallback: () => {},
     convertFileSrc: (p) => p,
     invoke: async (cmd, args) => {
+      // Все вызовы по порядку: тест проверяет, что «Отмена» ничего не меняла.
+      (window.__invokes ||= []).push(cmd);
       // «Проверка по шагам»: команд нет в программе - ?netcmdfail (internet_check), ?reachcmdfail (claude_reach),
       // ?pingfail (proxies_ping) отвечают ошибкой; ?startfail - «Запустить мост» падает.
       if (cmd === "internet_check" && params.has("netcmdfail")) throw "unknown command: internet_check";
@@ -1275,13 +1302,8 @@
       if (cmd === "wizard_install") {
         (window.__wizInstalls ||= []).push(args.proxyUrl);
         const step = params.has("wizslow") ? 900 : params.has("still") ? 40 : 420;
-        const phases = ["bridge", "task", "env", "browser", "presets", "claude", "test"];
+        const phases = ["bridge", "task", "env", "presets", "claude", "test"];
         const wizfail = params.get("wizfail");
-        const wizbrowser = params.get("wizbrowser");
-        const BROWSER_NOTE = {
-          foreign: "В системе уже есть другой прокси, браузер оставлен как есть. Включить можно в «Сайтах».",
-          err: "Браузер не подключился. Включить можно в «Сайтах», «Во всех браузерах».",
-        };
         for (const ph of phases) {
           if (ph === "claude" && !wizApps.claude) {
             window.__emit("wizard:step", "claude:skip");
@@ -1300,10 +1322,6 @@
           if (ph === "task" && wizfail === "sac") {
             window.__emit("wizard:step", "task:err");
             throw "Windows не пускает мост: его заблокировал Smart App Control или политика организации. Настройка - в «Безопасности Windows», раздел «Управление приложениями и браузером». На рабочем компьютере спросите администратора.";
-          }
-          if (ph === "browser" && wizbrowser) {
-            window.__emit("wizard:step", wizbrowser === "err" ? "browser:err" : "browser:skip");
-            continue;
           }
           // Проверка через мост не прошла: как бэкенд - ответ, а не исключение.
           if (ph === "test" && params.has("wizfail") && !window.__wizHeal) {
@@ -1329,13 +1347,33 @@
           : structuredClone(R.shim_test);
         return {
           test,
-          env_on: true,
-          browser: wizbrowser === "err" ? "err" : wizbrowser ? "skip" : "ok",
-          browser_note: wizbrowser ? BROWSER_NOTE[wizbrowser] ?? BROWSER_NOTE.foreign : null,
+          env_on: !params.has("noenv"),
           claude,
-          claude_error: claude === "err" ? CLAUDE_DENIED : null,
+          claude_error:
+            claude !== "err" || params.get("claudeerr") === "bare"
+              ? null
+              : params.get("claudeerr") === "long" ? CLAUDE_LONG : CLAUDE_DENIED,
           claude_running: claude === "ok" && params.has("claudeopen"),
         };
+      }
+      // «Готово»: браузер мастер не включает сам, а спрашивает (wizard_browser, wizard_browser_enable).
+      if (cmd === "wizard_browser") {
+        if (wizBrowser.kind === "fail") throw "Command wizard_browser not found";
+        if (params.has("wizbrowserslow")) await wait(1500);
+        return { ...wizBrowser.now };
+      }
+      if (cmd === "wizard_browser_enable") {
+        (window.__browserEnables ||= []).push(wizBrowser.now.mode);
+        await wait(params.has("still") ? 150 : 700);
+        if (wizBrowser.kind === "err") throw "Браузер не подключился. Попробуйте ещё раз или включите в «Сайтах»";
+        if (wizBrowser.kind === "cancel") throw "Разрешение не дано, браузеры остались как были";
+        if (wizBrowser.kind === "gone") {
+          wizBrowser.now = { state: "blocked", mode: "all", note: wizBrowser.foreign };
+          return { ...wizBrowser.now };
+        }
+        wizBrowser.now = { state: "on", mode: wizBrowser.now.mode, note: null };
+        if (wizBrowser.now.mode === "all") SITES.system_pac_status = { supported: true, enabled: true, active: true, foreign: null };
+        return { ...wizBrowser.now };
       }
       // «Сайты»: список запоминается, чтобы «В список» и «Включить» были видны.
       // Подмена из __mockOverrides для этих трёх команд работает тоже (по ней стенд список не ведёт).
