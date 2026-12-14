@@ -22,7 +22,7 @@ async function openWizard(page: Page, query = "") {
 const privacy = (page: Page) => page.evaluate(() => (window as unknown as { __privacy: () => Record<string, boolean> }).__privacy());
 const autoUpdate = (page: Page) => page.evaluate(() => (window as unknown as { __autoUpdate: () => boolean | null }).__autoUpdate());
 
-test("мастер: прокси → настройка → готово, три переключателя включены по умолчанию", async ({ page }) => {
+test("мастер: прокси, выбор, готово - три переключателя включены по умолчанию", async ({ page }) => {
   const errors = collectErrors(page);
   await openWizard(page);
   await expect(page.getByText("Шаг 1 из 3")).toBeVisible();
@@ -37,11 +37,13 @@ test("мастер: прокси → настройка → готово, три
   // Enter в поле - то же, что «Дальше».
   await input.press("Enter");
 
-  await expect(page.getByRole("heading", { name: "Настраиваю всё сам" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Что пустить через прокси" })).toBeVisible();
   await expect(page.getByText("Шаг 2 из 3")).toBeVisible();
-  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 10_000 });
+  await page.getByRole("button", { name: "Пропустить" }).click();
+  await expect(page.getByRole("heading", { name: "Clod Helper готов" })).toBeVisible({ timeout: 10_000 });
   await expect(page.getByText("Шаг 3 из 3")).toBeVisible();
-  await expect(page.getByText("185.68.187.138")).toBeVisible();
+  // Адрес выхода не показываем.
+  await expect(page.getByText("185.68.187.138")).toHaveCount(0);
 
   // Главная кнопка в фокусе - Enter открывает программу.
   const open = page.getByRole("button", { name: "Открыть Clod Helper" });
@@ -71,7 +73,7 @@ test("мастер: прокси → настройка → готово, три
 });
 
 // Провал проверки через мост ведёт на «Готово» (см. v110-wizard-finish.spec.ts),
-// здесь - установка, упавшая на мосте.
+// здесь - установка, упавшая на мосте: причина видна на шаге выбора.
 test("мастер: установка не прошла - причина и «Повторить», назад к прокси", async ({ page }) => {
   const errors = collectErrors(page);
   await openWizard(page, "&wizfail=bridge");
@@ -94,6 +96,10 @@ test("мастер на маленьком окне: кнопка шага вс�
   const next = page.getByRole("button", { name: "Дальше" });
   await expect(next).toBeInViewport();
   await next.click();
+  const skip = page.getByRole("button", { name: "Пропустить" });
+  await expect(skip).toBeInViewport({ timeout: 10_000 });
+  await expect(page.getByRole("button", { name: "Включить" })).toBeInViewport();
+  await skip.click();
   const open = page.getByRole("button", { name: "Открыть Clod Helper" });
   await expect(open).toBeVisible({ timeout: 10_000 });
   await expect(open).toBeInViewport();
@@ -109,7 +115,8 @@ test("мастер без анимаций (prefers-reduced-motion) проход
   await expect(page.getByRole("heading", { name: "Вставьте прокси" })).toBeVisible({ timeout: 20_000 });
   await page.getByLabel("Строка прокси").fill("185.68.187.138:8000:user:pass");
   await page.getByRole("button", { name: "Дальше" }).click();
-  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 10_000 });
+  await page.getByRole("button", { name: "Пропустить" }).click({ timeout: 15_000 });
+  await expect(page.getByRole("heading", { name: "Clod Helper готов" })).toBeVisible({ timeout: 10_000 });
   expect(errors).toEqual([]);
 });
 

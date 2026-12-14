@@ -13,12 +13,21 @@ function collectErrors(page: Page) {
   return errors;
 }
 
-async function toDone(page: Page, query: string) {
+/** Первый шаг - Enter, на шаге выбора включить эти строки (или «Пропустить»). */
+async function enter(page: Page, query: string, turnOn: string[] = []) {
   await page.goto(`/mock.html?still&fresh${query}`);
   const input = page.getByLabel("Строка прокси");
   await expect(input).toBeVisible({ timeout: 20_000 });
   await input.fill("185.68.187.138:8000:user:pass");
   await input.press("Enter");
+  await expect(page.locator("[data-choice]").first()).toBeVisible({ timeout: 15_000 });
+  if (!turnOn.length) return page.getByRole("button", { name: "Пропустить" }).click();
+  for (const n of turnOn) await page.getByRole("switch", { name: n, exact: true }).click();
+  await page.getByRole("button", { name: /^Включить/ }).click();
+}
+
+async function toDone(page: Page, query: string) {
+  await enter(page, query, ["Claude Code и терминал"]);
   await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 15_000 });
 }
 
@@ -132,10 +141,7 @@ for (const [name, q, heading] of [
   test(`«Готово» с ошибкой (${name}) помещается в 700x580 без прокрутки`, async ({ page }) => {
     const errors = collectErrors(page);
     await page.setViewportSize({ width: 700, height: 580 });
-    await page.goto(`/mock.html?still&fresh${q}`);
-    const input = page.getByLabel("Строка прокси");
-    await input.fill("185.68.187.138:8000:user:pass", { timeout: 20_000 });
-    await input.press("Enter");
+    await enter(page, q, ["Claude Code и терминал"]);
     await expect(page.getByRole("heading", { name: heading })).toBeVisible({ timeout: 15_000 });
     await expect(page.getByText("Ищу причину…")).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Сообщить о проблеме" })).toBeVisible();
@@ -145,7 +151,7 @@ for (const [name, q, heading] of [
   });
 }
 
-// Установка упала: заголовок и место остановки видны без прокрутки.
+// Установка упала: заголовок и причина видны без прокрутки (на шаге выбора).
 for (const q of ["&wizfail=denied", "&wizfail=sac", "&wizfail=bridge"]) {
   test(`ошибка установки (${q.slice(1)}) помещается в 700x580 с заголовком`, async ({ page }) => {
     await page.setViewportSize({ width: 700, height: 580 });
@@ -163,10 +169,7 @@ for (const q of ["&wizfail=denied", "&wizfail=sac", "&wizfail=bridge"]) {
     expect(m.sh).toBeLessThanOrEqual(m.ch);
     expect(m.top).toBeGreaterThanOrEqual(m.mainTop);
     await expect(page.getByRole("heading", { name: "Настройка не закончилась" })).toBeInViewport();
-    // До каких фаз не дошли - не показаны; на какой встало - видно.
-    await expect(page.getByText("Проверяю соединение настоящим запросом")).toHaveCount(0);
-    const phases = page.getByRole("list", { name: "Что настраивается" }).getByRole("listitem");
-    await expect(phases).toHaveCount(q === "&wizfail=bridge" ? 1 : 2);
+    await expect(page.getByRole("button", { name: "Повторить" })).toBeInViewport();
   });
 }
 
@@ -197,14 +200,12 @@ test("?pinfail и ?pinmissing: в обоих подсказках значок �
   }
 });
 
-test("мастер: Claude не подключился - «Почти готово» и кнопка «Подключить» ведёт в «Приложения»", async ({ page }) => {
+test("мастер: Claude не подключился - «Почти готово» и кнопка «Открыть» ведёт в «Приложения»", async ({ page }) => {
   const errors = collectErrors(page);
-  await page.goto("/mock.html?still&fresh&platform=win&claudeerr");
-  const input = page.getByLabel("Строка прокси");
-  await input.fill("185.68.187.138:8000:user:pass");
-  await input.press("Enter");
+  await enter(page, "&platform=win&claudeerr", ["Claude Desktop"]);
+  await page.getByRole("button", { name: "Дальше" }).click({ timeout: 15_000 });
   await expect(page.getByRole("heading", { name: "Почти готово" })).toBeVisible({ timeout: 15_000 });
-  await page.getByRole("button", { name: "Подключить" }).click();
+  await page.getByRole("button", { name: "Открыть", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Приложения" })).toBeVisible({ timeout: 10_000 });
   expect(errors).toEqual([]);
 });
@@ -239,17 +240,14 @@ test("?pinfail=human: понятный текст из программы пок
 });
 
 test("мастер: совет про оплату прокси - только когда не прошла проверка прокси", async ({ page }) => {
-  const enter = async (query: string) => {
-    await page.goto(`/mock.html?still&fresh&platform=win${query}`);
-    const input = page.getByLabel("Строка прокси");
-    await input.fill("185.68.187.138:8000:user:pass");
-    await input.press("Enter");
-  };
   // Установка упала на мосте: прокси ни при чём, про оплату ни слова.
-  await enter("&wizfail=bridge");
+  await page.goto("/mock.html?still&fresh&platform=win&wizfail=bridge");
+  const input = page.getByLabel("Строка прокси");
+  await input.fill("185.68.187.138:8000:user:pass", { timeout: 20_000 });
+  await input.press("Enter");
   await expect(page.getByRole("alert").filter({ hasText: "Файл моста занят" })).toBeVisible({ timeout: 15_000 });
   await expect(page.getByText(/оплат/)).toHaveCount(0);
   // Проверка через мост не прошла, прокси молчит: совет про оплату на «Готово».
-  await enter("&wizfail");
+  await enter(page, "&platform=win&wizfail");
   await expect(page.getByText(/закончилась оплата/)).toBeVisible({ timeout: 15_000 });
 });

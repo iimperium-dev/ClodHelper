@@ -2,20 +2,20 @@ import { expect, test, type Page } from "@playwright/test";
 
 /*
   Мастер 1.1.0: браузер - только по просьбе.
-  - Установка браузер не трогает: фазы нет.
-  - «Готово»: строка «Сайты claude.ai и chatgpt.com в браузере» с кнопкой
-    «Включить». Кнопка включает режим «Сайтов»: «Во всех браузерах» или, если он
-    выбран, «только в выбранных» (?wizbrowser=selected). Нельзя (чужой прокси) -
-    одна строка почему, без кнопки. Ошибка - коротко, кнопка остаётся.
-  - «Готово» помещается в окно 700x580 без прокрутки во всех состояниях.
+  - Установка браузер не трогает.
+  - Шаг «Что пустить через прокси»: строка «Сайты в браузерах» с переключателем
+    (выключен). Включили - режим «Сайтов»: «Во всех браузерах» или «Только в
+    выбранных»; уже выбран в «Сайтах» режим «только в выбранных»
+    (?wizbrowser=selected) - он и по умолчанию. Нельзя (чужой прокси) - одна
+    строка почему, переключатель недоступен. Ошибка - в строке и «Повторить».
   - «Включить снова» из отключённой программы: на шаге прокси «Отмена» - назад,
     ничего не меняя.
   Стенд: ?wizbrowser=on|foreign|selected|empty|err|cancel|gone|fail, ?wizbrowserslow,
-  ?noenv, ?claudeerr=long|bare, window.__browserEnables - режимы нажатий,
+  window.__browserEnables - режимы нажатий, __browserPicks - браузеры,
   window.__invokes - все вызовы.
 */
 
-type W = Window & { __browserEnables?: string[]; __invokes?: string[]; __restoreRuns?: number; __wizRelease?: () => void };
+type W = Window & { __browserEnables?: string[]; __browserPicks?: string[][]; __invokes?: string[]; __restoreRuns?: number; __wizRelease?: () => void };
 
 function collectErrors(page: Page) {
   const errors: string[] = [];
@@ -30,43 +30,50 @@ async function start(page: Page, query: string) {
   const input = page.getByLabel("Строка прокси");
   await input.fill("185.68.187.138:8000:user:pass", { timeout: 20_000 });
   await input.press("Enter");
+  await expect(page.locator("[data-choice]").first()).toBeVisible({ timeout: 15_000 });
 }
 
 const enables = (page: Page) => page.evaluate(() => (window as unknown as W).__browserEnables ?? []);
-const enableBtn = (page: Page) => page.getByRole("button", { name: "Включить", exact: true });
+const row = (page: Page) => page.locator('[data-choice="browser"]');
+const browserSwitch = (page: Page) => page.getByRole("switch", { name: "Сайты в браузерах", exact: true });
+const enableBtn = (page: Page) => page.getByRole("button", { name: /^Включить/ });
 
-test("установка не трогает браузер, «Готово» спрашивает: «Включить» - «Во всех браузерах»", async ({ page }) => {
+test("установка не трогает браузер; включили строку - «Во всех браузерах»", async ({ page }) => {
   const errors = collectErrors(page);
   await start(page, "&platform=win&wizhold");
-  await expect(page.getByText("Готовлю профили приложений")).toBeVisible({ timeout: 10_000 });
-  await expect(page.getByText(/браузер/i)).toHaveCount(0);
+  await expect(row(page)).toContainText("claude.ai и chatgpt.com пойдут через прокси");
+  await expect(browserSwitch(page)).toHaveAttribute("aria-checked", "false");
   await page.waitForFunction(() => typeof (window as unknown as W).__wizRelease === "function");
   await page.evaluate(() => (window as unknown as W).__wizRelease!());
-
-  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 10_000 });
-  await expect(page.getByText("Сайты claude.ai и chatgpt.com в браузере")).toBeVisible();
   expect(await enables(page)).toEqual([]);
+
+  await browserSwitch(page).click();
   await enableBtn(page).click();
-  await expect(page.getByText("Браузер: claude.ai и chatgpt.com идут через мост", { exact: true })).toBeVisible();
-  await expect(enableBtn(page)).toHaveCount(0);
+  await expect(row(page)).toContainText("claude.ai и chatgpt.com идут через прокси");
+  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByRole("region", { name: "Что включено" }).getByText("Сайты в браузерах")).toBeVisible();
   expect(await enables(page)).toEqual(["all"]);
   expect(errors).toEqual([]);
 });
 
-test("режим «только в выбранных»: кнопка включает его и честно говорит про перезапуск", async ({ page }) => {
+test("в «Сайтах» выбран режим «только в выбранных» - он и по умолчанию, честно про перезапуск", async ({ page }) => {
   await start(page, "&platform=win&wizbrowser=selected");
-  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 15_000 });
-  await expect(page.getByText("Сайты claude.ai и chatgpt.com в выбранных браузерах")).toBeVisible();
+  await browserSwitch(page).click();
+  await expect(page.getByRole("radio", { name: "Только в выбранных" })).toHaveAttribute("aria-checked", "true");
+  await expect(enableBtn(page)).toBeDisabled();
+  await page.getByRole("group", { name: "Браузеры" }).getByRole("button", { name: "Microsoft Edge" }).click();
   await enableBtn(page).click();
-  await expect(page.getByText("Браузер: claude.ai и chatgpt.com пойдут через мост после перезапуска браузера")).toBeVisible();
+  await expect(row(page)).toContainText("Пойдут через прокси после перезапуска браузера");
+  await expect(page.getByText("Выбранные браузеры подхватят прокси после перезапуска")).toBeVisible({ timeout: 10_000 });
   expect(await enables(page)).toEqual(["selected"]);
+  expect(await page.evaluate(() => (window as unknown as W).__browserPicks)).toEqual([["Microsoft\\Edge"]]);
 });
 
-test("уже идут через мост: строка без кнопки", async ({ page }) => {
+test("уже идут через прокси: «Включено» без переключателя", async ({ page }) => {
   await start(page, "&platform=win&wizbrowser=on");
-  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 15_000 });
-  await expect(page.getByText("Браузер: claude.ai и chatgpt.com идут через мост", { exact: true })).toBeVisible();
-  await expect(enableBtn(page)).toHaveCount(0);
+  await expect(row(page)).toContainText("claude.ai и chatgpt.com уже идут через прокси");
+  await expect(row(page)).toContainText("Включено");
+  await expect(browserSwitch(page)).toHaveCount(0);
 });
 
 for (const [kind, why] of [
@@ -74,130 +81,68 @@ for (const [kind, why] of [
   ["empty", "Браузеры для сайтов не выбраны. Выбрать можно в «Сайтах»"],
   ["fail", "Браузер не подключён. Включить можно в «Сайтах»"],
 ] as const) {
-  test(`включать нельзя (${kind}): одна строка почему, без кнопки`, async ({ page }) => {
+  test(`включать нельзя (${kind}): одна строка почему, переключатель недоступен`, async ({ page }) => {
     await start(page, `&platform=win&wizbrowser=${kind}`);
-    await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 15_000 });
-    await expect(page.getByText(why)).toBeVisible();
-    await expect(enableBtn(page)).toHaveCount(0);
+    await expect(row(page)).toContainText(why);
+    await expect(browserSwitch(page)).toBeDisabled();
+    await page.getByRole("button", { name: "Пропустить" }).click();
+    await expect(page.getByRole("heading", { name: "Clod Helper готов" })).toBeVisible({ timeout: 10_000 });
     expect(await enables(page)).toEqual([]);
   });
 }
 
-test("не вышло: коротко по-человечески, «Включить» остаётся для повтора", async ({ page }) => {
+test("не вышло: коротко по-человечески в строке, «Повторить»", async ({ page }) => {
   await start(page, "&platform=win&wizbrowser=err");
-  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 15_000 });
+  await browserSwitch(page).click();
   await enableBtn(page).click();
-  await expect(page.getByText("Браузер не подключился. Попробуйте ещё раз или включите в «Сайтах»")).toBeVisible();
-  await expect(enableBtn(page)).toBeEnabled();
-  await enableBtn(page).click();
+  await expect(row(page)).toContainText("Браузер не подключился. Попробуйте ещё раз или включите в «Сайтах»");
+  const again = row(page).getByRole("button", { name: "Повторить" });
+  await expect(again).toBeEnabled();
+  await again.click();
   await expect.poll(() => enables(page)).toEqual(["all", "all"]);
 });
 
-test("отказ в окне прав и чужой прокси, появившийся после показа кнопки", async ({ page }) => {
+test("отказ в окне прав и чужой прокси, появившийся после показа строки", async ({ page }) => {
   await start(page, "&platform=win&wizbrowser=cancel");
-  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 15_000 });
+  await browserSwitch(page).click();
+  // Режим «только в выбранных» из «Сайтов» - выбрать браузер.
+  await page.getByRole("group", { name: "Браузеры" }).getByRole("button", { name: "Google Chrome" }).click();
   await enableBtn(page).click();
-  await expect(page.getByText("Разрешение не дано, браузеры остались как были")).toBeVisible();
+  await expect(row(page)).toContainText("Разрешение не дано, браузеры остались как были");
 
   await start(page, "&platform=win&wizbrowser=gone");
-  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 15_000 });
+  await browserSwitch(page).click();
   await enableBtn(page).click();
-  await expect(page.getByText("В системе уже есть другой прокси, браузер не трогаю. Включить можно в «Сайтах»")).toBeVisible();
-  await expect(enableBtn(page)).toHaveCount(0);
+  await expect(row(page)).toContainText("В системе уже есть другой прокси, браузер не трогаю. Включить можно в «Сайтах»");
 });
 
-test("клавиатура: кнопка ушла - фокус на «Открыть Clod Helper», ошибка - фокус остаётся на «Включить»", async ({ page }) => {
+test("клавиатура: пробел включает строку, Enter на «Включить» - и повтор не включает дважды", async ({ page }) => {
   await start(page, "&platform=win");
-  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 15_000 });
+  await browserSwitch(page).focus();
+  await page.keyboard.press("Space");
+  await expect(browserSwitch(page)).toHaveAttribute("aria-checked", "true");
   await enableBtn(page).focus();
   await page.keyboard.press("Enter");
-  await expect(page.getByText("Браузер: claude.ai и chatgpt.com идут через мост", { exact: true })).toBeVisible();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 10_000 });
   await expect(page.getByRole("button", { name: "Открыть Clod Helper" })).toBeFocused();
-
-  await start(page, "&platform=win&wizbrowser=err");
-  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 15_000 });
-  await enableBtn(page).focus();
-  await page.keyboard.press("Enter");
-  await expect(page.getByText("Браузер не подключился. Попробуйте ещё раз или включите в «Сайтах»")).toBeVisible();
-  await expect(enableBtn(page)).toBeFocused();
-  // Пока идёт включение, повторное нажатие ничего не делает.
-  await page.keyboard.press("Enter");
-  await page.keyboard.press("Enter");
-  await expect.poll(() => enables(page)).toEqual(["all", "all"]);
+  expect(await enables(page)).toEqual(["all"]);
 });
 
-test("кнопки «Включить» и строки Claude Desktop не слипаются", async ({ page }) => {
-  for (const [query, other] of [
-    ["&platform=win", "Открыть Claude"],
-    ["&platform=win&claudeerr", "Подключить"],
-    ["&platform=win&claudeopen", "Перезапустить Claude"],
-  ] as const) {
-    await start(page, query);
-    await expect(enableBtn(page)).toBeVisible({ timeout: 15_000 });
-    const a = (await enableBtn(page).boundingBox())!;
-    const b = (await page.getByRole("button", { name: other, exact: true }).boundingBox())!;
-    expect(b.y - (a.y + a.height), query).toBeGreaterThanOrEqual(4);
-  }
-});
-
-test("пока браузер не ответил, место под кнопку занято: строки ниже не прыгают", async ({ page }) => {
-  await start(page, "&platform=win&wizbrowserslow");
-  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 15_000 });
-  const claude = page.getByRole("button", { name: "Открыть Claude", exact: true });
-  await expect(enableBtn(page)).toHaveCount(0);
+test("пока браузер не ответил, список не показан: строки не прыгают", async ({ page }) => {
+  await page.setViewportSize({ width: 700, height: 580 });
+  await page.goto("/mock.html?still&fresh&platform=win&wizbrowserslow");
+  const input = page.getByLabel("Строка прокси");
+  await input.fill("185.68.187.138:8000:user:pass", { timeout: 20_000 });
+  await input.press("Enter");
+  await expect(page.getByText("Ищу программы на компьютере…")).toBeVisible();
+  await expect(page.locator("[data-choice]")).toHaveCount(0);
+  await expect(row(page)).toBeVisible({ timeout: 5_000 });
+  const claude = page.locator('[data-choice="claude-desktop"]');
   const before = (await claude.boundingBox())!.y;
-  await expect(enableBtn(page)).toBeVisible();
+  await page.waitForTimeout(300);
   expect((await claude.boundingBox())!.y).toBe(before);
 });
-
-test("Claude Desktop не подключился без причины: запасной текст, куда идти", async ({ page }) => {
-  await start(page, "&platform=win&claudeerr=bare");
-  await expect(page.getByRole("heading", { name: "Почти готово" })).toBeVisible({ timeout: 15_000 });
-  await expect(page.getByText("Claude Desktop пока идёт напрямую. Подключите его в «Приложениях»")).toBeVisible();
-  await expect(page.getByRole("button", { name: "Подключить" })).toBeVisible();
-});
-
-// «Готово» без прокрутки на 700x580: успех, кнопка браузера, провал проверки,
-// Россия, Claude Desktop не подключился (короткая и самая длинная причина).
-const NO_SCROLL: [string, string, RegExp, boolean?][] = [
-  ["Windows, успех и «Включить»", "&platform=win", /Всё работает/, true],
-  ["macOS, успех и «Включить»", "", /Всё работает/, true],
-  ["Windows, браузер уже через мост", "&platform=win&wizbrowser=on", /Всё работает/],
-  ["Windows, чужой прокси", "&platform=win&wizbrowser=foreign", /Всё работает/],
-  ["Windows, «только в выбранных» после «Включить»", "&platform=win&wizbrowser=selected", /Всё работает/, true],
-  ["Windows, ошибка браузера", "&platform=win&wizbrowser=err", /Всё работает/, true],
-  ["проверка прокси не прошла", "&platform=win&wizfail", /проверка не прошла/],
-  ["прокси не принял пароль", "&platform=win&wizfail=auth", /проверка не прошла/],
-  ["Россия", "&platform=win&ru", /Почти готово/],
-  ["Windows, Claude Desktop не подключился", "&platform=win&claudeerr", /Почти готово/, true],
-  ["Windows, самая длинная причина Claude Desktop", "&platform=win&claudeerr=long", /Почти готово/, true],
-  ["macOS, Claude Desktop не подключился", "&claudeerr", /Почти готово/, true],
-  ["Windows, Claude Desktop не подключился и ошибка браузера", "&platform=win&claudeerr=long&wizbrowser=err", /Почти готово/, true],
-  // Самое тесное: терминал напрямую, причина Claude Desktop и отчёт в подвале, ошибка браузера.
-  ["Windows, терминал напрямую, Claude Desktop и ошибка браузера", "&platform=win&noenv&claudeerr=long&wizbrowser=err", /Почти готово/, true],
-  ["macOS, терминал напрямую, Claude Desktop и ошибка браузера", "&noenv&claudeerr=long&wizbrowser=err", /Почти готово/, true],
-  ["Windows, терминал напрямую и проверка не прошла", "&platform=win&noenv&wizfail=auth", /проверка не прошла/],
-];
-
-for (const [name, query, heading, click] of NO_SCROLL) {
-  test(`«Готово» без прокрутки на 700x580: ${name}`, async ({ page }) => {
-    await start(page, query);
-    await expect(page.getByRole("heading", { name: heading })).toBeVisible({ timeout: 15_000 });
-    await expect(page.getByText("Ищу причину…")).toHaveCount(0);
-    if (click) {
-      // После нажатия строка браузера меняется: итог или ошибка - тоже в одну строку.
-      await enableBtn(page).click();
-      await expect.poll(() => enables(page)).toHaveLength(1);
-      await expect(page.locator("main svg.animate-spin")).toHaveCount(0);
-    }
-    const m = await page.evaluate(() => {
-      const main = document.querySelector("main")!;
-      return { sh: main.scrollHeight, ch: main.clientHeight };
-    });
-    expect(m.ch).toBeGreaterThan(400);
-    expect(m.sh).toBe(m.ch);
-  });
-}
 
 test("«Включить снова»: «Отмена» на шаге прокси возвращает в отключённую программу, ничего не меняя", async ({ page }) => {
   const errors = collectErrors(page);
@@ -248,16 +193,18 @@ test("«Включить снова», затем ссылка на куплен
   await expect(page.getByRole("button", { name: "Отмена", exact: true })).toHaveCount(0);
 });
 
-test("отключили и включили снова: «Готово» спрашивает про браузер, а не включает сам", async ({ page }) => {
+test("отключили и включили снова: браузер спрашивают, а не включают сами", async ({ page }) => {
   await page.setViewportSize({ width: 700, height: 580 });
   await page.goto("/mock.html?still&platform=win&off");
   await page.getByRole("region", { name: "Clod Helper отключён" }).getByRole("button", { name: "Включить снова" }).click({ timeout: 20_000 });
   await page.getByRole("button", { name: "Дальше" }).click();
-  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 15_000 });
-  await expect(page.getByText("Сайты claude.ai и chatgpt.com в браузере")).toBeVisible();
+  await expect(row(page)).toContainText("claude.ai и chatgpt.com пойдут через прокси", { timeout: 15_000 });
+  await expect(browserSwitch(page)).toHaveAttribute("aria-checked", "false");
   expect(await enables(page)).toEqual([]);
+  await browserSwitch(page).click();
   await enableBtn(page).click();
-  await expect(page.getByText("Браузер: claude.ai и chatgpt.com идут через мост", { exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: /Всё работает|Почти готово/ })).toBeVisible({ timeout: 15_000 });
+  expect(await enables(page)).toEqual(["all"]);
   // Мастер прошли - «Отмены» больше нет: программа включена.
   await page.getByRole("button", { name: "Открыть Clod Helper" }).click();
   await expect(page.getByRole("region", { name: "Clod Helper отключён" })).toHaveCount(0);

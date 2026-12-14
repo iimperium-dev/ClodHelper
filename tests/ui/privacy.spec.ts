@@ -33,7 +33,8 @@ test("мастер: три переключателя включены и зап
   await page.goto("/mock.html?still&fresh&platform=win");
   await page.getByLabel("Строка прокси").fill("185.68.187.138:8000:user:pass");
   await page.getByRole("button", { name: "Дальше" }).click();
-  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 10_000 });
+  await page.getByRole("button", { name: "Пропустить" }).click({ timeout: 10_000 });
+  await expect(page.getByRole("heading", { name: "Clod Helper готов" })).toBeVisible({ timeout: 10_000 });
   for (const n of ["Обновлять автоматически", "Отправлять отчёты об ошибках", "Отправлять анонимную статистику"]) {
     await expect(page.getByRole("switch", { name: n })).toHaveAttribute("aria-checked", "true");
   }
@@ -167,7 +168,8 @@ test("мастер на 700x580: все три переключателя и к�
   await page.goto("/mock.html?still&fresh&platform=win");
   await page.getByLabel("Строка прокси").fill("185.68.187.138:8000:user:pass");
   await page.getByRole("button", { name: "Дальше" }).click();
-  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 10_000 });
+  await page.getByRole("button", { name: "Пропустить" }).click({ timeout: 10_000 });
+  await expect(page.getByRole("heading", { name: "Clod Helper готов" })).toBeVisible({ timeout: 10_000 });
   for (const n of ["Обновлять автоматически", "Отправлять отчёты об ошибках", "Отправлять анонимную статистику"]) {
     await expect(page.getByRole("switch", { name: n })).toBeInViewport({ ratio: 1 });
   }
@@ -206,14 +208,16 @@ type N = { __noticeSeen: () => boolean; __privacyWrites: { key: string; on: bool
 const noticeSeen = (page: Page) => page.evaluate(() => (window as unknown as N).__noticeSeen());
 const writes = (page: Page) => page.evaluate(() => (window as unknown as N).__privacyWrites);
 
-test("мастер: первый шаг не пишет переключатели, «Готово» пишет их и ставит флаг", async ({ page }) => {
+test("мастер: первые шаги не пишут переключатели, «Готово» пишет их и ставит флаг", async ({ page }) => {
   await page.goto("/mock.html?still&fresh&platform=win&wizslow");
   await page.getByLabel("Строка прокси").fill("185.68.187.138:8000:user:pass");
   await page.getByRole("button", { name: "Дальше" }).click();
-  await expect(page.getByRole("heading", { name: "Настраиваю всё сам" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Что пустить через прокси" })).toBeVisible();
+  await expect(page.getByText("Настраиваю Clod Helper…")).toBeVisible();
   expect(await writes(page)).toEqual([]);
   expect(await noticeSeen(page)).toBe(false);
-  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 15_000 });
+  await page.getByRole("button", { name: "Пропустить" }).click({ timeout: 10_000 });
+  await expect(page.getByRole("heading", { name: "Clod Helper готов" })).toBeVisible({ timeout: 15_000 });
   await expect.poll(() => noticeSeen(page)).toBe(true);
   expect((await writes(page)).map((w) => w.key).sort()).toEqual(["auto_update", "crash_reports", "usage_stats"]);
   // Выбор человека пишется при каждом щелчке.
@@ -317,7 +321,8 @@ test("скрытое окно: «Готово» мастера ничего не
   await page.goto("/mock.html?still&fresh&platform=win");
   await page.getByLabel("Строка прокси").fill("185.68.187.138:8000:user:pass");
   await page.getByRole("button", { name: "Дальше" }).click();
-  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 15_000 });
+  await page.getByRole("button", { name: "Пропустить" }).click({ timeout: 10_000 });
+  await expect(page.getByRole("heading", { name: "Clod Helper готов" })).toBeVisible({ timeout: 15_000 });
   await page.waitForTimeout(2500);
   expect(await writes(page)).toEqual([]);
   expect(await noticeSeen(page)).toBe(false);
@@ -330,7 +335,8 @@ test("мастер не перезаписывает выбор, который 
   await page.goto("/mock.html?still&fresh&statsoff&platform=win");
   await page.getByLabel("Строка прокси").fill("185.68.187.138:8000:user:pass");
   await page.getByRole("button", { name: "Дальше" }).click();
-  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 15_000 });
+  await page.getByRole("button", { name: "Пропустить" }).click({ timeout: 10_000 });
+  await expect(page.getByRole("heading", { name: "Clod Helper готов" })).toBeVisible({ timeout: 15_000 });
   await expect(page.getByRole("switch", { name: "Отправлять анонимную статистику" })).toHaveAttribute("aria-checked", "false");
   await page.waitForTimeout(1800);
   expect(await writes(page)).toEqual([]);

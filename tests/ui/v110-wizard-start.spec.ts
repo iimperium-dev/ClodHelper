@@ -6,14 +6,15 @@ import {
   parseProxyList,
   type ParsedProxy,
 } from "../../src/lib/proxyParse";
-import { backupUrls, withBackups } from "../../src/lib/wizardProxy";
+import { QUICK_UNKNOWN, backupUrls, withBackups } from "../../src/lib/wizardProxy";
 
 /*
   Первый шаг мастера «Вставьте прокси» (1.1.0).
   Разбор строки прокси - чистые тесты парсера (в поле ввода WebView меняет
   переводы строк на пробелы, поэтому каждый список проверяется в обоих видах).
   Быстрая проверка на стенде: ?pcheck=auth|refused|denied|timeout|protocol|other|socks|socksauth -
-  причина сбоя (см. mock.html), window.__checked - адреса проверок,
+  причина сбоя (см. mock.html): одна причина и один совет, «Проверить снова» и
+  «Всё равно дальше». window.__checked - адреса проверок,
   window.__wizInstalls - с чем запустилась установка, window.__poolWrites - записи пула.
 */
 
@@ -249,21 +250,35 @@ async function openWizard(page: Page, query = "") {
 
 const read = <T,>(page: Page, key: string) => page.evaluate((k) => (window as unknown as Record<string, T>)[k], key);
 const PROXY = "185.68.187.138:8000:user:pass";
-const NOT_SCARY = "Быстрая проверка не ответила - не страшно, настоящая будет на следующем шаге";
+const NOT_SCARY = QUICK_UNKNOWN;
 
-for (const [kind, text] of [
-  ["auth", "Прокси не принял логин или пароль"],
-  ["refused", "Сервер не отвечает - проверьте адрес и порт"],
-  ["denied", "Прокси отказал в доступе - проверьте оплату и список разрешённых IP"],
-  ["timeout", "Прокси не ответил за 10 секунд. Проверьте адрес или попробуйте позже"],
+/** «Дальше» на первом шаге привела на шаг выбора: установка уже запущена с этим адресом. */
+async function installedWith(page: Page, url: string) {
+  await expect(page.getByRole("heading", { name: "Что пустить через прокси" })).toBeVisible({ timeout: 10_000 });
+  await expect.poll(() => read<string[]>(page, "__wizInstalls")).toEqual([url]);
+}
+
+/** Шаг выбора - «Пропустить», ничего не включая. */
+async function skipToDone(page: Page, heading = "Clod Helper готов") {
+  await page.getByRole("button", { name: "Пропустить" }).click({ timeout: 10_000 });
+  await expect(page.getByRole("heading", { name: heading })).toBeVisible({ timeout: 10_000 });
+}
+
+for (const [kind, reason, hint] of [
+  ["auth", "Прокси не принял логин или пароль", "Сверьте их со строкой от продавца"],
+  ["refused", "Сервер не отвечает", "Проверьте адрес и порт"],
+  ["denied", "Прокси отказал в доступе", "Проверьте оплату и список разрешённых IP"],
+  ["timeout", "Прокси не ответил за 10 секунд", "Проверьте адрес или попробуйте позже"],
 ] as const) {
-  test(`мастер: быстрая проверка называет причину (${kind}), «Дальше» доступна`, async ({ page }) => {
+  test(`мастер: быстрая проверка называет причину и совет (${kind}), «Всё равно дальше» доступна`, async ({ page }) => {
     const errors = collectErrors(page);
     await openWizard(page, `&pcheck=${kind}`);
     await page.getByLabel("Строка прокси").fill(PROXY);
-    await expect(page.getByText(text, { exact: true })).toBeVisible();
+    await expect(page.getByText(reason, { exact: true })).toBeVisible();
+    await expect(page.getByText(hint, { exact: true })).toBeVisible();
     await expect(page.getByText(NOT_SCARY)).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "Дальше" })).toBeEnabled();
+    await expect(page.getByRole("button", { name: "Проверить снова" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Всё равно дальше" })).toBeEnabled();
     // Такую причину SOCKS5 не исправит - его не пробуем.
     expect(await read<string[]>(page, "__checked")).toEqual(["http://user:pass@185.68.187.138:8000"]);
     expect(errors).toEqual([]);
@@ -288,8 +303,7 @@ test("мастер: схемы нет, по HTTP не вышло - тихо пр
     "socks5://user:pass@185.68.187.138:8000",
   ]);
   await page.getByRole("button", { name: "Дальше" }).click();
-  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 10_000 });
-  expect(await read<string[]>(page, "__wizInstalls")).toEqual(["socks5://user:pass@185.68.187.138:8000"]);
+  await installedWith(page, "socks5://user:pass@185.68.187.138:8000");
   expect(errors).toEqual([]);
 });
 
@@ -299,8 +313,7 @@ test("мастер: «Дальше» сразу после вставки - жд
   await page.getByLabel("Строка прокси").fill(PROXY);
   // Не ждём «Finland»: человек нажал «Дальше», пока проверка ещё не началась.
   await page.getByRole("button", { name: "Дальше" }).click();
-  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 10_000 });
-  expect(await read<string[]>(page, "__wizInstalls")).toEqual(["socks5://user:pass@185.68.187.138:8000"]);
+  await installedWith(page, "socks5://user:pass@185.68.187.138:8000");
   expect(errors).toEqual([]);
 });
 
@@ -308,16 +321,16 @@ test("мастер: «Дальше» со схемой в строке - про�
   await openWizard(page, "&pcheck=socks");
   await page.getByLabel("Строка прокси").fill("http://user:pass@185.68.187.138:8000");
   await page.getByRole("button", { name: "Дальше" }).click();
-  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 10_000 });
-  expect(await read<string[]>(page, "__wizInstalls")).toEqual(["http://user:pass@185.68.187.138:8000"]);
+  await installedWith(page, "http://user:pass@185.68.187.138:8000");
 });
 
 test("мастер: ни HTTP, ни SOCKS5 не ответили - не «не страшно», а про порт", async ({ page }) => {
   await openWizard(page, "&pcheck=protocol");
   await page.getByLabel("Строка прокси").fill(PROXY);
-  await expect(page.getByText("На этом порту не отвечает ни HTTP-, ни SOCKS5-прокси - проверьте порт")).toBeVisible();
+  await expect(page.getByText("На этом порту не отвечает ни HTTP-, ни SOCKS5-прокси", { exact: true })).toBeVisible();
+  await expect(page.getByText("Проверьте порт", { exact: true })).toBeVisible();
   await expect(page.getByText(NOT_SCARY)).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Дальше" })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "Всё равно дальше" })).toBeEnabled();
 });
 
 test("мастер: вернулись с установки - в поле исходная строка, SOCKS5 и запасные на месте", async ({ page }) => {
@@ -327,6 +340,7 @@ test("мастер: вернулись с установки - в поле ис�
   await expect(page.getByText("Определил: это SOCKS5-прокси")).toBeVisible();
   await page.getByRole("checkbox", { name: /Добавить второй как запасной/ }).uncheck();
   await page.getByRole("button", { name: "Дальше" }).click();
+  await skipToDone(page, "Мост установлен, но проверка не прошла");
   await page.getByRole("button", { name: "Другой прокси" }).click();
   await expect(page.getByLabel("Строка прокси")).toHaveValue(raw);
   await expect(page.getByText("Определил: это SOCKS5-прокси")).toBeVisible();
@@ -337,15 +351,15 @@ test("мастер: SOCKS5 не принял пароль - так и пишет
   await openWizard(page, "&pcheck=socksauth");
   await page.getByLabel("Строка прокси").fill(PROXY);
   await expect(page.getByText("Это SOCKS5-прокси, но он не принял логин или пароль")).toBeVisible();
-  await page.getByRole("button", { name: "Дальше" }).click();
-  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 10_000 });
-  expect(await read<string[]>(page, "__wizInstalls")).toEqual(["socks5://user:pass@185.68.187.138:8000"]);
+  await page.getByRole("button", { name: "Всё равно дальше" }).click();
+  await installedWith(page, "socks5://user:pass@185.68.187.138:8000");
 });
 
 test("мастер: схема указана - SOCKS5 не подставляет, пишет про протокол", async ({ page }) => {
   await openWizard(page, "&pcheck=socks");
   await page.getByLabel("Строка прокси").fill(`http://user:pass@185.68.187.138:8000`);
-  await expect(page.getByText("Прокси отвечает по другому протоколу - проверьте, HTTP это или SOCKS5")).toBeVisible();
+  await expect(page.getByText("Прокси отвечает по другому протоколу", { exact: true })).toBeVisible();
+  await expect(page.getByText("Проверьте, HTTP это или SOCKS5", { exact: true })).toBeVisible();
   expect(await read<string[]>(page, "__checked")).toEqual(["http://user:pass@185.68.187.138:8000"]);
   await expect(page.getByText("Определил: это SOCKS5-прокси")).toHaveCount(0);
 });
@@ -363,8 +377,8 @@ test("мастер: список - первый основной, остальн
   await expect(backups).toBeChecked();
   await expect(page.getByText("1.2.3.5:8000, 1.2.3.6:8000")).toBeVisible();
   await page.getByRole("button", { name: "Дальше" }).click();
-  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 10_000 });
-  expect(await read<string[]>(page, "__wizInstalls")).toEqual(["http://user:pass@185.68.187.138:8000"]);
+  await installedWith(page, "http://user:pass@185.68.187.138:8000");
+  await skipToDone(page);
   const writes = await read<string[][]>(page, "__poolWrites");
   expect(writes.at(-1)).toEqual(expect.arrayContaining(["http://u2:p2@1.2.3.5:8000", "http://u3:p3@1.2.3.6:8000"]));
   expect(writes.at(-1)!.length).toBeLessThanOrEqual(5);
@@ -377,7 +391,7 @@ test("мастер: галочку «запасные» сняли - пул не
   const backups = page.getByRole("checkbox", { name: /Добавить второй как запасной/ });
   await backups.uncheck();
   await page.getByRole("button", { name: "Дальше" }).click();
-  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 10_000 });
+  await skipToDone(page);
   expect(await read<string[][] | undefined>(page, "__poolWrites")).toBeUndefined();
 });
 

@@ -70,11 +70,8 @@ test("отключить: подтверждение, итог по частям
   await expect(result.getByText(/В Telegram выключите прокси/)).toBeVisible();
   await expect(result.getByText("Ярлыки с «(proxy)» в названии без программы не работают, их можно удалить")).toBeVisible();
   await expect(result.getByText("Программу можно удалить обычным способом")).toBeVisible();
-  // Мастер возвращает не всё - сказано честно. Браузер он сам не включает, а спрашивает на «Готово».
-  await expect(result.getByText("«Включить снова» откроет мастер: он вернёт мост, терминал и Claude Desktop")).toBeVisible();
-  await expect(
-    result.getByText("Сайты в браузере мастер сам не включает: в конце спросит, и «Включить» вернёт режим, выбранный в «Сайтах»"),
-  ).toBeVisible();
+  // Мастер возвращает не всё - сказано честно: что пустить через прокси, человек выбирает сам.
+  await expect(result.getByText("«Включить снова» откроет мастер: он вернёт мост, а что пустить через прокси, выберете сами")).toBeVisible();
   await expect(result.getByText("Открытие при входе мастер не включает: оно в «Настройках»")).toBeVisible();
   // Политик браузеров не было - и про «Всегда через мост» ни слова.
   await expect(result.getByText(/Всегда через мост/)).toHaveCount(0);
@@ -203,8 +200,7 @@ test("уже отключена: полоса и «Включить снова»
   await expect(card(page).getByText("Ничего не меняет в системе, мост не запускается")).toBeVisible();
   await expect(card(page).getByText("Программу можно удалить обычным способом")).toBeVisible();
   await expect(card(page).getByText("Ярлыки с «(proxy)» в названии без программы не работают, их можно удалить")).toBeVisible();
-  await expect(card(page).getByText("«Включить снова» откроет мастер: он вернёт мост, терминал и Claude Desktop")).toBeVisible();
-  await expect(card(page).getByText(/Сайты в браузере мастер сам не включает: в конце спросит/)).toBeVisible();
+  await expect(card(page).getByText("«Включить снова» откроет мастер: он вернёт мост, а что пустить через прокси, выберете сами")).toBeVisible();
   await expect(card(page).getByText("Открытие при входе мастер не включает: оно в «Настройках»")).toBeVisible();
 
   await banner(page).getByRole("button", { name: "Включить снова" }).click();
@@ -212,7 +208,8 @@ test("уже отключена: полоса и «Включить снова»
   const input = page.getByLabel("Строка прокси");
   await expect(input).toHaveValue("http://u:p@185.68.187.138:8000");
   await page.getByRole("button", { name: "Дальше" }).click();
-  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 10_000 });
+  await page.getByRole("button", { name: "Пропустить" }).click({ timeout: 10_000 });
+  await expect(page.getByRole("button", { name: "Открыть Clod Helper" })).toBeVisible({ timeout: 10_000 });
   await page.getByRole("button", { name: "Открыть Clod Helper" }).click();
 
   // Установка запустила мост - отметка снята, полосы нет.

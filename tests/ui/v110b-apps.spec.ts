@@ -105,24 +105,15 @@ test("«Обзор» и «Прокси»: сохранённый за прокс
   expect(errors).toEqual([]);
 });
 
-test("мастер: Codex стоит - строка «Уже есть» рядом с Claude Desktop", async ({ page }) => {
+test("мастер: на шаге выбора - только стоящие программы (Codex есть, Claude Desktop нет)", async ({ page }) => {
+  await page.setViewportSize({ width: 700, height: 580 });
   await page.goto("/mock.html?still&fresh&platform=win&noclaude");
   await page.getByLabel("Строка прокси").fill("185.68.187.138:8000:user:pass", { timeout: 20_000 });
   await page.getByRole("button", { name: "Дальше" }).click();
-  await expect(page.getByRole("heading", { name: "Claude Desktop и Codex" })).toBeVisible({ timeout: 15_000 });
-  await expect(page.locator("[data-app=codex]").getByText("Уже есть")).toBeVisible();
-  await expect(page.locator("[data-app=claude]").getByRole("button", { name: "Установить" })).toBeVisible();
-});
-
-test("мастер: Codex нет - на шаге только Claude Desktop", async ({ page }) => {
-  await page.setViewportSize({ width: 700, height: 580 });
-  await page.goto("/mock.html?still&fresh&platform=win&noclaude&nocodex");
-  await page.getByLabel("Строка прокси").fill("185.68.187.138:8000:user:pass", { timeout: 20_000 });
-  await page.getByRole("button", { name: "Дальше" }).click();
-  await expect(page.getByRole("heading", { name: "Поставьте Claude Desktop" })).toBeVisible({ timeout: 15_000 });
-  await expect(page.getByText("«Установить» откроет Microsoft Store. Мастер сам заметит установку и подключит Claude Desktop к мосту.")).toBeVisible();
-  await expect(page.locator("[data-app]")).toHaveCount(1);
-  await expect(page.locator("[data-app=codex]")).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Что пустить через прокси" })).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator('[data-choice="codex"]')).toBeVisible({ timeout: 10_000 });
+  await expect(page.locator('[data-choice="claude-desktop"]')).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Установить" })).toHaveCount(0);
   await page.evaluate(() => document.fonts.ready);
-  if (SHOTS) await page.screenshot({ path: `${SHOTS}/wizard-apps-claude-only.png` });
+  if (SHOTS) await page.screenshot({ path: `${SHOTS}/wizard-choose-no-claude.png` });
 });
