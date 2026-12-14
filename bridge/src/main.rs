@@ -2089,6 +2089,44 @@ fn pac_js_with(state: &State, all: bool, fallback: &str) -> String {
     )
 }
 
+/// Запрос к самому мосту пришёл по адресу этого компьютера, а не по чужому
+/// имени. Защита от перепривязки DNS: имя страницы evil.example вдруг
+/// указывает на 127.0.0.1, и её скрипт шлёт «GET /hosts» с
+/// «Host: evil.example:8887» - без проверки он прочёл бы адреса сайтов,
+/// список из PAC и ошибки моста. Подделать Host браузер странице не даёт,
+/// поэтому сверяем только имя: порт может отличаться при пробросе порта.
+/// Без Host пишут не браузеры (HTTP/1.0, свои проверки) - таких пускаем.
+/// CONNECT и запросы с полным адресом сюда не попадают: там Host - сайт.
+fn local_host_allowed(head: &[u8]) -> bool {
+    let end = find_head_end(head).unwrap_or(head.len());
+    String::from_utf8_lossy(&head[..end])
+        .split('\n')
+        .skip(1)
+        .filter_map(|line| line.trim_end_matches('\r').split_once(':'))
+        .filter(|(name, _)| name.trim().eq_ignore_ascii_case("host"))
+        .all(|(_, value)| is_loopback_authority(value.trim()))
+}
+
+/// «127.0.0.1:8887», «localhost», «[::1]:8887» - адрес этого компьютера.
+fn is_loopback_authority(value: &str) -> bool {
+    let value = value.to_ascii_lowercase();
+    let digits = |p: &str| p.bytes().all(|b| b.is_ascii_digit());
+    let host = if let Some(rest) = value.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((h, tail)) if tail.is_empty() || tail.strip_prefix(':').is_some_and(digits) => h,
+            _ => return false,
+        }
+    } else {
+        match value.rsplit_once(':') {
+            Some((h, port)) if digits(port) => h,
+            Some(_) => return false,
+            None => value.as_str(),
+        }
+    };
+    let host = host.trim_end_matches('.');
+    host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 async fn serve_local(client: &mut TcpStream, path: &str, state: &State) {
     let (path, query) = path.split_once('?').unwrap_or((path, ""));
     if path == "/proxy.pac" && state.routing_policy == RoutingPolicy::Sites {
@@ -2096,9 +2134,12 @@ async fn serve_local(client: &mut TcpStream, path: &str, state: &State) {
         let body = pac_js_with(state, all, &pac_fallback(query));
         // no-store: таблица сайтов меняется на лету, а WinINET и браузеры
         // охотно кэшируют PAC (свежесть дополнительно форсирует ?v= в адресе).
+        // nosniff: чужая страница не подключит PAC как <script> и не прочтёт
+        // список сайтов из его переменных. Сам PAC браузеры и Windows читают
+        // как прежде - этот заголовок их не касается.
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nCache-Control: no-store\r\n\
-             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+             X-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len(),
         );
         let _ = client.write_all(resp.as_bytes()).await;
@@ -2225,6 +2266,15 @@ async fn handle(mut client: TcpStream, state: Arc<State>, sem: Arc<Semaphore>) {
     // Запрос к самому мосту (healthz/stats) - метрики НЕ трогаем: поллинг
     // дашборда раз в 5с иначе рисует тысячи фантомных «соединений» за ночь.
     if let Some(path) = req.local_path {
+        if !local_host_allowed(&head) {
+            // Не log_err: такие запросы шлёт чужая страница, и ими нельзя
+            // засорять «последние ошибки» в программе.
+            state.log("запрос к мосту с чужим Host - отказ");
+            let _ = client
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            return;
+        }
         serve_local(&mut client, &path, &state).await;
         return;
     }
@@ -4127,12 +4177,12 @@ mod tests {
         let mut st = test_state(RoutingPolicy::Sites, Vec::new());
         st.seen = Some(Mutex::new(std::collections::HashMap::new()));
         note_host(&st, "seen.invalid", false, None);
-        let out = single_request(Arc::new(st), "GET /hosts?since=0 HTTP/1.1\r\nHost: x\r\n\r\n".into()).await;
+        let out = single_request(Arc::new(st), "GET /hosts?since=0 HTTP/1.1\r\nHost: 127.0.0.1:8887\r\n\r\n".into()).await;
         let text = String::from_utf8_lossy(&out);
         assert!(text.starts_with("HTTP/1.1 200"), "{text}");
         assert!(text.contains("seen.invalid"));
         let plain = test_state(RoutingPolicy::Rules, Vec::new());
-        let out = single_request(Arc::new(plain), "GET /hosts HTTP/1.1\r\nHost: x\r\n\r\n".into()).await;
+        let out = single_request(Arc::new(plain), "GET /hosts HTTP/1.1\r\nHost: 127.0.0.1:8887\r\n\r\n".into()).await;
         assert!(String::from_utf8_lossy(&out).starts_with("HTTP/1.1 404"));
     }
 
@@ -4245,7 +4295,7 @@ mod tests {
         st.seen = Some(Mutex::new(std::collections::HashMap::new()));
         note_host(&st, "old.invalid", false, None);
         let st = Arc::new(st);
-        let out = single_request(st.clone(), "GET /hosts?reset=1&since=0 HTTP/1.1\r\nHost: x\r\n\r\n".into()).await;
+        let out = single_request(st.clone(), "GET /hosts?reset=1&since=0 HTTP/1.1\r\nHost: 127.0.0.1:8887\r\n\r\n".into()).await;
         assert!(!String::from_utf8_lossy(&out).contains("old.invalid"));
         assert!(st.seen.as_ref().unwrap().lock().unwrap().is_empty());
     }
@@ -4294,7 +4344,7 @@ mod tests {
     async fn pac_endpoint_uses_fallback() {
         let st = sites_state(RoutingPolicy::Sites, r#"{"sites":[{"domains":["yt.invalid"]}]}"#);
         let out =
-            single_request(Arc::new(st), "GET /proxy.pac?v=3&fb=socks:127.0.0.1:988 HTTP/1.1\r\nHost: x\r\n\r\n".into()).await;
+            single_request(Arc::new(st), "GET /proxy.pac?v=3&fb=socks:127.0.0.1:988 HTTP/1.1\r\nHost: 127.0.0.1:8887\r\n\r\n".into()).await;
         let text = String::from_utf8_lossy(&out);
         assert!(text.contains("return \"SOCKS5 127.0.0.1:988; SOCKS 127.0.0.1:988\";"), "{text}");
     }
@@ -4302,12 +4352,12 @@ mod tests {
     #[tokio::test]
     async fn pac_endpoint_only_on_sites_listener() {
         let st = sites_state(RoutingPolicy::Sites, r#"{"sites":[{"domains":["yt.invalid"]}]}"#);
-        let out = single_request(Arc::new(st), "GET /proxy.pac?v=3 HTTP/1.1\r\nHost: x\r\n\r\n".into()).await;
+        let out = single_request(Arc::new(st), "GET /proxy.pac?v=3 HTTP/1.1\r\nHost: 127.0.0.1:8887\r\n\r\n".into()).await;
         let text = String::from_utf8_lossy(&out);
         assert!(text.starts_with("HTTP/1.1 200"), "{text}");
         assert!(text.contains("application/x-ns-proxy-autoconfig") && text.contains("yt.invalid"));
         let plain = test_state(RoutingPolicy::Rules, Vec::new());
-        let out = single_request(Arc::new(plain), "GET /proxy.pac HTTP/1.1\r\nHost: x\r\n\r\n".into()).await;
+        let out = single_request(Arc::new(plain), "GET /proxy.pac HTTP/1.1\r\nHost: 127.0.0.1:8887\r\n\r\n".into()).await;
         assert!(String::from_utf8_lossy(&out).starts_with("HTTP/1.1 404"));
     }
 
@@ -4398,6 +4448,62 @@ mod tests {
             assert_eq!(accepted.load(Ordering::Relaxed), 1, "{request}");
             assert_eq!(st.via_direct.load(Ordering::Relaxed), 0, "{request}");
         }
+    }
+
+    #[test]
+    fn loopback_authority_is_strict() {
+        for ok in ["127.0.0.1:8887", "127.0.0.1", "localhost:8890", "LocalHost", "localhost.", "[::1]:8887", "[::1]", "127.0.0.2:8887"] {
+            assert!(is_loopback_authority(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "evil.example:8887",
+            "127.0.0.1.evil.example",
+            "localhost.evil.example:8887",
+            "evil.localhost:8887",
+            "[::1]x",
+            "[::1]:x",
+            "localhost:abc",
+            "0.0.0.0:8887",
+            "192.168.1.5:8887",
+            "::1",
+            "[2607:6bc0::1]:8887",
+        ] {
+            assert!(!is_loopback_authority(bad), "{bad}");
+        }
+        assert!(local_host_allowed(b"GET /healthz HTTP/1.1\r\n\r\n"), "без Host");
+        assert!(local_host_allowed(b"GET /healthz HTTP/1.1\r\nhOsT:  localhost:8887 \r\nX-Host: evil.example\r\n\r\n"));
+        assert!(local_host_allowed(b"POST /x HTTP/1.1\r\nHost: localhost\r\n\r\nHost: evil.example"), "после пустой строки - тело");
+        assert!(!local_host_allowed(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nHost: evil.example\r\n\r\n"));
+    }
+
+    /// Перепривязка DNS: страница чужого сайта, имя которого вдруг указало на
+    /// 127.0.0.1, не читает ни состояние моста, ни адреса сайтов, ни PAC.
+    /// Программа, расширение браузера и Windows (адрес 127.0.0.1) - читают.
+    #[tokio::test]
+    async fn local_endpoints_answer_only_to_loopback_host() {
+        let mut st = sites_state(RoutingPolicy::Sites, r#"{"sites":[{"domains":["yt.invalid"]}]}"#);
+        st.seen = Some(Mutex::new(std::collections::HashMap::new()));
+        note_host(&st, "seen.invalid", false, None);
+        let st = Arc::new(st);
+        for path in ["/healthz", "/hosts?since=0", "/proxy.pac", "/nope"] {
+            for host in ["evil.example:8887", "evil.example", "127.0.0.1.evil.example:8887", "localhost.evil.example", ""] {
+                let out = single_request(st.clone(), format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n")).await;
+                let text = String::from_utf8_lossy(&out);
+                assert!(text.starts_with("HTTP/1.1 403"), "{path} {host}: {text}");
+                assert!(!text.contains("yt.invalid") && !text.contains("seen.invalid") && !text.contains("clod-bridge"));
+            }
+        }
+        for host in ["127.0.0.1:8887", "localhost:8887", "LOCALHOST", "127.0.0.1", "[::1]:8887"] {
+            let out = single_request(st.clone(), format!("GET /hosts?since=0 HTTP/1.1\r\nHost: {host}\r\n\r\n")).await;
+            let text = String::from_utf8_lossy(&out);
+            assert!(text.starts_with("HTTP/1.1 200") && text.contains("seen.invalid"), "{host}: {text}");
+        }
+        let out = single_request(st.clone(), "GET /healthz HTTP/1.0\r\n\r\n".into()).await;
+        assert!(out.starts_with(b"HTTP/1.1 200"), "без Host пишут не браузеры");
+        let pac = single_request(st.clone(), "GET /proxy.pac HTTP/1.1\r\nHost: 127.0.0.1:8887\r\n\r\n".into()).await;
+        let pac = String::from_utf8_lossy(&pac);
+        assert!(pac.starts_with("HTTP/1.1 200") && pac.contains("X-Content-Type-Options: nosniff\r\n"), "{pac}");
     }
 
     #[test]
