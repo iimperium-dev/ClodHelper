@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import {
   BARE_HOST_HINT,
   isParseReject,
@@ -6,11 +6,15 @@ import {
   parseProxyList,
   type ParsedProxy,
 } from "../../src/lib/proxyParse";
+import { backupUrls, withBackups } from "../../src/lib/wizardProxy";
 
 /*
   Первый шаг мастера «Вставьте прокси» (1.1.0).
   Разбор строки прокси - чистые тесты парсера (в поле ввода WebView меняет
   переводы строк на пробелы, поэтому каждый список проверяется в обоих видах).
+  Быстрая проверка на стенде: ?pcheck=auth|refused|timeout|protocol|other|socks|socksauth -
+  причина сбоя (см. mock.html), window.__checked - адреса проверок,
+  window.__wizInstalls - с чем запустилась установка, window.__poolWrites - записи пула.
 */
 
 function one(raw: string): ParsedProxy {
@@ -147,4 +151,164 @@ test.describe("разбор строки прокси", () => {
   test("экранированный пароль в URL не экранируется второй раз", () => {
     expect(one("http://u:p%40ss@1.2.3.4:8000")).toMatchObject({ password: "p@ss", url: "http://u:p%40ss@1.2.3.4:8000" });
   });
+
+  test("запасные: до 4, без того же сервера другим протоколом, SOCKS5 - как у основного", () => {
+    const list = (raw: string) => {
+      const p = one(raw);
+      return { first: p, rest: p.rest ?? [] };
+    };
+    const six = list(Array.from({ length: 6 }, (_, i) => `1.2.3.${i + 4}:8000:u:p`).join(" "));
+    expect(backupUrls(six.first, six.rest, false)).toEqual([
+      "http://u:p@1.2.3.5:8000",
+      "http://u:p@1.2.3.6:8000",
+      "http://u:p@1.2.3.7:8000",
+      "http://u:p@1.2.3.8:8000",
+    ]);
+    const variants = list("HTTP: 1.2.3.4:8000:u:p\nSOCKS5: 1.2.3.4:1080:u:p");
+    expect(backupUrls(variants.first, variants.rest, false)).toEqual([]);
+    // Шлюз с разными портами (разные выходные IP) - настоящие запасные.
+    const gate = list("gate.example.com:10001:u:p\ngate.example.com:10002:u:p");
+    expect(backupUrls(gate.first, gate.rest, false)).toEqual(["http://u:p@gate.example.com:10002"]);
+    const socks = list("1.2.3.4:1080:u:p 1.2.3.5:1080:u:p https://u:p@1.2.3.6:443");
+    expect(backupUrls(socks.first, socks.rest, true)).toEqual(["socks5://u:p@1.2.3.5:1080", "https://u:p@1.2.3.6:443"]);
+
+    const b = ["http://u:p@1.2.3.5:8000", "http://u:p@1.2.3.6:8000", "http://u:p@1.2.3.7:8000", "http://u:p@1.2.3.8:8000"];
+    expect(withBackups(["http://u:p@1.2.3.4:8000"], b)).toEqual(["http://u:p@1.2.3.4:8000", ...b]);
+    expect(withBackups(["http://a:b@1.2.3.4:8000", "http://a:b@1.2.3.5:8000", "http://a:b@9.9.9.9:80"], b)).toEqual([
+      "http://a:b@1.2.3.4:8000",
+      "http://a:b@1.2.3.5:8000",
+      "http://a:b@9.9.9.9:80",
+      "http://u:p@1.2.3.6:8000",
+      "http://u:p@1.2.3.7:8000",
+    ]);
+  });
+});
+
+// ─── Мастер на стенде ─────────────────────────────────────────────
+
+function collectErrors(page: Page) {
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+  return errors;
+}
+
+async function openWizard(page: Page, query = "") {
+  await page.goto(`/mock.html?still&fresh&platform=win${query}`);
+  await expect(page.getByRole("heading", { name: "Вставьте прокси" })).toBeVisible({ timeout: 20_000 });
+}
+
+const read = <T,>(page: Page, key: string) => page.evaluate((k) => (window as unknown as Record<string, T>)[k], key);
+const PROXY = "185.68.187.138:8000:user:pass";
+const NOT_SCARY = "Быстрая проверка не ответила - не страшно, настоящая будет на следующем шаге";
+
+for (const [kind, text] of [
+  ["auth", "Прокси не принял логин или пароль"],
+  ["refused", "Сервер не отвечает - проверьте адрес и порт"],
+  ["timeout", "Прокси не ответил за 10 секунд. Проверьте адрес или попробуйте позже"],
+] as const) {
+  test(`мастер: быстрая проверка называет причину (${kind}), «Дальше» доступна`, async ({ page }) => {
+    const errors = collectErrors(page);
+    await openWizard(page, `&pcheck=${kind}`);
+    await page.getByLabel("Строка прокси").fill(PROXY);
+    await expect(page.getByText(text, { exact: true })).toBeVisible();
+    await expect(page.getByText(NOT_SCARY)).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Дальше" })).toBeEnabled();
+    // Такую причину SOCKS5 не исправит - его не пробуем.
+    expect(await read<string[]>(page, "__checked")).toEqual(["http://user:pass@185.68.187.138:8000"]);
+    expect(errors).toEqual([]);
+  });
+}
+
+test("мастер: причина неизвестна - «не страшно»", async ({ page }) => {
+  await openWizard(page, "&pcheck=other");
+  await page.getByLabel("Строка прокси").fill(PROXY);
+  await expect(page.getByText(NOT_SCARY)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Дальше" })).toBeEnabled();
+});
+
+test("мастер: схемы нет, по HTTP не вышло - тихо пробует SOCKS5 и настраивает его", async ({ page }) => {
+  const errors = collectErrors(page);
+  await openWizard(page, "&pcheck=socks");
+  await page.getByLabel("Строка прокси").fill(PROXY);
+  await expect(page.getByText("Finland")).toBeVisible();
+  await expect(page.getByText("Это SOCKS5-прокси, настроил")).toBeVisible();
+  expect(await read<string[]>(page, "__checked")).toEqual([
+    "http://user:pass@185.68.187.138:8000",
+    "socks5://user:pass@185.68.187.138:8000",
+  ]);
+  await page.getByRole("button", { name: "Дальше" }).click();
+  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 10_000 });
+  expect(await read<string[]>(page, "__wizInstalls")).toEqual(["socks5://user:pass@185.68.187.138:8000"]);
+  expect(errors).toEqual([]);
+});
+
+test("мастер: SOCKS5 не принял пароль - так и пишет, адрес socks5", async ({ page }) => {
+  await openWizard(page, "&pcheck=socksauth");
+  await page.getByLabel("Строка прокси").fill(PROXY);
+  await expect(page.getByText("Это SOCKS5-прокси, но он не принял логин или пароль")).toBeVisible();
+  await page.getByRole("button", { name: "Дальше" }).click();
+  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 10_000 });
+  expect(await read<string[]>(page, "__wizInstalls")).toEqual(["socks5://user:pass@185.68.187.138:8000"]);
+});
+
+test("мастер: схема указана - SOCKS5 не подставляет, пишет про протокол", async ({ page }) => {
+  await openWizard(page, "&pcheck=socks");
+  await page.getByLabel("Строка прокси").fill(`http://user:pass@185.68.187.138:8000`);
+  await expect(page.getByText("Прокси отвечает по другому протоколу - проверьте, HTTP это или SOCKS5")).toBeVisible();
+  expect(await read<string[]>(page, "__checked")).toEqual(["http://user:pass@185.68.187.138:8000"]);
+  await expect(page.getByText("Это SOCKS5-прокси, настроил")).toHaveCount(0);
+});
+
+test("мастер: список - первый основной, остальные запасными в пул после установки", async ({ page }) => {
+  const errors = collectErrors(page);
+  await openWizard(page);
+  // Поле ввода при вставке меняет переводы строк на пробелы.
+  await page.getByLabel("Строка прокси").fill(`${PROXY} 1.2.3.5:8000:u2:p2 1.2.3.6:8000:u3:p3`);
+  const result = page.locator("#wizard-proxy-result");
+  await expect(result.getByText("185.68.187.138")).toBeVisible();
+  await expect(result.getByText("user", { exact: true })).toBeVisible();
+  await expect(page.getByText("Формат неоднозначный")).toHaveCount(0);
+  const backups = page.getByRole("checkbox", { name: /Добавить остальные 2 как запасные/ });
+  await expect(backups).toBeChecked();
+  await expect(page.getByText("1.2.3.5:8000, 1.2.3.6:8000")).toBeVisible();
+  await page.getByRole("button", { name: "Дальше" }).click();
+  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 10_000 });
+  expect(await read<string[]>(page, "__wizInstalls")).toEqual(["http://user:pass@185.68.187.138:8000"]);
+  const writes = await read<string[][]>(page, "__poolWrites");
+  expect(writes.at(-1)).toEqual(expect.arrayContaining(["http://u2:p2@1.2.3.5:8000", "http://u3:p3@1.2.3.6:8000"]));
+  expect(writes.at(-1)!.length).toBeLessThanOrEqual(5);
+  expect(errors).toEqual([]);
+});
+
+test("мастер: галочку «запасные» сняли - пул не трогает", async ({ page }) => {
+  await openWizard(page);
+  await page.getByLabel("Строка прокси").fill(`${PROXY} 1.2.3.5:8000:u2:p2`);
+  const backups = page.getByRole("checkbox", { name: /Добавить второй как запасной/ });
+  await backups.uncheck();
+  await page.getByRole("button", { name: "Дальше" }).click();
+  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 10_000 });
+  expect(await read<string[][] | undefined>(page, "__poolWrites")).toBeUndefined();
+});
+
+test("мастер: две строки «ip:port» - два прокси, не логин с паролем", async ({ page }) => {
+  await openWizard(page);
+  await page.getByLabel("Строка прокси").fill("1.2.3.4:8000 1.2.3.5:8000");
+  const result = page.locator("#wizard-proxy-result");
+  await expect(result.getByText("1.2.3.4")).toBeVisible();
+  await expect(result.getByText("Логин")).toHaveCount(0);
+  await expect(page.getByText("Формат неоднозначный")).toHaveCount(0);
+  await expect(page.getByRole("checkbox", { name: /Добавить второй как запасной/ })).toBeChecked();
+});
+
+test("мастер: вставка списка из буфера (переводы строк поле меняет на пробелы)", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await openWizard(page);
+  await page.evaluate(() => navigator.clipboard.writeText("IP: 185.68.187.138\nПорт: 8000\nЛогин: user\nПароль: pass\n"));
+  const input = page.getByLabel("Строка прокси");
+  await input.focus();
+  await page.keyboard.press("Control+V");
+  await expect(input).toHaveValue("IP: 185.68.187.138 Порт: 8000 Логин: user Пароль: pass");
+  await expect(page.locator("#wizard-proxy-result").getByText("185.68.187.138")).toBeVisible();
+  await expect(page.getByText("Finland")).toBeVisible();
 });
