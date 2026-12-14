@@ -19,6 +19,7 @@ import {
   proxySpeedtest,
   shopMetaGet,
   shopRenew,
+  sitesGet,
 } from "../lib/api";
 import { takeProxyIntent } from "../lib/proxyCause";
 import { ProxyInputField, useProxyInput } from "../components/ProxyInput";
@@ -33,7 +34,7 @@ import {
 } from "../components/ProxyPoolViews";
 import { useStatus } from "../lib/status";
 import { expiryShort, isExpired, openShopKey, POOL_CHANGED_EVENT, type ShopInfo } from "../lib/shopClaim";
-import type { AppProfileStatus, ProxyCheckResult, ServiceGroup } from "../lib/types";
+import type { AppProfileStatus, ProxyCheckResult, ServiceGroup, SiteEntry } from "../lib/types";
 import { fadeInUp, staggerContainer } from "../lib/motion";
 import { hostOnly, hostPort, loadGeoCache, saveGeoCache } from "../lib/proxyGeo";
 
@@ -123,6 +124,8 @@ export function Proxies() {
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   // Закреплённые за прокси приложения - для предупреждения о резервах.
   const [apps, setApps] = useState<AppProfileStatus[]>([]);
+  // Сайты со своим прокси: удаление прокси переводит их на «Авто» - скажем в вопросе.
+  const [sites, setSites] = useState<SiteEntry[]>([]);
 
   const [geo, setGeo] = useState<Record<string, ProxyCheckResult>>(loadGeoCache);
   const [geoBusy, setGeoBusy] = useState<Record<string, boolean>>({});
@@ -176,6 +179,7 @@ export function Proxies() {
       proxyBackupsGet().then((b) => setBackups(b ?? {})).catch(() => {}),
       appsList().then(setApps).catch(() => {}),
       shopMetaGet().then((m) => setShopMeta(m ?? {})).catch(() => {}),
+      sitesGet().then(setSites).catch(() => {}),
     ]);
   }, []);
 
@@ -263,6 +267,8 @@ export function Proxies() {
       setLabels(await proxyLabelsGet().catch(() => ({})));
       // Резервы едут за своим прокси, удалённый уносит свои - перечитываем.
       setBackups((await proxyBackupsGet().catch(() => null)) ?? {});
+      // Прокси сайтов перемаплены так же.
+      setSites(await sitesGet().catch(() => []));
       return true;
     } catch (e) {
       setConfirmDel(null);
@@ -357,7 +363,11 @@ export function Proxies() {
     });
 
   // Вопрос висит, пока не ответили: клик мимо или Esc - отмена (ConfirmStrip).
-  const askDelete = (i: number) => setConfirmDel(i);
+  const askDelete = (i: number) => {
+    setConfirmDel(i);
+    // Сайты могли поменять на своей странице - для честного «перейдёт на «Авто»».
+    void sitesGet().then(setSites).catch(() => {});
+  };
 
   const handleRemove = async (i: number) => {
     if (!pool || pool.length === 0) return;
@@ -410,7 +420,7 @@ export function Proxies() {
             next: next ? { tag: labels[next], shown: shownOf(next) } : undefined,
             last: pool!.length === 1,
             primary: i === 0,
-            pinned: pinnedHere,
+            pinned: [...pinnedHere, ...sites.filter((s) => s.proxy === i).map((s) => s.name)],
             backups: myBackups.length,
           });
     return {

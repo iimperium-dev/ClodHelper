@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import { Check, ChevronDown, Eye, FolderOpen, Loader2, Pencil, Plus, RotateCw, Trash2, X } from "lucide-react";
 import { Button } from "../components/Button";
+import { ConfirmRow, InPlaceConfirm } from "../components/ConfirmStrip";
 import { Toggle } from "../components/Toggle";
 import { ProgramIcon, useProgramIcons } from "../components/ProgramIcon";
 import { ProxySelect } from "../components/ProxySelect";
@@ -1231,7 +1232,7 @@ function SiteRow({
   };
 
   return (
-    <div data-site-id={site.id} className={cn(!site.enabled && "opacity-60")}>
+    <div data-site-id={site.id} className={cn("transition-opacity duration-150", !site.enabled && !confirmDelete && "opacity-60")}>
       <div className="flex items-center gap-3 px-4 py-3">
         <Toggle
           checked={site.enabled}
@@ -1351,33 +1352,40 @@ function SiteRow({
               <p className="mt-1 text-[11px] text-vb-silver-faint">
                 Сайт пишет «blocked» или не открывается? Выберите справа другой прокси - сайты иногда блокируют отдельные IP
               </p>
-              <div className="mt-3 flex items-center justify-between gap-2">
-                <Button variant="secondary" size="sm" onClick={onPeek} disabled={!site.enabled}>
-                  <Eye className="h-3.5 w-3.5" />
-                  Подсмотреть адреса
-                </Button>
-                {confirmDelete ? (
-                  <span className="flex items-center gap-2 text-[12px] text-vb-silver-dim">
-                    Удалить?
-                    <button
-                      type="button"
-                      onClick={onRemove}
+              {/* «Удалить» спрашивает: вопрос встаёт на место ряда кнопок - как
+                  в окне настроек приложения. */}
+              <InPlaceConfirm
+                className="mt-3"
+                ask={
+                  confirmDelete && (
+                    <ConfirmRow
+                      text={`Удалить ${site.name}?`}
+                      note={
+                        site.enabled
+                          ? "Сайт пойдёт напрямую, мимо прокси"
+                          : "Сайт уже выключен и просто уйдёт из списка"
+                      }
+                      wrap
+                      confirmLabel="Удалить"
                       disabled={busy !== null}
-                      className="rounded-md bg-vb-loss px-2 py-0.5 text-[11px] font-semibold text-white transition-colors hover:bg-vb-loss/85 active:scale-[0.96] disabled:opacity-40"
-                    >
-                      Да
-                    </button>
-                    <button type="button" onClick={() => setConfirmDelete(false)} className="text-[11px] text-vb-silver-faint hover:text-vb-silver">
-                      Нет
-                    </button>
-                  </span>
-                ) : (
+                      onConfirm={onRemove}
+                      onCancel={() => setConfirmDelete(false)}
+                      className="rounded-lg bg-vb-surface-2/50 px-3 py-2"
+                    />
+                  )
+                }
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <Button variant="secondary" size="sm" onClick={onPeek} disabled={!site.enabled}>
+                    <Eye className="h-3.5 w-3.5" />
+                    Подсмотреть адреса
+                  </Button>
                   <Button variant="ghost" size="sm" onClick={() => setConfirmDelete(true)}>
                     <Trash2 className="h-3.5 w-3.5" />
                     Удалить
                   </Button>
-                )}
-              </div>
+                </div>
+              </InPlaceConfirm>
             </div>
           </motion.div>
         )}

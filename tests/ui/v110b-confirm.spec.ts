@@ -5,7 +5,9 @@ import { expect, test, type Locator, type Page } from "@playwright/test";
   становится вопросом - приглушённая иконка, «Убрать …?», под ним что
   случится, справа «Отмена» и спокойная кнопка с красным текстом. Ничего не
   выезжает под строкой, высота строки та же. Так же в сетке, в окне
-  настроек приложения, у прокси, в переносе настроек и в «Вернуть как было».
+  настроек приложения, у прокси и резервов, у сайтов, в переносе настроек и в
+  «Вернуть как было». В сетке вопросом становится ряд плиток - ничего не
+  сдвигается.
 */
 
 async function open(page: Page, query = "still", size = { width: 700, height: 580 }) {
@@ -71,6 +73,8 @@ test("список: строка сама становится вопросом 
   const bg = await row.evaluate((el) => getComputedStyle(el).backgroundColor);
   expect(bg).not.toBe("rgba(0, 0, 0, 0)");
   await expect(q.getByRole("button", { name: "Отмена" })).toBeFocused();
+  // Диктор с «Отмена» слышит и сам вопрос, и что случится.
+  await expect(q).toHaveAccessibleDescription("Убрать Telegram? Программа останется на компьютере");
   await expectQuietDanger(q.getByRole("button", { name: "Убрать" }));
 
   // Esc - отмена: строка как была.
@@ -95,6 +99,15 @@ test("список: «−» в режиме упорядочивания - во�
   await expect(ask(page)).toBeVisible();
   await ask(page).getByRole("button", { name: "Отмена" }).click();
   await expect(ask(page)).toHaveCount(0);
+  await expect(minus).toBeFocused();
+  // «Меньше движения»: строка возвращается сразу, фокус не теряется и после.
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.keyboard.press("Enter");
+  await expect(ask(page).getByRole("button", { name: "Отмена" })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(ask(page)).toHaveCount(0);
+  await expect(minus).toBeFocused();
+  await page.waitForTimeout(200);
   await expect(minus).toBeFocused();
   expect(errors).toEqual([]);
 });
@@ -141,27 +154,83 @@ test("список: Claude - что снимется, ошибка на мест
   expect(errors).toEqual([]);
 });
 
-test("сетка: на месте плитки - строка-вопрос во всю ширину папки, «Отмена» возвращает плитку", async ({ page }) => {
+/** Где стоят плитки и папки (без покачивания: по месту в раскладке). */
+const places = (page: Page) =>
+  page.evaluate(() =>
+    [...document.querySelectorAll<HTMLElement>("[data-drop-app], section[data-drop-folder]")].map((el) => {
+      const r = el.getBoundingClientRect();
+      return `${el.dataset.dropApp ?? el.dataset.dropFolder}:${Math.round(r.x)},${Math.round(r.y)},${Math.round(r.height)}`;
+    }),
+  );
+
+test("сетка: ряд плиток становится вопросом, ничего не сдвигается (700 и 760)", async ({ page }) => {
+  for (const size of [
+    { width: 700, height: 580 },
+    { width: 760, height: 600 },
+  ]) {
+    const errors = await open(page, "still", size);
+    await go(page, "Приложения");
+    await page.getByRole("radio", { name: "Сетка" }).click();
+    const tile = page.locator('[data-drop-app="codex"]');
+    await expect(tile).toBeVisible();
+    const before = await places(page);
+    // Средняя плитка папки: соседи и слева, и справа.
+    await page.getByText("ChatGPT Codex", { exact: true }).click({ button: "right" });
+    await page.getByRole("menuitem", { name: "Убрать из списка" }).click();
+    await expect(ask(page).getByText("Убрать ChatGPT Codex?")).toBeVisible();
+    await expect(ask(page).getByText("Программа останется на компьютере")).toBeVisible();
+    // Ни плитки, ни папки не сдвинулись: вопрос встал поверх ряда.
+    expect(await places(page)).toEqual(before);
+    const t = (await tile.boundingBox())!;
+    const q = (await ask(page).boundingBox())!;
+    expect(q.y).toBeGreaterThanOrEqual(t.y - 1);
+    expect(q.y + q.height).toBeLessThanOrEqual(t.y + t.height + 1);
+    const folder = page.locator("div[data-drop-folder]").filter({ has: ask(page) });
+    expect(Math.abs(q.width - (await folder.boundingBox())!.width)).toBeLessThanOrEqual(4);
+    // Плитки ряда спрятаны на своих местах, в вопросе - приглушённая иконка.
+    for (const name of ["Claude Desktop", "ChatGPT Codex", "Antigravity"]) {
+      await expect(page.getByText(name, { exact: true })).toBeHidden();
+    }
+    await expect(page.getByText("Google Chrome", { exact: true })).toBeVisible();
+    await expect(ask(page).locator("span.opacity-40")).toHaveCount(1);
+    await expect(ask(page).getByRole("button", { name: "Отмена" })).toBeFocused();
+    await expectQuietDanger(ask(page).getByRole("button", { name: "Убрать" }));
+    await page.keyboard.press("Escape");
+    await expect(ask(page)).toHaveCount(0);
+    for (const name of ["Claude Desktop", "ChatGPT Codex", "Antigravity"]) {
+      await expect(page.getByText(name, { exact: true })).toBeVisible();
+    }
+    expect(await places(page)).toEqual(before);
+    expect(errors).toEqual([]);
+  }
+});
+
+test("сетка: «−» в режиме упорядочивания - после Esc и «Отмена» фокус снова на «−»", async ({ page }) => {
+  // Без покачивания плиток: проверяем фокус, а не анимацию.
+  await page.emulateMedia({ reducedMotion: "reduce" });
   const errors = await open(page);
   await go(page, "Приложения");
   await page.getByRole("radio", { name: "Сетка" }).click();
-  const tile = page.locator('[data-drop-app="vscode"]');
-  await expect(tile).toBeVisible();
   await page.getByText("VS Code", { exact: true }).click({ button: "right" });
-  await page.getByRole("menuitem", { name: "Убрать из списка" }).click();
+  await page.getByRole("menuitem", { name: "Выбрать" }).click();
+  const minus = page.getByRole("button", { name: "Убрать VS Code" });
+  await minus.focus();
+  await page.keyboard.press("Enter");
   await expect(ask(page).getByText("Убрать VS Code?")).toBeVisible();
-  // Плитки нет, вопрос - во всю ширину папки (не под ней).
-  await expect(tile).toHaveCount(0);
-  const folder = page.locator('div[data-drop-folder]').filter({ has: ask(page) });
-  const f = (await folder.boundingBox())!;
-  const q = (await ask(page).boundingBox())!;
-  expect(Math.abs(q.width - f.width)).toBeLessThanOrEqual(4);
-  expect(q.y + q.height).toBeLessThanOrEqual(f.y + f.height + 1);
-  // В вопросе - приглушённая иконка приложения.
-  await expect(ask(page).locator("span.opacity-40")).toHaveCount(1);
+  await expect(ask(page).getByRole("button", { name: "Отмена" })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(ask(page)).toHaveCount(0);
+  await expect(minus).toBeFocused();
+  // И не теряется кадром позже, когда плитки снова видны.
+  await page.waitForTimeout(200);
+  await expect(minus).toBeFocused();
+  // То же через «Отмена»; режим упорядочивания не выключается.
+  await page.keyboard.press("Enter");
+  await expect(ask(page)).toBeVisible();
   await ask(page).getByRole("button", { name: "Отмена" }).click();
   await expect(ask(page)).toHaveCount(0);
-  await expect(tile).toBeVisible();
+  await expect(minus).toBeFocused();
+  await expect(page.getByRole("button", { name: "Готово" })).toBeVisible();
   expect(errors).toEqual([]);
 });
 
@@ -199,7 +268,8 @@ test("прокси: строка становится вопросом с адр
   await page.getByText("93.1.2.3", { exact: true }).first().hover();
   await page.getByRole("button", { name: "Удалить", exact: true }).last().click();
   await expect(ask(page).getByText("Удалить прокси 93.1.2.3?")).toBeVisible();
-  await expect(ask(page).getByText("Мост перезапустится без него")).toBeVisible();
+  // Сайт Instagram выбран на этом прокси - уйдёт на «Авто» (remap_assignments).
+  await expect(ask(page).getByText("Instagram перейдёт на «Авто»")).toBeVisible();
   await expect(ask(page).getByRole("button", { name: "Отмена" })).toBeFocused();
   const btn = ask(page).getByRole("button", { name: "Удалить" });
   await expectQuietDanger(btn);
@@ -234,6 +304,117 @@ test("прокси: основной - кто станет основным; п�
   await page.getByRole("button", { name: "Удалить", exact: true }).first().click();
   await expect(ask(page).getByText("Удалить последний прокси?")).toBeVisible();
   await expect(ask(page).getByText("Мост остановится, приложения через него останутся без сети")).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test("прокси: необратимое первым - «Резервы удалятся» видно и при длинном последствии", async ({ page }) => {
+  await page.addInitScript(() => {
+    (window as unknown as { __mockOverrides: unknown }).__mockOverrides = {
+      proxy_labels_get: { "http://u:p@185.68.187.138:8000": "Claude main", "socks5://u:p@93.1.2.3:1080": "Резервный немецкий" },
+      proxy_assignments_get: { anthropic: 0, openai: 0, telegram: 0 },
+      proxy_backups_get: { "http://u:p@185.68.187.138:8000": ["http://u:p@5.6.7.8:1080", "http://u:p@5.6.7.9:1080"] },
+    };
+  });
+  const errors = await open(page);
+  await go(page, "Прокси");
+  await page.getByText("Claude main", { exact: true }).hover();
+  await page.getByRole("button", { name: "Удалить", exact: true }).first().click();
+  await expect(ask(page).getByText("Удалить прокси «Claude main»?")).toBeVisible();
+  // Полный текст - в подсказке; закреплённые сжаты до «Claude и ещё 2».
+  const full = "Резервы (2) удалятся. Основным станет «Резервный немецкий». Claude и ещё 2 перейдут на «Авто»";
+  const note = ask(page).locator(`[title="${full}"]`);
+  await expect(note).toHaveText(full);
+  // «удалятся» и «Основным станет» - в видимых строках, не под многоточием.
+  for (const word of ["удалятся", "Основным станет"]) {
+    const inside = await note.evaluate((el, word) => {
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      const node = walker.nextNode() as Text;
+      const i = node.data.indexOf(word);
+      const r = document.createRange();
+      r.setStart(node, i);
+      r.setEnd(node, i + word.length);
+      const [a, b] = [r.getBoundingClientRect(), el.getBoundingClientRect()];
+      return a.width > 0 && a.bottom <= b.bottom + 0.5 && a.right <= b.right + 0.5;
+    }, word);
+    expect(inside, word).toBe(true);
+  }
+  expect(errors).toEqual([]);
+});
+
+test("резерв: строка резерва становится вопросом той же высоты, без красной рамки и пилюли", async ({ page }) => {
+  await page.addInitScript(() => {
+    (window as unknown as { __mockOverrides: unknown }).__mockOverrides = {
+      proxy_backups_get: { "socks5://u:p@93.1.2.3:1080": ["http://u:p@5.6.7.8:1080"] },
+    };
+  });
+  const errors = await open(page);
+  await go(page, "Прокси");
+  // Резервы - по клику на прокси.
+  await page.getByText(/1 резерв/).first().click();
+  const ip = page.getByText("5.6.7.8", { exact: true });
+  await expect(ip).toBeVisible();
+  const row = page.locator('div[class*="group/b"]');
+  await expect(row).toHaveCount(1);
+  const before = await height(row);
+  await ip.hover();
+  const trash = page.getByRole("button", { name: "Убрать резерв" });
+  await trash.click();
+  const q = row.getByRole("group", { name: "Подтверждение" });
+  await expect(q.getByText("Убрать резерв 5.6.7.8?")).toBeVisible();
+  await expect(q.getByText("Других резервов у прокси нет")).toBeVisible();
+  await expect(ip).toBeHidden();
+  expect(Math.abs((await height(row)) - before)).toBeLessThanOrEqual(1);
+  await expect(row.locator('[class*="border-vb-loss"]')).toHaveCount(0);
+  await expect(q.getByRole("button", { name: "Да", exact: true })).toHaveCount(0);
+  await expect(q.locator("span.opacity-40")).toHaveCount(1);
+  await expect(q.getByRole("button", { name: "Отмена" })).toBeFocused();
+  await expectQuietDanger(q.getByRole("button", { name: "Убрать" }));
+  // Esc - отмена, фокус - на корзину, с которой спросили.
+  await page.keyboard.press("Escape");
+  await expect(q).toHaveCount(0);
+  await expect(ip).toBeVisible();
+  await expect(trash).toBeFocused();
+  // Ответили «Убрать» - резерва нет.
+  await page.keyboard.press("Enter");
+  await q.getByRole("button", { name: "Убрать" }).click();
+  await expect(ip).toHaveCount(0);
+  await expect(ask(page)).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("сайты: «Удалить» - вопрос на месте ряда кнопок, без красной пилюли «Да»", async ({ page }) => {
+  const errors = await open(page);
+  await go(page, "Сайты");
+  const site = page.locator('[data-site-id="s1"]');
+  await site.getByRole("button", { name: "YouTube", exact: true }).click();
+  const del = site.getByRole("button", { name: "Удалить", exact: true });
+  const peek = site.getByRole("button", { name: "Подсмотреть адреса" });
+  await expect(peek).toBeVisible();
+  await del.click();
+  const q = site.getByRole("group", { name: "Подтверждение" });
+  await expect(q.getByText("Удалить YouTube?")).toBeVisible();
+  await expect(q.getByText("Сайт пойдёт напрямую, мимо прокси")).toBeVisible();
+  // Ряд кнопок спрятан - вопрос на его месте.
+  await expect(peek).toBeHidden();
+  await expect(q.getByRole("button", { name: "Да", exact: true })).toHaveCount(0);
+  await expect(q.getByRole("button", { name: "Отмена" })).toBeFocused();
+  await expectQuietDanger(q.getByRole("button", { name: "Удалить" }));
+  await page.keyboard.press("Escape");
+  await expect(q).toHaveCount(0);
+  await expect(del).toBeFocused();
+  // Ответили «Удалить» - сайта нет.
+  await del.click();
+  await q.getByRole("button", { name: "Удалить" }).click();
+  await expect(site).toHaveCount(0);
+  // Выключенный сайт - честно: просто уйдёт из списка. Вопрос не приглушён.
+  const off = page.locator('[data-site-id="s4"]');
+  await off.getByRole("button", { name: "Discord", exact: true }).click();
+  await off.getByRole("button", { name: "Удалить", exact: true }).click();
+  await expect(off.getByRole("group", { name: "Подтверждение" }).getByText("Сайт уже выключен и просто уйдёт из списка")).toBeVisible();
+  await expect(off).toHaveCSS("opacity", "1");
+  await page.keyboard.press("Escape");
+  await expect(off.getByRole("group", { name: "Подтверждение" })).toHaveCount(0);
+  await expect(off).toHaveCSS("opacity", "0.6");
   expect(errors).toEqual([]);
 });
 

@@ -422,7 +422,7 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
       removing.current = false;
     }
   };
-  /** Вопрос на месте строки (список) или плитки (сетка) - про то приложение, о котором спросили. */
+  /** Вопрос на месте строки (список) или ряда плиток (сетка) - про то приложение, о котором спросили. */
   const renderConfirm = (id: string, icon: ReactNode, className: string) =>
     removeAsk?.id === id ? (
       <ConfirmRow

@@ -187,7 +187,16 @@ export function RestoreCard({ onDone }: { onDone?: () => void }) {
       <h2 id={titleId} className="mb-1.5 px-1 text-[11px] font-medium text-vb-silver-faint">
         Вернуть как было
       </h2>
-      <div className="surface-card p-4">
+      <div className="surface-card relative isolate p-4">
+        {/* Вопрос «Отключить?» - вся карточка чуть светлее, до краёв, как
+            строка-вопрос в списках (а не плашка внутри отступов). */}
+        <span
+          aria-hidden
+          className={cn(
+            "pointer-events-none absolute inset-0 -z-10 rounded-[9px] bg-vb-surface-2/50 opacity-0 transition-opacity duration-150 motion-reduce:transition-none",
+            confirm && !report && !(off && state) && "opacity-100",
+          )}
+        />
         <AnimatePresence initial={false} mode="wait">
           {report ? (
             <motion.div key="report" {...fade} ref={resultRef} tabIndex={-1} role="status" className="scroll-my-4 outline-none">
@@ -205,13 +214,12 @@ export function RestoreCard({ onDone }: { onDone?: () => void }) {
                   confirm && (
                     <ConfirmRow
                       text="Отключить Clod Helper?"
-                      note={`Приложения и сайты пойдут напрямую. ${isMac ? "macOS может спросить пароль" : "Windows может спросить разрешение администратора"}`}
+                      note={`Всё пойдёт напрямую. ${isMac ? "macOS может спросить пароль" : "Windows может спросить разрешение администратора"}`}
                       wrap
                       confirmLabel="Отключить"
                       busy={busy}
                       onConfirm={() => void run()}
                       onCancel={() => setConfirm(false)}
-                      className="rounded-xl bg-vb-surface-2/50 px-3.5 py-2.5"
                     />
                   )
                 }

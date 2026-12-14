@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useId, useRef, type ReactNode } from "react";
 import { motion, useReducedMotion } from "framer-motion";
 import { Loader2 } from "lucide-react";
 import { Button } from "./Button";
@@ -12,6 +12,9 @@ interface Props {
   /** Последствие переносится целиком (окно, карточка: высоту строки держать
       не нужно). Иначе - не больше двух строк, полностью - в подсказке. */
   wrap?: boolean;
+  /** Строка мельче обычной (резерв под прокси): вопрос и последствие на
+      ступень меньше, чтобы строка не выросла. */
+  compact?: boolean;
   /** Иконка того, о чём спрашиваем (приложение, точка прокси) - приглушается. */
   icon?: ReactNode;
   confirmLabel: string;
@@ -37,6 +40,7 @@ export function ConfirmRow({
   text,
   note,
   wrap,
+  compact,
   icon,
   confirmLabel,
   busy,
@@ -47,6 +51,10 @@ export function ConfirmRow({
   className,
 }: Props) {
   const ref = useRef<HTMLDivElement>(null);
+  // Фокус встаёт на «Отмена»: без описания диктор прочитал бы только
+  // «Подтверждение, группа» - вопрос и последствие привязаны к группе.
+  const textId = useId();
+  const noteId = useId();
   const cancelRef = useRef<HTMLButtonElement>(null);
   const still = !!useReducedMotion();
   const latest = useRef({ busy, onCancel, still });
@@ -80,7 +88,19 @@ export function ConfirmRow({
       window.removeEventListener("keydown", esc, true);
       const active = document.activeElement;
       const lost = !active || active === document.body || !!node?.contains(active);
-      if (lost && opener && opener !== document.body && opener.isConnected) opener.focus({ preventScroll: true });
+      if (!lost || !opener || opener === document.body || !opener.isConnected) return;
+      // Строка с кнопкой только что снова стала видимой. При «меньше
+      // движения» видимость возвращается коротким переходом - несколько
+      // кадров кнопка ещё скрыта, и фокус на неё не встаёт. Тогда пробуем
+      // ещё (не дольше ~20 кадров), пока фокус никто другой не забрал.
+      let frames = 0;
+      const back = () => {
+        const now = document.activeElement;
+        if ((now && now !== document.body && !node?.contains(now)) || !opener.isConnected) return;
+        opener.focus({ preventScroll: true });
+        if (document.activeElement !== opener && frames++ < 20) requestAnimationFrame(back);
+      };
+      back();
     };
   }, []);
 
@@ -89,6 +109,7 @@ export function ConfirmRow({
       ref={ref}
       role="group"
       aria-label="Подтверждение"
+      aria-describedby={`${textId} ${noteId}`}
       aria-busy={busy || undefined}
       data-keep-editing
       initial={{ opacity: 0 }}
@@ -101,19 +122,33 @@ export function ConfirmRow({
       {icon && <span className="flex shrink-0 opacity-40">{icon}</span>}
       <div className="min-w-0 flex-1">
         <div
-          className={cn("text-[14px] font-semibold leading-snug text-vb-fg", wrap ? "break-words" : "truncate")}
+          id={textId}
+          className={cn(
+            "font-semibold text-vb-fg",
+            compact ? "text-[13px] leading-tight" : "text-[14px] leading-snug",
+            wrap ? "break-words" : "truncate",
+          )}
           title={wrap ? undefined : text}
         >
           {text}
         </div>
         {error ? (
-          <p role="alert" className="mt-px break-words text-[12px] leading-snug text-vb-loss">
+          <p
+            id={noteId}
+            role="alert"
+            className={cn("mt-px break-words text-vb-loss", compact ? "text-[11px] leading-tight" : "text-[12px] leading-snug")}
+          >
             {error}
           </p>
         ) : (
           // Строка есть всегда: пока последствие узнаём, вопрос не скачет.
           <div
-            className={cn("mt-px break-words text-[12px] leading-snug text-vb-silver-faint", !wrap && "line-clamp-2")}
+            id={noteId}
+            className={cn(
+              "mt-px break-words text-vb-silver-faint",
+              compact ? "text-[11px] leading-tight" : "text-[12px] leading-snug",
+              !wrap && "line-clamp-2",
+            )}
             title={(!wrap && note) || undefined}
           >
             {note ? (
@@ -155,8 +190,14 @@ export function ConfirmRow({
   нажатие у края строки - тоже «в вопросе», а не мимо.
   Прячется содержимое плавно, а видимым становится сразу (проявляется только
   прозрачность): иначе кнопка, на которую возвращаем фокус, ещё «скрыта».
+  При «меньше движения» у всех элементов короткий переход всех свойств
+  (index.css) - и видимость внутри возвращалась бы им же, через несколько
+  кадров. Поэтому внутри переходы при «меньше движения» выключены
+  (HIDE_NO_FLICKER), их там и так не видно.
   `ask` - вопрос (ConfirmRow) или null.
 */
+export const HIDE_NO_FLICKER = "motion-reduce:transition-none motion-reduce:**:transition-none";
+
 export function InPlaceConfirm({
   ask,
   children,
@@ -171,7 +212,8 @@ export function InPlaceConfirm({
     <div className={cn("grid", className)}>
       <div
         className={cn(
-          "min-w-0 [grid-area:1/1] transition-opacity duration-150 motion-reduce:transition-none",
+          "min-w-0 [grid-area:1/1] transition-opacity duration-150",
+          HIDE_NO_FLICKER,
           asking && "invisible opacity-0 transition-[opacity,visibility]",
         )}
       >

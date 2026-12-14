@@ -409,10 +409,12 @@ const pingWarn = (r: PoolRow) => r.live === "slow" || r.live === "unstable";
 
 /**
   Вопрос об удалении прокси и что случится - по тому, что делает удаление:
-  последний - мост останавливается (proxies_set с пустым списком); основной -
-  основным становится следующий; закреплённые сервисы уходят на «Авто», а
-  резервы удаляются вместе с ним (replace_pool). Иначе мост просто
-  перезапускается с остальными.
+  последний - мост останавливается (proxies_set с пустым списком); резервы
+  удаляются вместе с ним; основной - основным становится следующий;
+  закреплённые за ним сервисы и сайты уходят на «Авто» (remap_assignments).
+  Иначе мост просто перезапускается с остальными.
+  Под вопросом не больше двух строк, поэтому необратимое - первым, а список
+  закреплённых сжат до «Claude и ещё 2». Полный текст - в подсказке.
 */
 export function proxyDeleteAsk(p: {
   /** Как прокси назван в строке: своё имя или IP. */
@@ -421,7 +423,7 @@ export function proxyDeleteAsk(p: {
   next?: ProxyName;
   last: boolean;
   primary: boolean;
-  /** Сервисы, закреплённые за этим прокси. */
+  /** Сервисы и сайты, закреплённые за этим прокси. */
   pinned: string[];
   backups: number;
 }): { text: string; note: string } {
@@ -429,11 +431,14 @@ export function proxyDeleteAsk(p: {
     return { text: "Удалить последний прокси?", note: "Мост остановится, приложения через него останутся без сети" };
   }
   const parts: string[] = [];
-  if (p.primary && p.next) parts.push(`основным станет ${nameOf(p.next)}`);
-  if (p.pinned.length) parts.push(`${p.pinned.join(", ")} ${p.pinned.length === 1 ? "перейдёт" : "перейдут"} на «Авто»`);
-  if (p.backups) parts.push(`резервы (${p.backups}) удалятся вместе с ним`);
-  const note = parts.length ? parts.join(", ") : "мост перезапустится без него";
-  return { text: `Удалить прокси ${nameOf(p.self)}?`, note: note[0].toUpperCase() + note.slice(1) };
+  if (p.backups) parts.push(`Резервы (${p.backups}) удалятся`);
+  if (p.primary && p.next) parts.push(`Основным станет ${nameOf(p.next)}`);
+  const n = p.pinned.length;
+  if (n) {
+    const who = n === 1 ? p.pinned[0] : n === 2 ? `${p.pinned[0]} и ${p.pinned[1]}` : `${p.pinned[0]} и ещё ${n - 1}`;
+    parts.push(`${who} ${n === 1 ? "перейдёт" : "перейдут"} на «Авто»`);
+  }
+  return { text: `Удалить прокси ${nameOf(p.self)}?`, note: parts.length ? parts.join(". ") : "Мост перезапустится без него" };
 }
 
 type ProxyName = { tag?: string; shown: string };
