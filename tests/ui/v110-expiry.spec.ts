@@ -121,3 +121,32 @@ test("срок: без адреса прокси кнопки «Продлить
   await expect(page.getByRole("button", { name: "Открыть Clod Helper" })).toBeVisible({ timeout: 20_000 });
   await expect(page.getByRole("button", { name: "Продлить" })).toHaveCount(0);
 });
+
+// Самые широкие имена, которые Rust ещё ставит в подпись (WIDEST_NAMES в shop.rs):
+// подпись в две строки, дата и «Продлите» не прячутся за обрезкой.
+const WIDEST_NAMES = [
+  "Финляндия основной",
+  "255.255.255.255:65535",
+  "[2001:db8::1]:8000",
+  "ЖЖЖЖЖЖ ЖЖЖЖЖЖ",
+  "ЮЮЮЮЮЮЮЮЮЮЮЮЮ",
+  "WWWWWWWWWWWWW",
+  "mmmmmmmmmmmmmm",
+  "щщщщщщщщщщщщщщ",
+];
+
+test("срок: подпись с самым широким именем - в две строки, без обрезки", async ({ page }) => {
+  const date = "22\u00a0сентября\u00a02027";
+  for (const n of WIDEST_NAMES) {
+    for (const [kind, s] of [
+      ["proxy-expiring", `Прокси ${n} работает до ${date}`],
+      ["proxy-expired", `Прокси ${n} не работает. Продлите, и связь вернётся`],
+    ]) {
+      await open(page, `n=${kind}&t=${enc("Срок")}&s=${enc(s)}&a=${ADDR}`);
+      const sub = page.getByText(s, { exact: true });
+      await expect(sub).toBeVisible({ timeout: 20_000 });
+      const { sh, ch } = await sub.evaluate((e) => ({ sh: e.scrollHeight, ch: e.clientHeight }));
+      expect(sh, s).toBeLessThanOrEqual(ch);
+    }
+  }
+});

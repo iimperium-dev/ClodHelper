@@ -346,13 +346,23 @@ const CHECK_EVERY: u64 = 24 * 3600;
 /// через сутки и напомнила зря.
 const REMIND_FRESH: u64 = 3600;
 
-/// Ключи, срок которых пора сверить с магазином.
+/// Ключи, срок которых пора сверить с магазином: раз в сутки; перед
+/// напоминанием, если сверяли дольше часа назад (в тихом режиме напоминание
+/// всё равно не покажем - магазин зря не дёргаем); и один раз сразу после
+/// даты окончания: продлили в последний день - узнаем об этом в течение часа,
+/// а не до суток спустя (всё это время сбой прокси звался бы «Срок прокси
+/// закончился»).
 pub fn keys_due(s: &settings::Settings, now: u64) -> Vec<String> {
     let older = |m: &ShopMeta, gap: u64| m.checked_at.is_none_or(|t| now.saturating_sub(t) >= gap);
+    let quiet = settings::notices_quiet(s, now);
+    let before_reminder = |m: &ShopMeta| !quiet && reminder_days(m, now).is_some() && older(m, REMIND_FRESH);
+    let just_ended = |m: &ShopMeta| {
+        m.expires_at.as_deref().and_then(iso_secs).is_some_and(|end| end <= now && m.checked_at.is_none_or(|t| t < end))
+    };
     let mut keys: Vec<String> = s
         .shop_proxies
         .values()
-        .filter(|m| older(m, CHECK_EVERY) || (reminder_days(m, now).is_some() && older(m, REMIND_FRESH)))
+        .filter(|m| older(m, CHECK_EVERY) || before_reminder(m) || just_ended(m))
         .map(|m| m.key.clone())
         .collect();
     keys.sort();
@@ -414,8 +424,11 @@ pub const TOAST_EXPIRED: &str = "proxy-expired";
 
 /// За сколько дней до срока напоминаем.
 const REMIND_DAYS: [u8; 2] = [3, 1];
-/// Строка под заголовком уведомления - не длиннее (две строки карточки).
-const SUB_MAX: usize = 70;
+/// Подпись карточки - две строки по 226 px. Имя прокси должно уместиться на
+/// первой строке вместе с «Прокси » и « не» (около 60 px): тогда остальное
+/// («работает до 22 сентября 2027», «работает. Продлите, и связь вернётся»)
+/// целиком на второй, и дата не прячется за обрезкой. Замерено на стенде.
+const NAME_PX: u32 = 160;
 
 /// Напоминание о сроке уже показали: о каком сроке и за сколько дней (меньший
 /// из показанных порогов). Срок продлили - он другой, и о новом напомним снова.
@@ -571,14 +584,28 @@ pub fn date_ru(end: u64, now: u64, offset: i64) -> String {
     }
 }
 
-/// Имя прокси в подпись: пустое или слишком длинное (подпись не влезет в две
-/// строки) - без имени.
+/// Ширина имени в подписи (шрифт 12 px) с запасом. Шрифт системный, поэтому
+/// не точно, а по группам знаков: узкие, обычные, широкие (заглавные, «ш»,
+/// «ж», «m» и т.п.). Ширина группы - по самым широким её буквам и цифрам.
+fn name_px(name: &str) -> u32 {
+    name.chars()
+        .map(|c| match c {
+            ' ' | '\u{a0}' | '.' | ',' | ':' | ';' | '!' | '\'' | '|' | '/' | '(' | ')' | '[' | ']' | 'i' | 'j' | 'l'
+            | 'I' | 'f' | 't' | 'r' | '1' | 'г' | 'т' => 5,
+            'ж' | 'м' | 'ш' | 'щ' | 'ю' | 'ы' | 'ф' | 'm' | 'w' => 11,
+            c if c.is_uppercase() || c == '@' || c == '%' => 12,
+            c if c.is_ascii() || ('\u{400}'..='\u{4ff}').contains(&c) => 8,
+            // Значки, иероглифы и прочее.
+            _ => 16,
+        })
+        .sum()
+}
+
+/// Имя прокси в подпись: пустое или слишком широкое (подпись не влезет в две
+/// строки, и дата спрячется) - без имени.
 fn sub_with_name(name: Option<&str>, with: impl Fn(&str) -> String, without: String) -> String {
-    match name.map(str::trim).filter(|n| !n.is_empty()) {
-        Some(n) => {
-            let s = with(n);
-            if s.chars().count() <= SUB_MAX { s } else { without }
-        }
+    match name.map(str::trim).filter(|n| !n.is_empty() && name_px(n) <= NAME_PX) {
+        Some(n) => with(n),
         None => without,
     }
 }
@@ -918,12 +945,45 @@ mod tests {
         // Сверяли только что - магазин не дёргаем.
         s.shop_proxies.values_mut().for_each(|m| m.checked_at = Some(now - 60));
         assert!(keys_due(&s, now).is_empty());
+        // «Не беспокоить»: напоминание всё равно не покажем - магазин каждый
+        // час не спрашиваем, хватит сверки раз в сутки.
+        s.shop_proxies.values_mut().for_each(|m| m.checked_at = Some(now - 2 * 3600));
+        s.notices_quiet_until = Some(u64::MAX);
+        assert!(keys_due(&s, now).is_empty());
+        s.shop_proxies.values_mut().for_each(|m| m.checked_at = Some(now - CHECK_EVERY));
+        assert_eq!(keys_due(&s, now), vec![KEY.to_string()]);
+        // Тихий режим закончился - снова сверяем перед напоминанием.
+        s.notices_quiet_until = Some(now);
+        s.shop_proxies.values_mut().for_each(|m| m.checked_at = Some(now - 2 * 3600));
+        assert_eq!(keys_due(&s, now), vec![KEY.to_string()]);
         // Уже напомнили - обычная сверка раз в сутки.
         s.shop_proxies.values_mut().for_each(|m| {
-            m.checked_at = Some(now - 2 * 3600);
             m.reminded = Some(Reminded { expires_at: "2026-12-22T00:00:00Z".into(), days: 3 });
         });
         assert!(keys_due(&s, now).is_empty());
+    }
+
+    #[test]
+    fn term_is_rechecked_once_right_after_it_ends() {
+        let mut s = settings::Settings::default();
+        let mut m = meta("2026-12-22T00:00:00Z");
+        // Напомнили за день и тогда же сверили; человек продлил позже.
+        m.checked_at = Some(END - 20 * 3600);
+        m.reminded = Some(Reminded { expires_at: "2026-12-22T00:00:00Z".into(), days: 1 });
+        s.shop_proxies.insert("http://u:p@10.0.0.1:8000".into(), m);
+        assert!(keys_due(&s, END - 60).is_empty(), "до даты - ждём обычной сверки");
+        // Дата прошла, а сверяли до неё: спросить магазин сразу, не через сутки.
+        assert_eq!(keys_due(&s, END), vec![KEY.to_string()]);
+        assert_eq!(keys_due(&s, END + 3600), vec![KEY.to_string()]);
+        // Сверили после даты - дальше раз в сутки, даже если магазин срок не сдвинул.
+        apply_check(&mut s, KEY, 410, "", END + 3600);
+        assert!(keys_due(&s, END + 2 * 3600).is_empty());
+        // Продлили: новый срок, о старом забыли.
+        let body = r#"{"proxies":[{"url":"http://u:p@10.0.0.1:8000","expires_at":"2027-01-22T00:00:00Z"}]}"#;
+        s.shop_proxies.values_mut().for_each(|m| m.checked_at = Some(END - 20 * 3600));
+        apply_check(&mut s, KEY, 200, body, END + 600);
+        assert!(keys_due(&s, END + 2 * 3600).is_empty());
+        assert!(!is_expired(&s.shop_proxies["http://u:p@10.0.0.1:8000"], END + 2 * 3600));
     }
 
     #[test]
@@ -955,10 +1015,45 @@ mod tests {
             expired_text(Some("45.142.7.19:8000")),
             expired_text(None),
         ] {
-            assert!(s.chars().count() <= SUB_MAX, "{s}");
             for x in [&t, &s] {
                 assert!(!x.contains('\u{2014}') && !x.contains('\u{2013}') && !x.contains('\u{2192}'), "{x}");
             }
+        }
+    }
+
+    /// Самые широкие имена, которые ещё попадают в подпись. Тот же список - в
+    /// tests/ui/v110-expiry.spec.ts: там проверяется, что подпись с ними
+    /// умещается в две строки и дата видна.
+    const WIDEST_NAMES: [&str; 8] = [
+        "Финляндия основной",
+        "255.255.255.255:65535",
+        "[2001:db8::1]:8000",
+        "ЖЖЖЖЖЖ ЖЖЖЖЖЖ",
+        "ЮЮЮЮЮЮЮЮЮЮЮЮЮ",
+        "WWWWWWWWWWWWW",
+        "mmmmmmmmmmmmmm",
+        "щщщщщщщщщщщщщщ",
+    ];
+
+    #[test]
+    fn name_is_kept_only_while_the_date_stays_visible() {
+        let date = "22\u{a0}сентября\u{a0}2027";
+        for n in WIDEST_NAMES {
+            assert_eq!(reminder_text(3, date, &[n.into()]).1, format!("Прокси {n} работает до {date}"));
+            assert_eq!(expired_text(Some(n)).1, format!("Прокси {n} не работает. Продлите, и связь вернётся"));
+        }
+        // С этими именами подпись на стенде вылезала за две строки.
+        for n in [
+            "Финляндия основной для работы и",
+            "Финляндия основной для работы и дома",
+            "proxy-fi-helsinki-01.example.com:8000",
+            "[2001:db8:85a3::8a2e:370:7334]:8000",
+            "МОСКВА ОСНОВНОЙ РАБОЧИЙ 1",
+            "ЮЮЮЮЮЮЮЮЮЮЮЮЮЮ",
+            "mmmmmmmmmmmmmmmmmmmmmmmm",
+        ] {
+            assert_eq!(reminder_text(3, date, &[n.into()]).1, format!("Прокси работает до {date}"), "{n}");
+            assert_eq!(expired_text(Some(n)).1, "Прокси не работает. Продлите, и связь вернётся", "{n}");
         }
     }
 
