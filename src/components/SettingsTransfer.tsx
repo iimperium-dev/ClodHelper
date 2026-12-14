@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import { Check, FileDown, FileUp, FolderOpen, Loader2, TriangleAlert } from "lucide-react";
 import { Button } from "./Button";
-import { ConfirmStrip } from "./ConfirmStrip";
+import { ConfirmRow, InPlaceConfirm } from "./ConfirmStrip";
 import { Toggle } from "./Toggle";
 import { useStatus } from "../lib/status";
 import { revealInFolder, settingsExport, settingsImport, settingsImportPreview } from "../lib/api";
@@ -464,30 +464,41 @@ export function SettingsTransfer() {
                 </div>
               )}
 
-              <div className="mt-3 flex gap-2">
-                <Button
-                  variant={mode === "replace" ? "danger" : "primary"}
-                  size="sm"
-                  onClick={() => (mode === "replace" ? setConfirm(true) : void doImport())}
-                  disabled={busy !== null || empty}
-                >
-                  {busy === "import" && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />}
-                  {mode === "replace" ? "Заменить всё" : "Загрузить"}
-                </Button>
-                <Button variant="ghost" size="sm" onClick={cancel} disabled={busy === "import"}>
-                  Отмена
-                </Button>
-              </div>
-              <ConfirmStrip
-                open={confirm && mode === "replace"}
+              {/* «Заменить всё» спрашивает: вопрос встаёт на место ряда кнопок. Что в
+                  файле нет паролей, уже сказано выше - строка остаётся видна. */}
+              <InPlaceConfirm
                 className="mt-3"
-                text="Перед заменой программа сохранит копию."
-                note={!info.has_secrets ? `В файле прокси без паролей. ${NO_PASSWORDS}` : undefined}
-                confirmLabel="Да, заменить"
-                busy={busy === "import"}
-                onConfirm={() => void doImport()}
-                onCancel={() => setConfirm(false)}
-              />
+                ask={
+                  confirm &&
+                  mode === "replace" && (
+                    <ConfirmRow
+                      text="Заменить всё?"
+                      note="Перед заменой программа сохранит копию"
+                      wrap
+                      confirmLabel="Заменить"
+                      busy={busy === "import"}
+                      onConfirm={() => void doImport()}
+                      onCancel={() => setConfirm(false)}
+                      className="rounded-xl bg-vb-surface-2/50 px-3.5 py-2.5"
+                    />
+                  )
+                }
+              >
+                <div className="flex gap-2">
+                  <Button
+                    variant={mode === "replace" ? "danger" : "primary"}
+                    size="sm"
+                    onClick={() => (mode === "replace" ? setConfirm(true) : void doImport())}
+                    disabled={busy !== null || empty}
+                  >
+                    {busy === "import" && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />}
+                    {mode === "replace" ? "Заменить всё" : "Загрузить"}
+                  </Button>
+                  <Button variant="ghost" size="sm" onClick={cancel} disabled={busy === "import"}>
+                    Отмена
+                  </Button>
+                </div>
+              </InPlaceConfirm>
             </div>
           </motion.div>
         )}

@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import { Check, Loader2, TriangleAlert } from "lucide-react";
 import { Button } from "./Button";
-import { ConfirmStrip } from "./ConfirmStrip";
+import { ConfirmRow, InPlaceConfirm } from "./ConfirmStrip";
 import { useStatus } from "../lib/status";
 import { isMac } from "../lib/platform";
 import { cn } from "../lib/cn";
@@ -187,7 +187,16 @@ export function RestoreCard({ onDone }: { onDone?: () => void }) {
       <h2 id={titleId} className="mb-1.5 px-1 text-[11px] font-medium text-vb-silver-faint">
         Вернуть как было
       </h2>
-      <div className="surface-card p-4">
+      <div className="surface-card relative isolate p-4">
+        {/* Вопрос «Отключить?» - вся карточка чуть светлее, до краёв, как
+            строка-вопрос в списках (а не плашка внутри отступов). */}
+        <span
+          aria-hidden
+          className={cn(
+            "pointer-events-none absolute inset-0 -z-10 rounded-[9px] bg-vb-surface-2/50 opacity-0 transition-opacity duration-150 motion-reduce:transition-none",
+            confirm && !report && !(off && state) && "opacity-100",
+          )}
+        />
         <AnimatePresence initial={false} mode="wait">
           {report ? (
             <motion.div key="report" {...fade} ref={resultRef} tabIndex={-1} role="status" className="scroll-my-4 outline-none">
@@ -199,28 +208,35 @@ export function RestoreCard({ onDone }: { onDone?: () => void }) {
             </motion.div>
           ) : (
             <motion.div key="idle" {...fade}>
-              <div className="flex items-center justify-between gap-4">
-                <div className="min-w-0">
-                  <div className="text-[13px] text-vb-fg">Отключить Clod Helper</div>
-                  <div className="text-[12px] leading-snug text-vb-silver-faint">
-                    Снимет настройки прокси и защиту, которые программа ставила в систему. Список прокси и сайтов в ней
-                    останется
+              {/* Строка сама становится вопросом - как подтверждения в других разделах. */}
+              <InPlaceConfirm
+                ask={
+                  confirm && (
+                    <ConfirmRow
+                      text="Отключить Clod Helper?"
+                      note={`Всё пойдёт напрямую. ${isMac ? "macOS может спросить пароль" : "Windows может спросить разрешение администратора"}`}
+                      wrap
+                      confirmLabel="Отключить"
+                      busy={busy}
+                      onConfirm={() => void run()}
+                      onCancel={() => setConfirm(false)}
+                    />
+                  )
+                }
+              >
+                <div className="flex items-center justify-between gap-4">
+                  <div className="min-w-0">
+                    <div className="text-[13px] text-vb-fg">Отключить Clod Helper</div>
+                    <div className="text-[12px] leading-snug text-vb-silver-faint">
+                      Снимет настройки прокси и защиту, которые программа ставила в систему. Список прокси и сайтов в ней
+                      останется
+                    </div>
                   </div>
+                  <Button variant="secondary" size="sm" className="shrink-0" onClick={() => setConfirm(true)} disabled={busy}>
+                    Отключить
+                  </Button>
                 </div>
-                <Button variant="secondary" size="sm" className="shrink-0" onClick={() => setConfirm(true)} disabled={busy}>
-                  Отключить
-                </Button>
-              </div>
-              <ConfirmStrip
-                open={confirm}
-                className="mt-3"
-                text="Отключить Clod Helper и вернуть как было?"
-                note={`Приложения и сайты пойдут напрямую. ${isMac ? "macOS может спросить пароль" : "Windows может спросить разрешение администратора"}`}
-                confirmLabel="Отключить"
-                busy={busy}
-                onConfirm={() => void run()}
-                onCancel={() => setConfirm(false)}
-              />
+              </InPlaceConfirm>
               {busy && (
                 <p role="status" className="mt-2 text-[12px] text-vb-silver-dim">
                   Отключаю…

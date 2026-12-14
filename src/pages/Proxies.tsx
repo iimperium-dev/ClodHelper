@@ -19,6 +19,7 @@ import {
   proxySpeedtest,
   shopMetaGet,
   shopRenew,
+  sitesGet,
 } from "../lib/api";
 import { takeProxyIntent } from "../lib/proxyCause";
 import type { ParsedProxy } from "../lib/proxyParse";
@@ -28,13 +29,14 @@ import { ProxyBackups } from "../components/ProxyBackups";
 import { BridgeFileNotice } from "../components/BridgeFileNotice";
 import {
   ProxyPoolView,
+  proxyDeleteAsk,
   type PoolActions,
   type PoolRow,
   type SpeedEntry,
 } from "../components/ProxyPoolViews";
 import { useStatus } from "../lib/status";
 import { expiryShort, hostPortOf, isExpired, openShopKey, POOL_CHANGED_EVENT, type ShopInfo } from "../lib/shopClaim";
-import type { AppProfileStatus, ProxyCheckResult, ServiceGroup } from "../lib/types";
+import type { AppProfileStatus, ProxyCheckResult, ServiceGroup, SiteEntry } from "../lib/types";
 import { fadeInUp, staggerContainer } from "../lib/motion";
 import { hostOnly, hostPort, loadGeoCache, saveGeoCache } from "../lib/proxyGeo";
 
@@ -169,6 +171,8 @@ export function Proxies() {
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   // Закреплённые за прокси приложения - для предупреждения о резервах.
   const [apps, setApps] = useState<AppProfileStatus[]>([]);
+  // Сайты со своим прокси: удаление прокси переводит их на «Авто» - скажем в вопросе.
+  const [sites, setSites] = useState<SiteEntry[]>([]);
 
   const [geo, setGeo] = useState<Record<string, ProxyCheckResult>>(loadGeoCache);
   const [geoBusy, setGeoBusy] = useState<Record<string, boolean>>({});
@@ -222,6 +226,7 @@ export function Proxies() {
       proxyBackupsGet().then((b) => setBackups(b ?? {})).catch(() => {}),
       appsList().then(setApps).catch(() => {}),
       shopMetaGet().then((m) => setShopMeta(m ?? {})).catch(() => {}),
+      sitesGet().then(setSites).catch(() => {}),
     ]);
   }, []);
 
@@ -292,10 +297,16 @@ export function Proxies() {
 
   const applyPool = async (next: string[], busyKey: string): Promise<boolean> => {
     setBusy(busyKey);
-    setConfirmDel(null);
+    // Вопрос «Удалить?» стоит со спиннером, пока удаление идёт; любое другое
+    // действие снимает его сразу.
+    if (!busyKey.startsWith("del:")) setConfirmDel(null);
     setError(null);
     try {
-      setPool(await proxiesSet(next));
+      const saved = await proxiesSet(next);
+      // Вместе с новым пулом: иначе вопрос на миг встал бы на соседнюю
+      // строку (номер удалённого прокси теперь у неё).
+      setConfirmDel(null);
+      setPool(saved);
       await refresh();
       await refreshPoolPing();
       // Бэкенд перемапил индексы назначений по URL - перечитываем их состояние.
@@ -303,8 +314,11 @@ export function Proxies() {
       setLabels(await proxyLabelsGet().catch(() => ({})));
       // Резервы едут за своим прокси, удалённый уносит свои - перечитываем.
       setBackups((await proxyBackupsGet().catch(() => null)) ?? {});
+      // Прокси сайтов перемаплены так же.
+      setSites(await sitesGet().catch(() => []));
       return true;
     } catch (e) {
+      setConfirmDel(null);
       setError(String(e));
       return false;
     } finally {
@@ -410,11 +424,14 @@ export function Proxies() {
     });
 
   // Вопрос висит, пока не ответили: клик мимо или Esc - отмена (ConfirmStrip).
-  const askDelete = (i: number) => setConfirmDel(i);
+  const askDelete = (i: number) => {
+    setConfirmDel(i);
+    // Сайты могли поменять на своей странице - для честного «перейдёт на «Авто»».
+    void sitesGet().then(setSites).catch(() => {});
+  };
 
   const handleRemove = async (i: number) => {
     if (!pool || pool.length === 0) return;
-    setConfirmDel(null);
     await applyPool(pool.filter((_, k) => k !== i), `del:${i}`);
   };
 
@@ -442,6 +459,10 @@ export function Proxies() {
 
   const stateFor = (url: string) => proxies.find((p) => p.url === url);
 
+  /** IP прокси для строки - с портом, если тот же IP в пуле не один. */
+  const shownOf = (url: string) =>
+    (pool ?? []).filter((u) => hostOnly(u) === hostOnly(url)).length > 1 ? hostPort(url) : hostOnly(url);
+
   // Модель строк пула - общая для всех трёх вариантов вида.
   const rows: PoolRow[] = (pool ?? []).map((url, i) => {
     const st = stateFor(url);
@@ -451,20 +472,24 @@ export function Proxies() {
     const pinnedHere = SERVICES.filter((s) => assignments[s.id] === i).map((s) => s.name);
     const myBackups = backups[url] ?? [];
     const cover = st?.coveredBy !== undefined ? proxies[st.coveredBy] : undefined;
+    const next = i === 0 ? pool![1] : undefined;
     const confirm =
       confirmDel !== i
         ? undefined
-        : pool!.length === 1
-          ? "Последний прокси - мост остановится, Claude останется без сети"
-          : `Удалить прокси?${pinnedHere.length ? ` ${pinnedHere.join(", ")} перейдут на «Авто».` : ""}${
-              myBackups.length ? ` Резервы (${myBackups.length}) удалятся вместе с ним.` : ""
-            }`;
+        : proxyDeleteAsk({
+            self: { tag: labels[url], shown: shownOf(url) },
+            next: next ? { tag: labels[next], shown: shownOf(next) } : undefined,
+            last: pool!.length === 1,
+            primary: i === 0,
+            pinned: [...pinnedHere, ...sites.filter((s) => s.proxy === i).map((s) => s.name)],
+            backups: myBackups.length,
+          });
     return {
       url,
       i,
       primary: i === 0,
       tag: labels[url] || undefined,
-      shown: pool!.filter((u) => hostOnly(u) === host).length > 1 ? key : host,
+      shown: shownOf(url),
       host,
       countryCode: g?.country_code ?? undefined,
       countryName: g?.country_name ?? undefined,

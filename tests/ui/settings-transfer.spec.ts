@@ -97,9 +97,10 @@ test("загрузить с заменой: способ уходит в ком�
   await card(page).getByRole("button", { name: "Заменить всё" }).click();
   // Без подтверждения ничего не уходит.
   const strip = card(page).getByRole("group", { name: "Подтверждение" });
-  await expect(strip).toContainText("Перед заменой программа сохранит копию.");
+  await expect(strip).toContainText("Заменить всё?");
+  await expect(strip).toContainText("Перед заменой программа сохранит копию");
   expect(await sent(page, "__imports")).toBeUndefined();
-  await strip.getByRole("button", { name: "Да, заменить" }).click();
+  await strip.getByRole("button", { name: "Заменить", exact: true }).click();
   await expect(card(page).getByText(/Готово: загружено 3 прокси, 4 сайта/)).toBeVisible();
   const imports = await sent(page, "__imports");
   expect(imports![0].mode).toBe("replace");
@@ -131,7 +132,9 @@ test("?importnosecrets: при замене отдельная строка пр
   await expect(card(page).getByText(/В файле нет логинов и паролей прокси/)).toBeVisible();
   await card(page).getByRole("radio", { name: /Заменить всё/ }).click();
   await card(page).getByRole("button", { name: "Заменить всё" }).click();
-  await expect(card(page).getByRole("group", { name: "Подтверждение" })).toContainText("В файле прокси без паролей. Логины и пароли прокси придётся ввести заново");
+  // Вопрос встал на место кнопок, а строка про пароли выше осталась видна.
+  await expect(card(page).getByRole("group", { name: "Подтверждение" })).toBeVisible();
+  await expect(card(page).getByText(/В файле нет логинов и паролей прокси/)).toBeVisible();
 });
 
 test("выбор способа: стрелки переключают, смена способа снимает ошибку", async ({ page }) => {

@@ -45,7 +45,7 @@ test("отключить: подтверждение, итог по частям
 
   // Сначала - вопрос; «Отмена» ничего не запускает.
   await card(page).getByRole("button", { name: "Отключить" }).click();
-  await expect(strip(page).getByText("Отключить Clod Helper и вернуть как было?")).toBeVisible();
+  await expect(strip(page).getByText("Отключить Clod Helper?")).toBeVisible();
   await expect(strip(page).getByText("Windows может спросить разрешение администратора")).toBeVisible();
   await strip(page).getByRole("button", { name: "Отмена" }).click();
   await expect(strip(page)).toHaveCount(0);

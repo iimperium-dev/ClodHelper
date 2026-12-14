@@ -445,11 +445,12 @@ test("Telegram без связи из-за защиты - видно в стро
   const row = page.getByText("Telegram", { exact: true });
   await row.click({ button: "right" });
   await page.getByRole("menuitem", { name: "Убрать из списка" }).click();
-  // Сначала вопрос - и предупреждение, что защита снимется.
+  // Сначала вопрос - и предупреждение, что защита снимется. Строка сама
+  // стала вопросом: приложение на месте, пока не ответили.
   const ask = page.getByRole("group", { name: "Подтверждение" });
-  await expect(ask.getByText("Убрать Telegram из списка?")).toBeVisible();
-  await expect(ask.getByText("Защита от прямого соединения снимется")).toBeVisible();
-  await expect(row).toBeVisible();
+  await expect(ask.getByText("Убрать Telegram?")).toBeVisible();
+  await expect(ask.getByText("Снимется «Не пускать мимо прокси»")).toBeVisible();
+  await expect(row).toHaveCount(1);
   await ask.getByRole("button", { name: "Убрать" }).click();
   await expect(row).toHaveCount(0);
   await page.getByRole("button", { name: "Добавить" }).click();
