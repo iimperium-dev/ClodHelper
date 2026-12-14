@@ -7,6 +7,7 @@ import { expect, test, type Page } from "@playwright/test";
     Стенд по умолчанию: политика Claude стоит, защита закрывает Claude;
     ?guard=off|tg|all, ?nopolicy, ?cutfail - другие сочетания.
   - Отчёт о проблеме: отправка не прошла - «Скопировать отчёт».
+  - Предложение автообновления: когда оно правда ставится.
 */
 
 async function open(page: Page, query = "", size = { width: 800, height: 600 }) {
@@ -289,5 +290,18 @@ test("отчёт: пока отправка не падала, «Скопиро�
   const dialog = page.getByRole("dialog", { name: "Сообщить о проблеме" });
   await expect(dialog).toBeVisible();
   await expect(dialog.getByRole("button", { name: "Скопировать отчёт" })).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+// ── Автообновление ───────────────────────────────────────────────────
+
+test("предложение автообновления: ставится только при простое и когда мост не занят", async ({ page }) => {
+  const errors = await open(page, "autooffer", { width: 700, height: 580 });
+  const dialog = page.getByRole("dialog", { name: "Автообновление. Включить?" });
+  await expect(dialog).toBeVisible({ timeout: 20_000 });
+  await expect(dialog.getByText("Ставится само, только когда компьютер простаивает и мост не занят")).toBeVisible();
+  await expect(dialog.getByText("когда программа свёрнута")).toHaveCount(0);
+  // Окно целиком помещается без прокрутки.
+  expect(await dialog.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(false);
   expect(errors).toEqual([]);
 });
