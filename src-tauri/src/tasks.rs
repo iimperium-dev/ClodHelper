@@ -322,7 +322,10 @@ fn rules_json(s: &crate::settings::Settings) -> serde_json::Value {
 
     // Все домены сервисов - через прокси и в умном режиме: у моста свой
     // встроенный список AI-доменов, а сюда попадают и новые (телеметрия).
-    let proxy_domains = crate::site_rule::ai_domains();
+    // Плюс домены программ из магазина в списке (WhatsApp): их окно
+    // ходит в общий вход моста.
+    let mut proxy_domains = crate::site_rule::ai_domains();
+    proxy_domains.extend(crate::site_rule::store_domains(s));
     let fallbacks = crate::settings::bridge_fallbacks(s);
     // Мост ≥1.13 перечитывает block_domains на лету; старый поле игнорирует.
     // Мост ≥1.14 ещё и ведёт их в себя через PAC «Сайтов».

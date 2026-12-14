@@ -23,6 +23,8 @@ interface Props {
   /** Иконка того, о чём спрашиваем (приложение, точка прокси) - приглушается. */
   icon?: ReactNode;
   confirmLabel: string;
+  /** Действие ничего не удаляет (перезапуск): спокойная кнопка, не красная. */
+  calm?: boolean;
   busy?: boolean;
   /** Кнопка подтверждения недоступна (идёт другое действие). */
   disabled?: boolean;
@@ -84,6 +86,7 @@ export function ConfirmRow({
   compact,
   icon,
   confirmLabel,
+  calm,
   busy,
   disabled,
   error,
@@ -231,7 +234,7 @@ export function ConfirmRow({
           Отмена
         </Button>
         <Button
-          variant="secondary-danger"
+          variant={calm ? "secondary" : "secondary-danger"}
           size="sm"
           onClick={onConfirm}
           disabled={busy || disabled}

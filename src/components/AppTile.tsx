@@ -138,7 +138,7 @@ export function AppTile({ appId, name, icon, installed, status, editing, onRemov
     <div
       data-app-id={appId}
       className="flex w-[84px] flex-col items-center gap-1.5 rounded-xl pt-2"
-      title={status?.text}
+      title={status ? [status.text, status.note].filter(Boolean).join(". ") : undefined}
       onMouseEnter={() => setHover(true)}
       onMouseLeave={() => setHover(false)}
     >

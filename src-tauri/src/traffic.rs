@@ -52,7 +52,54 @@ fn traffic_names(p: &AppProfile) -> Vec<String> {
                 let stem = leaf.strip_suffix(".app").or_else(|| leaf.strip_suffix(".exe")).unwrap_or(leaf);
                 (!stem.is_empty()).then(|| stem.to_string())
             });
-            from_path.into_iter().collect()
+            match from_path {
+                Some(stem) => vec![stem],
+                // Программа из магазина: имя главного процесса из манифеста
+                // («WhatsApp.Root.exe» → «WhatsApp.Root»).
+                None => p
+                    .process_names
+                    .iter()
+                    .map(|n| n.strip_suffix(".exe").unwrap_or(n).to_string())
+                    .filter(|n| !n.is_empty())
+                    .collect(),
+            }
+        }
+    }
+}
+
+/// Процессы движка Edge (msedgewebview2.exe) общие для всех программ:
+/// соединение принадлежит той, чей процесс - их предок (WhatsApp.Root.exe →
+/// msedgewebview2.exe → сетевой процесс). Таким процессам - имя хозяина из
+/// `hosts`, если он найден не дальше 4 предков. Чужие окна движка остаются
+/// как были.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn relabel_webview(
+    names: &mut std::collections::HashMap<u32, String>,
+    parents: &std::collections::HashMap<u32, u32>,
+    hosts: &[String],
+) {
+    if hosts.is_empty() {
+        return;
+    }
+    let webview: Vec<u32> = names
+        .iter()
+        .filter(|(_, n)| n.eq_ignore_ascii_case("msedgewebview2.exe"))
+        .map(|(pid, _)| *pid)
+        .collect();
+    for pid in webview {
+        let mut cur = pid;
+        for _ in 0..4 {
+            let Some(&parent) = parents.get(&cur) else { break };
+            if parent == cur || parent == pid {
+                break;
+            }
+            let Some(name) = names.get(&parent) else { break };
+            if matches(name, hosts) {
+                let host = name.clone();
+                names.insert(pid, host);
+                break;
+            }
+            cur = parent;
         }
     }
 }
@@ -325,7 +372,20 @@ pub fn snapshot(profiles: &[AppProfile]) -> Vec<AppTraffic> {
             }
         }
     }
-    let names = process_names();
+    let mut names = process_names();
+    // Окна движка Edge программ из магазина (WhatsApp) - на их строку.
+    let hosts: Vec<String> = profiles
+        .iter()
+        .filter(|p| crate::store_apps::is_store_row(p))
+        .flat_map(traffic_names)
+        .collect();
+    if !hosts.is_empty() {
+        let parents: std::collections::HashMap<u32, u32> = crate::apps::running_processes()
+            .iter()
+            .filter_map(|p| Some((p.pid, p.parent?)))
+            .collect();
+        relabel_webview(&mut names, &parents, &hosts);
+    }
     let running: Vec<String> = names.values().cloned().collect();
     let conns: Vec<(String, String)> = crate::win::established_tcp()
         .into_iter()
@@ -503,5 +563,48 @@ mod tests {
         let t = summarize(&profiles, &["Telegram".to_string()], &parse_lsof(lsof));
         assert_eq!((t[0].running, t[0].via_bridge, t[0].direct), (true, 0, 0));
         assert_eq!(t[0].other_proxy.as_deref(), Some("127.0.0.1:1442"));
+    }
+
+    /// WhatsApp из магазина: свой процесс - имя exe из манифеста; сетевой
+    /// процесс движка Edge - его внук, соединения идут на строку WhatsApp.
+    /// Окна движка других программ (виджеты, Teams) - не его.
+    #[test]
+    fn store_webview_connections_follow_the_parent_chain() {
+        use std::collections::HashMap;
+        let mut wa = profile("custom-2", None);
+        wa.kind = LaunchKind::Msix;
+        wa.builtin = false;
+        wa.app_id = Some("5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App".into());
+        wa.process_names = vec!["WhatsApp.Root.exe".into()];
+        assert_eq!(traffic_names(&wa), ["WhatsApp.Root"]);
+
+        let mut names: HashMap<u32, String> = HashMap::from([
+            (10, "WhatsApp.Root.exe".to_string()),
+            (11, "msedgewebview2.exe".to_string()), // браузерный процесс движка
+            (12, "msedgewebview2.exe".to_string()), // сетевой
+            (20, "Widgets.exe".to_string()),
+            (21, "msedgewebview2.exe".to_string()),
+            (30, "msedgewebview2.exe".to_string()), // без родителя
+        ]);
+        let parents: HashMap<u32, u32> = HashMap::from([(11, 10), (12, 11), (21, 20), (10, 1), (30, 30)]);
+        relabel_webview(&mut names, &parents, &traffic_names(&wa));
+        assert_eq!(names[&11], "WhatsApp.Root.exe");
+        assert_eq!(names[&12], "WhatsApp.Root.exe");
+        assert_eq!(names[&21], "msedgewebview2.exe", "окно чужой программы");
+        assert_eq!(names[&30], "msedgewebview2.exe");
+
+        let conns = vec![
+            (names[&12].clone(), "127.0.0.1:8889".to_string()),
+            (names[&12].clone(), "127.0.0.1:8889".to_string()),
+            (names[&21].clone(), "20.1.2.3:443".to_string()),
+        ];
+        let running: Vec<String> = names.values().cloned().collect();
+        let t = summarize(&[wa], &running, &conns);
+        assert_eq!((t[0].running, t[0].via_bridge, t[0].direct), (true, 2, 0));
+
+        // Нет строк из магазина - ничего не меняется.
+        let mut same = HashMap::from([(11, "msedgewebview2.exe".to_string())]);
+        relabel_webview(&mut same, &HashMap::from([(11, 10)]), &[]);
+        assert_eq!(same[&11], "msedgewebview2.exe");
     }
 }

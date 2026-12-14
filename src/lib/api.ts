@@ -52,6 +52,7 @@ import type {
   NoticeItem,
   BannerView,
   SitesScope,
+  StoreOrphan,
 } from "./types";
 
 export async function checkProxy(url: string): Promise<ProxyCheckResult> {
@@ -215,6 +216,37 @@ export async function appsAddCustom(
  */
 export function appsAddBuiltin(id: string): Promise<AppProfileStatus[]> {
   return invoke<AppProfileStatus[]>("apps_add_builtin", { id });
+}
+
+/**
+ * Программа из магазина с окном на движке Edge (WhatsApp): одно окно прав
+ * Windows - настройка ведёт её в мост. Отказ - ошибка «Разрешение не дано».
+ */
+export function appsStoreRouteApply(id: string): Promise<AppProfileStatus[]> {
+  return invoke<AppProfileStatus[]>("apps_store_route_apply", { id });
+}
+
+/**
+ * Проверить, какие прокси пускают программу из магазина (после смены прокси
+ * в её настройках). Выбор не меняется - только пометки «не пускает».
+ */
+export function appsStoreProbe(id: string): Promise<AppProfileStatus[]> {
+  return invoke<AppProfileStatus[]>("apps_store_probe", { id });
+}
+
+/** Наши настройки Windows без своей строки в «Приложениях» (или без моста). */
+export function appsStoreOrphans(): Promise<StoreOrphan[]> {
+  return invoke<StoreOrphan[]>("apps_store_orphans");
+}
+
+/** Снять такие настройки: одно окно прав Windows. */
+export function appsStoreOrphansClear(ids: string[]): Promise<StoreOrphan[]> {
+  return invoke<StoreOrphan[]>("apps_store_orphans_clear", { ids });
+}
+
+/** Программы, у которых без моста нет связи (для подписей паузы). */
+export function appsStoreBridgeOnly(): Promise<string[]> {
+  return invoke<string[]>("apps_store_bridge_only");
 }
 
 export async function appsRemove(id: string): Promise<AppProfileStatus[]> {

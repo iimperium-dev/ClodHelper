@@ -163,6 +163,14 @@ pub async fn apps_add_custom(
 }
 
 fn add_custom_blocking(name: String, exe_path: String) -> Result<Vec<AppProfileStatus>, String> {
+    // macOS: WhatsApp пока не пустить через прокси - честно, без строки.
+    if crate::store_apps::mac_unsupported(&exe_path) {
+        return Err(apps::MAC_UNSUPPORTED.into());
+    }
+    // Программа из магазина Windows: путь - AppID «Семейство!Id».
+    if exe_path.contains('!') && !exe_path.contains(['\\', '/']) {
+        return add_store_blocking(name, exe_path);
+    }
     let mut s = settings::load_with_presets();
     // Программа уже есть, но не выбрана или убрана (в т.ч. встроенная, которую
     // Clod Helper нашёл сам) - вернуть в список тем же путём, что «Добавить»
@@ -196,19 +204,13 @@ fn add_custom_blocking(name: String, exe_path: String) -> Result<Vec<AppProfileS
     if !std::path::Path::new(&exe_path).exists() {
         return Err("Файл не найден по указанному пути".into());
     }
-    // id = custom-<N>
-    let n = s
-        .app_profiles
-        .iter()
-        .filter(|p| p.id.starts_with("custom-"))
-        .count()
-        + 1;
+    let id = apps::next_custom_id(&s.app_profiles);
     let leaf = std::path::Path::new(&exe_path)
         .file_name()
         .map(|x| x.to_string_lossy().to_string())
         .unwrap_or_else(|| "app.exe".into());
     s.app_profiles.push(AppProfile {
-        id: format!("custom-{n}"),
+        id,
         name,
         kind: apps::LaunchKind::Custom,
         exe_path: Some(exe_path),
@@ -222,6 +224,93 @@ fn add_custom_blocking(name: String, exe_path: String) -> Result<Vec<AppProfileS
     });
     let saved = settings::set_profiles(s.app_profiles)?;
     Ok(apps::statuses(&saved.app_profiles))
+}
+
+/// Программа из магазина Windows по AppID. Пакет встроенной строки (Claude
+/// Desktop, Codex, Telegram) - её строка. Программа в песочнице Windows -
+/// отказ. Окно на движке Edge (WhatsApp) - сначала разрешение Windows (одно
+/// окно прав), и только потом строка: отказ - ничего не добавлено, строки
+/// «добавлен, но не работает» не бывает.
+fn add_store_blocking(name: String, aumid: String) -> Result<Vec<AppProfileStatus>, String> {
+    let item = crate::store_apps::route_of(&aumid);
+    // Примерка на копии списка: встроенная строка, повтор, отказ - без
+    // окна прав.
+    let mut trial = settings::load_with_presets().app_profiles;
+    let id = apps::add_store(&mut trial, &name, &aumid, item.as_ref())?;
+    let row = trial.iter().find(|p| p.id == id && crate::store_apps::is_store_row(p)).cloned();
+    if let (Some(row), Some(item)) = (row.as_ref(), item.as_ref()) {
+        if matches!(item.route, crate::store_apps::Route::WebView { .. }) {
+            grant_store_route(row, &item.aumid)?;
+        }
+    }
+    // За время окна прав настройки могли поменяться - добавляем в свежие.
+    let mut s = settings::load_with_presets();
+    apps::add_store(&mut s.app_profiles, &name, &aumid, item.as_ref())?;
+    let saved = settings::set_profiles(s.app_profiles)?;
+    // Домены программы и её прокси - в правила моста одним перезапуском.
+    if row.as_ref().and_then(|p| crate::store_apps::group_for(p.app_id.as_deref()?)).is_some() {
+        std::thread::spawn(crate::store_apps::refresh_rules);
+    }
+    Ok(apps::statuses(&saved.app_profiles))
+}
+
+/// Настройка Windows для окна на движке Edge: сначала прокси группы, который
+/// пускает программу (назначение пишется явно), затем одно окно прав.
+/// Чужая настройка - отказ, не перезаписываем. Итогу окна прав не верим -
+/// перечитываем.
+fn grant_store_route(p: &AppProfile, aumid: &str) -> Result<(), String> {
+    use crate::webview2_route::{self as wv, State};
+    if let Some(group) = crate::store_apps::group_for(aumid) {
+        crate::store_apps::ensure_group_proxy(group, false);
+    }
+    let s = settings::load();
+    let port = crate::store_apps::policy_port(p, &s, apps::pinned_listeners_available());
+    let (state, conflict) = wv::status(aumid, port);
+    match state {
+        State::Ready => Ok(()),
+        State::Conflict => Err(wv::conflict_text(&p.name, conflict)),
+        State::NeedsApply | State::Stale => {
+            wv::set(vec![(aumid.to_string(), wv::args_for(port))], Vec::new())?;
+            if wv::status(aumid, port).0 != State::Ready {
+                return Err("Не получилось подтвердить настройку. Попробуйте ещё раз".into());
+            }
+            Ok(())
+        }
+    }
+}
+
+/// «Разрешить» в строке программы из магазина с окном на движке Edge:
+/// одно окно прав администратора - настройка Windows ведёт её окно в мост.
+/// Перед этим - прокси, который пускает программу. Чужая настройка - отказ,
+/// не перезаписываем. Итог - перечитанные строки.
+#[tauri::command]
+pub async fn apps_store_route_apply(id: String) -> Result<Vec<AppProfileStatus>, String> {
+    blocking(move || -> Result<Vec<AppProfileStatus>, String> {
+        let s = settings::load_with_presets();
+        let p = s
+            .app_profiles
+            .iter()
+            .find(|p| p.id == id && crate::store_apps::is_store_row(p))
+            .cloned()
+            .ok_or_else(|| "Программа не найдена".to_string())?;
+        let aumid = p
+            .app_id
+            .clone()
+            .filter(|a| crate::store_apps::valid_aumid(a))
+            .ok_or_else(|| "Программа не найдена".to_string())?;
+        let item = crate::store_apps::route_of(&aumid).ok_or_else(|| format!("{} не найден на этом ПК", p.name))?;
+        if !matches!(item.route, crate::store_apps::Route::WebView { .. }) {
+            return Ok(apps::statuses(&s.app_profiles));
+        }
+        let granted = grant_store_route(&p, &aumid);
+        // Назначение прокси группы могло поменяться - в правила моста.
+        if crate::store_apps::group_for(&aumid).is_some() {
+            crate::store_apps::refresh_rules();
+        }
+        granted?;
+        Ok(apps::statuses(&settings::load_with_presets().app_profiles))
+    })
+    .await?
 }
 
 /// Добавить найденную встроенную программу в список: строка мастера «Что
@@ -268,15 +357,84 @@ pub async fn apps_remove(id: String) -> Result<Vec<AppProfileStatus>, String> {
             .map_err(|e| format!("Внутренняя ошибка: {e}"))?
             .map_err(|e| format!("Не удалось снять защиту от утечек: {e}"))?;
     }
+    // Программа из магазина с настройкой Windows (WhatsApp): убрать из
+    // списка = снять и её (окно прав). Отказ - строка остаётся: иначе
+    // программа так и ходила бы в мост, а строки, чтобы это снять, уже нет.
+    let store_id = id.clone();
+    let store = blocking(move || {
+        settings::load_with_presets()
+            .app_profiles
+            .into_iter()
+            .find(|p| p.id == store_id && crate::store_apps::is_store_row(p))
+    })
+    .await?;
+    if let Some(aumid) = store.as_ref().and_then(|p| p.app_id.clone()) {
+        let name = aumid.clone();
+        let ours = blocking(move || crate::webview2_route::has_ours(&name)).await?;
+        if ours {
+            blocking(move || crate::webview2_route::set(Vec::new(), vec![aumid])).await??;
+        }
+    }
     blocking(move || -> Result<Vec<AppProfileStatus>, String> {
         let mut s = settings::load_with_presets();
         // Встроенный не удаляем (пресеты пересеялись бы при запуске) - прячем
         // и выключаем: он снова только найден, не выбран.
         apps::unchoose(&mut s.app_profiles, &id);
         let saved = settings::set_profiles(s.app_profiles)?;
+        // Домены убранной программы из магазина - из правил моста.
+        if store.is_some() {
+            crate::store_apps::refresh_rules();
+        }
         Ok(apps::statuses(&saved.app_profiles))
     })
     .await?
+}
+
+/// Проверить, какие прокси пускают программу из магазина (после смены прокси
+/// в её настройках: новый прокси ещё не проверен). Проверка - только если
+/// прошлой нет или она старше суток. Выбор человека не меняется. Итог -
+/// перечитанные строки (пометки «не пускает»).
+#[tauri::command]
+pub async fn apps_store_probe(id: String) -> Result<Vec<AppProfileStatus>, String> {
+    blocking(move || {
+        let s = settings::load_with_presets();
+        if let Some(group) = s
+            .app_profiles
+            .iter()
+            .find(|p| p.id == id && crate::store_apps::is_store_row(p))
+            .and_then(|p| crate::store_apps::group_for(p.app_id.as_deref()?))
+        {
+            crate::store_apps::probe_if_stale(group);
+        }
+        apps::statuses(&settings::load_with_presets().app_profiles)
+    })
+    .await
+}
+
+/// Наши настройки Windows без своей строки (или без моста).
+#[tauri::command]
+pub async fn apps_store_orphans() -> Result<Vec<crate::store_apps::Orphan>, String> {
+    blocking(crate::store_apps::orphans).await
+}
+
+/// Снять такие настройки (одно окно прав). Снимаются только наши значения.
+#[tauri::command]
+pub async fn apps_store_orphans_clear(ids: Vec<String>) -> Result<Vec<crate::store_apps::Orphan>, String> {
+    blocking(move || -> Result<Vec<crate::store_apps::Orphan>, String> {
+        let ours = crate::webview2_route::our_names();
+        let remove: Vec<String> = ids.into_iter().filter(|id| ours.iter().any(|o| o.eq_ignore_ascii_case(id))).collect();
+        if !remove.is_empty() {
+            crate::webview2_route::set(Vec::new(), remove)?;
+        }
+        Ok(crate::store_apps::orphans())
+    })
+    .await?
+}
+
+/// Программы, у которых без моста нет связи (для подписей паузы).
+#[tauri::command]
+pub async fn apps_store_bridge_only() -> Result<Vec<String>, String> {
+    blocking(crate::store_apps::bridge_only_names).await
 }
 
 /// Сервис защиты от утечек, который закрывает прямой выход приложению.
