@@ -1,28 +1,31 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { AlertTriangle, ArrowRight, ArrowUpDown, Loader2, ShoppingBag } from "lucide-react";
+import { AlertTriangle, ArrowRight, ArrowUpDown, Check, Loader2, RotateCw, ShoppingBag } from "lucide-react";
 import { Button } from "../components/Button";
 import { PromoBanner } from "../components/PromoBanner";
 import { CountryFlag } from "../components/CountryFlag";
 import { WizardFooter, WizardTitle } from "../components/WizardShell";
 import { isParseReject, parseProxyInput, type ParsedProxy } from "../lib/proxyParse";
 import { hostPortOf, openShopKey, shopKeyFrom } from "../lib/shopClaim";
-import { backupsOf, backupUrls, quickCheck, quickCheckNote, waitQuickCheck, type QuickCheck } from "../lib/wizardProxy";
+import { backupsOf, backupUrls, quickCheck, quickVerdict, waitQuickCheck, type QuickCheck } from "../lib/wizardProxy";
 import { cn } from "../lib/cn";
 
 /** Инструкция «Свой прокси» на сайте проекта. */
 const OWN_PROXY_GUIDE = "https://clodhelper.com/proxy/";
 
+/** Пауза перед проверкой, пока строку набирают руками. Вставка и Enter - сразу. */
+const TYPING_PAUSE_MS = 700;
+
 /**
- * Что было в поле по «Дальше». Вернулись с установки («Другой прокси») с тем
- * же адресом - в поле снова исходная строка: без схемы SOCKS5 определится
- * заново, запасные из списка и выбор «Поменять местами» на месте.
+ * Что было в поле по «Дальше». Вернулись кнопкой «Назад» или «Другой прокси»
+ * с тем же адресом - в поле снова исходная строка: без схемы SOCKS5
+ * определится заново, запасные из списка и «Поменять местами» на месте.
  */
 let lastSubmit: { url: string; input: string; useBackups: boolean; swapped: boolean } | null = null;
 
 interface Props {
   initialUrl: string | null;
-  /** Вернулись кнопкой «Другой прокси» в том же проходе мастера: прежняя строка в поле.
+  /** Вернулись назад в том же проходе мастера: прежняя строка в поле.
       Мастер открыт заново («Включить снова», купленный прокси) - строка не восстанавливается. */
   restore?: boolean;
   /** backups - остальные прокси из вставленного списка: в пул запасными после установки. */
@@ -35,23 +38,24 @@ interface Props {
 }
 
 const fade = {
-  initial: { opacity: 0 },
-  animate: { opacity: 1 },
+  initial: { opacity: 0, y: 2 },
+  animate: { opacity: 1, y: 0 },
   exit: { opacity: 0 },
   transition: { duration: 0.16 },
 };
 
 /*
-  Шаг 1: умный ввод прокси.
-  Парсер - тот же parseProxyInput, что в разделе «Прокси» (любые форматы
-  шопов, эскалация при неоднозначности). Гео-проверка информативная, НЕ
-  блокирует «Дальше»: настоящая проверка соединения - на шаге настройки.
-  Но причину она называет: неверный пароль, закрытый порт, таймаут. Схемы в
-  строке нет и по HTTP не вышло - тихо пробует SOCKS5 и подставляет его.
-  Поэтому без схемы «Дальше» до конца проверки ждёт её (до 12 с).
-  Вставили список - первый прокси основной, остальные можно взять запасными.
-  Enter в поле = «Дальше». Ссылки «Нет прокси?» и «Сначала очистка» - тихо
-  в подвале слева, чтобы не спорить с полем ввода.
+  Шаг 1: прокси.
+  Одно поле, любой формат (тот же parseProxyInput, что в разделе «Прокси»,
+  и ключ из магазина). Проверка начинается сразу: по вставке и Enter без
+  паузы, при наборе руками - после паузы. Итог - одной строкой:
+  «Прокси работает» с флагом страны и задержкой (IP не показываем), или
+  одна причина и один совет. Не прошла - главная кнопка «Проверить снова»,
+  рядом тихая «Всё равно дальше»: быстрая проверка бывает неправа, а
+  настоящая пройдёт при настройке. Схемы в строке нет и по HTTP не вышло -
+  тихо пробует SOCKS5 и подставляет его, поэтому без схемы «Дальше» ждёт
+  конца проверки (до 12 с). Вставили список - первый основной, остальные
+  можно взять запасными.
 */
 export function StepProxy({ initialUrl, restore = false, onNext, onSkipToTools, onCancel }: Props) {
   const [restored] = useState(() => (restore && initialUrl && lastSubmit?.url === initialUrl ? lastSubmit : null));
@@ -68,25 +72,30 @@ export function StepProxy({ initialUrl, restore = false, onNext, onSkipToTools, 
   const ambiguous = !!parsedBase?.alt;
   const needsReview = ambiguous || parsed?.confidence === "low";
 
-  // Гео-проверка с дебаунсом; устаревший ответ не применяем.
+  // Проверка; устаревший ответ не применяем.
   const [check, setCheck] = useState<
     { state: "idle" } | { state: "checking" } | { state: "done"; url: string; q: QuickCheck }
   >({ state: "idle" });
   const checkUrl = useRef<string | null>(null);
   // Идущая проверка: «Дальше» до её конца ждёт её, а не запускает вторую.
   const running = useRef<{ url: string; promise: Promise<QuickCheck> } | null>(null);
-  const startCheck = (p: ParsedProxy): Promise<QuickCheck> => {
+  const startCheck = (p: ParsedProxy, again = false): Promise<QuickCheck> => {
     let r = running.current;
-    if (r?.url !== p.url) {
+    if (again || r?.url !== p.url) {
       r = { url: p.url, promise: quickCheck(p) };
       running.current = r;
     }
-    void r.promise.then((q) => {
-      if (checkUrl.current === p.url) setCheck({ state: "done", url: p.url, q });
+    const mine = r;
+    void mine.promise.then((q) => {
+      if (checkUrl.current === p.url && running.current === mine) setCheck({ state: "done", url: p.url, q });
     });
-    return r.promise;
+    return mine.promise;
   };
+  // Строку вставили (а не набирают): проверка без паузы.
+  const pasted = useRef(false);
+  const timer = useRef(0);
   useEffect(() => {
+    window.clearTimeout(timer.current);
     if (!parsed) {
       checkUrl.current = null;
       setCheck({ state: "idle" });
@@ -95,17 +104,21 @@ export function StepProxy({ initialUrl, restore = false, onNext, onSkipToTools, 
     const p = parsed;
     checkUrl.current = p.url;
     setCheck({ state: "checking" });
-    const t = window.setTimeout(() => void startCheck(p), 700);
-    return () => window.clearTimeout(t);
+    const now = pasted.current || running.current?.url === p.url;
+    pasted.current = false;
+    if (now) void startCheck(p);
+    else timer.current = window.setTimeout(() => void startCheck(p), TYPING_PAUSE_MS);
+    return () => window.clearTimeout(timer.current);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [parsed?.url]);
 
   const done = check.state === "done" && check.url === parsed?.url ? check.q : null;
-  const geo = done?.result ?? null;
+  const verdict = done ? quickVerdict(done, !!parsed?.schemeGiven) : null;
+  const geo = verdict?.kind === "ok" ? verdict.result : null;
   const isRu = geo?.country_code?.toUpperCase() === "RU";
   // Схему не указали, а прокси оказался SOCKS5: дальше идёт его адрес.
   const socksUrl = done?.socksUrl;
-  const note = done ? quickCheckNote(done, !!parsed?.schemeGiven) : null;
+  const failed = verdict?.kind === "fail";
 
   // Вставили список: остальные - запасными (по умолчанию да, в пуле до 5).
   const [useBackups, setUseBackups] = useState(restored?.useBackups ?? true);
@@ -144,13 +157,25 @@ export function StepProxy({ initialUrl, restore = false, onNext, onSkipToTools, 
     lastSubmit = { url, input, useBackups: useBackupsNow.current, swapped };
     onNext(url, useBackupsNow.current ? backupUrls(p, rest, !!socks) : []);
   };
+  const recheck = () => {
+    if (!parsed) return;
+    setCheck({ state: "checking" });
+    void startCheck(parsed, true);
+  };
+  /** Enter и главная кнопка: не прошла проверка - проверить снова, иначе дальше. */
+  const primary = () => {
+    if (shopKey) return void openShopKey(shopKey);
+    if (!parsed) return;
+    if (failed) return recheck();
+    // Enter раньше конца паузы набора: проверка начинается сразу.
+    if (check.state === "checking" && running.current?.url !== parsed.url) void startCheck(parsed);
+    void submit();
+  };
   const hasInput = !!input.trim();
 
   return (
     <>
-      <WizardTitle sub="Строку от продавца - целиком, в любом формате. Дальше всё настроится само.">
-        Вставьте прокси
-      </WizardTitle>
+      <WizardTitle sub="Строку от продавца - целиком, в любом формате. Проверю её сразу.">Вставьте прокси</WizardTitle>
 
       <div className="mt-5">
         <label htmlFor="wizard-proxy" className="sr-only">
@@ -165,12 +190,15 @@ export function StepProxy({ initialUrl, restore = false, onNext, onSkipToTools, 
           autoComplete="off"
           value={input}
           readOnly={waiting}
+          onPaste={() => {
+            pasted.current = true;
+          }}
           onChange={(e) => {
             setInput(e.target.value);
             setSwapped(false);
           }}
           onKeyDown={(e) => {
-            if (e.key === "Enter") void submit();
+            if (e.key === "Enter") primary();
           }}
           aria-invalid={hasInput && !parsed && !shopKey}
           aria-describedby="wizard-proxy-result"
@@ -186,11 +214,11 @@ export function StepProxy({ initialUrl, restore = false, onNext, onSkipToTools, 
         />
       </div>
 
-      {/* Разбор строки - живой ответ под полем, объявляется читалкой. */}
+      {/* Разбор строки и итог проверки - живой ответ под полем, объявляется читалкой. */}
       <div id="wizard-proxy-result" aria-live="polite" className="mt-3 min-h-[20px]">
         {hasInput &&
           (shopKey ? (
-            <div className="flex items-center gap-2.5 rounded-xl border border-vb-emerald/30 bg-vb-emerald/[0.05] px-4 py-3">
+            <div className="flex items-center gap-2.5 rounded-xl border border-vb-border bg-vb-surface px-4 py-3">
               <ShoppingBag className="h-4 w-4 shrink-0 text-vb-emerald" aria-hidden />
               <div className="min-w-0">
                 <p className="text-[13px] font-medium text-vb-fg">Ключ из магазина</p>
@@ -242,42 +270,57 @@ export function StepProxy({ initialUrl, restore = false, onNext, onSkipToTools, 
                 </button>
               )}
 
-              {/* Гео-строка: информация, не блокировка */}
-              <div className="mt-2.5 flex min-h-[20px] items-center border-t border-vb-border/60 pt-2.5">
+              {/* Итог проверки: одна строка, у ошибки - одна причина и один совет. */}
+              <div className="mt-3 min-h-[22px] border-t border-vb-border/60 pt-3">
                 <AnimatePresence mode="wait" initial={false}>
-                  {check.state === "checking" ? (
-                    <motion.div key="checking" {...fade} className="flex items-center gap-2 text-[12px] text-vb-silver-dim">
-                      <Loader2 className="h-3 w-3 animate-spin" aria-hidden />
-                      Проверяю, где он находится…
-                    </motion.div>
-                  ) : geo?.country_code ? (
-                    <motion.div key="geo" {...fade} className="text-[12px]">
-                      <div className="flex items-center gap-2 text-vb-silver">
-                        <CountryFlag code={geo.country_code} />
-                        {geo.country_name ?? geo.country_code}
-                        {geo.latency_ms != null && (
-                          <span className="tnum text-vb-silver-faint">· {geo.latency_ms} мс</span>
-                        )}
-                      </div>
-                      {socksUrl && <p className="mt-1 text-vb-silver-dim">Определил: это SOCKS5-прокси</p>}
-                    </motion.div>
-                  ) : note ? (
-                    <motion.div
-                      key={note.text}
+                  {check.state === "checking" || !verdict ? (
+                    <motion.p
+                      key="checking"
                       {...fade}
-                      className={cn("text-[12px]", note.warn ? "text-vb-warn" : "text-vb-silver-dim")}
+                      className="flex items-center gap-2 text-[13px] text-vb-silver-dim"
                     >
-                      {note.text}
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
+                      Проверяю…
+                    </motion.p>
+                  ) : verdict.kind === "ok" ? (
+                    <motion.div key="ok" {...fade} className="text-[13px]">
+                      <p className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                        <span className="flex items-center gap-1.5 font-medium text-vb-fg">
+                          <Check className="h-4 w-4 text-vb-emerald" strokeWidth={2.5} aria-hidden />
+                          Прокси работает
+                        </span>
+                        {geo?.country_code && (
+                          <span className="flex items-center gap-1.5 text-vb-silver">
+                            <CountryFlag code={geo.country_code} />
+                            {geo.country_name ?? geo.country_code}
+                          </span>
+                        )}
+                        {geo?.latency_ms != null && (
+                          <span className="tnum text-vb-silver-faint">{geo.latency_ms} мс</span>
+                        )}
+                      </p>
+                      {socksUrl && <p className="mt-1 pl-[22px] text-[12px] text-vb-silver-dim">Определил: это SOCKS5-прокси</p>}
+                      {isRu && (
+                        <p className="mt-1 pl-[22px] text-[12px] text-vb-warn">
+                          Этот прокси в России. Claude его не примет - нужен зарубежный.
+                        </p>
+                      )}
                     </motion.div>
-                  ) : null}
+                  ) : verdict.kind === "fail" ? (
+                    <motion.div key={verdict.reason} {...fade} className="text-[13px]">
+                      <p className="flex items-start gap-1.5 font-medium text-vb-warn">
+                        <AlertTriangle className="mt-px h-4 w-4 shrink-0" aria-hidden />
+                        {verdict.reason}
+                      </p>
+                      <p className="mt-0.5 pl-[22px] text-[12px] text-vb-silver-dim">{verdict.hint}</p>
+                    </motion.div>
+                  ) : (
+                    <motion.p key="unknown" {...fade} className="text-[12px] text-vb-silver-dim">
+                      {verdict.text}
+                    </motion.p>
+                  )}
                 </AnimatePresence>
               </div>
-              {isRu && (
-                <div className="mt-2 flex items-start gap-2 rounded-lg border border-vb-warn/30 bg-vb-warn/5 px-3 py-2 text-[12px] text-vb-warn">
-                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden />
-                  Этот прокси в России. Claude его не примет - нужен зарубежный.
-                </div>
-              )}
             </div>
           ) : parseError ? (
             <p className="text-[12px] text-vb-warn">{parseError}</p>
@@ -347,19 +390,32 @@ export function StepProxy({ initialUrl, restore = false, onNext, onSkipToTools, 
             Отмена
           </Button>
         )}
-        <Button onClick={() => void submit()} disabled={!parsed && !shopKey} aria-busy={waiting}>
-          {waiting ? (
-            <>
-              <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
-              Проверяю…
-            </>
-          ) : (
-            <>
-              Дальше
-              <ArrowRight className="h-4 w-4" aria-hidden />
-            </>
-          )}
-        </Button>
+        {failed && !waiting ? (
+          <>
+            {/* Быстрая проверка бывает неправа: настоящая пройдёт при настройке. */}
+            <Button variant="ghost" onClick={() => void submit()}>
+              Всё равно дальше
+            </Button>
+            <Button onClick={recheck}>
+              <RotateCw className="h-4 w-4" aria-hidden />
+              Проверить снова
+            </Button>
+          </>
+        ) : (
+          <Button onClick={primary} disabled={!parsed && !shopKey} aria-busy={waiting}>
+            {waiting ? (
+              <>
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+                Проверяю…
+              </>
+            ) : (
+              <>
+                Дальше
+                <ArrowRight className="h-4 w-4" aria-hidden />
+              </>
+            )}
+          </Button>
+        )}
       </WizardFooter>
     </>
   );

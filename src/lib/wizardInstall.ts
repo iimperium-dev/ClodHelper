@@ -1,0 +1,65 @@
+/*
+  Установка моста в мастере идёт фоном: стартует по «Дальше» на шаге
+  прокси, пока человек выбирает, что пустить через прокси. Включение
+  выбранного и переход на «Готово» её ждут. Отдельным файлом, а не в шаге:
+  App.tsx запускает установку, не загружая сам шаг.
+*/
+import { useCallback, useRef, useState } from "react";
+import { wizardInstall } from "./api";
+import type { WizardInstallResult } from "./types";
+
+export type WizardInstall =
+  | { kind: "idle" }
+  | { kind: "run" }
+  | { kind: "ok"; result: WizardInstallResult }
+  | { kind: "err"; error: string };
+
+export interface WizardInstaller {
+  state: WizardInstall;
+  /** Запустить установку заново. after - что сделать до «готово» (запасные прокси в пул). */
+  start: (proxyUrl: string, after?: () => Promise<void>) => void;
+  /** Дождаться установки: результат или null (не вышло, ошибка - в state). */
+  wait: () => Promise<WizardInstallResult | null>;
+  /** Забыть прошлую установку (мастер открыт заново). */
+  reset: () => void;
+}
+
+export function useWizardInstall(): WizardInstaller {
+  const [state, setState] = useState<WizardInstall>({ kind: "idle" });
+  // Каждый запуск - новый номер: ответ прежней установки новый не перебьёт.
+  const seq = useRef(0);
+  const job = useRef<Promise<WizardInstallResult | null>>(Promise.resolve(null));
+
+  const start = useCallback((proxyUrl: string, after?: () => Promise<void>) => {
+    const id = ++seq.current;
+    setState({ kind: "run" });
+    job.current = (async () => {
+      try {
+        const result = await wizardInstall(proxyUrl);
+        await after?.().catch(() => {});
+        if (seq.current === id) setState({ kind: "ok", result });
+        return result;
+      } catch (e) {
+        if (seq.current === id) setState({ kind: "err", error: String(e).replace(/^Error:\s*/, "") });
+        return null;
+      }
+    })();
+  }, []);
+
+  const wait = useCallback(async () => {
+    // Пока ждали, установку могли перезапустить («Повторить»): ждём последнюю.
+    for (;;) {
+      const now = job.current;
+      const r = await now;
+      if (now === job.current) return r;
+    }
+  }, []);
+
+  const reset = useCallback(() => {
+    seq.current += 1;
+    job.current = Promise.resolve(null);
+    setState({ kind: "idle" });
+  }, []);
+
+  return { state, start, wait, reset };
+}

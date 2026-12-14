@@ -53,29 +53,42 @@ export async function quickCheck(p: ParsedProxy): Promise<QuickCheck> {
   return { result, socksTried: true };
 }
 
-/** Подпись под строкой, когда страну узнать не вышло. warn - знаем, что не так. */
-export function quickCheckNote(q: QuickCheck, schemeGiven: boolean): { text: string; warn: boolean } | null {
+/** Итог быстрой проверки для шага «Вставьте прокси». */
+export type QuickVerdict =
+  /** Прокси ответил: страна и задержка, если узнали. */
+  | { kind: "ok"; result: ProxyCheckResult }
+  /** Знаем, что не так: одна причина и один совет. */
+  | { kind: "fail"; reason: string; hint: string }
+  /** Сервис проверки не ответил - сам прокси, может быть, в порядке. */
+  | { kind: "unknown"; text: string };
+
+/** Проверка не сказала ничего определённого: не пугаем, настоящая проверка будет при настройке. */
+export const QUICK_UNKNOWN = "Быстрая проверка не ответила - не страшно, настоящая будет при настройке";
+
+/** Причина и совет по ответу быстрой проверки. */
+export function quickVerdict(q: QuickCheck, schemeGiven: boolean): QuickVerdict {
   const r = q.result;
-  if (r?.reachable && r.country_code) return null;
+  if (r?.reachable) return { kind: "ok", result: r };
+  const fail = (reason: string, hint: string): QuickVerdict => ({ kind: "fail", reason, hint });
   switch (r?.cause) {
     case "auth":
-      return {
-        text: q.socksUrl ? "Это SOCKS5-прокси, но он не принял логин или пароль" : "Прокси не принял логин или пароль",
-        warn: true,
-      };
+      return fail(
+        q.socksUrl ? "Это SOCKS5-прокси, но он не принял логин или пароль" : "Прокси не принял логин или пароль",
+        "Сверьте их со строкой от продавца",
+      );
     case "refused":
-      return { text: "Сервер не отвечает - проверьте адрес и порт", warn: true };
+      return fail("Сервер не отвечает", "Проверьте адрес и порт");
     case "denied":
-      return { text: "Прокси отказал в доступе - проверьте оплату и список разрешённых IP", warn: true };
+      return fail("Прокси отказал в доступе", "Проверьте оплату и список разрешённых IP");
     case "timeout":
-      return { text: "Прокси не ответил за 10 секунд. Проверьте адрес или попробуйте позже", warn: true };
+      return fail("Прокси не ответил за 10 секунд", "Проверьте адрес или попробуйте позже");
     case "protocol":
-      if (schemeGiven) return { text: "Прокси отвечает по другому протоколу - проверьте, HTTP это или SOCKS5", warn: true };
+      if (schemeGiven) return fail("Прокси отвечает по другому протоколу", "Проверьте, HTTP это или SOCKS5");
       // Пробовали и HTTP, и SOCKS5 - настоящая проверка тоже не пройдёт.
-      if (q.socksTried) return { text: "На этом порту не отвечает ни HTTP-, ни SOCKS5-прокси - проверьте порт", warn: true };
+      if (q.socksTried) return fail("На этом порту не отвечает ни HTTP-, ни SOCKS5-прокси", "Проверьте порт");
   }
   // Сервис проверки бывает недоступен или ограничивает запросы.
-  return { text: "Быстрая проверка не ответила - не страшно, настоящая будет на следующем шаге", warn: false };
+  return { kind: "unknown", text: QUICK_UNKNOWN };
 }
 
 /**

@@ -18,41 +18,24 @@ export interface ProxyCheckResult {
 }
 
 /** Новый мастер: 3 шага (прокси → установка → готово). */
-export type WizardStep = "proxy" | "install" | "apps" | "done";
-
-/** Claude Desktop в мастере: подключён, не вышло, не установлен. */
-export type WizardClaude = "ok" | "err" | "absent";
+export type WizardStep = "proxy" | "apps" | "done";
 
 /**
- * «Готово»: сайты claude.ai и chatgpt.com в браузере (wizard_browser).
- * Мастер браузер сам не включает, а спрашивает кнопкой «Включить».
+ * Сайты claude.ai и chatgpt.com в браузере (wizard_browser).
+ * Мастер браузер сам не включает: только если человек выбрал.
  */
 export interface WizardBrowser {
   /** on - уже идут через мост, offer - можно включить, blocked - нельзя (почему - в note). */
   state: "on" | "offer" | "blocked";
-  /** Что включает кнопка: all - «Во всех браузерах», selected - только в выбранных (спросит права). */
+  /** Режим из «Сайтов»: all - «Во всех браузерах», selected - только в выбранных (спросит права). */
   mode: "all" | "selected";
   note?: string | null;
 }
 
-/** Результат wizard_install: честная проверка + состояние env и Claude Desktop. */
+/** Результат wizard_install: честная проверка через мост. */
 export interface WizardInstallResult {
   test: ShimTestResult;
-  env_on: boolean;
-  claude: WizardClaude;
-  /** Почему Claude Desktop не подключился. */
-  claude_error?: string | null;
-  /** Claude Desktop был открыт: прокси подхватится после перезапуска. */
-  claude_running: boolean;
 }
-
-/** Какие приложения стоят (wizard_apps). */
-export interface WizardApps {
-  claude: boolean;
-  codex: boolean;
-}
-
-export type WizardAppId = keyof WizardApps;
 
 // ─── Dashboard / Shim ────────────────────────────────────────────
 

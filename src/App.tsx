@@ -13,9 +13,8 @@ import {
   Proxies,
   Settings,
   Sites,
-  StepApps,
+  StepChoose,
   StepDone,
-  StepInstall,
   StepProxy,
   Tools,
   loadPage,
@@ -29,7 +28,8 @@ import { AutoUpdateOffer } from "./components/AutoUpdateOffer";
 import { ShopClaimDialog, type ShopClaimState } from "./components/ShopClaimDialog";
 import { SHOP_KEY_EVENT } from "./lib/shopClaim";
 import { addBackups } from "./lib/wizardProxy";
-import { needsAppsStep } from "./lib/wizardApps";
+import { useWizardInstall } from "./lib/wizardInstall";
+import { NO_PICKS, type Outcome, type Picks } from "./lib/wizardChoices";
 import { REWIZARD_EVENT, askShowRestore, openRewizard, useSwitchedOff } from "./lib/restore";
 import { useTrayProxyIntent } from "./lib/trayIntent";
 import { listen } from "@tauri-apps/api/event";
@@ -49,9 +49,8 @@ import {
   shopClaim,
   shopLinkTake,
   whatsNewTake,
-  wizardApps,
 } from "./lib/api";
-import type { AppView, PrivacyKey, WizardApps, WizardInstallResult, WizardStep } from "./lib/types";
+import type { AppView, PrivacyKey, WizardStep } from "./lib/types";
 
 /*
   Главное окно. Трей-попап, уведомление и заставка обновления - свои
@@ -218,10 +217,10 @@ function App() {
     showView(next);
   };
 
-  // ─── Wizard state: 3 шага (прокси → установка → готово) ──────
+  // ─── Wizard state: 3 шага: прокси, что пустить через прокси, готово ──
   const [step, setStep] = useState<WizardStep>("proxy");
   // Автообновление в мастере: включено по умолчанию, пишется в настройки
-  // при старте установки и при каждом переключении на шаге «Готово».
+  // при показе «Готово» и при каждом переключении на нём.
   const [wizPrivacy, setWizPrivacy] = useState<Record<PrivacyKey, boolean>>({
     auto_update: true,
     crash_reports: true,
@@ -233,21 +232,37 @@ function App() {
   // Какие запасные дописал прошлый проход мастера: после «Другой прокси»
   // лишние из них уходят из пула. Мастер закончили или открыли заново - забыто.
   const wizAdded = useRef<string[]>([]);
-  // Шаг «Прокси» открыт кнопкой «Другой прокси»: в поле прежняя строка.
+  // Мост ставится фоном с «Дальше» на шаге прокси (lib/wizardInstall).
+  const wizInstall = useWizardInstall();
+  const resetInstall = wizInstall.reset;
+  const startInstall = wizInstall.start;
+  // Выбор на шаге «Что пустить через прокси» (по умолчанию ничего) и что вышло.
+  const [wizPicks, setWizPicks] = useState<Picks>(NO_PICKS);
+  const [wizOutcomes, setWizOutcomes] = useState<Outcome[]>([]);
+  // Шаг «Прокси» открыт кнопкой «Назад» или «Другой прокси»: в поле прежняя строка.
   const [wizBack, setWizBack] = useState(false);
-  const toWizProxy = useCallback((back: boolean) => {
-    if (!back) wizAdded.current = [];
-    setWizBack(back);
-    setStep("proxy");
-  }, []);
-  const [wizResult, setWizResult] = useState<WizardInstallResult | null>(null);
-  // Нет Claude Desktop - шаг «Приложения» предложит его поставить (Codex
-  // там только строкой «Уже есть», если стоит: lib/wizardApps).
-  // Проверяется при входе в мастер (сколько шагов в шапке) и ещё раз после
-  // установки моста (человек мог поставить что-то, пока вводил прокси).
-  const [wizApps, setWizApps] = useState<WizardApps | null>(null);
-  const needApps = !!wizApps && needsAppsStep(wizApps);
-  const wizSteps: WizardStep[] = needApps ? ["proxy", "install", "apps", "done"] : ["proxy", "install", "done"];
+  const toWizProxy = useCallback(
+    (back: boolean) => {
+      if (!back) {
+        wizAdded.current = [];
+        setWizPicks(NO_PICKS);
+        resetInstall();
+      }
+      setWizBack(back);
+      setStep("proxy");
+    },
+    [resetInstall],
+  );
+  const installWith = useCallback(
+    (url: string, backups: string[]) =>
+      // Запасные - в пул до «готово»: мост перезапускается с новым списком.
+      startInstall(url, () =>
+        addBackups(backups, wizAdded.current).then((added) => {
+          wizAdded.current = added;
+        }),
+      ),
+    [startInstall],
+  );
   // Мастер пропущен кнопкой «Сначала очистка»: программа открыта без прокси,
   // сверху полоса «Прокси ещё не добавлен» с возвратом в мастер.
   const [noProxy, setNoProxy] = useState(false);
@@ -354,27 +369,10 @@ function App() {
       await privacyNoticeSeen().catch(() => {});
     })();
   }, []);
-  const wizDone = view === "wizard" && step === "done" && wizResult !== null;
+  const wizDone = view === "wizard" && step === "done" && wizInstall.state.kind === "ok";
   useOnceShown(wizDone, markWizard);
 
   // Вернулись в мастер, а человек уже отвечал (плашка, настройки): берём его выбор.
-  useEffect(() => {
-    if (view !== "wizard") return;
-    void wizardApps()
-      .then(setWizApps)
-      .catch(() => {});
-  }, [view]);
-  const onWizClaude = useCallback((claude: WizardInstallResult["claude"], running: boolean, error?: string | null) => {
-    setWizResult((r) => (r ? { ...r, claude, claude_running: running, claude_error: error ?? null } : r));
-  }, []);
-  const toWizDone = useCallback(() => setStep("done"), []);
-  // Каждый уход с шага установки - новый счёт: запоздалый переход после
-  // прежней установки шаг уже не перебьёт.
-  const wizRun = useRef(0);
-  useEffect(() => {
-    if (step !== "install") wizRun.current += 1;
-  }, [step]);
-
   useEffect(() => {
     if (view !== "wizard") return;
     wizMarked.current = false;
@@ -499,7 +497,7 @@ function App() {
         <div className="flex h-screen w-screen flex-col overflow-hidden">
           <Titlebar bell={false} />
           <div className="min-h-0 flex-1">
-            <WizardShell step={step} steps={wizSteps}>
+            <WizardShell step={step}>
               <PageBoundary>
               <Suspense fallback={<LoadingScreen label="Загружаю…" />}>
                 {step === "proxy" && (
@@ -529,40 +527,28 @@ function App() {
                     onNext={(url, backups) => {
                       setWizProxyUrl(url);
                       setWizBackups(backups);
-                      setStep("install");
+                      installWith(url, backups);
+                      setStep("apps");
                     }}
                   />
                 )}
-                {step === "install" && wizProxyUrl && (
-                  <StepInstall
-                    proxyUrl={wizProxyUrl}
+                {step === "apps" && wizProxyUrl && (
+                  <StepChoose
+                    install={wizInstall}
+                    picks={wizPicks}
+                    onPicks={setWizPicks}
                     onBack={() => toWizProxy(true)}
-                    onDone={(r) => {
-                      setWizResult(r);
-                      const run = wizRun.current;
-                      // Запасные - до следующего шага: мост перезапускается с новым списком.
-                      // Шаг установки ждёт всю цепочку (промис), «Другой прокси» до её конца недоступна.
-                      return addBackups(wizBackups, wizAdded.current)
-                        .then((added) => {
-                          wizAdded.current = added;
-                        })
-                        .catch(() => {})
-                        .then(() => wizardApps())
-                        .catch(() => wizApps)
-                        .then((now) => {
-                          if (wizRun.current !== run) return;
-                          if (now) setWizApps(now);
-                          setStep(now && needsAppsStep(now) ? "apps" : "done");
-                        });
+                    onRetryInstall={() => installWith(wizProxyUrl, wizBackups)}
+                    onDone={(outcomes) => {
+                      setWizOutcomes(outcomes);
+                      setStep("done");
                     }}
                   />
                 )}
-                {step === "apps" && wizResult && wizApps && (
-                  <StepApps initial={wizApps} onClaude={onWizClaude} onDone={toWizDone} />
-                )}
-                {step === "done" && wizResult && (
+                {step === "done" && wizInstall.state.kind === "ok" && (
                   <StepDone
-                    result={wizResult}
+                    result={wizInstall.state.result}
+                    outcomes={wizOutcomes}
                     proxyUrl={wizProxyUrl}
                     onBack={() => toWizProxy(true)}
                     privacy={wizPrivacy}

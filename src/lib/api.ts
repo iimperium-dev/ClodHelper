@@ -40,8 +40,6 @@ import type {
   ShimTestResult,
   ShortcutTarget,
   WizardInstallResult,
-  WizardApps,
-  WizardAppId,
   WizardBrowser,
   SiteEntry,
   SitesStatus,
@@ -65,29 +63,28 @@ export async function wizardInstall(proxyUrl: string): Promise<WizardInstallResu
   return invoke<WizardInstallResult>("wizard_install", { proxyUrl });
 }
 
-/** Мастер: стоят ли Claude Desktop и Codex (свежая проверка, без кэша). */
-export function wizardApps(): Promise<WizardApps> {
-  return invoke<WizardApps>("wizard_apps");
-}
-
-/** Мастер: страница установки приложения (Windows - Microsoft Store, Mac - сайт). */
-export function wizardOpenStore(app: WizardAppId): Promise<void> {
-  return invoke<void>("wizard_open_store", { app });
-}
-
-/** Мастер: подключить только что поставленный Claude Desktop. ok false - не вышло, error - почему. */
+/** Мастер: подключить Claude Desktop (без переменных терминала). ok false - не вышло, error - почему. */
 export function wizardConnectClaude(): Promise<{ ok: boolean; running: boolean; error?: string | null }> {
   return invoke<{ ok: boolean; running: boolean; error?: string | null }>("wizard_connect_claude");
 }
 
-/** «Готово»: сайты claude.ai и chatgpt.com в браузере - через мост, можно включить или нельзя. */
+/** Сайты claude.ai и chatgpt.com в браузере - через мост, можно включить или нельзя. */
 export function wizardBrowser(): Promise<WizardBrowser> {
   return invoke<WizardBrowser>("wizard_browser");
 }
 
-/** «Включить» на «Готово»: тот же режим, что выбран в «Сайтах». Ошибка - текст для человека. */
-export function wizardBrowserEnable(): Promise<WizardBrowser> {
-  return invoke<WizardBrowser>("wizard_browser_enable");
+/**
+ * Включить сайты в браузере. mode - выбор на шаге мастера: all - во всех
+ * браузерах, selected - только в browsers (домены из «Сайтов»); без него -
+ * режим из «Сайтов». Ошибка - текст для человека.
+ */
+export function wizardBrowserEnable(mode?: "all" | "selected", browsers?: string[]): Promise<WizardBrowser> {
+  return invoke<WizardBrowser>("wizard_browser_enable", { mode: mode ?? null, browsers: browsers ?? null });
+}
+
+/** Мастер: программа выбрана - Clod Helper ведёт её через прокси и подскажет, если её откроют мимо. */
+export function wizardAppOn(id: string): Promise<void> {
+  return invoke<void>("wizard_app_on", { id });
 }
 
 /** macOS: открыть «Объекты входа» в Системных настройках. */

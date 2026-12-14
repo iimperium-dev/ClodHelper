@@ -1,38 +1,36 @@
 import { useEffect, useRef, type ReactNode } from "react";
-import { Check } from "lucide-react";
 import type { WizardStep } from "../lib/types";
 import { cn } from "../lib/cn";
 
 const LABELS: Record<WizardStep, string> = {
   proxy: "Прокси",
-  install: "Настройка",
-  apps: "Приложения",
+  apps: "Программы",
   done: "Готово",
 };
 
+const STEP_IDS: WizardStep[] = ["proxy", "apps", "done"];
+
 interface Props {
   step: WizardStep;
-  /** Шаги этого прохода: «Приложения» - только если чего-то не хватает. */
-  steps?: WizardStep[];
   children: ReactNode;
 }
 
 /*
-  Каркас мастера первого запуска.
-  - Шапка в одну строку: имя программы слева, «Шаг N из M» справа; под ней
-    сегменты прогресса с подписями (3 или 4). Заливка сегмента - transform
-    (scaleX), не ширина: без перерисовки раскладки.
-  - Шаг въезжает CSS-анимацией (.wizard-enter) со стороны движения: вперёд -
-    справа, назад - слева. Не framer AnimatePresence: в App.tsx описано, как
-    он изредка оставлял экран в opacity 0. Reduced motion - только появление
-    без сдвига (index.css).
+  Каркас мастера первого запуска: три шага.
+  - Шапка в одну строку: имя программы слева, «Шаг N из 3» справа; под ней
+    три тонких сегмента прогресса. Заливка сегмента - transform (scaleX), не
+    ширина: без перерисовки раскладки.
+  - Шаг въезжает CSS-анимацией (.wizard-enter, 180 мс) со стороны движения:
+    вперёд - справа, назад - слева. Не framer AnimatePresence: в App.tsx
+    описано, как он изредка оставлял экран в opacity 0. Reduced motion -
+    без движения (index.css).
   - После смены шага фокус - на заголовок шага (tabIndex -1): читалка
     экрана объявляет новый шаг, Tab идёт с начала шага.
   - Кнопки шага - в <WizardFooter>: прилипают к низу прокрутки, на
     маленьком окне всегда видны.
 */
-export function WizardShell({ step, steps = ["proxy", "install", "done"], children }: Props) {
-  const STEPS = steps.map((id) => ({ id, label: LABELS[id] }));
+export function WizardShell({ step, children }: Props) {
+  const STEPS = STEP_IDS.map((id) => ({ id, label: LABELS[id] }));
   const idx = STEPS.findIndex((s) => s.id === step);
   const prev = useRef(idx);
   const dir = idx >= prev.current ? 1 : -1;
@@ -50,43 +48,34 @@ export function WizardShell({ step, steps = ["proxy", "install", "done"], childr
 
   return (
     <div className="flex h-full flex-col bg-vb-bg text-vb-silver">
-      <header className="shrink-0 px-8 pt-5 pb-4">
+      <header className="shrink-0 px-8 pt-4 pb-1">
         <div className="flex items-baseline justify-between gap-4">
           <span className="text-[13px] font-medium text-vb-silver">Настройка Clod Helper</span>
           <span className="tnum text-[12px] text-vb-silver-faint" aria-live="polite">
             Шаг {idx + 1} из {STEPS.length}
           </span>
         </div>
-        <ol
-          aria-label="Шаги настройки"
-          className="mt-3 grid gap-2"
-          style={{ gridTemplateColumns: `repeat(${STEPS.length}, minmax(0, 1fr))` }}
-        >
+        {/* Три тонких сегмента; подписи - для читалки экрана, на экране их заменяет заголовок шага. */}
+        <ol aria-label="Шаги настройки" className="mt-2.5 grid grid-cols-3 gap-1.5">
           {STEPS.map((s, i) => {
             const done = i < idx;
             const current = i === idx;
             return (
               <li key={s.id} aria-current={current ? "step" : undefined}>
-                <div className="h-1 overflow-hidden rounded-full bg-vb-border">
+                <div className="h-0.5 overflow-hidden rounded-full bg-vb-border">
                   <div
                     className={cn(
                       "h-full origin-left rounded-full",
-                      "transition-transform duration-500 ease-[cubic-bezier(0.22,1,0.36,1)]",
+                      "transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]",
                       done ? "bg-vb-emerald-dim" : "bg-vb-emerald",
                     )}
                     style={{ transform: `scaleX(${done || current ? 1 : 0})` }}
                   />
                 </div>
-                <div
-                  className={cn(
-                    "mt-1.5 flex items-center gap-1 text-[12px] transition-colors duration-200",
-                    current ? "text-vb-silver" : done ? "text-vb-silver-dim" : "text-vb-silver-faint",
-                  )}
-                >
-                  {done && <Check className="h-3 w-3 text-vb-emerald-dim" aria-hidden />}
+                <span className="sr-only">
                   {s.label}
-                  {done && <span className="sr-only">, готово</span>}
-                </div>
+                  {done ? ", готово" : ""}
+                </span>
               </li>
             );
           })}
@@ -94,7 +83,7 @@ export function WizardShell({ step, steps = ["proxy", "install", "done"], childr
       </header>
       <main
         ref={mainRef}
-        className="relative flex min-h-0 flex-1 flex-col overflow-y-auto border-t border-vb-border/60"
+        className="relative flex min-h-0 flex-1 flex-col overflow-y-auto"
       >
         <div
           key={step}
@@ -119,7 +108,7 @@ export function WizardTitle({ children, sub, tight }: { children: ReactNode; sub
       >
         {children}
       </h2>
-      {sub && <p className="mt-1.5 max-w-[52ch] text-[13px] leading-relaxed text-vb-silver-dim">{sub}</p>}
+      {sub && <p className="mt-1.5 max-w-[62ch] text-[13px] leading-relaxed text-vb-silver-dim">{sub}</p>}
     </div>
   );
 }
