@@ -204,6 +204,9 @@ pub const SERVICE_GROUPS: &[(&str, &[&str])] = &[
             // Windsurf (с 02.06.2026 - Devin Desktop): сервер и модели -
             // codeium.com, codeiumdata.com и windsurf.com, вход и агент - devin.ai.
             // Из списка адресов в документации Devin Desktop (FAQ, раздел о сети).
+            // В отличие от Cursor, обновления (update.windsurf.com) и скачивания
+            // (windsurf-stable.codeiumdata.com) на тех же доменах и тоже идут
+            // через прокси: узкие адреса не помогут, .codeiumdata.com - и сервер.
             "windsurf.com",
             "codeium.com",
             "codeiumdata.com",

@@ -188,7 +188,19 @@ pub const SEED_WHEN_FOUND: &[&str] = &[CURSOR_ID, WINDSURF_ID];
 
 /// Редактор на основе VS Code (Cursor, Windsurf): запуск как у VS Code -
 /// с флагом прокси на общий умный вход. Через прокси идут адреса сервиса
-/// (группа «Остальные AI»), обновления и расширения - напрямую.
+/// (группа «Остальные AI»). У Cursor обновления и расширения - напрямую. У
+/// Windsurf нет: его обновления (update.windsurf.com) и скачивания
+/// (windsurf-stable.codeiumdata.com) на тех же доменах, что и сервер, и идут
+/// через прокси (вопрос владельцу).
+///
+/// Cursor: не проверено вживую. С 3.9 запросы чата и агента идут по HTTP/2
+/// из отдельного процесса, и по форуму Cursor (темы о always-local-singleton
+/// и «Agent ignores http.proxy and HTTPS_PROXY when HTTP/2 is enabled») они
+/// не слушают ни http.proxy, ни HTTPS_PROXY. Флаг --proxy-server их, скорее
+/// всего, тоже не ведёт. Тогда «Открыть» ведёт через мост сам редактор, а
+/// агент к api2.cursor.sh идёт напрямую: это видно по счётчику «мимо моста».
+/// Обход в Cursor - «cursor.general.disableHttp2»; правка его settings.json
+/// и подсказка в строке - на решение владельца.
 fn editor_preset(id: &str, name: &str, exe: Option<PathBuf>, process_names: &[&str]) -> AppProfile {
     AppProfile {
         id: id.into(),
@@ -277,8 +289,18 @@ fn installer_entry_exe(names: &[&str], exes: &[&str]) -> Option<PathBuf> {
         .filter_map(|(_, icon)| icon_exe(&icon).map(PathBuf::from))
         .find(|p| {
             let file = p.file_name().map(|f| f.to_string_lossy().to_lowercase()).unwrap_or_default();
-            exes.contains(&file.as_str()) && p.is_file()
+            exes.contains(&file.as_str()) && !is_devin_cli(p) && p.is_file()
         })
+}
+
+/// Devin CLI: отдельная программа для терминала, а файл называется как у
+/// Devin Desktop - %LOCALAPPDATA%\devin\bin\devin.exe (документация Devin
+/// Desktop, FAQ). Ни строкой Windsurf, ни её соединениями он не считается.
+/// Разбор без учёта ОС.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn is_devin_cli(path: &Path) -> bool {
+    let p = path.to_string_lossy().to_lowercase().replace('\\', "/");
+    p.ends_with("/devin/bin/devin.exe") || p.ends_with("/devin/bin/devin")
 }
 
 /// Детект с кэшем на 30 с: встроенные пресеты ищутся при каждом чтении

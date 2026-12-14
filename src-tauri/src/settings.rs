@@ -233,6 +233,11 @@ pub struct Settings {
     /// возвращает их, а не стирает настройку пользователя насовсем.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_proxy_env: Option<std::collections::HashMap<String, String>>,
+    /// Прокси-переменные поставили мы: от включения до выключения. Так наши
+    /// NO_PROXY и NODE_USE_ENV_PROXY не сходят за чужие, даже если другая
+    /// программа стёрла HTTP(S)_PROXY (env_proxy::foreign_values).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub proxy_env_ours: bool,
     /// Переменные прокси сняты кнопкой «Остановить мост»: вернуть их, когда
     /// мост снова запустится (кнопкой, автозапуском или после перезагрузки).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -920,6 +925,18 @@ fn merge_presets(profiles: &mut Vec<AppProfile>, presets: Vec<AppProfile>) -> bo
                 }
                 continue;
             }
+            // Windsurf обновлением стал Devin Desktop (вместо Windsurf.exe - Devin.exe):
+            // имя строки и путь - по найденной программе, иначе строка так и
+            // звалась бы «Windsurf» и вела бы к пропавшему файлу. Путь у
+            // встроенных только из поиска, имя человек не меняет.
+            if preset.id == crate::apps::WINDSURF_ID && preset.exe_path.is_some()
+                && (existing.exe_path != preset.exe_path || existing.name != preset.name)
+            {
+                existing.exe_path = preset.exe_path;
+                existing.name = preset.name;
+                changed = true;
+                continue;
+            }
             // Профиль уже есть - обновим только автодетект-поля (путь/AppID могли
             // появиться если приложение поставили позже), сохранив enabled.
             if existing.exe_path.is_none() && preset.exe_path.is_some() {
@@ -999,6 +1016,23 @@ pub fn set_saved_proxy_env(
 ) -> Result<Settings, String> {
     with_settings(|s| {
         s.saved_proxy_env = value;
+        Ok(())
+    })
+}
+
+/// Добавить чужие env-переменные к снимку, не перезаписывая уже сохранённые.
+pub fn add_saved_proxy_env(
+    foreign: std::collections::HashMap<String, String>,
+) -> Result<Settings, String> {
+    with_settings(|s| {
+        crate::env_proxy::merge_saved(&mut s.saved_proxy_env, foreign);
+        Ok(())
+    })
+}
+
+pub fn set_proxy_env_ours(v: bool) -> Result<Settings, String> {
+    with_settings(|s| {
+        s.proxy_env_ours = v;
         Ok(())
     })
 }
@@ -1586,6 +1620,26 @@ mod tests {
         let other = editor(crate::apps::WINDSURF_ID, Some(r"C:\Users\u\AppData\Local\Programs\Windsurf\Devin.exe"), true);
         assert!(merge_presets(&mut profiles, vec![other]));
         assert!(!profiles[1].hidden);
+    }
+
+    #[test]
+    fn windsurf_row_follows_rename_to_devin() {
+        let old = r"C:\Users\u\AppData\Local\Programs\Windsurf\Windsurf.exe";
+        let new = r"C:\Users\u\AppData\Local\Programs\Windsurf\Devin.exe";
+        let mut saved = editor(crate::apps::WINDSURF_ID, Some(old), true);
+        saved.name = "Windsurf".into();
+        saved.enabled = true;
+        let mut profiles = vec![saved];
+        let mut preset = editor(crate::apps::WINDSURF_ID, Some(new), true);
+        preset.name = "Devin Desktop".into();
+        assert!(merge_presets(&mut profiles, vec![preset.clone()]));
+        assert_eq!(profiles[0].name, "Devin Desktop");
+        assert_eq!(profiles[0].exe_path.as_deref(), Some(new));
+        assert!(profiles[0].enabled, "выбор человека остаётся");
+        assert!(!merge_presets(&mut profiles, vec![preset]), "второй раз менять нечего");
+        // Программу не нашли - строку не трогаем.
+        assert!(!merge_presets(&mut profiles, vec![editor(crate::apps::WINDSURF_ID, None, true)]));
+        assert_eq!(profiles[0].name, "Devin Desktop");
     }
 
     #[test]

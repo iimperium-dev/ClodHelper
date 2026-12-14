@@ -92,42 +92,83 @@ pub fn set(proxy_url: &str) -> Result<(), String> {
     let bridge_needle = format!("127.0.0.1:{}", crate::shim::LISTEN_PORT);
     let current: Vec<(&str, Option<String>)> =
         MANAGED_KEYS.iter().map(|k| (*k, backend::read_user_env(k))).collect();
-    let foreign = foreign_values(&current, &bridge_needle);
+    let ours = crate::settings::load().proxy_env_ours;
+    let foreign = foreign_values(&current, &bridge_needle, ours);
     if !foreign.is_empty() {
-        let _ = crate::settings::set_saved_proxy_env(Some(foreign));
+        let _ = crate::settings::add_saved_proxy_env(foreign);
     }
-    backend::enable(proxy_url, &merged_no_proxy())
+    backend::enable(proxy_url, &merged_no_proxy())?;
+    let _ = crate::settings::set_proxy_env_ours(true);
+    Ok(())
 }
 
 /// Чужие значения, которые «выключить» должно вернуть. Прокси-переменные -
 /// по адресу: не мост, значит чужие. NO_PROXY и NODE_USE_ENV_PROXY по
-/// значению от наших не отличить: если хоть одна прокси-переменная уже на
-/// мосту, это наш набор (прежние чужие сохранены при первом включении), и
-/// повторное включение их не трогает. Раньше наш же NO_PROXY при повторном
-/// включении считался чужим: затирал сохранённые настоящие чужие значения и
-/// после «выключить» оставался в системе.
+/// значению от наших не отличить. Наши они, если переменные ставили мы
+/// (`ours_set`: флаг в настройках от включения до выключения) или хоть одна
+/// прокси-переменная ещё на мосту. Флаг нужен, когда другая программа стёрла
+/// обе прокси-переменные (SOTA VPN): без него наш NO_PROXY и наш
+/// NODE_USE_ENV_PROXY=1 сошли бы за чужие и после «выключить» остались бы в
+/// системе. NO_PROXY без адресов этого компьютера - не наш: свой мы всегда
+/// пишем с ними.
 fn foreign_values(
     current: &[(&str, Option<String>)],
     bridge_needle: &str,
+    ours_set: bool,
 ) -> std::collections::HashMap<String, String> {
-    let ours_present = current.iter().any(|(k, v)| {
-        PROXY_KEYS.contains(k) && v.as_deref().is_some_and(|v| v.contains(bridge_needle))
-    });
+    let ours_present = ours_set
+        || current.iter().any(|(k, v)| {
+            PROXY_KEYS.contains(k) && v.as_deref().is_some_and(|v| v.contains(bridge_needle))
+        });
     current
         .iter()
         .filter_map(|(k, v)| {
             let v = v.as_ref()?;
-            let foreign = if PROXY_KEYS.contains(k) { !v.contains(bridge_needle) } else { !ours_present };
+            let foreign = if PROXY_KEYS.contains(k) {
+                !v.contains(bridge_needle)
+            } else if *k == "NO_PROXY" {
+                !ours_present || !covers_this_computer(v)
+            } else {
+                !ours_present
+            };
             foreign.then(|| (k.to_string(), v.clone()))
         })
         .collect()
+}
+
+/// Влить чужие значения в сохранённые. Уже сохранённое не трогаем: это
+/// значения до нашего первого включения, а повторное включение не должно
+/// их терять.
+pub fn merge_saved(
+    saved: &mut Option<std::collections::HashMap<String, String>>,
+    foreign: std::collections::HashMap<String, String>,
+) {
+    let saved = saved.get_or_insert_with(Default::default);
+    for (k, v) in foreign {
+        saved.entry(k).or_insert(v);
+    }
 }
 
 /// Переменные на мосту, а NODE_USE_ENV_PROXY нет (поставлены версией до
 /// неё): дописать при запуске, иначе Node-инструменты так и ходили бы
 /// напрямую до следующего включения. Фоном, ошибки - в журнал.
 pub fn ensure_node_flag() {
-    if !read().points_to_bridge || backend::read_user_env(NODE_KEY).is_some() {
+    if !read().points_to_bridge {
+        return;
+    }
+    // Настройки не читаются - не гадаем, чьи переменные: до следующего запуска.
+    let Ok(settings) = crate::settings::load_checked() else { return };
+    let node = backend::read_user_env(NODE_KEY);
+    if !settings.proxy_env_ours {
+        // Переменные поставила версия до флага «наши» (1.0). Она
+        // NODE_USE_ENV_PROXY не писала: если он есть, он человека - вернуть
+        // его при выключении, а не удалить.
+        if let Some(v) = node.clone() {
+            let _ = crate::settings::add_saved_proxy_env([(NODE_KEY.to_string(), v)].into());
+        }
+        let _ = crate::settings::set_proxy_env_ours(true);
+    }
+    if node.is_some() {
         return;
     }
     match set(&format!("http://127.0.0.1:{}", crate::shim::LISTEN_PORT)) {
@@ -149,18 +190,27 @@ fn merged_no_proxy() -> String {
 /// Локальные адреса - всегда напрямую: с NODE_USE_ENV_PROXY Node-программы
 /// иначе понесли бы в мост и запросы к своим локальным серверам.
 fn merge_no_proxy(existing: &str) -> String {
-    const REQUIRED: &[&str] = &["localhost", "127.0.0.1", "::1"];
     let mut parts: Vec<String> = existing
         .split(',')
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    for r in REQUIRED {
+    for r in THIS_COMPUTER {
         if !parts.iter().any(|p| p.eq_ignore_ascii_case(r)) {
             parts.push((*r).to_string());
         }
     }
     parts.join(",")
+}
+
+/// Адреса этого компьютера: наш NO_PROXY всегда с ними.
+const THIS_COMPUTER: &[&str] = &["localhost", "127.0.0.1", "::1"];
+
+/// В NO_PROXY есть все адреса этого компьютера (так пишет merge_no_proxy).
+fn covers_this_computer(no_proxy: &str) -> bool {
+    THIS_COMPUTER
+        .iter()
+        .all(|r| no_proxy.split(',').any(|p| p.trim().eq_ignore_ascii_case(r)))
 }
 
 /// Удалить все глобальные HTTP(S)_PROXY из User-scope.
@@ -173,6 +223,7 @@ pub fn clear() -> Result<(), String> {
     let saved = crate::settings::load().saved_proxy_env.unwrap_or_default();
     backend::disable(&saved)?;
     let _ = crate::settings::set_saved_proxy_env(None);
+    let _ = crate::settings::set_proxy_env_ours(false);
     Ok(())
 }
 
@@ -480,7 +531,7 @@ mod tests {
             ("NO_PROXY", Some(".corp.local")),
             (NODE_KEY, Some("1")),
         ]);
-        let saved = foreign_values(&current, NEEDLE);
+        let saved = foreign_values(&current, NEEDLE, false);
         assert_eq!(saved.len(), 4);
         assert_eq!(saved.get("NO_PROXY").map(String::as_str), Some(".corp.local"));
         assert_eq!(saved.get(NODE_KEY).map(String::as_str), Some("1"));
@@ -489,7 +540,7 @@ mod tests {
     #[test]
     fn nothing_set_nothing_saved() {
         let current = env(&[("HTTP_PROXY", None), ("HTTPS_PROXY", None), ("NO_PROXY", None), (NODE_KEY, None)]);
-        assert!(foreign_values(&current, NEEDLE).is_empty());
+        assert!(foreign_values(&current, NEEDLE, false).is_empty());
     }
 
     #[test]
@@ -502,7 +553,7 @@ mod tests {
             ("NO_PROXY", Some("localhost,127.0.0.1,::1")),
             (NODE_KEY, Some("1")),
         ]);
-        assert!(foreign_values(&current, NEEDLE).is_empty());
+        assert!(foreign_values(&current, NEEDLE, false).is_empty());
     }
 
     #[test]
@@ -514,12 +565,71 @@ mod tests {
             ("NO_PROXY", Some("localhost,127.0.0.1,::1")),
             (NODE_KEY, Some("1")),
         ]);
-        assert!(foreign_values(&current, NEEDLE).is_empty());
+        assert!(foreign_values(&current, NEEDLE, false).is_empty());
         // А чужой адрес рядом с нашим - чужой.
         let current = env(&[("HTTP_PROXY", Some(BRIDGE)), ("HTTPS_PROXY", Some("http://corp:3128"))]);
-        let saved = foreign_values(&current, NEEDLE);
+        let saved = foreign_values(&current, NEEDLE, false);
         assert_eq!(saved.get("HTTPS_PROXY").map(String::as_str), Some("http://corp:3128"));
         assert_eq!(saved.len(), 1);
+    }
+
+    #[test]
+    fn fully_wiped_set_is_still_ours_while_flag_is_set() {
+        // SOTA VPN стёр обе прокси-переменные, человек снова включает: наш
+        // NO_PROXY и наш NODE_USE_ENV_PROXY не чужие, сохранённое не трогаем.
+        let current = env(&[
+            ("HTTP_PROXY", None),
+            ("HTTPS_PROXY", None),
+            ("NO_PROXY", Some("sota.com,localhost,127.0.0.1,::1")),
+            (NODE_KEY, Some("1")),
+        ]);
+        assert!(foreign_values(&current, NEEDLE, true).is_empty());
+        let mut saved = Some([("HTTP_PROXY".to_string(), "http://corp:3128".to_string())].into());
+        merge_saved(&mut saved, foreign_values(&current, NEEDLE, true));
+        assert_eq!(saved, Some([("HTTP_PROXY".to_string(), "http://corp:3128".to_string())].into()));
+        // Без флага (так было раньше) они сошли бы за чужие.
+        assert_eq!(foreign_values(&current, NEEDLE, false).len(), 2);
+    }
+
+    #[test]
+    fn no_proxy_without_this_computer_is_not_ours() {
+        // Флаг стоит, но NO_PROXY уже переписан другой программой: наш всегда
+        // с адресами этого компьютера, этот - чужой, его надо вернуть.
+        let current = env(&[("HTTP_PROXY", None), ("HTTPS_PROXY", None), ("NO_PROXY", Some(".corp.local"))]);
+        let saved = foreign_values(&current, NEEDLE, true);
+        assert_eq!(saved.get("NO_PROXY").map(String::as_str), Some(".corp.local"));
+        assert!(covers_this_computer(" LOCALHOST , 127.0.0.1,::1,.corp"));
+        assert!(!covers_this_computer("localhost,127.0.0.1"));
+    }
+
+    #[test]
+    fn new_foreign_values_are_added_not_replacing_saved() {
+        // Сохранённое при первом включении не теряется: новые чужие только
+        // добавляются, а уже сохранённые значения не перезаписываются.
+        let mut saved = Some(
+            [
+                ("HTTP_PROXY".to_string(), "http://corp:3128".to_string()),
+                ("NO_PROXY".to_string(), ".corp.local".to_string()),
+            ]
+            .into(),
+        );
+        merge_saved(
+            &mut saved,
+            [
+                ("NO_PROXY".to_string(), ".corp.local,localhost,127.0.0.1,::1".to_string()),
+                (NODE_KEY.to_string(), "1".to_string()),
+            ]
+            .into(),
+        );
+        let saved = saved.unwrap();
+        assert_eq!(saved.len(), 3);
+        assert_eq!(saved["HTTP_PROXY"], "http://corp:3128");
+        assert_eq!(saved["NO_PROXY"], ".corp.local");
+        assert_eq!(saved[NODE_KEY], "1");
+        // Пусто было - просто сохраняем.
+        let mut none = None;
+        merge_saved(&mut none, [(NODE_KEY.to_string(), "1".to_string())].into());
+        assert_eq!(none.map(|m| m.len()), Some(1));
     }
 }
 
