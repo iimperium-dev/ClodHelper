@@ -411,7 +411,6 @@ export function Proxies() {
       ms: st?.ms,
       live: st?.state ?? "unknown",
       reason: st?.reason,
-      homeIp: st?.homeIp,
       coverHost: cover?.host,
       speed: speed[key],
       speedBusy: !!speedBusy[key],

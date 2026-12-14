@@ -100,8 +100,6 @@ export interface ProxyState {
   /** Соединение замирает на первых килобайтах: мост считает прокси живым и
       на резерв не переходит. */
   stalled?: boolean;
-  /** Ваш IP напрямую - для совета, когда прокси отказал в доступе. */
-  homeIp?: string;
   /** Человек скрыл предупреждение о поломке этого прокси (знает причину,
       например, не оплатил). Проверки идут как раньше, но «Обзор», сайдбар
       и мигание орба его не считают. Заработает - метка снимется сама. */
@@ -159,7 +157,6 @@ export function proxyStatesOf(
         state: "down" as const,
         reason: p.error ?? "Прокси не отвечает",
         ...(stalled ? { stalled: true } : {}),
-        ...(p.home_ip ? { homeIp: p.home_ip } : {}),
       };
     }
     if (p?.alive === true) {
@@ -483,6 +480,16 @@ export function StatusProvider({ children }: { children: ReactNode }) {
       void un.then((f) => f());
     };
   }, [setBridgeFile]);
+
+  // Программа тихо перепроверила замирающий прокси (раз в 15 минут), и он
+  // снова отдаёт данные: обычная проверка пула покажет его рабочим. Без
+  // уведомлений, скрытое окно - при показе.
+  useEffect(() => {
+    const un = listen("proxies:stall", () => wantPoolPing());
+    return () => {
+      void un.then((f) => f());
+    };
+  }, [wantPoolPing]);
 
   useEffect(() => {
     const un = listen<BridgeHealth>("bridge-health", (e) => {

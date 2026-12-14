@@ -29,8 +29,6 @@ export interface PoolRow {
   ms?: number | null;
   live: ProxyLive;
   reason?: string;
-  /** Ваш IP напрямую - когда прокси отказал в доступе (бывает доступ по IP). */
-  homeIp?: string;
   /** Не работает, но его подменяет резерв (хост резерва). */
   coverHost?: string;
   speed?: SpeedEntry;
@@ -122,7 +120,7 @@ function Problem({ row, a }: { row: PoolRow; a: PoolActions }) {
   if (!row.open || !(row.live === "down" || row.live === "unstable") || !row.reason) return null;
   const auth = isAuthReason(row.reason);
   const text =
-    causeOf({ state: row.live, reason: row.reason, homeIp: row.homeIp } as ProxyState, { canAddSpare: false }).text +
+    causeOf({ state: row.live, reason: row.reason } as ProxyState, { canAddSpare: false }).text +
     (row.coverHost ? ` Пока работает резерв ${row.coverHost}.` : "");
   return (
     <>

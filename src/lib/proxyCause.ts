@@ -73,10 +73,9 @@ export function causeOf(p: ProxyState, ctx: CauseContext): ProxyCause {
   if (isAuthReason(r)) {
     return { text: "Прокси не принял логин или пароль. Возьмите новые у продавца прокси и вставьте их.", action: "replace" };
   }
-  // Не оплачен или доступ по IP, а сеть сменилась: ваш IP - чтобы было что вписать.
+  // Не оплачен или пускает только с разрешённых адресов, а сеть сменилась.
   if (isRefusedReason(r)) {
-    const text = "Прокси отказал в доступе. Проверьте в кабинете продавца оплату и список разрешённых IP.";
-    return { text: p.homeIp ? `${text} Ваш IP сейчас ${p.homeIp}.` : text, action: "recheck" };
+    return { text: "Прокси отказал в доступе. Проверьте в кабинете продавца оплату и список разрешённых IP.", action: "recheck" };
   }
   if (isStallReason(r)) return stallCause(p, ctx);
   if (p.state === "unstable") {
