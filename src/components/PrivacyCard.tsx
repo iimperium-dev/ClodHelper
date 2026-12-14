@@ -14,8 +14,8 @@ export function openPrivacyNext() {
   openNext = true;
 }
 
-/** Коротко, что сейчас включено, - видно и в свёрнутом виде. */
-function summary(s: PrivacyState | null): string {
+/** Коротко, что сейчас включено, - видно и в свёрнутом виде (и в мастере на «Готово»). */
+export function privacySummary(s: Record<PrivacyKey, boolean> | null): string {
   if (!s) return "";
   const parts = [
     s.auto_update ? "обновляется сама" : "обновление вручную",
@@ -80,7 +80,7 @@ export function PrivacyCard({ top, footer }: { top?: ReactNode; footer?: ReactNo
             <span className="min-w-0 flex-1">
               <span className="block text-[13px] text-vb-fg">Автообновление и отчёты</span>
               <span className={cn("block truncate text-[12px]", loadError ? "text-vb-loss" : "text-vb-silver-faint")}>
-                {loadError ? "Не получилось прочитать" : summary(state) || "Загружаю…"}
+                {loadError ? "Не получилось прочитать" : privacySummary(state) || "Загружаю…"}
               </span>
             </span>
             <ChevronDown

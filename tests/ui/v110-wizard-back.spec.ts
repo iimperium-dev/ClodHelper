@@ -104,7 +104,7 @@ test("«Другой прокси» без запасных: запасной п
 test("«Другой прокси» помнит «Поменять местами»", async ({ page }) => {
   await openWizard(page, "&wizfail");
   await page.getByLabel("Строка прокси").fill("proxy.com:8000:user.name:12345");
-  const host = page.locator("#wizard-proxy-result dd").first();
+  const host = page.locator("#wizard-proxy-parsed dd").first();
   const before = await host.textContent();
   await page.getByRole("button", { name: "Поменять местами" }).click();
   const swapped = await host.textContent();

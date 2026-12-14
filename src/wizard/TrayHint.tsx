@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
-import { Check, ChevronUp, Loader2, Pin } from "lucide-react";
+import { ChevronUp, Pin } from "lucide-react";
 import { trayPin } from "../lib/api";
 // Настоящие значки трея (те же файлы использует монитор моста, monitor.rs).
 import trayOk from "../../src-tauri/icons/tray-ok.png";
@@ -10,16 +10,15 @@ import trayMacOk from "../../src-tauri/icons/tray-mac-ok-dark.png";
 import trayMacWarn from "../../src-tauri/icons/tray-mac-warn-dark.png";
 import trayMacDown from "../../src-tauri/icons/tray-mac-down-dark.png";
 import { isMac } from "../lib/platform";
-import { Button } from "../components/Button";
+import { DrawCheck, Spinner, WizButton, mainThread } from "./ui";
 import { cn } from "../lib/cn";
 
 /*
   «Программа остаётся у часов». После «Готово» человек закрывает окно, и
   программа «пропадает»: живёт она у часов (значок в области уведомлений
   Windows, который Windows 11 по умолчанию прячет под «^», или значок в строке
-  меню macOS). Экран «Готово» и так заполнен, поэтому блок разложен по
-  свободным местам: рисунок и цвета значка - во второй строке списка, кнопка
-  «Закрепить значок» - слева в подвале шага. Цвета те же, что рисует монитор
+  меню macOS). На «Готово» это нижний блок у подвала: строка про автозапуск,
+  цвета значка, тихая «Закрепить значок» и справа рисунок. Цвета те же, что рисует монитор
   моста (monitor.rs): зелёный - всё хорошо, жёлтый - прокси не отвечает или
   медленный отклик, красный - мост остановлен.
   tray_pin просит Rust вынести значок из-под «^». Команды может не быть или
@@ -54,7 +53,11 @@ export function useTrayPin() {
   return { pin, run, msg };
 }
 
-/** Подвал шага, слева (только Windows): кнопка и короткая подсказка. */
+/*
+  Нижний блок «Готово» (только Windows): тихая текстовая кнопка «Закрепить
+  значок». Где прячется значок, показывает рисунок справа - отдельной
+  подсказки нет. После нажатия - итог одной строкой рядом.
+*/
 export function TrayPinControl({ pin, run, msg, onGone }: { pin: PinState; run: () => Promise<void>; msg?: string | null; onGone?: () => void }) {
   const reduce = useReducedMotion();
   // Кнопка исчезла (ошибка или команды нет): фокус клавиатуры не должен улететь на body.
@@ -64,55 +67,52 @@ export function TrayPinControl({ pin, run, msg, onGone }: { pin: PinState; run: 
     if (pin === "err" || pin === "missing") gone.current?.();
   }, [pin]);
   if (isMac) return null;
+  // «Уменьшить движение» - сразу; иначе затухание в JS (без мигания в конце).
   const fade = { duration: reduce ? 0 : 0.18, ease: [0.22, 1, 0.36, 1] as const };
   const cls = "text-[12px] leading-snug";
   const note = (key: string, text: React.ReactNode, tone: string) => (
     <motion.p
       key={key}
       className={cn(cls, tone)}
-      initial={{ opacity: 0 }}
+      initial={reduce ? false : { opacity: 0 }}
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
       transition={fade}
+      onUpdate={mainThread}
     >
       {text}
     </motion.p>
   );
   return (
-    <div className="flex items-center gap-3">
+    <div className="flex min-h-7 items-center gap-2">
       {pin !== "err" && pin !== "missing" && (
-        <Button
+        <WizButton
           size="sm"
-          variant="secondary"
+          variant="quiet"
           onClick={() => void run()}
           // aria-disabled, а не disabled: фокус остаётся на кнопке.
           aria-disabled={pin !== "idle"}
           className={cn(
-            "shrink-0",
-            pin === "busy" && "cursor-default opacity-60 active:scale-100",
-            pin === "done" && "cursor-default active:scale-100",
+            // Текст кнопки - по левому краю блока; подложка только при наведении.
+            "-ml-2.5 px-2.5",
+            pin === "idle" ? "text-vb-silver" : "cursor-default hover:bg-transparent active:scale-100",
+            pin === "busy" && "opacity-70",
           )}
-          // Цвет «Закреплено» - строкой: cn без tailwind-merge, класс text-vb-emerald проигрывал text-vb-silver кнопки.
+          // Цвет «Закреплено» - строкой: cn без tailwind-merge, класс text-vb-emerald проигрывал цвету кнопки.
           style={pin === "done" ? { color: "var(--color-vb-emerald)" } : undefined}
         >
           {pin === "busy" ? (
-            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
+            <Spinner size={13} />
           ) : pin === "done" ? (
-            <Check className="h-3.5 w-3.5" aria-hidden />
+            <DrawCheck size={14} />
           ) : (
             <Pin className="h-3.5 w-3.5" aria-hidden />
           )}
           {pin === "busy" ? "Закрепляю…" : pin === "done" ? "Закреплено" : "Закрепить значок"}
-        </Button>
+        </WizButton>
       )}
-      {/* Подсказка - в одну строку; в узком окне (600 px) её нет: «Готово» без прокрутки. */}
-      <div
-        className={cn(
-          "min-w-0",
-          pin === "err" && msg ? "max-w-[26rem]" : pin === "idle" || pin === "busy" ? "whitespace-nowrap max-[639px]:hidden" : "max-w-[15rem]",
-        )}
-        aria-live="polite"
-      >
+      {/* Итог закрепления. До нажатия подсказки нет: «^» показывает рисунок справа. */}
+      <div className={cn("min-w-0", pin === "err" && msg ? "max-w-[26rem]" : "max-w-[17rem]")} aria-live="polite">
         <AnimatePresence mode="wait" initial={false}>
           {pin === "err"
             ? note(
@@ -122,7 +122,7 @@ export function TrayPinControl({ pin, run, msg, onGone }: { pin: PinState; run: 
                   <ChevronUp className="-mt-0.5 inline h-3 w-3" aria-hidden />
                   <span className="sr-only">стрелки</span> на панель задач.
                 </>,
-                "text-vb-loss",
+                "text-vb-warn",
               )
             : pin === "missing"
               ? note(
@@ -135,17 +135,7 @@ export function TrayPinControl({ pin, run, msg, onGone }: { pin: PinState; run: 
               )
             : pin === "done"
               ? note("done", "Теперь он всегда на панели задач", "text-vb-silver-dim")
-              : note(
-                "hint",
-                <>
-                  Значок может спрятаться{" "}
-                  <span className="whitespace-nowrap">
-                    под <ChevronUp className="-mt-0.5 inline h-3 w-3" aria-hidden />
-                    <span className="sr-only">стрелкой</span> у часов
-                  </span>
-                </>,
-                "text-vb-silver-dim",
-              )}
+              : null}
         </AnimatePresence>
       </div>
     </div>
@@ -155,8 +145,8 @@ export function TrayPinControl({ pin, run, msg, onGone }: { pin: PinState; run: 
 /** Вторая строка списка: где живёт программа и что значит цвет значка. */
 export function TrayLegend() {
   return (
-    <span className="mt-0.5 flex flex-wrap items-center gap-x-3 text-[12px] leading-snug text-vb-silver-dim">
-      <span>{isMac ? "В строке меню:" : "Программа остаётся у часов:"}</span>
+    <span className="mt-1 flex flex-wrap items-center gap-x-3 text-[12px] leading-snug text-vb-silver-dim">
+      <span>{isMac ? "В строке меню:" : "Значок у часов:"}</span>
       <span role="list" className="flex flex-wrap gap-x-3" aria-label="Цвет значка">
         <Legend src={isMac ? trayMacOk : trayOk}>работает</Legend>
         <Legend src={isMac ? trayMacWarn : trayWarn}>перебои</Legend>

@@ -96,7 +96,8 @@ test("шаг 1: вставка - проверка сразу, «Прокси р�
   await expect.poll(() => read<string[]>(page, "__checked"), { timeout: 500 }).toEqual(["http://user:pass@1.2.3.4:8000"]);
   await expect(page.getByText("Прокси работает")).toBeVisible();
   await expect(page.getByText("74 мс")).toBeVisible();
-  await expect(page.getByRole("img", { name: "FI" })).toBeVisible();
+  // Флаг - картинка к названию страны: для читалки он скрыт, на экране виден.
+  await expect(page.locator('img[alt="FI"]')).toBeVisible();
   // Страна по-русски.
   await expect(page.getByText("Финляндия")).toBeVisible();
   await expect(page.getByText(EXIT_IP)).toHaveCount(0);
@@ -115,13 +116,16 @@ test("шаг 1: набор руками - проверка после паузы
   expect(await read<string[]>(page, "__checked")).toHaveLength(1);
 });
 
-test("шаг 1: пока идёт проверка, главная кнопка - тихая «Проверяю…», недоступна", async ({ page }) => {
+test("шаг 1: пока идёт проверка, «Дальше» недоступна и занята, «Проверяю…» - в строке итога", async ({ page }) => {
   await openWizard(page);
   await slowChecks(page);
   await page.getByLabel("Строка прокси").fill(PROXY);
-  const busy = page.getByRole("button", { name: "Проверяю…" });
-  await expect(busy).toBeDisabled();
-  await expect(page.getByRole("button", { name: "Дальше" })).toBeEnabled({ timeout: 5_000 });
+  const next = page.getByRole("button", { name: "Дальше" });
+  await expect(next).toBeDisabled();
+  await expect(next).toHaveAttribute("aria-busy", "true");
+  await expect(page.locator("#wizard-proxy-result").getByText("Проверяю…")).toBeVisible();
+  await expect(next).toBeEnabled({ timeout: 5_000 });
+  await expect(next).toHaveAttribute("aria-busy", "false");
 });
 
 test("шаг 1: Enter раньше конца проверки ждёт её; не прошла - остаёмся на шаге с причиной", async ({ page }) => {
@@ -143,16 +147,18 @@ test("шаг 1: Enter раньше конца проверки ждёт её; н
   expect(errors).toEqual([]);
 });
 
-test("шаг 1: повторная проверка - подвал на месте, «Проверяю…» недоступна", async ({ page }) => {
+test("шаг 1: повторная проверка - подвал на месте, «Проверить снова» недоступна, пока идёт", async ({ page }) => {
   await openWizard(page, "&platform=win&pcheck=auth");
   await page.getByLabel("Строка прокси").fill(PROXY);
   const again = page.getByRole("button", { name: "Проверить снова" });
   await expect(again).toBeVisible();
   await slowChecks(page);
   await again.click();
-  await expect(page.getByRole("button", { name: "Проверяю…" })).toBeDisabled();
+  await expect(again).toBeDisabled();
+  await expect(again).toHaveAttribute("aria-busy", "true");
+  await expect(page.locator("#wizard-proxy-result").getByText("Проверяю…")).toBeVisible();
   await expect(page.getByRole("button", { name: "Всё равно дальше" })).toBeVisible();
-  await expect(again).toBeVisible({ timeout: 5_000 });
+  await expect(again).toBeEnabled({ timeout: 5_000 });
 });
 
 test("шаг 1: прокси в России - предупреждение и только тихая «Всё равно дальше»", async ({ page }) => {
@@ -328,7 +334,13 @@ test("шаг 2: Claude Desktop - окно прав Windows и перезапус
   const claude = row(page, "claude-desktop");
   await expect(claude).toContainText("Разрешите в окне Windows", { timeout: 10_000 });
   await expect(page.getByRole("button", { name: "Включаю…" })).toBeDisabled();
-  await expect(claude).toContainText("Перезапущен через прокси", { timeout: 10_000 });
+  // Итог строки виден 0,9 с до перехода на «Готово» - короче шага опроса expect (1 с),
+  // поэтому ловим его каждым кадром, а не опросом.
+  await page.waitForFunction(
+    () => document.querySelector('[data-choice="claude-desktop"]')?.textContent?.includes("Перезапущен через прокси"),
+    null,
+    { polling: "raf", timeout: 10_000 },
+  );
   expect(await read<string[]>(page, "__relaunched")).toEqual(["claude-desktop"]);
   await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 10_000 });
   // Терминал не трогали: Claude Desktop включается без переменных окружения.
@@ -438,7 +450,7 @@ test("шаг 2: мост ставится фоном - «Включить» жд
   // Первая выбранная строка говорит, чего ждём, остальные - в очереди.
   await expect(row(page, "terminal")).toContainText("Готовлю Clod Helper…");
   await expect(row(page, "telegram")).toContainText("В очереди");
-  await expect(row(page, "antigravity")).toHaveCSS("opacity", "0.4");
+  await expect(row(page, "antigravity")).toHaveCSS("opacity", "0.36");
   await page.waitForTimeout(300);
   expect(await read<unknown[]>(page, "__envSets")).toBeUndefined();
   await release(page);
@@ -712,16 +724,22 @@ test("«Готово»: не включились браузер и програ
   await expect(page.getByText(/Включить можно в «Приложениях» и «Сайтах»/)).toBeVisible({ timeout: 10_000 });
 });
 
-test("«Готово» на 600 px: легенды значка и подсказки у кнопки нет, переключатели в строку", async ({ page }) => {
+test("«Готово» на 600 px: без рисунка панели задач и подсказки у кнопки, легенда и «Закрепить значок» на месте", async ({ page }) => {
   await page.setViewportSize({ width: 600, height: 520 });
   await toChoose(page);
   await sw(page, "Claude Code и терминал").click();
   await enableBtn(page).click();
   await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 10_000 });
   await expect(page.getByText("Clod Helper включается сам при входе в Windows")).toBeVisible();
-  await expect(page.getByRole("list", { name: "Цвет значка" })).toBeHidden();
+  await expect(page.getByRole("list", { name: "Цвет значка" })).toBeVisible();
+  await expect(page.getByRole("img", { name: /Угол панели задач Windows/ })).toBeHidden();
   await expect(page.getByText("Значок может спрятаться под")).toBeHidden();
-  const heights = await page.locator('main li:has([role="switch"])').evaluateAll((l) => l.map((e) => e.getBoundingClientRect().height));
-  expect(heights).toHaveLength(3);
-  for (const h of heights) expect(h).toBeLessThan(34);
+  await expect(page.getByRole("button", { name: "Закрепить значок" })).toBeInViewport({ ratio: 1 });
+  // Переключатели приватности спрятаны в строку подвала; лист - в окне целиком.
+  await expect(page.getByRole("switch")).toHaveCount(0);
+  await page.getByRole("button", { name: "Автообновление и отчёты" }).click();
+  const rows = page.getByRole("group", { name: "Автообновление и отчёты" }).getByRole("listitem");
+  await expect(rows).toHaveCount(3);
+  for (const r of await rows.all()) await expect(r).toBeInViewport({ ratio: 1 });
+  await noScroll(page);
 });

@@ -85,7 +85,8 @@ test("«Готово»: что включено, флаг страны и «Са
   await expect(on.getByText("Claude Code и терминал")).toBeVisible();
   await expect(on.getByText("Сайты в браузерах")).toBeVisible();
   await expect(page.getByText("Сайт Claude открывается")).toBeVisible();
-  await expect(page.getByRole("img", { name: "FI" })).toBeVisible();
+  // Флаг - картинка к названию страны: для читалки он скрыт, на экране виден.
+  await expect(page.locator('img[alt="FI"]')).toBeVisible();
   await expect(page.getByText("Финляндия")).toBeVisible();
   await expect(page.getByText("185.68.187.138")).toHaveCount(0);
   // При успехе - без «Другой прокси» и «Проверить снова».
