@@ -271,6 +271,9 @@ fn run(app: AppHandle, h: TrayHandles) {
     loop {
         let listening = port_listening();
         let on_screen = any_window_on_screen(&app);
+        // Настройки на этот тик: имена прокси для журнала и уведомлений,
+        // срок купленного прокси. Читаются не больше раза и только если нужны.
+        let mut tick_settings = TickSettings::new(crate::settings::load);
 
         // healthz - только если порт жив и мы не в «легаси-паузе».
         let health: Option<Health> = if listening
@@ -354,7 +357,7 @@ fn run(app: AppHandle, h: TrayHandles) {
                     ping_high_streak = if high { ping_high_streak + 1 } else { 0 };
                     if ping_high_streak == PING_ALERT_STREAK && internet_ok() {
                         let ms = last_latency_ms.unwrap_or_default();
-                        let name = health_proxy_name(hh.upstreams.first().map(|u| u.url.as_str()));
+                        let name = health_proxy_name(tick_settings.get(), hh.upstreams.first().map(|u| u.url.as_str()));
                         conn_log::record(Kind::ProxySlow, name.as_deref(), Some(ms.min(u128::from(u32::MAX)) as u32));
                         if nf_ping.ready() {
                             corner_toast(&app, "proxy-slow", "Прокси отвечает медленно", &format!("{ms} мс уже пару минут - соединения могут тормозить"));
@@ -469,7 +472,7 @@ fn run(app: AppHandle, h: TrayHandles) {
             .map(|hh| hh.upstreams.iter().map(|u| (u.url.clone(), u.healthy)).collect())
             .unwrap_or_default();
         if all_down_ticks == UPSTREAM_ALERT_TICKS && internet() {
-            let name = if pool_names.len() == 1 { health_proxy_name(Some(&pool_names[0].0)) } else { None };
+            let name = if pool_names.len() == 1 { health_proxy_name(tick_settings.get(), Some(&pool_names[0].0)) } else { None };
             conn_log::record(Kind::NetDown, name.as_deref(), None);
             net_logged_down = true;
         }
@@ -492,10 +495,8 @@ fn run(app: AppHandle, h: TrayHandles) {
             outage_inet = None;
         }
         if pool_names.len() > 1 {
-            // Метки прокси: одно чтение настроек за тик и только когда есть
-            // что записать в журнал.
-            let mut labels = None;
-            let name = |url: &str| conn_log::display_name(labels.get_or_insert_with(|| crate::settings::load().proxy_labels), url);
+            // Метки прокси - только когда есть что записать в журнал.
+            let name = |url: &str| conn_log::display_name(&tick_settings.get().proxy_labels, url);
             for (kind, name) in pool_log_events(&pool_names, &mut proxy_bad_ticks, &mut proxy_logged_down, &mut internet, name) {
                 conn_log::record(kind, Some(&name), None);
             }
@@ -507,13 +508,14 @@ fn run(app: AppHandle, h: TrayHandles) {
         upstream_bad_ticks = if upstream_ok { 0 } else { upstream_bad_ticks + 1 };
         // Тревога - только если сбой держится UPSTREAM_ALERT_TICKS тиков (~30с)
         // и интернет у самого Mac есть: при отвалившемся Wi‑Fi прокси ни при чём.
-        if upstream_bad_ticks == UPSTREAM_ALERT_TICKS && internet_ok() && nf_upstream.ready() {
+        // Интернет - тот же замер, что для журнала на этом тике.
+        if upstream_bad_ticks == UPSTREAM_ALERT_TICKS && internet() && nf_upstream.ready() {
             let pool = health.as_ref().map(|hh| hh.upstreams.len()).unwrap_or(1);
             let bad: Vec<&str> = health
                 .as_ref()
                 .map(|hh| hh.upstreams.iter().filter(|u| !u.healthy).map(|u| u.url.as_str()).collect())
                 .unwrap_or_default();
-            let t = down_toast(&crate::settings::load(), &bad, pool, crate::auto_update::now_secs());
+            let t = down_toast(tick_settings.get(), &bad, pool, crate::auto_update::now_secs());
             match t.renew.as_deref() {
                 Some(addr) => {
                     let _ = crate::update_notify::show_toast_renew(&app, t.id, &t.title, &t.sub, addr);
@@ -538,10 +540,28 @@ fn run(app: AppHandle, h: TrayHandles) {
 
 /// Имя прокси из ответа моста для журнала и уведомлений: метка человека или
 /// host:port. None - адреса нет.
-fn health_proxy_name(url: Option<&str>) -> Option<String> {
+fn health_proxy_name(s: &crate::settings::Settings, url: Option<&str>) -> Option<String> {
     let url = url?;
-    let labels = crate::settings::load().proxy_labels;
-    Some(conn_log::display_name(&labels, url)).filter(|n| !n.is_empty())
+    Some(conn_log::display_name(&s.proxy_labels, url)).filter(|n| !n.is_empty())
+}
+
+/// Настройки на один тик монитора. Журнал (метки прокси), уведомление о
+/// сбое (срок купленного прокси) и медленный прокси берут один снимок:
+/// файл читается не больше раза за тик и только когда он правда нужен.
+struct TickSettings {
+    load: fn() -> crate::settings::Settings,
+    loaded: Option<crate::settings::Settings>,
+}
+
+impl TickSettings {
+    fn new(load: fn() -> crate::settings::Settings) -> Self {
+        TickSettings { load, loaded: None }
+    }
+
+    fn get(&mut self) -> &crate::settings::Settings {
+        let load = self.load;
+        self.loaded.get_or_insert_with(load)
+    }
 }
 
 /// Отдельные прокси пула на этом тике: счётчики сбоев и что записать в
@@ -1007,6 +1027,36 @@ mod tests {
         }
         let (t, s) = proxy_toast_text(true, 1, None);
         assert_eq!((t.as_str(), s.as_str()), ("Прокси снова работает", "Соединения идут как обычно"));
+    }
+
+    /// Сбой на пороге: журнал (общий сбой и отдельные прокси) и уведомление
+    /// берут один снимок настроек за тик, без сбоя файл не читается.
+    #[test]
+    fn tick_reads_settings_once_and_only_when_needed() {
+        use super::{down_toast, health_proxy_name, pool_log_events, TickSettings, UPSTREAM_ALERT_TICKS};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static LOADS: AtomicUsize = AtomicUsize::new(0);
+        fn load() -> crate::settings::Settings {
+            LOADS.fetch_add(1, Ordering::SeqCst);
+            let mut s = crate::settings::Settings::default();
+            s.proxy_labels.insert("http://u:p@10.0.0.1:8000".into(), "Финляндия".into());
+            s
+        }
+        let mut ts = TickSettings::new(load);
+        assert_eq!(LOADS.load(Ordering::SeqCst), 0, "не понадобились - не читаются");
+
+        let pool = vec![("http://u:****@10.0.0.1:8000".to_string(), false), ("http://v:****@10.0.0.2:8000".to_string(), false)];
+        let mut bad = std::collections::HashMap::from([(pool[0].0.clone(), UPSTREAM_ALERT_TICKS - 1), (pool[1].0.clone(), UPSTREAM_ALERT_TICKS - 1)]);
+        let mut down = std::collections::HashSet::new();
+        let net = health_proxy_name(ts.get(), None);
+        assert_eq!(net, None);
+        let ev = pool_log_events(&pool, &mut bad, &mut down, || true, |u: &str| crate::conn_log::display_name(&ts.get().proxy_labels, u));
+        assert_eq!(ev.len(), 2);
+        let urls: Vec<&str> = pool.iter().map(|(u, _)| u.as_str()).collect();
+        let t = down_toast(ts.get(), &urls, pool.len(), 0);
+        assert_eq!(t.id, "proxy-down");
+        assert_eq!(health_proxy_name(ts.get(), Some(&pool[0].0)).as_deref(), Some("Финляндия"));
+        assert_eq!(LOADS.load(Ordering::SeqCst), 1, "один снимок на тик");
     }
 
     #[test]
