@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import {
   Archive,
@@ -513,7 +513,11 @@ function ClaudeWipeCard({ onOpenApps }: { onOpenApps: () => void }) {
     }
   };
 
-  const confirmText = (() => {
+  // Вопрос - одной строкой, как строки в других разделах: под ним только
+  // необратимое. Что именно будет (выход из аккаунта, чаты, закроется ли
+  // Claude Code) - строкой под вопросом на всю его ширину: в колонке рядом с
+  // кнопками ей тесно, и заголовок карточки рос бы в несколько раз.
+  const confirmDetail = (() => {
     const what =
       useDesktop && useCode ? "в Claude Desktop и Claude Code" : useDesktop ? "в Claude Desktop" : "в Claude Code";
     const close = scan?.desktop_running ? "Claude закроется, и вы выйдете" : "Вы выйдете";
@@ -528,10 +532,11 @@ function ClaudeWipeCard({ onOpenApps }: { onOpenApps: () => void }) {
       : "";
     if (!useDesktop && !useCode) {
       const shut = scan?.desktop_running ? "Claude закроется. " : "";
-      return `${shut}${chats.trim()}${cli} Отменить это нельзя.`;
+      return `${shut}${chats.trim()}${cli}`.trim();
     }
-    return `${close} из аккаунта ${what}.${chats}${cli} Отменить это нельзя.`;
+    return `${close} из аккаунта ${what}.${chats}${cli}`;
   })();
+  const detailId = useId();
 
   return (
     <motion.section ref={sectionRef} variants={fadeInUp} className="surface-card overflow-hidden">
@@ -549,8 +554,8 @@ function ClaudeWipeCard({ onOpenApps }: { onOpenApps: () => void }) {
                 </span>
               }
               text="Очистить данные Claude?"
-              note={confirmText}
-              wrap
+              note="Отменить это нельзя"
+              detailId={detailId}
               confirmLabel={`Очистить${total > 0 ? ` ${formatSize(total)}` : ""}`}
               disabled={!canWipe}
               keepWithin={sectionRef}
@@ -607,6 +612,20 @@ function ClaudeWipeCard({ onOpenApps }: { onOpenApps: () => void }) {
           </motion.button>
         </div>
       </InPlaceConfirm>
+
+      {/* Что будет - под вопросом, тем же фоном: вопрос и подробности читаются одним блоком. */}
+      <AnimatePresence initial={false}>
+        {phase === "confirm" && confirmDetail && (
+          <motion.div key="ask-detail" {...reveal} className="overflow-hidden">
+            <p
+              id={detailId}
+              className="bg-vb-surface-2/50 pb-3 pl-[62px] pr-3.5 text-[12px] leading-snug text-vb-silver-faint"
+            >
+              {confirmDetail}
+            </p>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* ── Прогресс / результат - выезжают под заголовком ── */}
       <AnimatePresence initial={false} mode="wait">

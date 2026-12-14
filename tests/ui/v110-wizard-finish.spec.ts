@@ -211,20 +211,28 @@ test("установка: Smart App Control - своя причина и «Бе�
 
 test("«Настройки»: Планировщику мешает антивирус - «Безопасность Windows»", async ({ page }) => {
   await page.goto("/mock.html?still&platform=win&notask&taskfail=denied");
-  await page.getByRole("tab", { name: "Настройки" }).click({ timeout: 20_000 });
-  await page.getByRole("button", { name: "Исправить" }).click();
-  await expect(page.getByRole("alert")).toContainText("её блокирует антивирус");
-  await page.getByRole("button", { name: "Безопасность Windows" }).click();
+  const start = await openStart(page);
+  await start.getByRole("button", { name: "Исправить" }).click();
+  await expect(start.getByRole("alert")).toContainText("её блокирует антивирус");
+  await start.getByRole("button", { name: "Безопасность Windows" }).click();
   expect(await calls(page, "__winSecurity")).toBe(1);
 });
 
 test("«Настройки»: другая ошибка Планировщика - без «Безопасность Windows»", async ({ page }) => {
   await page.goto("/mock.html?still&platform=win&notask&taskfail");
-  await page.getByRole("tab", { name: "Настройки" }).click({ timeout: 20_000 });
-  await page.getByRole("button", { name: "Исправить" }).click();
-  await expect(page.getByRole("alert")).toContainText("Планировщик заданий отказал");
+  const start = await openStart(page);
+  await start.getByRole("button", { name: "Исправить" }).click();
+  await expect(start.getByRole("alert")).toContainText("Планировщик заданий отказал");
   await expect(page.getByRole("button", { name: "Безопасность Windows" })).toHaveCount(0);
 });
+
+/** Раздел «Настройки» грузится лениво: пока он не открылся, на экране «Обзор»
+ *  со своей кнопкой «Исправить» (?notask). Ждём заголовок и ищем внутри «Запуска». */
+async function openStart(page: Page) {
+  await page.getByRole("tab", { name: "Настройки" }).click({ timeout: 20_000 });
+  await expect(page.getByRole("heading", { name: "Настройки", level: 1 })).toBeVisible({ timeout: 15_000 });
+  return page.getByRole("region", { name: "Запуск" });
+}
 
 test("macOS: «Объекты входа» открываются кнопкой из настроек", async ({ page }) => {
   await page.goto("/mock.html?still&loginapproval");

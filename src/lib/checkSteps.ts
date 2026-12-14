@@ -19,6 +19,7 @@ import { causeOf, isRefusedReason } from "./proxyCause";
 import { hostPort, loadGeoCache } from "./proxyGeo";
 import { pauseResumePhrase } from "./pause";
 import { loadCutOff, pauseStepNote } from "./pauseImpact";
+import { restoreStateNow } from "./restore";
 import { poolOnly, proxyStatesOf, type ProxyState } from "./status";
 import type { BridgeHealth } from "./types";
 
@@ -53,7 +54,9 @@ export type StepAction =
   | { kind: "addProxy"; label: string; primary?: boolean }
   | { kind: "openApps"; label: string }
   | { kind: "connect"; label: string; desktop: boolean; env: boolean }
-  | { kind: "vpnHelp"; label: string };
+  | { kind: "vpnHelp"; label: string }
+  /** Программа отключена: «Включить снова» - мастер, как полоса сверху окна. */
+  | { kind: "rewizard"; label: string };
 
 export interface StepView {
   state: StepState;
@@ -128,6 +131,18 @@ async function stepNet(): Promise<Outcome> {
 async function stepBridge(ctx: Ctx): Promise<Outcome> {
   const st = await shimStatus().catch(() => null);
   if (!st?.running) {
+    // Отключили намеренно - это не поломка моста. «Запустить мост» вернул
+    // бы только мост (и снял бы отметку), а терминал и Claude Desktop так и
+    // шли бы напрямую: включаем через мастер.
+    if ((await restoreStateNow()).off) {
+      return bad(
+        "Clod Helper отключён",
+        "программа отключена",
+        "Вы отключили программу, поэтому мост не работает. Включить снова можно кнопкой ниже.",
+        { kind: "rewizard", label: "Включить снова" },
+        "all",
+      );
+    }
     const pause = await bridgePauseGet().catch(() => null);
     const action: StepAction = { kind: "startBridge", label: "Запустить мост" };
     if (pause) {

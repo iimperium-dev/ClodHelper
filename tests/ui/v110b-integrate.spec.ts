@@ -45,9 +45,16 @@ test("очистка данных: заголовок карточки сам с
 
   const q = card.getByRole("group", { name: "Подтверждение" });
   await expect(q.getByText("Очистить данные Claude?", { exact: true })).toBeVisible();
-  // Что будет - строкой под вопросом, вместе с тем, что закроется Claude Code.
-  await expect(q.getByText(/Отменить это нельзя/)).toBeVisible();
-  await expect(q.getByText(/Claude Code в терминале или редакторе тоже закроется/)).toBeVisible();
+  // Под вопросом одной строкой - необратимое; что именно будет (и что закроется
+  // Claude Code) - строкой под вопросом на всю ширину, не в колонке у кнопок.
+  await expect(q.getByText("Отменить это нельзя", { exact: true })).toBeVisible();
+  const detail = card.getByText(/Claude Code в терминале или редакторе тоже закроется/);
+  await expect(detail).toBeVisible();
+  await expect(q.getByText(/Claude Code в терминале/)).toHaveCount(0);
+  // Заголовок карточки не растёт: вопрос той же высоты, что строка до него.
+  const head = q.locator("xpath=../..");
+  expect(Math.round((await head.boundingBox())!.height)).toBeLessThanOrEqual(66);
+  expect(await q.getAttribute("aria-describedby")).toContain(await detail.getAttribute("id"));
   // Старой красной плашки под заголовком нет.
   await expect(page.getByText("Точно очистить?")).toHaveCount(0);
   await expect(card.getByRole("button", { name: /Да, очистить/ })).toHaveCount(0);
@@ -57,7 +64,7 @@ test("очистка данных: заголовок карточки сам с
   // Первый раз раскрылись подробности: выбор в них меняет последствие, вопрос остаётся.
   await card.getByRole("switch", { name: "Очистить Локальные чаты и проекты" }).click();
   await expect(q).toBeVisible();
-  await expect(q.getByText(/Локальные чаты сохранятся архивом/)).toBeVisible();
+  await expect(card.getByText(/Локальные чаты сохранятся архивом/)).toBeVisible();
 
   // Esc - отмена: заголовок как был.
   await page.keyboard.press("Escape");

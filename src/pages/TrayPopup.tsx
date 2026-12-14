@@ -33,6 +33,7 @@ import type { NoticeItem, ShimTestResult } from "../lib/types";
 import { cn } from "../lib/cn";
 import { TrayCause, useTrayProblem } from "../components/TrayCause";
 import { TrayLaunch, useTrayApps } from "../components/TrayLaunch";
+import { useSwitchedOffIdle } from "../lib/restore";
 
 /*
   Трей-попап: компактная живая панель у иконки трея (левый клик) - паттерн
@@ -59,6 +60,10 @@ export function TrayPopup() {
 
   const loading = status === null;
   const running = status?.running ?? false;
+  // Программу отключили («Отключить Clod Helper»): не «Мост остановлен» с
+  // зелёной «Запустить» - она вернула бы только мост в обход мастера.
+  // Включают снова в окне программы (там мастер), как и подсказка значка.
+  const off = useSwitchedOffIdle(status);
   const problem = useTrayProblem();
   const trayApps = useTrayApps();
   // Кто без моста без связи (Claude, Telegram) - для вопроса перед остановкой и подписи.
@@ -173,7 +178,7 @@ export function TrayPopup() {
   // Орб трея читается с первого взгляда и не мигает: сбой всех прокси - красный,
   // частичный - ровный жёлтый, иначе общий (зелёный, остановлен, загрузка).
   // Заголовок берётся из той же проблемы, так что цвет и слова не расходятся.
-  const trayOrb: OrbState = running && problem ? (problem.level === "all" ? "down" : "warn") : orb;
+  const trayOrb: OrbState = off ? "paused" : running && problem ? (problem.level === "all" ? "down" : "warn") : orb;
   const allDown = running && problem?.level === "all";
 
   // Остановка моста - с вопросом прямо в трее: один случайный клик не должен
@@ -244,7 +249,7 @@ export function TrayPopup() {
           <StatusOrb state={trayOrb} size={11} />
           <div className="min-w-0 flex-1">
             <div className="truncate text-[14px] font-semibold leading-tight text-vb-fg">
-              {loading ? "Проверяю…" : running ? (problem?.title ?? "Мост активен") : "Мост остановлен"}
+              {loading ? "Проверяю…" : running ? (problem?.title ?? "Мост активен") : off ? "Clod Helper отключён" : "Мост остановлен"}
             </div>
             {/* Кто без моста без связи - целиком, переносом: обрезанное «Claude и Telegram без…» не читается. */}
             <div className={cn("tnum text-[11px] text-vb-silver-faint", stoppedCut ? "leading-snug" : "truncate")}>
@@ -259,7 +264,7 @@ export function TrayPopup() {
                         <span className={cn("whitespace-nowrap", problem.subName.length <= 15 ? "min-w-0 truncate" : "shrink-0")}>{problem.subTail}</span>
                       </span>
                     ) : problem?.subtitle ?? `работает ${formatUptime(health?.uptime_sec ?? status?.uptime_sec)}`)
-                  : loading ? "" : (stoppedCut ?? "приложения без прокси")}
+                  : loading ? "" : (stoppedCut ?? (off ? "Включить снова можно в окне программы" : "приложения без прокси"))}
             </div>
           </div>
           {running ? (
@@ -297,7 +302,7 @@ export function TrayPopup() {
                 {busy === "stop" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Pause className="h-4 w-4" />}
               </button>
             </div>
-          ) : loading ? null : (
+          ) : loading || off ? null : (
             <button
               type="button"
               onClick={() => act("start", shimStart)}
@@ -323,8 +328,10 @@ export function TrayPopup() {
             >
               {/* Вид - как вопрос в строке в главном окне (ConfirmRow): вопрос,
                   под ним что будет, «Отмена» и спокойная кнопка с красным
-                  текстом. В строку статуса он не помещается - трей узкий. */}
-              <div ref={stopBox} role="group" aria-label="Остановить мост?" data-testid="tray-stop-confirm" className="mx-4 mb-3 rounded-lg bg-vb-surface-2/50 px-3 py-2.5">
+                  текстом. В строку статуса он не помещается - трей узкий.
+                  Отступы плотнее обычных: в окне 332x460 вопрос встаёт на
+                  место прежней плашки, и панель не начинает прокручиваться. */}
+              <div ref={stopBox} role="group" aria-label="Остановить мост?" data-testid="tray-stop-confirm" className="mx-4 mb-2 rounded-lg bg-vb-surface-2/50 px-3 py-2">
                 <p className="text-[14px] font-semibold leading-snug text-vb-fg">Остановить мост?</p>{" "}
                 {/* Строка есть всегда: пока узнаём, кто без связи, вопрос не скачет. */}
                 <p className="mt-px text-[12px] leading-snug text-vb-silver-faint">{stopBridgeNote(cutOff) || " "}</p>
@@ -383,7 +390,8 @@ export function TrayPopup() {
           apps={trayApps.apps}
           icons={trayApps.icons}
           running={loading ? null : running}
-          hidden={allDown}
+          // Отключена - «Сначала запустите мост» было бы неправдой: включают через мастер.
+          hidden={allDown || off}
           onOpenMain={openApp}
         />
 

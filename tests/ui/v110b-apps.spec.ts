@@ -61,6 +61,35 @@ test("Claude Desktop не установлен: его строка остаёт
   expect(errors).toEqual([]);
 });
 
+test("Claude Desktop не установлен: у строки есть шестерёнка - там «Claude Code в терминале»", async ({ page }) => {
+  const errors = await open(page, "gone=claude&platform=win");
+  await go(page, "Приложения");
+  const claude = row(page, "claude-desktop");
+  // «Открыть» без программы нет, а настройки есть: на них ведёт «Готово» мастера.
+  await expect(claude.getByRole("button", { name: "Открыть" })).toHaveCount(0);
+  await claude.getByRole("button", { name: "Настройки - Claude Desktop" }).click();
+  await expect(page.getByRole("dialog").getByText("Claude Code в терминале и VS Code")).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test("«Выбрать» в списке: «−» спокойный серый, как у плиток, без красной заливки", async ({ page }) => {
+  await open(page, "platform=win");
+  await go(page, "Приложения");
+  await page.getByText("VS Code", { exact: true }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "Выбрать" }).click();
+  const minus = page.getByRole("button", { name: "Убрать VS Code" });
+  await expect(minus).toBeVisible();
+  const same = await minus.evaluate((el) => {
+    const probe = document.createElement("div");
+    probe.className = "bg-vb-silver-dim";
+    document.body.appendChild(probe);
+    const want = getComputedStyle(probe).backgroundColor;
+    probe.remove();
+    return getComputedStyle(el).backgroundColor === want;
+  });
+  expect(same).toBe(true);
+});
+
 test("без ?gone всё как раньше: VS Code и Antigravity стоят - их строки есть", async ({ page }) => {
   await open(page, "platform=win");
   await go(page, "Приложения");

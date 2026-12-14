@@ -54,7 +54,7 @@ import {
   openWindowsSecurity,
 } from "../lib/api";
 import { isExpired } from "../lib/shopClaim";
-import { useSwitchedOff } from "../lib/restore";
+import { useSwitchedOff, useSwitchedOffIdle } from "../lib/restore";
 import { formatUptime, isUsable, useStatus, type ProxyState } from "../lib/status";
 import type { AppProfileStatus, PrivacyReport, ShimTestResult, SiteEntry } from "../lib/types";
 import { fadeInUp, staggerContainer } from "../lib/motion";
@@ -232,6 +232,12 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
   const running = status?.running ?? false;
   // Пауза с таймером: когда мост включится сам (состояние общее, в StatusProvider).
   const { paused, at: pauseAt, overdue: pauseOverdue } = pause;
+  // Программа отключена («Отключить Clod Helper»): мост стоит намеренно, это
+  // не авария - спокойный индикатор и без «Запустить». Одно «Запустить»
+  // вернуло бы только мост (и сняло бы отметку), а терминал и Claude Desktop
+  // так и шли бы напрямую без подсказки. Включают снова мастером - кнопкой
+  // в полосе прямо над заголовком (вторая такая же здесь была бы лишней).
+  const off = useSwitchedOffIdle(status);
   const [pauseMenu, setPauseMenu] = useState(false);
   const closePauseMenu = useCallback(() => setPauseMenu(false), []);
   const pauseBtn = useRef<HTMLButtonElement | null>(null);
@@ -457,14 +463,16 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
     >
       {/* ── Статус ── */}
       <motion.section variants={fadeInUp} className="flex items-center gap-3">
-        <StatusOrb state={paused ? (pauseOverdue ? "warn" : "paused") : orb} pulse={orbPulse} size={12} />
+        <StatusOrb state={off ? "paused" : paused ? (pauseOverdue ? "warn" : "paused") : orb} pulse={orbPulse} size={12} />
         <div className="min-w-0 flex-1">
           <h1 className="text-[20px] font-semibold leading-tight tracking-[-0.02em] text-vb-fg">
             {loading
               ? "Проверяю…"
               : running
                 ? "Мост активен"
-                : paused
+                : off
+                  ? "Clod Helper отключён"
+                  : paused
                   ? pauseOverdue
                     ? "Пауза кончилась"
                     : "Мост на паузе"
@@ -487,6 +495,7 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
           </p>
         </div>
         {!loading &&
+          !off &&
           (running ? (
             <div className="flex shrink-0 items-center">
               <button
@@ -575,7 +584,7 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
       )}
 
       <AnimatePresence>
-        {pauseUnavailable && !running && (
+        {pauseUnavailable && !running && !off && (
           <motion.p
             role="status"
             initial={{ opacity: 0, height: 0 }}

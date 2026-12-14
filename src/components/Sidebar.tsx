@@ -15,6 +15,7 @@ import { StatusOrb } from "./StatusOrb";
 import { BrandMark } from "./BrandMark";
 import { formatUptime, poolOnly, useStatus, type ProxyState } from "../lib/status";
 import { pauseResumePhrase } from "../lib/pause";
+import { useSwitchedOffIdle } from "../lib/restore";
 import { cn } from "../lib/cn";
 import type { AppView } from "../lib/types";
 
@@ -118,11 +119,15 @@ export function Sidebar({ view, onNavigate }: Props) {
   const loading = status === null;
   const running = status?.running ?? false;
   const { paused, at: pauseAt } = pause;
+  // Отключили намеренно («Отключить Clod Helper») - не красная авария, как на «Обзоре».
+  const off = useSwitchedOffIdle(status);
   const statusLabel = loading
     ? "Проверяю…"
     : bridgeFile && bridgeFile.kind !== "restored"
       ? "Антивирус удаляет мост"
-      : paused
+      : off
+        ? "Clod Helper отключён"
+        : paused
         ? "Мост на паузе"
         : !running
       ? "Мост остановлен"
@@ -290,7 +295,7 @@ export function Sidebar({ view, onNavigate }: Props) {
         aria-label={`${statusLabel} - открыть Обзор`}
       >
         <span className="relative shrink-0">
-          <StatusOrb state={paused ? "paused" : orb} pulse={orbPulse} size={8} />
+          <StatusOrb state={paused || off ? "paused" : orb} pulse={orbPulse} size={8} />
         </span>
         <Label show={expanded}>
           <span className="block truncate text-[12px] font-medium leading-tight text-vb-silver">

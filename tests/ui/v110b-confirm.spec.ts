@@ -290,7 +290,9 @@ test("прокси: основной - кто станет основным; п�
   await page.getByText("Claude main", { exact: true }).hover();
   await page.getByRole("button", { name: "Удалить", exact: true }).first().click();
   await expect(ask(page).getByText("Удалить прокси «Claude main»?")).toBeVisible();
-  await expect(ask(page).getByText(/^Основным станет 93\.1\.2\.3/)).toBeVisible();
+  // В строке - одна строка; что Claude уйдёт на «Авто» - в подсказке и для диктора.
+  await expect(ask(page).getByText("Основным станет 93.1.2.3", { exact: true })).toBeVisible();
+  await expect(ask(page).locator(".sr-only")).toHaveText("Основным станет 93.1.2.3. Claude перейдёт на «Авто»");
   // Клик мимо - отмена.
   await page.getByRole("heading", { name: "Прокси" }).click();
   await expect(ask(page)).toHaveCount(0);
@@ -303,11 +305,12 @@ test("прокси: основной - кто станет основным; п�
   await page.getByText("Claude main", { exact: true }).hover();
   await page.getByRole("button", { name: "Удалить", exact: true }).first().click();
   await expect(ask(page).getByText("Удалить последний прокси?")).toBeVisible();
-  await expect(ask(page).getByText("Мост остановится, приложения через него останутся без сети")).toBeVisible();
+  await expect(ask(page).getByText("Мост остановится, приложения без сети")).toBeVisible();
+  await expect(ask(page).locator('[title="Мост остановится, приложения через него останутся без сети"]')).toHaveCount(1);
   expect(errors).toEqual([]);
 });
 
-test("прокси: необратимое первым - «Резервы удалятся» видно и при длинном последствии", async ({ page }) => {
+test("прокси: необратимое первым - «Резервы удалятся» видно и при длинном последствии, строка не растёт", async ({ page }) => {
   await page.addInitScript(() => {
     (window as unknown as { __mockOverrides: unknown }).__mockOverrides = {
       proxy_labels_get: { "http://u:p@185.68.187.138:8000": "Claude main", "socks5://u:p@93.1.2.3:1080": "Резервный немецкий" },
@@ -317,27 +320,20 @@ test("прокси: необратимое первым - «Резервы уд�
   });
   const errors = await open(page);
   await go(page, "Прокси");
+  // Строка прокси - клетка InPlaceConfirm: прежнее содержимое держит её высоту, вопрос поверх.
+  const row = page.getByText("Claude main", { exact: true }).locator("xpath=ancestor::div[contains(concat(' ', @class, ' '), ' grid ')][1]");
+  const before = (await row.boundingBox())!.height;
   await page.getByText("Claude main", { exact: true }).hover();
   await page.getByRole("button", { name: "Удалить", exact: true }).first().click();
   await expect(ask(page).getByText("Удалить прокси «Claude main»?")).toBeVisible();
-  // Полный текст - в подсказке; закреплённые сжаты до «Claude и ещё 2».
+  // В строке - одна строка, необратимое первым; полный текст - в подсказке и для диктора.
   const full = "Резервы (2) удалятся. Основным станет «Резервный немецкий». Claude и ещё 2 перейдут на «Авто»";
   const note = ask(page).locator(`[title="${full}"]`);
-  await expect(note).toHaveText(full);
-  // «удалятся» и «Основным станет» - в видимых строках, не под многоточием.
-  for (const word of ["удалятся", "Основным станет"]) {
-    const inside = await note.evaluate((el, word) => {
-      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-      const node = walker.nextNode() as Text;
-      const i = node.data.indexOf(word);
-      const r = document.createRange();
-      r.setStart(node, i);
-      r.setEnd(node, i + word.length);
-      const [a, b] = [r.getBoundingClientRect(), el.getBoundingClientRect()];
-      return a.width > 0 && a.bottom <= b.bottom + 0.5 && a.right <= b.right + 0.5;
-    }, word);
-    expect(inside, word).toBe(true);
-  }
+  await expect(note.locator("[aria-hidden]")).toHaveText("Резервы (2) удалятся");
+  await expect(note.locator(".sr-only")).toHaveText(full);
+  // Не под многоточием и в одну строку: строка прокси той же высоты, что до вопроса.
+  expect(await note.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+  expect(Math.abs((await row.boundingBox())!.height - before)).toBeLessThanOrEqual(1);
   expect(errors).toEqual([]);
 });
 

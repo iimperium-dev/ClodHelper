@@ -167,8 +167,9 @@ test("настройки: мост не запускается сам - кноп
 test("настройки: «Исправить» не вышло - причина видна", async ({ page }) => {
   const errors = await open(page, "still&notask&taskfail");
   await go(page, "Настройки");
-  await page.getByRole("button", { name: "Исправить" }).click();
-  await expect(page.getByRole("alert")).toHaveText("Планировщик заданий отказал: нет прав администратора");
+  const start = page.getByRole("region", { name: "Запуск" });
+  await start.getByRole("button", { name: "Исправить" }).click();
+  await expect(start.getByRole("alert")).toHaveText("Планировщик заданий отказал: нет прав администратора");
   expect(errors).toEqual([]);
 });
 

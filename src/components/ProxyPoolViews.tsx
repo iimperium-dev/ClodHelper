@@ -36,7 +36,7 @@ export interface PoolRow {
   backups: number;
   open: boolean;
   /** Ждёт подтверждения удаления: вопрос и что случится (proxyDeleteAsk). */
-  confirm?: { text: string; note: string };
+  confirm?: { text: string; note: string; full?: string };
   /** Куплен в магазине Clod Helper: срок («до 15 декабря») и истёк ли он. */
   shop?: { until: string | null; expired: boolean };
   /** Предупреждение о поломке скрыто (на «Обзоре» кнопкой «Скрыть»). */
@@ -411,9 +411,12 @@ const pingWarn = (r: PoolRow) => r.live === "slow" || r.live === "unstable";
   удаляются вместе с ним; основной - основным становится следующий;
   закреплённые за ним сервисы и сайты уходят на «Авто» (remap_assignments).
   Иначе мост просто перезапускается с остальными.
-  Под вопросом не больше двух строк, поэтому необратимое - первым, а список
-  закреплённых сжат до «Claude и ещё 2». Полный текст - в подсказке.
+  Под вопросом одна строка (строка прокси не растёт): необратимое - первым,
+  дальше - что ещё помещается (NOTE_MAX знаков, у 700 px колонка около 40).
+  Полный текст (full) - в подсказке и для диктора.
 */
+const NOTE_MAX = 38;
+
 export function proxyDeleteAsk(p: {
   /** Как прокси назван в строке: своё имя или IP. */
   self: ProxyName;
@@ -424,9 +427,13 @@ export function proxyDeleteAsk(p: {
   /** Сервисы и сайты, закреплённые за этим прокси. */
   pinned: string[];
   backups: number;
-}): { text: string; note: string } {
+}): { text: string; note: string; full: string } {
   if (p.last) {
-    return { text: "Удалить последний прокси?", note: "Мост остановится, приложения через него останутся без сети" };
+    return {
+      text: "Удалить последний прокси?",
+      note: "Мост остановится, приложения без сети",
+      full: "Мост остановится, приложения через него останутся без сети",
+    };
   }
   const parts: string[] = [];
   if (p.backups) parts.push(`Резервы (${p.backups}) удалятся`);
@@ -436,7 +443,16 @@ export function proxyDeleteAsk(p: {
     const who = n === 1 ? p.pinned[0] : n === 2 ? `${p.pinned[0]} и ${p.pinned[1]}` : `${p.pinned[0]} и ещё ${n - 1}`;
     parts.push(`${who} ${n === 1 ? "перейдёт" : "перейдут"} на «Авто»`);
   }
-  return { text: `Удалить прокси ${nameOf(p.self)}?`, note: parts.length ? parts.join(". ") : "Мост перезапустится без него" };
+  if (!parts.length) {
+    const quiet = "Мост перезапустится без него";
+    return { text: `Удалить прокси ${nameOf(p.self)}?`, note: quiet, full: quiet };
+  }
+  let note = parts[0];
+  for (const part of parts.slice(1)) {
+    if (`${note}. ${part}`.length > NOTE_MAX) break;
+    note = `${note}. ${part}`;
+  }
+  return { text: `Удалить прокси ${nameOf(p.self)}?`, note, full: parts.join(". ") };
 }
 
 type ProxyName = { tag?: string; shown: string };
@@ -450,6 +466,7 @@ function DeleteAsk({ row, a }: { row: PoolRow; a: PoolActions }) {
       icon={<span className={cn("h-2 w-2 rounded-full", dotClass(row))} />}
       text={row.confirm.text}
       note={row.confirm.note}
+      noteFull={row.confirm.full}
       confirmLabel="Удалить"
       busy={a.busy === `del:${row.i}`}
       disabled={a.busy !== null}
