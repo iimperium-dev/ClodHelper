@@ -471,17 +471,12 @@ fn run(app: AppHandle, h: TrayHandles) {
             net_logged_down = false;
         }
         if pool_names.len() > 1 {
-            for (url, healthy) in &pool_names {
-                let n = proxy_bad_ticks.entry(url.clone()).or_insert(0);
-                *n = if *healthy { 0 } else { *n + 1 };
-                let name = health_proxy_name(Some(url)).unwrap_or_default();
-                if *n == UPSTREAM_ALERT_TICKS && internet() {
-                    conn_log::record(Kind::ProxyDown, Some(&name), None);
-                    proxy_logged_down.insert(name.clone());
-                }
-                if *healthy && proxy_logged_down.remove(&name) {
-                    conn_log::record(Kind::ProxyUp, Some(&name), None);
-                }
+            // Метки прокси: одно чтение настроек за тик и только когда есть
+            // что записать в журнал.
+            let mut labels = None;
+            let name = |url: &str| conn_log::display_name(labels.get_or_insert_with(|| crate::settings::load().proxy_labels), url);
+            for (kind, name) in pool_log_events(&pool_names, &mut proxy_bad_ticks, &mut proxy_logged_down, &mut internet, name) {
+                conn_log::record(kind, Some(&name), None);
             }
         } else if health.is_some() {
             // Пул реально стал из одного прокси (или пуст).
@@ -519,6 +514,48 @@ fn health_proxy_name(url: Option<&str>) -> Option<String> {
     let url = url?;
     let labels = crate::settings::load().proxy_labels;
     Some(conn_log::display_name(&labels, url)).filter(|n| !n.is_empty())
+}
+
+/// Отдельные прокси пула на этом тике: счётчики сбоев и что записать в
+/// журнал. Сбой - когда держится UPSTREAM_ALERT_TICKS тиков и интернет есть,
+/// возвращение - сразу. `name` - имя прокси для журнала (метка человека или
+/// host:port). Зовётся, только когда есть что записать, и не больше раза на
+/// прокси: раньше метки читались из настроек на каждый прокси каждые 5 секунд.
+fn pool_log_events(
+    pool: &[(String, bool)],
+    bad_ticks: &mut std::collections::HashMap<String, u32>,
+    logged_down: &mut std::collections::HashSet<String>,
+    mut internet: impl FnMut() -> bool,
+    mut name: impl FnMut(&str) -> String,
+) -> Vec<(Kind, String)> {
+    let mut names: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
+    let mut name_of = |url| names.entry(url).or_insert_with(|| name(url)).clone();
+    let mut out = Vec::new();
+    for (url, healthy) in pool {
+        let n = bad_ticks.entry(url.clone()).or_insert(0);
+        *n = if *healthy { 0 } else { *n + 1 };
+        if *n == UPSTREAM_ALERT_TICKS && internet() {
+            let name = name_of(url.as_str());
+            logged_down.insert(name.clone());
+            out.push((Kind::ProxyDown, name));
+        }
+        // Записанный сбой (в том числе из журнала прошлого запуска) ищется
+        // по имени, поэтому имя нужно, пока хоть один сбой открыт.
+        if *healthy && !logged_down.is_empty() {
+            let name = name_of(url.as_str());
+            if logged_down.remove(&name) {
+                out.push((Kind::ProxyUp, name));
+            }
+        }
+    }
+    // Сбой прокси, которого под этим именем в пуле больше нет (убрали или
+    // переименовали, пока не работал), не закрылся бы никогда, а имена
+    // искались бы на каждом тике. Забываем молча, как при пуле из одного.
+    if !logged_down.is_empty() {
+        let current: std::collections::HashSet<String> = pool.iter().map(|(u, _)| name_of(u.as_str())).collect();
+        logged_down.retain(|n| current.contains(n));
+    }
+    out
 }
 
 /// Наше уведомление в углу экрана (прокси, мост, медленная связь). «Не
@@ -833,6 +870,71 @@ mod tests {
         assert_eq!(win_tray_file(BridgeState::Ok, true), "tray-ok-light.png");
         assert_eq!(win_tray_file(BridgeState::Warn, true), "tray-warn-light.png");
         assert_eq!(win_tray_file(BridgeState::Down, true), "tray-down-light.png");
+    }
+
+    #[test]
+    fn pool_names_only_when_there_is_something_to_log() {
+        use super::{pool_log_events, Kind, UPSTREAM_ALERT_TICKS};
+        let (a, b) = ("http://a:1".to_string(), "http://b:2".to_string());
+        let pool = |b_ok: bool| vec![(a.clone(), true), (b.clone(), b_ok)];
+        let mut bad = std::collections::HashMap::new();
+        let mut down = std::collections::HashSet::new();
+        let mut asked: Vec<String> = Vec::new();
+        let mut tick = |p: &[(String, bool)], inet: bool, asked: &mut Vec<String>| {
+            pool_log_events(p, &mut bad, &mut down, || inet, |u: &str| {
+                asked.push(u.to_string());
+                format!("name {u}")
+            })
+        };
+        // Здоровый пул и начало сбоя до порога: имена не нужны.
+        for _ in 0..3 {
+            assert!(tick(&pool(true), true, &mut asked).is_empty());
+        }
+        for _ in 1..UPSTREAM_ALERT_TICKS {
+            assert!(tick(&pool(false), true, &mut asked).is_empty());
+        }
+        assert!(asked.is_empty(), "{asked:?}");
+        // Порог: сбой записан под именем. Пока он открыт, имена ищутся,
+        // но не больше раза на прокси за тик.
+        assert_eq!(tick(&pool(false), true, &mut asked), [(Kind::ProxyDown, format!("name {b}"))]);
+        assert_eq!(asked, [b.clone(), a.clone()]);
+        asked.clear();
+        assert!(tick(&pool(false), true, &mut asked).is_empty());
+        assert_eq!(asked, [a.clone(), b.clone()]);
+        // Вернулся - сразу запись; дальше имена снова не нужны.
+        assert_eq!(tick(&pool(true), true, &mut asked), [(Kind::ProxyUp, format!("name {b}"))]);
+        asked.clear();
+        assert!(tick(&pool(true), true, &mut asked).is_empty());
+        assert!(asked.is_empty(), "{asked:?}");
+        // Без интернета на пороге сбой не пишется (прокси ни при чём).
+        for _ in 0..UPSTREAM_ALERT_TICKS + 2 {
+            assert!(tick(&pool(false), false, &mut asked).is_empty());
+        }
+        assert!(asked.is_empty(), "{asked:?}");
+    }
+
+    #[test]
+    fn pool_closes_or_forgets_failures_from_before() {
+        use super::{pool_log_events, Kind};
+        let pool = vec![("http://a:1".to_string(), true), ("http://b:2".to_string(), true)];
+        let mut bad = std::collections::HashMap::new();
+        let name = |u: &str| format!("name {u}");
+        // Сбой из журнала прошлого запуска: прокси здоров - сразу «вернулся».
+        let mut down = std::collections::HashSet::from(["name http://a:1".to_string()]);
+        let ev = pool_log_events(&pool, &mut bad, &mut down, || true, name);
+        assert_eq!(ev, [(Kind::ProxyUp, "name http://a:1".to_string())]);
+        assert!(down.is_empty());
+        // Прокси под этим именем в пуле нет (убрали или переименовали):
+        // записи нет, сбой забыт, и на следующем тике имена не нужны.
+        let mut down = std::collections::HashSet::from(["Немецкий".to_string()]);
+        assert!(pool_log_events(&pool, &mut bad, &mut down, || true, name).is_empty());
+        assert!(down.is_empty());
+        let mut asked = 0;
+        pool_log_events(&pool, &mut bad, &mut down, || true, |u: &str| {
+            asked += 1;
+            name(u)
+        });
+        assert_eq!(asked, 0);
     }
 
     #[test]

@@ -39,7 +39,10 @@ url = "2"
 base64 = "0.22"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-sysinfo = "0.32"
+# Только процессы и сведения о системе (фича system). Без умолчаний: rayon
+# (multithread) держал по потоку на каждое ядро и будил их все ради каждого
+# снимка процессов, а диски, сеть, датчики (WMI) и пользователи не нужны.
+sysinfo = { version = "0.32", default-features = false, features = ["system"] }
 dirs = "5"
 # Архив локальных чатов Claude (Инструменты → очистка).
 zip = { version = "2", default-features = false, features = ["deflate"] }
