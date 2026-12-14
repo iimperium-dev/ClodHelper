@@ -10,6 +10,7 @@ import {
   Pause,
   Play,
   RotateCw,
+  ShieldAlert,
 } from "lucide-react";
 import { Button } from "../components/Button";
 import { StatusOrb } from "../components/StatusOrb";
@@ -50,12 +51,17 @@ import {
   proxyLabelsGet,
   sitesGet,
   shopMetaGet,
+  openWindowsSecurity,
 } from "../lib/api";
 import { isExpired } from "../lib/shopClaim";
 import { formatUptime, isUsable, useStatus, type ProxyState } from "../lib/status";
 import type { AppProfileStatus, PrivacyReport, ShimTestResult, SiteEntry } from "../lib/types";
 import { fadeInUp, staggerContainer } from "../lib/motion";
 import { cn } from "../lib/cn";
+import { isMac } from "../lib/platform";
+
+/** Совет проверить антивирус или Smart App Control - как в мастере и «Настройках». */
+const AV_HINT = /антивирус|карантин|журнал защиты|smart app control/i;
 
 interface Props {
   /** Переход в раздел «Прокси» (клик по строке пула). */
@@ -557,6 +563,13 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
           </motion.p>
         )}
       </AnimatePresence>
+      {/* «Исправить» или запуск упёрлись в антивирус: сразу в «Безопасность Windows». */}
+      {actionError && !isMac && AV_HINT.test(actionError) && (
+        <Button size="sm" variant="secondary" className="mt-2" onClick={() => void openWindowsSecurity().catch(() => {})}>
+          <ShieldAlert className="h-3.5 w-3.5" aria-hidden />
+          Безопасность Windows
+        </Button>
+      )}
 
       <AnimatePresence>
         {pauseUnavailable && !running && (
