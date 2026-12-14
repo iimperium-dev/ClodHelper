@@ -11,19 +11,35 @@ import { useUiActive } from "../lib/uiLive";
     вдали и крупные размытые вблизи;
   - курсор как фонарик: хлопья рядом с ним чуть светлее.
 
-  Нагрузка: кристалл крутится через CSS transform (класс deco-loop). Снег на canvas не чаще 30 кадров в секунду и
-  только пока окно живо (видно, в фокусе, им пользуются - lib/uiLive).
-  При «уменьшить движение» снег неподвижен.
+  Нагрузка: кристалл крутится CSS-анимацией (класс deco-loop, index.css).
+  Снег на canvas около 30 кадров в секунду и только пока окно живо
+  (видно, в фокусе, им пользуются - lib/uiLive). Холст и спрайты живут,
+  пока слой на экране: простой и фокус только останавливают и запускают
+  петлю. При «уменьшить движение» снег неподвижен.
 */
 
+/*
+  Плотность пикселей холста снега. Сравнение снимков при масштабе 200%:
+  при 1.5 хлопья те же (яркость мелких в центре ниже на 5-13%, на глаз не
+  видно), при 1 мелкие дальние хлопья мягче (в центре до 25% тусклее), и
+  снег теряет резкость вдали. Холст при 1.5 почти вдвое меньше, чем при 2.
+  Экраны с масштабом до 150% это не затрагивает.
+*/
+const SNOW_DPR = 1.5;
+
 function fitCanvas(c: HTMLCanvasElement, ctx: CanvasRenderingContext2D) {
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const dpr = Math.min(SNOW_DPR, window.devicePixelRatio || 1);
   const w = c.clientWidth;
   const h = c.clientHeight;
-  c.width = Math.round(w * dpr);
-  c.height = Math.round(h * dpr);
+  const cw = Math.round(w * dpr);
+  const ch = Math.round(h * dpr);
+  // Присвоение размера заново выделяет буфер холста, даже если размер тот же.
+  if (c.width !== cw || c.height !== ch) {
+    c.width = cw;
+    c.height = ch;
+  }
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  return { w, h, dpr };
+  return { w, h };
 }
 
 // ─── Кристалл-гравюра ────────────────────────────────────────────────────
@@ -97,6 +113,10 @@ interface Flake {
 }
 
 const FRAME_MS = 1000 / 30;
+/* Кадр просим у браузера (requestAnimationFrame), а он отдаёт его в такт
+   экрану. Таймер будит чуть раньше, чтобы не проскочить нужный такт:
+   на 60 Гц - ровно каждый второй. */
+const FRAME_EARLY_MS = 4;
 const LIGHT_R = 150;
 
 function makeSprite(soft: boolean): HTMLCanvasElement {
@@ -137,85 +157,141 @@ function spawn(w: number, h: number, anywhere: boolean): Flake {
   };
 }
 
-function Snowfall({ animate }: { animate: boolean }) {
-  const ref = useRef<HTMLCanvasElement | null>(null);
-  const flakes = useRef<Flake[]>([]);
-  const size = useRef({ w: 0, h: 0 });
-  const time = useRef(0);
+interface Snow {
+  /** Подогнать холст под размер окна, добрать или убрать хлопья, перерисовать. */
+  resize: () => void;
+  /** Сдвинуть хлопья на dt секунд и перерисовать. */
+  step: (dt: number) => void;
+  /** Курсор-фонарик (null - курсора нет); redraw - перерисовать сразу, не дожидаясь кадра. */
+  light: (p: { x: number; y: number } | null, redraw?: boolean) => void;
+}
 
-  useEffect(() => {
-    const c = ref.current;
-    const ctx = c?.getContext("2d");
-    if (!c || !ctx) return;
-    const sharp = makeSprite(false);
-    const soft = makeSprite(true);
-    let pointer: { x: number; y: number } | null = null;
+/** Сцена снега на холсте: спрайты делаются один раз, хлопья живут между запусками петли. */
+function createSnow(c: HTMLCanvasElement, ctx: CanvasRenderingContext2D): Snow {
+  const sharp = makeSprite(false);
+  const soft = makeSprite(true);
+  const flakes: Flake[] = [];
+  let w = 0;
+  let h = 0;
+  let time = 0;
+  let pointer: { x: number; y: number } | null = null;
 
-    const draw = () => {
-      const { w, h } = size.current;
-      ctx.clearRect(0, 0, w, h);
-      for (const f of flakes.current) {
-        const x = f.x + Math.sin(f.phase + time.current * f.freq) * f.sway;
-        let a = f.alpha;
-        if (pointer) {
-          const d = Math.hypot(x - pointer.x, f.y - pointer.y);
-          if (d < LIGHT_R) a = Math.min(0.95, a * (1 + 1.4 * (1 - d / LIGHT_R)));
-        }
-        ctx.globalAlpha = a;
-        ctx.drawImage(f.bokeh ? soft : sharp, x - f.size / 2, f.y - f.size / 2, f.size, f.size);
+  const draw = () => {
+    ctx.clearRect(0, 0, w, h);
+    for (const f of flakes) {
+      const x = f.x + Math.sin(f.phase + time * f.freq) * f.sway;
+      let a = f.alpha;
+      if (pointer) {
+        const d = Math.hypot(x - pointer.x, f.y - pointer.y);
+        if (d < LIGHT_R) a = Math.min(0.95, a * (1 + 1.4 * (1 - d / LIGHT_R)));
       }
-      ctx.globalAlpha = 1;
-    };
+      ctx.globalAlpha = a;
+      ctx.drawImage(f.bokeh ? soft : sharp, x - f.size / 2, f.y - f.size / 2, f.size, f.size);
+    }
+    ctx.globalAlpha = 1;
+  };
 
-    const resize = () => {
-      const { w, h } = fitCanvas(c, ctx);
-      size.current = { w, h };
+  return {
+    resize() {
+      ({ w, h } = fitCanvas(c, ctx));
       const want = Math.max(18, Math.min(48, Math.round((w * h) / 18000)));
-      const list = flakes.current;
-      while (list.length < want) list.push(spawn(w, h, true));
-      list.length = want;
+      while (flakes.length < want) flakes.push(spawn(w, h, true));
+      flakes.length = want;
       draw();
-    };
-    resize();
-    const ro = new ResizeObserver(resize);
-    ro.observe(c);
-    if (!animate) return () => ro.disconnect();
-
-    const onMove = (e: PointerEvent) => {
-      pointer = { x: e.clientX, y: e.clientY };
-    };
-    const onLeave = () => {
-      pointer = null;
-    };
-    window.addEventListener("pointermove", onMove, { passive: true });
-    document.addEventListener("pointerleave", onLeave);
-
-    let raf = 0;
-    let last = performance.now();
-    let acc = 0;
-    const tick = (now: number) => {
-      raf = requestAnimationFrame(tick);
-      acc += now - last;
-      last = now;
-      if (acc < FRAME_MS) return;
-      const dt = Math.min(acc, 100) / 1000;
-      acc = 0;
-      time.current += dt;
-      const { w, h } = size.current;
-      const wind = Math.sin(time.current * 0.05) * 6;
-      for (const f of flakes.current) {
+    },
+    step(dt) {
+      time += dt;
+      const wind = Math.sin(time * 0.05) * 6;
+      for (const f of flakes) {
         f.y += f.vy * dt;
         f.x += wind * dt * (f.bokeh ? 1.6 : 0.6);
         if (f.y > h + 30 || f.x < -40 || f.x > w + 40) Object.assign(f, spawn(w, h, false));
       }
       draw();
+    },
+    light(p, redraw = false) {
+      pointer = p;
+      if (redraw) draw();
+    },
+  };
+}
+
+function Snowfall({ animate }: { animate: boolean }) {
+  const ref = useRef<HTMLCanvasElement | null>(null);
+  const snow = useRef<Snow | null>(null);
+
+  // Холст и спрайты - один раз на всё время жизни слоя.
+  useEffect(() => {
+    const c = ref.current;
+    const ctx = c?.getContext("2d");
+    if (!c || !ctx) return;
+    const s = createSnow(c, ctx);
+    snow.current = s;
+    s.resize();
+    const ro = new ResizeObserver(() => s.resize());
+    ro.observe(c);
+    // Окно перенесли на экран с другим масштабом: размер в CSS-пикселях тот
+    // же, ResizeObserver молчит, а плотность холста надо подогнать.
+    let mq: MediaQueryList | null = null;
+    const onDpr = () => {
+      s.resize();
+      watchDpr();
     };
-    raf = requestAnimationFrame(tick);
+    const watchDpr = () => {
+      mq?.removeEventListener?.("change", onDpr);
+      mq = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+      mq.addEventListener?.("change", onDpr);
+    };
+    watchDpr();
     return () => {
-      cancelAnimationFrame(raf);
       ro.disconnect();
+      mq?.removeEventListener?.("change", onDpr);
+      snow.current = null;
+    };
+  }, []);
+
+  // Петля: только пока окно живо. Остановка оставляет на холсте последний кадр.
+  useEffect(() => {
+    const s = snow.current;
+    if (!s || !animate) return;
+    // Подстраховка к слежению за масштабом: буфер не трогается, если размер тот же.
+    s.resize();
+    const onMove = (e: PointerEvent) => s.light({ x: e.clientX, y: e.clientY });
+    const onLeave = () => s.light(null);
+    window.addEventListener("pointermove", onMove, { passive: true });
+    document.addEventListener("pointerleave", onLeave);
+
+    // Около 30 кадров в секунду: таймер ждёт остаток до следующего кадра
+    // и только потом просит кадр у браузера. Без таймера кадр просили бы на
+    // каждой частоте монитора (60-200 Гц), а лишние выбрасывали. На 60 и
+    // 120 Гц это ровно каждый второй или четвёртый такт, на 100 и 165 Гц -
+    // до 33 кадров: кадр приходит в ближайший такт после таймера. Скорость
+    // снега от частоты не зависит - шаг считается по реальному времени.
+    let timer = 0;
+    let raf = 0;
+    let last = performance.now();
+    const frame = (now: number) => {
+      raf = 0;
+      const dt = Math.min(Math.max(now - last, 0), 100) / 1000;
+      last = now;
+      s.step(dt);
+      wait();
+    };
+    const wait = () => {
+      const left = FRAME_MS - FRAME_EARLY_MS - (performance.now() - last);
+      timer = window.setTimeout(() => {
+        timer = 0;
+        raf = requestAnimationFrame(frame);
+      }, Math.max(0, left));
+    };
+    wait();
+    return () => {
+      window.clearTimeout(timer);
+      cancelAnimationFrame(raf);
       window.removeEventListener("pointermove", onMove);
       document.removeEventListener("pointerleave", onLeave);
+      // Как и раньше, в покое хлопья у курсора не подсвечены.
+      s.light(null, true);
     };
   }, [animate]);
 
