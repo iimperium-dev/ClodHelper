@@ -38,6 +38,7 @@ mod settings;
 mod settings_transfer;
 mod shim;
 mod site_rule;
+mod store_apps;
 mod shop;
 mod tasks;
 mod telegram;
@@ -56,6 +57,7 @@ mod update_splash;
 mod updater;
 mod vscode_config;
 mod webview_vis;
+mod webview2_route;
 mod vpn;
 mod usage;
 #[cfg(target_os = "windows")]
@@ -227,6 +229,7 @@ pub fn run() {
             // App profiles
             commands::apps_list,
             commands::apps_add_custom,
+            commands::apps_store_route_apply,
             commands::apps_remove,
             commands::apps_launch,
             commands::apps_create_shortcut,
@@ -372,6 +375,11 @@ pub fn run() {
             // Ярлыки Claude Desktop прежних версий запускали powershell.exe.
             #[cfg(target_os = "windows")]
             std::thread::spawn(apps::migrate_claude_shortcuts);
+            // Программы из магазина Windows: список для поиска «Добавить» -
+            // заранее, и проверка своей настройки окна (WhatsApp).
+            store_apps::warm_up();
+            #[cfg(target_os = "windows")]
+            std::thread::spawn(store_apps::startup_check);
 
             // Мост обновляется вместе с приложением: встроенный новее
             // установленного - тихо заменить (перезапуск моста ~1 с).

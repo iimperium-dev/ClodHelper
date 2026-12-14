@@ -47,6 +47,8 @@ pub enum Part {
     ClaudePolicy,
     LeakGuard,
     Browsers,
+    /// Прокси программ из магазина (webview2_route.rs).
+    StoreApps,
     Killswitch,
     SystemPac,
     Env,
@@ -58,7 +60,7 @@ pub enum Part {
 impl Part {
     /// С правами администратора, одним окном, по порядку: сначала то, что
     /// закрывает прямой выход, потом политики, которые ведут в мост.
-    const ADMIN: [Part; 4] = [Part::LeakGuard, Part::Killswitch, Part::ClaudePolicy, Part::Browsers];
+    const ADMIN: [Part; 5] = [Part::LeakGuard, Part::Killswitch, Part::ClaudePolicy, Part::Browsers, Part::StoreApps];
     /// Закрывают прямой выход: пока они на месте, политики не снимаются.
     const BLOCKERS: [Part; 2] = [Part::LeakGuard, Part::Killswitch];
     /// Без прав, до остановки моста.
@@ -75,6 +77,7 @@ impl Part {
             Part::ClaudePolicy => "claude_policy",
             Part::LeakGuard => "leak_guard",
             Part::Browsers => "browsers",
+            Part::StoreApps => "store_apps",
             Part::Killswitch => "killswitch",
             Part::SystemPac => "system_pac",
             Part::Env => "env",
@@ -134,6 +137,8 @@ pub(crate) struct Found {
     pub on: Vec<Part>,
     /// Браузеры с политикой Clod Helper (домены управляемых настроек).
     pub browsers: Vec<String>,
+    /// Программы из магазина с настройкой прокси Clod Helper (AppID).
+    pub store_apps: Vec<String>,
     /// Состояние не прочиталось: часть считается включённой, текст - в отчёт.
     pub errors: Vec<(Part, String)>,
     pub claude_running: bool,
@@ -168,6 +173,7 @@ impl Found {
 pub(crate) struct AdminPlan {
     pub parts: Vec<Part>,
     pub browsers: Vec<String>,
+    pub store_apps: Vec<String>,
 }
 
 /// Итог операции с правами администратора.
@@ -264,7 +270,11 @@ pub(crate) fn run(host: &dyn Host) -> Report {
 
     let admin: Vec<Part> = Part::ADMIN.into_iter().filter(|p| before.has(*p)).collect();
     if !admin.is_empty() {
-        let outcome = host.admin(&AdminPlan { parts: admin.clone(), browsers: before.browsers.clone() });
+        let outcome = host.admin(&AdminPlan {
+            parts: admin.clone(),
+            browsers: before.browsers.clone(),
+            store_apps: before.store_apps.clone(),
+        });
         report.cancelled = outcome == Admin::Cancelled;
         // Отказ в окне - ничего не менялось, перечитывать нечего.
         let after = (!report.cancelled).then(|| host.scan());
@@ -648,6 +658,10 @@ impl Host for System {
         if !f.browsers.is_empty() {
             f.note(Part::Browsers, browser_error.map_or(Ok(true), Err));
         }
+        f.store_apps = crate::webview2_route::our_names();
+        if !f.store_apps.is_empty() {
+            f.note(Part::StoreApps, Ok(true));
+        }
         f.note(Part::Killswitch, Ok(crate::firewall::status().active));
         let pac = crate::system_pac::status();
         f.note(Part::SystemPac, Ok(pac.supported && (pac.enabled || pac.active)));
@@ -722,7 +736,7 @@ impl Host for System {
                 }
                 Ok(())
             }
-            Part::ClaudePolicy | Part::LeakGuard | Part::Browsers | Part::Killswitch => Ok(()),
+            Part::ClaudePolicy | Part::LeakGuard | Part::Browsers | Part::StoreApps | Part::Killswitch => Ok(()),
         }
     }
 
@@ -741,6 +755,7 @@ fn admin_os(plan: &AdminPlan) -> Admin {
         leak_guard: has(Part::LeakGuard),
         browsers: if has(Part::Browsers) { plan.browsers.clone() } else { Vec::new() },
         killswitch: has(Part::Killswitch),
+        store_apps: if has(Part::StoreApps) { plan.store_apps.clone() } else { Vec::new() },
     };
     match crate::elevate::run("restore", &request) {
         Err(e) => Admin::Failed(e),
@@ -920,6 +935,7 @@ mod tests {
     struct Fake {
         on: RefCell<Vec<Part>>,
         browsers: Vec<String>,
+        store_apps: Vec<String>,
         /// Ошибки чтения состояния (часть считается включённой).
         read_errors: Vec<(Part, String)>,
         /// Что ответит окно прав.
@@ -949,7 +965,12 @@ mod tests {
     impl Host for Fake {
         fn scan(&self) -> Found {
             self.log.borrow_mut().push("scan".into());
-            let mut f = Found { browsers: self.browsers.clone(), claude_running: true, ..Default::default() };
+            let mut f = Found {
+                browsers: self.browsers.clone(),
+                store_apps: self.store_apps.clone(),
+                claude_running: true,
+                ..Default::default()
+            };
             for p in self.on.borrow().iter() {
                 f.note(*p, Ok(true));
             }
@@ -986,11 +1007,12 @@ mod tests {
         }
     }
 
-    const ALL: [Part; 9] = [
+    const ALL: [Part; 10] = [
         Part::LeakGuard,
         Part::Killswitch,
         Part::ClaudePolicy,
         Part::Browsers,
+        Part::StoreApps,
         Part::SystemPac,
         Part::Env,
         Part::Autostart,
@@ -1006,6 +1028,7 @@ mod tests {
     fn everything_off_admin_first_one_window_then_the_rest_in_order() {
         let mut fake = Fake::with(&ALL);
         fake.browsers = vec!["com.google.Chrome".into()];
+        fake.store_apps = vec!["5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App".into()];
         let r = run(&fake);
         assert!(r.off && !r.cancelled && r.error.is_none());
         assert!(r.steps.iter().all(|s| s.state == StepState::Done && s.error.is_none()), "{r:?}");
@@ -1022,9 +1045,13 @@ mod tests {
         assert_eq!(plans.len(), 1);
         assert_eq!(plans[0].parts, Part::ADMIN);
         assert_eq!(plans[0].browsers, ["com.google.Chrome"]);
+        assert_eq!(plans[0].store_apps, ["5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App"], "настройка WhatsApp - в том же окне");
         assert!(r.claude_running);
         let marks = fake.marks.borrow();
-        assert_eq!(marks[0].0, [Part::LeakGuard, Part::Killswitch, Part::ClaudePolicy, Part::Browsers, Part::SystemPac, Part::Env]);
+        assert_eq!(
+            marks[0].0,
+            [Part::LeakGuard, Part::Killswitch, Part::ClaudePolicy, Part::Browsers, Part::StoreApps, Part::SystemPac, Part::Env]
+        );
         assert_eq!(
             marks[0].1,
             [Part::Autostart, Part::Bridge, Part::Task],
@@ -1382,6 +1409,7 @@ mod tests {
         let plan = AdminPlan {
             parts: vec![Part::ClaudePolicy, Part::LeakGuard, Part::Browsers],
             browsers: vec!["com.google.Chrome".into(), "evil; rm -rf /".into(), "com.brave.Browser".into()],
+            store_apps: Vec::new(),
         };
         let shell = mac::shell(&plan);
         assert!(!shell.contains('"'), "команда живёт внутри строки AppleScript");
@@ -1395,7 +1423,7 @@ mod tests {
         let at = |tag: &str| shell.find(tag).unwrap();
         assert!(at("'leak_guard '") < at("'claude_policy '"), "сначала защита, потом политика");
         assert!(at("'claude_policy '") < at("'browsers '"));
-        let only_guard = mac::shell(&AdminPlan { parts: vec![Part::LeakGuard], browsers: Vec::new() });
+        let only_guard = mac::shell(&AdminPlan { parts: vec![Part::LeakGuard], browsers: Vec::new(), store_apps: Vec::new() });
         assert_eq!(only_guard.matches("Disable").count(), 1);
     }
 

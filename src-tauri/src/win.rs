@@ -91,7 +91,7 @@ pub fn hkcu() -> RegKey {
 }
 
 /// 64-битное представление - как у PowerShell-скриптов (Registry64).
-fn open(root: &RegKey, path: &str) -> std::io::Result<RegKey> {
+pub fn open(root: &RegKey, path: &str) -> std::io::Result<RegKey> {
     root.open_subkey_with_flags(path, KEY_READ | KEY_WOW64_64KEY)
 }
 
@@ -348,29 +348,56 @@ impl StorePackage {
     }
 }
 
+/// Репозиторий пакетов пользователя в реестре.
+const PACKAGE_REPOSITORY: &str =
+    r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
+
 /// Установленные пакеты Store с этим именем (новые версии первыми) - из
 /// репозитория пакетов пользователя в реестре, без Get-AppxPackage.
+/// Пакеты ресурсов (языковые «split», «~» набора) пропускаем: программы в
+/// них нет, а при той же версии такой пакет шёл первым по алфавиту.
 pub fn store_packages(name: &str) -> Vec<StorePackage> {
-    let Ok(repo) = open(
-        &hkcu(),
-        r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages",
-    ) else {
-        return Vec::new();
-    };
     let prefix = format!("{name}_");
-    let mut found: Vec<(Vec<u32>, StorePackage)> = repo
-        .enum_keys()
-        .flatten()
-        .filter(|k| k.starts_with(&prefix))
-        .filter_map(|full_name| {
-            let root: String = repo.open_subkey(&full_name).ok()?.get_value("PackageRootFolder").ok()?;
-            let version = full_name.split('_').nth(1).unwrap_or_default();
-            let key = version.split('.').map(|p| p.parse().unwrap_or(0)).collect();
-            Some((key, StorePackage { full_name, root: PathBuf::from(root) }))
+    let mut found: Vec<(Vec<u32>, StorePackage)> = all_store_packages()
+        .into_iter()
+        .filter(|p| p.full_name.starts_with(&prefix))
+        .filter_map(|p| {
+            let id = crate::store_apps::PackageId::parse(&p.full_name)?;
+            id.resource.is_empty().then_some((id.version, p))
         })
         .collect();
     found.sort_by(|a, b| b.0.cmp(&a.0));
     found.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Все пакеты из репозитория пользователя (имя и папка), без отбора.
+pub fn all_store_packages() -> Vec<StorePackage> {
+    let Ok(repo) = open(&hkcu(), PACKAGE_REPOSITORY) else {
+        return Vec::new();
+    };
+    repo.enum_keys()
+        .flatten()
+        .filter_map(|full_name| {
+            let root: String = repo.open_subkey(&full_name).ok()?.get_value("PackageRootFolder").ok()?;
+            Some(StorePackage { full_name, root: PathBuf::from(root) })
+        })
+        .collect()
+}
+
+/// Строка ресурса пакета («@{Пакет?ms-resource://…}») - как её показывает
+/// «Пуск»: на языке Windows. None - ресурса нет.
+pub fn indirect_string(source: &str) -> Option<String> {
+    use windows_sys::Win32::UI::Shell::SHLoadIndirectString;
+    let wide: Vec<u16> = source.encode_utf16().chain(Some(0)).collect();
+    let mut buf = vec![0u16; 512];
+    // SAFETY: строка с нулём на конце, буфер своей длины; зарезервированный - null.
+    let hr = unsafe { SHLoadIndirectString(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32, std::ptr::null()) };
+    if hr != 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&w| w == 0).unwrap_or(buf.len());
+    let text = String::from_utf16_lossy(&buf[..len]).trim().to_string();
+    (!text.is_empty()).then_some(text)
 }
 
 /// Приложение пакета из AppxManifest.xml: (Executable, Id) первого

@@ -71,6 +71,15 @@ pub enum Request {
         #[serde(default)]
         programs: Vec<String>,
     },
+    /// Прокси для программ из магазина с окном на движке Edge
+    /// (webview2_route.rs): записать (AppID, аргументы) и снять по AppID.
+    #[serde(rename = "webview2-args")]
+    WebView2Args {
+        #[serde(default)]
+        set: Vec<(String, String)>,
+        #[serde(default)]
+        remove: Vec<String>,
+    },
     /// «Отключить и вернуть как было» (restore.rs): всё, что требует прав, -
     /// в одном окне UAC. Каждая часть - своей обычной операцией выключения.
     Restore {
@@ -83,6 +92,9 @@ pub enum Request {
         browsers: Vec<String>,
         #[serde(default)]
         killswitch: bool,
+        /// Программы из магазина (AppID), с которых снять настройку прокси.
+        #[serde(default)]
+        store_apps: Vec<String>,
     },
 }
 
@@ -242,7 +254,18 @@ fn perform(request: &Request, admin: bool) -> Result<serde_json::Value, String> 
             }
             crate::firewall::apply_elevated(programs).map(|()| serde_json::json!({}))
         }
-        Request::Restore { claude_policy, leak_guard, browsers, killswitch } => {
+        Request::WebView2Args { set, remove } => {
+            if !admin {
+                return Err("Нужны права администратора.".into());
+            }
+            with_mutex(
+                "Global\\ClodHelper.WebView2Args",
+                "Другая операция с настройкой прокси программ ещё выполняется.",
+                || crate::webview2_route::apply(&crate::win::HiveStore::machine(), set, remove),
+            )
+            .map(|()| serde_json::json!({}))
+        }
+        Request::Restore { claude_policy, leak_guard, browsers, killswitch, store_apps } => {
             if !admin {
                 return Err("Нужны права администратора.".into());
             }
@@ -257,6 +280,7 @@ fn perform(request: &Request, admin: bool) -> Result<serde_json::Value, String> 
                 (*killswitch, Part::Killswitch),
                 (*claude_policy, Part::ClaudePolicy),
                 (!browsers.is_empty(), Part::Browsers),
+                (!store_apps.is_empty(), Part::StoreApps),
             ] {
                 if on {
                     parts.push(part);
@@ -277,6 +301,11 @@ fn perform(request: &Request, admin: bool) -> Result<serde_json::Value, String> 
                     || crate::browser_policy::apply(&crate::win::HiveStore::machine(), &[], browsers, ""),
                 )
                 .map(|_| ()),
+                Part::StoreApps => with_mutex(
+                    "Global\\ClodHelper.WebView2Args",
+                    "Другая операция с настройкой прокси программ ещё выполняется.",
+                    || crate::webview2_route::apply(&crate::win::HiveStore::machine(), &[], store_apps),
+                ),
                 _ => Ok(()),
             });
             let out: serde_json::Map<String, serde_json::Value> = steps
@@ -383,6 +412,11 @@ mod tests {
                 leak_guard: true,
                 browsers: vec!["com.microsoft.Edge".into()],
                 killswitch: false,
+                store_apps: vec!["5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App".into()],
+            },
+            Request::WebView2Args {
+                set: vec![("5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App".into(), "--proxy-server=http://127.0.0.1:8889".into())],
+                remove: vec![],
             },
         ];
         for r in all {
@@ -391,6 +425,8 @@ mod tests {
         }
         let text = serde_json::to_string(&Request::LeakGuard { services: "claude".into(), programs: vec![] }).unwrap();
         assert!(text.contains(r#""op":"leak-guard""#), "{text}");
+        let text = serde_json::to_string(&Request::WebView2Args { set: vec![], remove: vec![] }).unwrap();
+        assert!(text.contains(r#""op":"webview2-args""#), "{text}");
     }
 
     /// Без прав администратора операции ничего не делают.
@@ -409,14 +445,24 @@ mod tests {
             "Нужны права администратора."
         );
         assert_eq!(
-            deny(Request::Restore { claude_policy: true, leak_guard: true, browsers: vec![], killswitch: true }),
+            deny(Request::Restore {
+                claude_policy: true,
+                leak_guard: true,
+                browsers: vec![],
+                killswitch: true,
+                store_apps: vec![]
+            }),
             "Нужны права администратора."
         );
         let text = r#"{"op":"restore","leak_guard":true}"#;
         assert_eq!(
             serde_json::from_str::<Request>(text).unwrap(),
-            Request::Restore { claude_policy: false, leak_guard: true, browsers: vec![], killswitch: false },
+            Request::Restore { claude_policy: false, leak_guard: true, browsers: vec![], killswitch: false, store_apps: vec![] },
             "необязательные поля - по умолчанию"
+        );
+        assert_eq!(
+            deny(Request::WebView2Args { set: vec![], remove: vec!["A.B_abcdefghijklm!App".into()] }),
+            "Нужны права администратора."
         );
     }
 

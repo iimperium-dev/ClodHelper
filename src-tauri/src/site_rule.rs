@@ -41,6 +41,21 @@ pub fn ai_domains() -> Vec<&'static str> {
     v
 }
 
+/// Домены программ из магазина в списке «Приложений» (WhatsApp): через
+/// прокси, как домены AI-сервисов, пока программа в списке.
+pub fn store_domains(s: &Settings) -> Vec<&'static str> {
+    let mut v: Vec<&str> = s
+        .app_profiles
+        .iter()
+        .filter(|p| !p.builtin && !p.hidden && p.kind == crate::apps::LaunchKind::Msix)
+        .filter_map(|p| crate::store_apps::group_for(p.app_id.as_deref()?))
+        .flat_map(|g| crate::store_apps::group_domains(g).iter().copied())
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
 /// Назначения «сервис → прокси» доменами: домен → индекс пула.
 pub fn assignment_domains(s: &Settings) -> BTreeMap<String, usize> {
     let pool_len = settings::effective_proxies(s).len();
@@ -49,10 +64,12 @@ pub fn assignment_domains(s: &Settings) -> BTreeMap<String, usize> {
         if *idx >= pool_len {
             continue;
         }
-        if let Some((_, domains)) = crate::tasks::SERVICE_GROUPS.iter().find(|(g, _)| g == group) {
-            for d in *domains {
-                out.insert((*d).to_string(), *idx);
-            }
+        let domains = crate::tasks::SERVICE_GROUPS
+            .iter()
+            .find(|(g, _)| g == group)
+            .map_or_else(|| crate::store_apps::group_domains(group), |(_, d)| *d);
+        for d in domains {
+            out.insert((*d).to_string(), *idx);
         }
     }
     out
@@ -122,7 +139,9 @@ pub fn decide(s: &Settings, host: &str, all_traffic: bool) -> Decision {
     if let Some((index, proxy)) = listed {
         return Decision { why: Why::Listed(index), via: via_or(proxy.map_or(Via::Auto, Via::Pinned)) };
     }
-    if pin.is_some() || ai_domains().iter().any(|d| host_matches(host, d)) {
+    if pin.is_some()
+        || ai_domains().iter().chain(store_domains(s).iter()).any(|d| host_matches(host, d))
+    {
         return Decision { why: Why::Ai, via: via_or(Via::Auto) };
     }
     let disabled = longest(
