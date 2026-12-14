@@ -278,7 +278,7 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
       }
       if (policy && !policy.configured) {
         if (policy.conflict) {
-          return { status: { tone: "warn", text: "Задан чужой прокси Claude - Helper его не меняет" }, action: null, menu };
+          return { status: { tone: "warn", text: "У Claude Desktop свой прокси, Clod Helper его не трогает" }, action: null, menu };
         }
         return {
           status: { tone: "warn", text: "Прокси Claude не настроен" },
