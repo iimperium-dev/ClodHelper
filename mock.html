@@ -78,6 +78,9 @@
   События: net_down/net_up (ни один прокси не работает), bridge_down/bridge_up (мост), proxy_down/proxy_up (один прокси, только лента). window.__connCalls - вызовов команды. window.__emit("notices:open", "proxy-down") открывает вкладку «Связь».
   Мастер, «Готово»: блок «Программа остаётся у часов» (Windows - с кнопкой «Закрепить значок»; на Mac без ?platform=win - про строку меню).
   tray_pin отвечает через 0,4 с, пишет window.__trayPinned = true; ?pinfail - tray_pin падает (?pinfail=human - с понятным текстом из Rust), ?pinmissing - команды нет (как в сборке без неё).
+  Мастер, «Вставьте прокси»: ?pcheck=auth|refused|timeout|protocol|other - быстрая проверка прокси не прошла по этой причине;
+  ?pcheck=socks - это SOCKS5: по http:// не отвечает, по socks5:// - да; ?pcheck=socksauth - SOCKS5 не принял пароль.
+  window.__checked - адреса проверок, window.__wizInstalls - с какими адресами запускали установку мастера.
   ?longapp - у браузера в списке очень длинное имя.
   ?trafficfail - «Обзор»: соединения приложений не читаются (window.__trafficFailOff = true - снова
   читаются); ?noapps - ни одно приложение не запущено; ?poolfail - «Прокси»: список не читается
@@ -660,6 +663,20 @@
         return structuredClone(R.proxy_labels_get);
       }
       if (cmd === "check_proxy") (window.__checked ||= []).push(args.url);
+      if (cmd === "check_proxy" && params.has("pcheck")) {
+        await wait(params.has("still") ? 20 : 300);
+        const kind = params.get("pcheck");
+        const socks = args.url.startsWith("socks5://");
+        const fail = (cause, error, extra = {}) => ({ reachable: false, error, ...(cause ? { cause } : {}), ...extra });
+        if (kind === "socks" && socks) return structuredClone(R.check_proxy);
+        if (kind === "socksauth" && socks) return fail("auth", "Прокси не принял логин или пароль");
+        if (kind === "auth") return fail("auth", "ip-api.com вернул код 407", { status_code: 407 });
+        if (kind === "refused") return fail("refused", "Не удалось подключиться к прокси (проверьте адрес и порт)");
+        if (kind === "timeout") return fail("timeout", "Прокси не ответил за 10 секунд");
+        if (kind === "other") return fail(null, "Ошибка: error sending request");
+        // SOCKS5-сервер на HTTP-запрос просто закрывает соединение.
+        return fail("protocol", "Ошибка: connection closed before message completed");
+      }
       if (cmd === "apps_layout_get") return layout;
       if (cmd === "apps_layout_set") { layout = args.layout; return null; }
       if (cmd === "leak_guard_set") {
@@ -1101,6 +1118,7 @@
       }
       // Мастер: фазы установки событиями "wizard:step", как wizard_install.
       if (cmd === "wizard_install") {
+        (window.__wizInstalls ||= []).push(args.proxyUrl);
         const step = params.has("wizslow") ? 900 : params.has("still") ? 40 : 420;
         const phases = ["bridge", "task", "env", "presets", "claude", "test"];
         for (const ph of phases) {

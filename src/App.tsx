@@ -28,6 +28,7 @@ import { WhatsNewModal } from "./components/WhatsNewModal";
 import { AutoUpdateOffer } from "./components/AutoUpdateOffer";
 import { ShopClaimDialog, type ShopClaimState } from "./components/ShopClaimDialog";
 import { SHOP_KEY_EVENT } from "./lib/shopClaim";
+import { addBackups } from "./lib/wizardProxy";
 import { useTrayProxyIntent } from "./lib/trayIntent";
 import { listen } from "@tauri-apps/api/event";
 import { openPrivacyNext } from "./components/PrivacyCard";
@@ -225,6 +226,8 @@ function App() {
     usage_stats: true,
   });
   const [wizProxyUrl, setWizProxyUrl] = useState<string | null>(null);
+  // Остальные прокси из вставленного в мастер списка: в пул после установки.
+  const [wizBackups, setWizBackups] = useState<string[]>([]);
   const [wizResult, setWizResult] = useState<WizardInstallResult | null>(null);
   // Claude Desktop и Codex: чего нет - шаг «Приложения» предложит поставить.
   // Проверяется при входе в мастер (сколько шагов в шапке) и ещё раз после
@@ -463,8 +466,9 @@ function App() {
                       prevIndex.current = NAV_ORDER.indexOf("tools");
                       showView("tools");
                     }}
-                    onNext={(url) => {
+                    onNext={(url, backups) => {
                       setWizProxyUrl(url);
+                      setWizBackups(backups);
                       setStep("install");
                     }}
                   />
@@ -475,7 +479,10 @@ function App() {
                     onBack={() => setStep("proxy")}
                     onDone={(r) => {
                       setWizResult(r);
-                      void wizardApps()
+                      // Запасные - до следующего шага: мост перезапускается с новым списком.
+                      void addBackups(wizBackups)
+                        .catch(() => {})
+                        .then(() => wizardApps())
                         .catch(() => wizApps)
                         .then((now) => {
                           if (now) setWizApps(now);

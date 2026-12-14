@@ -5,18 +5,25 @@ import { Button } from "../components/Button";
 import { PromoBanner } from "../components/PromoBanner";
 import { CountryFlag } from "../components/CountryFlag";
 import { WizardFooter, WizardTitle } from "../components/WizardShell";
-import { checkProxy } from "../lib/api";
 import { isParseReject, parseProxyInput, type ParsedProxy } from "../lib/proxyParse";
-import { openShopKey, shopKeyFrom } from "../lib/shopClaim";
-import type { ProxyCheckResult } from "../lib/types";
+import { hostPortOf, openShopKey, shopKeyFrom } from "../lib/shopClaim";
+import { backupsOf, backupUrls, quickCheck, quickCheckNote, waitQuickCheck, type QuickCheck } from "../lib/wizardProxy";
 import { cn } from "../lib/cn";
 
 /** Инструкция «Свой прокси» на сайте проекта. */
 const OWN_PROXY_GUIDE = "https://clodhelper.com/proxy/";
 
+/**
+ * Что было в поле по «Дальше». Вернулись с установки («Другой прокси») с тем
+ * же адресом - в поле снова исходная строка: без схемы SOCKS5 определится
+ * заново, запасные из списка на месте.
+ */
+let lastSubmit: { url: string; input: string; useBackups: boolean } | null = null;
+
 interface Props {
   initialUrl: string | null;
-  onNext: (url: string) => void;
+  /** backups - остальные прокси из вставленного списка: в пул запасными после установки. */
+  onNext: (url: string, backups: string[]) => void;
   /** «Сначала очистка»: открыть программу на «Инструментах» без прокси. */
   onSkipToTools?: () => void;
 }
@@ -33,11 +40,16 @@ const fade = {
   Парсер - тот же parseProxyInput, что в разделе «Прокси» (любые форматы
   шопов, эскалация при неоднозначности). Гео-проверка информативная, НЕ
   блокирует «Дальше»: настоящая проверка соединения - на шаге настройки.
+  Но причину она называет: неверный пароль, закрытый порт, таймаут. Схемы в
+  строке нет и по HTTP не вышло - тихо пробует SOCKS5 и подставляет его.
+  Поэтому без схемы «Дальше» до конца проверки ждёт её (до 12 с).
+  Вставили список - первый прокси основной, остальные можно взять запасными.
   Enter в поле = «Дальше». Ссылки «Нет прокси?» и «Сначала очистка» - тихо
   в подвале слева, чтобы не спорить с полем ввода.
 */
 export function StepProxy({ initialUrl, onNext, onSkipToTools }: Props) {
-  const [input, setInput] = useState(initialUrl ?? "");
+  const [restored] = useState(() => (initialUrl && lastSubmit?.url === initialUrl ? lastSubmit : null));
+  const [input, setInput] = useState(restored?.input ?? initialUrl ?? "");
   const [swapped, setSwapped] = useState(false);
 
   // Ключ из магазина: вместо разбора - окно покупки, прокси вернётся в поле.
@@ -52,36 +64,79 @@ export function StepProxy({ initialUrl, onNext, onSkipToTools }: Props) {
 
   // Гео-проверка с дебаунсом; устаревший ответ не применяем.
   const [check, setCheck] = useState<
-    { state: "idle" } | { state: "checking" } | { state: "done"; result: ProxyCheckResult | null }
+    { state: "idle" } | { state: "checking" } | { state: "done"; url: string; q: QuickCheck }
   >({ state: "idle" });
   const checkUrl = useRef<string | null>(null);
+  // Идущая проверка: «Дальше» до её конца ждёт её, а не запускает вторую.
+  const running = useRef<{ url: string; promise: Promise<QuickCheck> } | null>(null);
+  const startCheck = (p: ParsedProxy): Promise<QuickCheck> => {
+    let r = running.current;
+    if (r?.url !== p.url) {
+      r = { url: p.url, promise: quickCheck(p) };
+      running.current = r;
+    }
+    void r.promise.then((q) => {
+      if (checkUrl.current === p.url) setCheck({ state: "done", url: p.url, q });
+    });
+    return r.promise;
+  };
   useEffect(() => {
     if (!parsed) {
       checkUrl.current = null;
       setCheck({ state: "idle" });
       return;
     }
-    const url = parsed.url;
-    checkUrl.current = url;
+    const p = parsed;
+    checkUrl.current = p.url;
     setCheck({ state: "checking" });
-    const t = window.setTimeout(() => {
-      checkProxy(url)
-        .then((r) => {
-          if (checkUrl.current === url) setCheck({ state: "done", result: r });
-        })
-        .catch(() => {
-          if (checkUrl.current === url) setCheck({ state: "done", result: null });
-        });
-    }, 700);
+    const t = window.setTimeout(() => void startCheck(p), 700);
     return () => window.clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [parsed?.url]);
 
-  const geo = check.state === "done" ? check.result : null;
+  const done = check.state === "done" && check.url === parsed?.url ? check.q : null;
+  const geo = done?.result ?? null;
   const isRu = geo?.country_code?.toUpperCase() === "RU";
-  const submit = () => {
-    if (shopKey) openShopKey(shopKey);
-    else if (parsed) onNext(parsed.url);
+  // Схему не указали, а прокси оказался SOCKS5: дальше идёт его адрес.
+  const socksUrl = done?.socksUrl;
+  const note = done ? quickCheckNote(done, !!parsed?.schemeGiven) : null;
+
+  // Вставили список: остальные - запасными (по умолчанию да, в пуле до 5).
+  const [useBackups, setUseBackups] = useState(restored?.useBackups ?? true);
+  const useBackupsNow = useRef(useBackups);
+  useBackupsNow.current = useBackups;
+  const rest = parsedBase?.rest ?? [];
+  const backups = parsed ? backupUrls(parsed, rest, !!socksUrl) : [];
+  const overflow = parsed ? backupsOf(parsed, rest).length > backups.length : false;
+
+  // «Дальше» раньше конца проверки: ждём её («Проверяю…»).
+  const [waiting, setWaiting] = useState(false);
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+
+  const submit = async () => {
+    if (shopKey) return openShopKey(shopKey);
+    if (!parsed || waiting) return;
+    const p = parsed;
+    let q = done;
+    // Схемы в строке нет, а проверка ещё не сказала, HTTP это или SOCKS5:
+    // без неё SOCKS5-прокси ушёл бы в установку как http:// и не заработал.
+    if (!q && !p.schemeGiven) {
+      setWaiting(true);
+      q = await waitQuickCheck(startCheck(p));
+      if (!alive.current) return;
+      setWaiting(false);
+      if (checkUrl.current !== p.url) return;
+    }
+    const socks = q?.socksUrl;
+    const url = socks ?? p.url;
+    lastSubmit = { url, input, useBackups: useBackupsNow.current };
+    onNext(url, useBackupsNow.current ? backupUrls(p, rest, !!socks) : []);
   };
   const hasInput = !!input.trim();
 
@@ -103,12 +158,13 @@ export function StepProxy({ initialUrl, onNext, onSkipToTools }: Props) {
           autoCorrect="off"
           autoComplete="off"
           value={input}
+          readOnly={waiting}
           onChange={(e) => {
             setInput(e.target.value);
             setSwapped(false);
           }}
           onKeyDown={(e) => {
-            if (e.key === "Enter") submit();
+            if (e.key === "Enter") void submit();
           }}
           aria-invalid={hasInput && !parsed && !shopKey}
           aria-describedby="wizard-proxy-result"
@@ -189,16 +245,23 @@ export function StepProxy({ initialUrl, onNext, onSkipToTools }: Props) {
                       Проверяю, где он находится…
                     </motion.div>
                   ) : geo?.country_code ? (
-                    <motion.div key="geo" {...fade} className="flex items-center gap-2 text-[12px] text-vb-silver">
-                      <CountryFlag code={geo.country_code} />
-                      {geo.country_name ?? geo.country_code}
-                      {geo.latency_ms != null && (
-                        <span className="tnum text-vb-silver-faint">· {geo.latency_ms} мс</span>
-                      )}
+                    <motion.div key="geo" {...fade} className="text-[12px]">
+                      <div className="flex items-center gap-2 text-vb-silver">
+                        <CountryFlag code={geo.country_code} />
+                        {geo.country_name ?? geo.country_code}
+                        {geo.latency_ms != null && (
+                          <span className="tnum text-vb-silver-faint">· {geo.latency_ms} мс</span>
+                        )}
+                      </div>
+                      {socksUrl && <p className="mt-1 text-vb-silver-dim">Это SOCKS5-прокси, настроил</p>}
                     </motion.div>
-                  ) : check.state === "done" ? (
-                    <motion.div key="nogeo" {...fade} className="text-[12px] text-vb-silver-dim">
-                      Быстрая проверка не ответила - не страшно, настоящая будет на следующем шаге
+                  ) : note ? (
+                    <motion.div
+                      key={note.text}
+                      {...fade}
+                      className={cn("text-[12px]", note.warn ? "text-vb-warn" : "text-vb-silver-dim")}
+                    >
+                      {note.text}
                     </motion.div>
                   ) : null}
                 </AnimatePresence>
@@ -220,6 +283,31 @@ export function StepProxy({ initialUrl, onNext, onSkipToTools }: Props) {
             </p>
           ))}
       </div>
+
+      {/* Остальные прокси из вставленного списка. */}
+      {hasInput && !shopKey && backups.length > 0 && (
+        <label className="mt-3 flex cursor-pointer items-start gap-2.5 rounded-lg px-1 py-1 text-[13px] text-vb-silver">
+          <input
+            type="checkbox"
+            checked={useBackups}
+            onChange={(e) => setUseBackups(e.target.checked)}
+            className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--color-vb-emerald)]"
+          />
+          <span className="min-w-0">
+            {backups.length === 1
+              ? "Добавить второй как запасной"
+              : overflow
+                ? `Добавить ещё ${backups.length} как запасные`
+                : `Добавить остальные ${backups.length} как запасные`}
+            <span className="block truncate font-mono text-[12px] leading-snug text-vb-silver-dim">
+              {backups.map(hostPortOf).join(", ")}
+            </span>
+            {overflow && (
+              <span className="block text-[12px] leading-snug text-vb-silver-dim">Всего в программе до 5 прокси</span>
+            )}
+          </span>
+        </label>
+      )}
 
       {/* Предложение из админки «в мастере» (например, купить готовый прокси). Нет - ничего. */}
       {!hasInput && <PromoBanner place="setup" className="mt-4" />}
@@ -248,9 +336,18 @@ export function StepProxy({ initialUrl, onNext, onSkipToTools }: Props) {
           </>
         }
       >
-        <Button onClick={submit} disabled={!parsed && !shopKey}>
-          Дальше
-          <ArrowRight className="h-4 w-4" aria-hidden />
+        <Button onClick={() => void submit()} disabled={!parsed && !shopKey} aria-busy={waiting}>
+          {waiting ? (
+            <>
+              <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+              Проверяю…
+            </>
+          ) : (
+            <>
+              Дальше
+              <ArrowRight className="h-4 w-4" aria-hidden />
+            </>
+          )}
         </Button>
       </WizardFooter>
     </>

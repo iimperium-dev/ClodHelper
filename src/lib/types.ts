@@ -7,6 +7,12 @@ export interface ProxyCheckResult {
   country_code?: string;
   country_name?: string;
   isp?: string;
+  /**
+   * Почему не прошла: auth - прокси не принял логин или пароль, refused -
+   * на адресе и порту никто не отвечает, timeout - не ответил вовремя,
+   * protocol - на порту другой протокол. Нет - прошла или причина неизвестна.
+   */
+  cause?: "auth" | "refused" | "timeout" | "protocol";
 }
 
 /** Новый мастер: 3 шага (прокси → установка → готово). */
