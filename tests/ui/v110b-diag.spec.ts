@@ -106,6 +106,23 @@ test.describe("тихая перепроверка замирающего про
     await expect(page.getByText("Соединение замирает", { exact: true })).toHaveCount(0);
     await expect(page.getByTestId("tray-cause")).toHaveCount(0);
   });
+
+  test("проверка, начатая до перепроверки, не оставляет старую пометку", async ({ page }) => {
+    await page.setViewportSize({ width: 332, height: 404 });
+    // Обычная проверка уже прочитала пометку «замирает» и ещё не ответила, а тут
+    // перепроверка её сняла: старый ответ придёт позже события.
+    await page.goto("/mock.html?still&platform=win&view=tray&stall=all&auto&pinglatch");
+    await expect
+      .poll(() => page.evaluate(() => typeof (window as unknown as { __pingUnlatch?: unknown }).__pingUnlatch), { timeout: 20_000 })
+      .toBe("function");
+    await stallRecheck(page);
+    await page.evaluate(() => (window as unknown as { __pingUnlatch: () => void }).__pingUnlatch());
+    // Окно не верит проверке, начатой до события, и проверяет пул ещё раз.
+    await expect.poll(async () => (await deepFlags(page)).length).toBeGreaterThanOrEqual(2);
+    expect(await deepFlags(page)).not.toContain(true);
+    await expect(page.getByText("Соединение замирает", { exact: true })).toHaveCount(0);
+    await expect(page.getByTestId("tray-cause")).toHaveCount(0);
+  });
 });
 
 test.describe("снимки для владельца", () => {

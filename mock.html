@@ -121,6 +121,9 @@
   ?auto - Claude ни за чем не закреплён («Авто», как по умолчанию в программе).
   ?pinghold - обычная (не полная) проверка пула ждёт window.__pingRelease(): так видно, что полная,
   запрошенная во время обычной, идёт следом за ней.
+  ?pinglatch - первая обычная проверка пула отвечает тем, что было в момент вызова, но только после
+  window.__pingUnlatch() (функция появляется, когда ответ готов): так проверка, начатая до события
+  proxies:stall, приходит уже после него со старой пометкой «замирает».
   ?reachproxy - к сайту Claude не пустил сам прокси (claude_reach).
   ?cause=stall|denied - второй прокси замирает / отказал в доступе (403);
   ?pin2 - Claude закреплён за вторым прокси (тогда причина видна и на шаге прокси «Проверки по шагам»).
@@ -641,6 +644,14 @@
       if (cmd === "internet_check" && params.has("netcmdfail")) throw "unknown command: internet_check";
       if (cmd === "claude_reach" && params.has("reachcmdfail")) throw "unknown command: claude_reach";
       if (cmd === "proxies_ping" && params.has("pingfail")) throw "unknown command: proxies_ping";
+      // ?pinglatch - первая обычная проверка пула: ответ считается сразу, а отдаётся после
+      // window.__pingUnlatch().
+      if (cmd === "proxies_ping" && params.has("pinglatch") && !(args && args.deep) && !window.__pingLatched) {
+        window.__pingLatched = true;
+        const answer = await window.__TAURI_INTERNALS__.invoke(cmd, args);
+        await new Promise((r) => (window.__pingUnlatch = r));
+        return answer;
+      }
       // Мастер, ?wizfail: проверка через мост не прошла - прокси выключен или не принял пароль.
       if (cmd === "proxies_ping" && params.has("wizfail") && !window.__wizHeal) {
         const auth = params.get("wizfail") === "auth";
