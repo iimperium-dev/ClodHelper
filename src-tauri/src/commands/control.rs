@@ -87,7 +87,7 @@ pub async fn shim_test() -> ShimTestResult {
     shim::test().await
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn shim_script_path() -> Option<String> {
     // Сигнал «мост установлен» для App.tsx (Dashboard vs Wizard).
     // Новый маркер - clod-bridge.exe; легаси - local-proxy.py (установки,
@@ -100,7 +100,7 @@ pub fn shim_script_path() -> Option<String> {
 
 // ─── Settings ────────────────────────────────────────────────────
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn settings_get() -> Settings {
     settings::load()
 }

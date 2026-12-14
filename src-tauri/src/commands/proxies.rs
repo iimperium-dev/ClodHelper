@@ -449,7 +449,7 @@ mod tests {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn proxies_get() -> Vec<String> {
     let s = settings::load();
     settings::effective_proxies(&s)
@@ -535,7 +535,7 @@ pub async fn vpn_status() -> crate::vpn::VpnStatus {
 
 /// «Добавить исключения в Happ»: открыть Happ ссылкой с правилом «к прокси -
 /// напрямую». Из Rust, а не из окна: окну разрешены только веб-ссылки.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn vpn_happ_add(app: AppHandle, hosts: Vec<String>) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
     if hosts.iter().all(|h| h.trim().is_empty()) {
@@ -547,7 +547,7 @@ pub fn vpn_happ_add(app: AppHandle, hosts: Vec<String>) -> Result<(), String> {
 }
 
 /// Резервы прокси пула: URL прокси → его резервы по порядку.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn proxy_backups_get() -> std::collections::HashMap<String, Vec<String>> {
     settings::load().proxy_backups
 }
@@ -576,13 +576,13 @@ pub async fn proxy_backups_set(
     Ok(settings::load().proxy_backups)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn proxy_assignments_get() -> std::collections::HashMap<String, usize> {
     settings::load().proxy_assignments
 }
 
 /// Блокируется ли телеметрия Claude (тумблер в настройках Claude Desktop).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn claude_telemetry_get() -> bool {
     settings::claude_telemetry_blocked(&settings::load())
 }
@@ -599,7 +599,7 @@ pub async fn claude_telemetry_set(on: bool) -> Result<bool, String> {
 }
 
 /// Блокируется ли реклама Google (тумблер на экране «Сайты»).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn google_ads_get() -> bool {
     settings::google_ads_blocked(&settings::load())
 }
@@ -623,13 +623,13 @@ pub async fn google_ads_set(on: bool) -> Result<bool, String> {
 }
 
 /// Имена (тэги) прокси: URL → имя.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn proxy_labels_get() -> std::collections::HashMap<String, String> {
     settings::load().proxy_labels
 }
 
 /// Задать/убрать имя прокси (пустое = убрать). Чисто косметика - мост не трогаем.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn proxy_label_set(
     url: String,
     label: String,
@@ -638,14 +638,14 @@ pub fn proxy_label_set(
 }
 
 /// Прокси (URL пула и резервов), о поломке которых не предупреждаем.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn proxy_alerts_muted_get() -> Vec<String> {
     settings::muted_alert_urls(&settings::load())
 }
 
 /// Скрыть или вернуть предупреждение «не отвечает» о прокси. Мост и
 /// проверки не трогаем: прокси остаётся в пуле и проверяется как раньше.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn proxy_alert_mute(url: String, mute: bool) -> Result<Vec<String>, String> {
     let s = settings::with_settings(|s| settings::set_alert_muted(s, &url, mute))?;
     Ok(settings::muted_alert_urls(&s))

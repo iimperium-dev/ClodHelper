@@ -76,7 +76,7 @@ fn store_url(id: &str) -> Option<&'static str> {
 
 /// Открыть страницу установки приложения. Адреса - только свои, из кода:
 /// схема ms-windows-store открывается отсюда, а не из интерфейса.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn wizard_open_store(app: String) -> Result<(), String> {
     let url = store_url(&app).ok_or("Неизвестное приложение")?;
     tauri_plugin_opener::open_url(url, None::<&str>).map_err(|e| format!("Не удалось открыть магазин: {e}"))

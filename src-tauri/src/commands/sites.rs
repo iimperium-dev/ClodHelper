@@ -24,7 +24,7 @@ pub(crate) fn normalize_domain(input: &str) -> Option<String> {
     (host.contains('.') && host.len() <= 253 && host.split('.').all(label_ok)).then_some(host)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn sites_get() -> Vec<SiteEntry> {
     settings::load().sites
 }
@@ -195,7 +195,7 @@ pub async fn sites_scope_set(selected: bool, browsers: Vec<String>) -> Result<Si
 }
 
 /// «Не трогать эти браузеры»: текущий список.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn sites_bypass_get() -> Vec<crate::browser_ext::BypassApp> {
     settings::load().sites_bypass
 }

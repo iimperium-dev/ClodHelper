@@ -3,6 +3,10 @@
 //!
 //! ВАЖНО: синхронные #[tauri::command] выполняются в ГЛАВНОМ потоке окна.
 //! Команды, спавнящие процессы/сканирующие систему, - async + spawn_blocking.
+//! Короткие команды, которые читают или пишут settings.json, открывают
+//! ссылку или программу, - #[tauri::command(async)]: тело то же, но идёт в
+//! пуле потоков. В главном потоке они подвешивали окно и меню значка на
+//! медленном диске или под антивирусом. Проверка - тест ниже.
 
 mod setup;
 mod control;
@@ -31,3 +35,38 @@ pub(crate) use autostart::*;
 pub(crate) use wizard::*;
 pub(crate) use proxies::*;
 pub(crate) use windows::*;
+
+#[cfg(test)]
+mod tests {
+    /// Синхронные команды не трогают settings.json, не запускают программы
+    /// и не открывают ссылки: всё это - в #[tauri::command(async)].
+    #[test]
+    fn sync_commands_stay_off_main_thread_work() {
+        const HEAVY: &[&str] = &["settings::", "Command::new", "open_url"];
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands");
+        let mut found = Vec::new();
+        let mut checked = 0;
+        for entry in std::fs::read_dir(&dir).expect("папка команд") {
+            let path = entry.expect("файл").path();
+            let text = std::fs::read_to_string(&path).expect("читается").replace("\r\n", "\n");
+            let mut lines = text.lines();
+            while let Some(line) = lines.next() {
+                if line.trim() != "#[tauri::command]" {
+                    continue;
+                }
+                let Some(sig) = lines.by_ref().find(|l| l.contains("fn ")) else { break };
+                if sig.contains("async fn") {
+                    continue;
+                }
+                checked += 1;
+                // Тело - до закрывающей скобки функции в начале строки.
+                let body: Vec<&str> = lines.by_ref().take_while(|l| *l != "}").collect();
+                if let Some(hit) = HEAVY.iter().find(|h| body.iter().any(|l| l.contains(*h))) {
+                    found.push(format!("{}: {} ({hit})", path.display(), sig.trim()));
+                }
+            }
+        }
+        assert!(checked > 0, "синхронные команды не нашлись - тест сломан");
+        assert!(found.is_empty(), "синхронные команды с работой для пула потоков:\n{}", found.join("\n"));
+    }
+}

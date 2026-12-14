@@ -213,7 +213,7 @@ pub(crate) async fn install_update(app: AppHandle, info: crate::updater::UpdateI
 }
 
 /// Клик по уведомлению в углу экрана (обновление или рассылка).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_toast_open(app: AppHandle, id: Option<String>) {
     let id = id
         .or_else(|| crate::update_notify::latest().map(|u| crate::notices::update_id(&u.version)))
@@ -306,14 +306,14 @@ fn quiet_view(s: &crate::settings::Settings) -> NoticesQuiet {
 }
 
 /// Колокольчик: действует ли «Не беспокоить».
-#[tauri::command]
+#[tauri::command(async)]
 pub fn notices_quiet_get() -> NoticesQuiet {
     quiet_view(&crate::settings::load())
 }
 
 /// Колокольчик: включить «Не беспокоить» на `hours` часов (0 - навсегда)
 /// или выключить (None).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn notices_quiet_set(hours: Option<u64>) -> Result<NoticesQuiet, String> {
     let until = hours.map(|h| if h == 0 { u64::MAX } else { crate::auto_update::now_secs() + h * 3600 });
     Ok(quiet_view(&crate::settings::set_notices_quiet(until)?))
@@ -336,7 +336,7 @@ pub fn update_toast_close(app: AppHandle) {
 
 /// «Напомнить завтра» в уведомлении об обновлении: до срока о новых версиях
 /// молчим (переживает перезапуск - срок лежит в настройках).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_snooze(app: AppHandle) -> Result<(), String> {
     settings::snooze_update(crate::auto_update::now_secs(), UPDATE_SNOOZE_SECS)?;
     crate::update_notify::close_toast(&app);
@@ -362,32 +362,32 @@ pub async fn tray_pin() -> Result<(), String> {
 }
 
 /// Версия для окна «Что нового», если приложение только что обновилось.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn whats_new_take() -> Result<Option<settings::WhatsNew>, String> {
     settings::take_whats_new(env!("CARGO_PKG_VERSION"))
 }
 
 /// Автообновление: включено ли и надо ли предложить его включить.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn auto_update_get() -> settings::AutoUpdateState {
     settings::auto_update_state(&settings::load())
 }
 
 /// Включить/выключить автообновление. Ответ на предложение - тоже сюда.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn auto_update_set(enabled: bool) -> Result<settings::AutoUpdateState, String> {
     Ok(settings::auto_update_state(&settings::set_auto_update(enabled)?))
 }
 
 /// Приватность: автообновление, отчёты о сбоях, статистика; offer - предложить
 /// автообновление (окно после «Что нового»).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn privacy_get() -> settings::PrivacyState {
     settings::privacy_state(&settings::load())
 }
 
 /// Переключатель приватности: key = "auto_update" | "crash_reports" | "usage_stats".
-#[tauri::command]
+#[tauri::command(async)]
 pub fn privacy_set(key: String, on: bool) -> Result<settings::PrivacyState, String> {
     let s = match key.as_str() {
         "auto_update" => settings::set_auto_update(on)?,
@@ -468,7 +468,7 @@ pub async fn bridge_file_retry() -> Result<Option<crate::bridge_file::Issue>, St
 
 /// Открыть «Безопасность Windows» → «Защита от вирусов и угроз» (журнал
 /// защиты и исключения - оттуда в один-два клика).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn open_windows_security() -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -589,7 +589,7 @@ pub fn claude_chats_export_progress() -> crate::claude_chats_export::Progress {
 }
 
 /// Показать файл в папке (Проводник / Finder) с выделением.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn reveal_in_folder(path: String) -> Result<(), String> {
     if !std::path::Path::new(&path).exists() {
         return Err("Файл не найден - возможно, его переместили".into());
