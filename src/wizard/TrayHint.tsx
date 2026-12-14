@@ -181,6 +181,7 @@ function Legend({ src, children }: { src: string; children: React.ReactNode }) {
   кольце, остальные значки серые. Windows 11: «^», затем значки программ (наш),
   затем сеть и звук, потом часы.
 */
+/** mac - панель сверху (строка меню macOS, верхняя панель Linux), иначе панель задач Windows. */
 export function TrayPicture({ mac }: { mac: boolean }) {
   const h = mac ? 24 : 34;
   return (
@@ -191,7 +192,9 @@ export function TrayPicture({ mac }: { mac: boolean }) {
       role="img"
       aria-label={
         mac
-          ? "Угол строки меню macOS справа вверху: значок Clod Helper рядом с часами"
+          ? isLinux
+            ? "Угол верхней панели справа: значок Clod Helper рядом с часами"
+            : "Угол строки меню macOS справа вверху: значок Clod Helper рядом с часами"
           : "Угол панели задач Windows справа внизу: значок Clod Helper после стрелки, перед значками сети и звука"
       }
       className="shrink-0"

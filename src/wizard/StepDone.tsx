@@ -22,7 +22,7 @@ import type {
   WizardInstallResult,
 } from "../lib/types";
 import { cn } from "../lib/cn";
-import { isMac, osName } from "../lib/platform";
+import { isWindows, osName } from "../lib/platform";
 
 interface Props {
   result: WizardInstallResult;
@@ -123,7 +123,7 @@ export function StepDone({ result, proxyUrl, privacy, onPrivacy, onFinish, onBac
           (окно 700x580 без прокрутки, переключатели не уходят под подвал). */}
       <ul className="mt-2">
         {!needOther && (
-          <Row icon={<Check className="h-4 w-4 text-vb-emerald" aria-hidden />} action={<TrayPicture mac={isMac} />}>
+          <Row icon={<Check className="h-4 w-4 text-vb-emerald" aria-hidden />} action={<TrayPicture mac={!isWindows} />}>
             Мост запускается сам при входе в {osName}
             <TrayLegend />
           </Row>
