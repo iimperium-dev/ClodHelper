@@ -697,6 +697,11 @@ pub fn install_bridge_binary(src: &std::path::Path, dst: &std::path::Path) -> st
 /// Проверить что шим реально проксирует трафик: запрос на echo-сервис через
 /// строгий вход моста → если получили IP - всё работает.
 pub async fn test() -> ShimTestResult {
+    // Программа отключена («Вернуть как было») и мост стоит: проверять нечего,
+    // а совет «перезапустите мост» из test_via включил бы её снова.
+    if crate::restore::is_off() && !tokio::task::spawn_blocking(port_alive).await.unwrap_or(false) {
+        return test_fail(None, TEST_SWITCHED_OFF.into());
+    }
     // Через строгий вход 8890 (только upstream): в умном режиме общий вход
     // пустил бы ipify напрямую, и тест показывал бы IP пользователя, а не
     // прокси. Проверяем ровно то, что видят AI-сервисы.
@@ -706,6 +711,9 @@ pub async fn test() -> ShimTestResult {
 
 /// Сколько ждём ответа на проверке.
 const TEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Проверка, пока программа отключена.
+const TEST_SWITCHED_OFF: &str = "Clod Helper отключён, мост не запущен. Включить снова можно в окне программы";
 
 fn test_fail(latency_ms: Option<u64>, error: String) -> ShimTestResult {
     ShimTestResult { ok: false, latency_ms, error: Some(error), external_ip: None }
