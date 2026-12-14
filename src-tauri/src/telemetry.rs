@@ -3,7 +3,7 @@
 //! Три канала к своему серверу:
 //! - `/v1/ping` - раз в сутки: версия, система, включено ли автообновление,
 //!   флаги «первый за день/неделю/месяц» (сервер считает активных людей) и
-//!   несколько настроек в `cfg` (только да/нет, см. `PingCfg`);
+//!   несколько настроек в `cfg` (да/нет и число прокси корзиной, см. `PingCfg`);
 //! - `/v1/crash` - сбой (Rust, интерфейс, мост, обновление), только если
 //!   включено в настройках;
 //! - `/v1/report` - отчёт, который человек отправил сам (всегда).
@@ -407,9 +407,11 @@ pub enum AutoUpdateChoice {
     Unset,
 }
 
-/// Настройки в пинге. Политика та же, что у остального пинга: только да/нет
-/// и три значения автообновления. Ни адресов прокси, ни доменов, ни списка
-/// приложений, ни путей.
+/// Настройки в пинге. Политика та же, что у остального пинга: только да/нет,
+/// три значения автообновления и число прокси корзиной. Ни адресов прокси,
+/// ни доменов, ни списка приложений, ни путей, ни названий (VPN, прокси,
+/// программ). Флаги про одно встроенное приложение (`cd`, `cdp`) - да/нет,
+/// а не список.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct PingCfg {
     /// Автообновление.
@@ -420,13 +422,48 @@ pub struct PingCfg {
     pub ab: bool,
     /// «Во всех браузерах» (системная автонастройка прокси).
     pub pac: bool,
-    /// Claude Desktop включён через мост.
+    /// Старый способ: профиль Claude Desktop включён в списке приложений.
+    /// Мастер его не включает (подключает политикой, см. `cdp`), поэтому
+    /// флаг занижен. Оставлен на время для сравнения.
     pub cd: bool,
+    /// Политика прокси Claude Desktop настроена на мост (claude_policy):
+    /// так его подключает мастер.
+    pub cdp: bool,
+    /// Долгий сбой: за сутки ни один прокси не отвечал дольше часа (отмечен
+    /// сегодня или вчера и ещё не отправлен, см. `note_outage`).
+    pub out: bool,
+    /// Сколько прокси в списке (пул и резервы): 0, 1, 2 или 3 - «три и больше».
+    pub np: u8,
+    /// Включён VPN, через который идёт весь трафик (туннель с маршрутом по
+    /// умолчанию, vpn::status). Только да/нет, без названия.
+    pub vpn: bool,
 }
 
-/// Собрать `cfg` по настройкам. `bridge_autostart` - зарегистрирована ли
-/// задача моста (её нет в настройках). Чистая функция.
-pub fn ping_cfg(s: &settings::Settings, bridge_autostart: bool) -> PingCfg {
+/// То, чего нет в файле настроек: читается из системы перед пингом.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SysFlags {
+    /// Зарегистрирована задача моста.
+    pub bridge_autostart: bool,
+    /// Политика прокси Claude Desktop настроена на мост.
+    pub claude_policy: bool,
+    /// Найден VPN на весь трафик.
+    pub vpn: bool,
+}
+
+/// Корзина числа прокси: 0, 1, 2 или 3 («три и больше»).
+fn proxy_bucket(n: usize) -> u8 {
+    n.min(3) as u8
+}
+
+/// Долгий сбой, о котором ещё не сообщали: отмечен сегодня или вчера. Старше
+/// не шлём: флаг про последние сутки, а не про прошлую неделю.
+fn outage_due(st: &TelemetryState, now: &Stamp) -> bool {
+    st.outage_day.as_deref().and_then(parse_day).is_some_and(|d| (0..=1).contains(&(now.days - d)))
+}
+
+/// Собрать `cfg` по настройкам и `sys` (системное, его нет в настройках).
+/// Чистая функция.
+pub fn ping_cfg(s: &settings::Settings, sys: SysFlags, now: &Stamp) -> PingCfg {
     PingCfg {
         au: match s.auto_update {
             Some(true) => AutoUpdateChoice::On,
@@ -434,9 +471,23 @@ pub fn ping_cfg(s: &settings::Settings, bridge_autostart: bool) -> PingCfg {
             None => AutoUpdateChoice::Unset,
         },
         cr: settings::crash_reports_on(s),
-        ab: bridge_autostart,
+        ab: sys.bridge_autostart,
         pac: s.system_pac,
         cd: s.app_profiles.iter().any(|p| p.id == crate::claude_desktop::PROFILE_ID && p.enabled),
+        cdp: sys.claude_policy,
+        out: outage_due(&s.telemetry, now),
+        np: proxy_bucket(settings::bridge_upstreams(s).len()),
+        vpn: sys.vpn,
+    }
+}
+
+/// Системное для `cfg`: задача моста, политика Claude Desktop, VPN. Чтение
+/// реестра, на Mac - запуск sh и netstat: только вне потока async-задачи.
+fn sys_flags() -> SysFlags {
+    SysFlags {
+        bridge_autostart: crate::tasks::status().registered,
+        claude_policy: crate::claude_policy::status().is_ok_and(|st| st.configured),
+        vpn: crate::vpn::status().active,
     }
 }
 
@@ -496,12 +547,24 @@ pub fn plan_ping(st: &TelemetryState, now: &Stamp, version: &str, au: bool) -> P
 #[cfg(test)]
 pub fn commit_ping(st: &mut TelemetryState, p: &Ping, now: &Stamp) {
     let planned = st.pending_how.clone();
-    commit_ping_planned(st, p, now, &planned);
+    let outage = st.outage_day.clone();
+    commit_ping_planned(st, p, now, &planned, &outage);
 }
 
-/// То же, но pending_how очищается, только если с момента расчёта пинга он
-/// не поменялся (установщик мог записать новое значение, пока шёл запрос).
-pub fn commit_ping_planned(st: &mut TelemetryState, p: &Ping, now: &Stamp, planned_how: &Option<String>) {
+/// То же, но pending_how и outage_day очищаются, только если с момента
+/// расчёта пинга они не поменялись (установщик или монитор могли записать
+/// новое значение, пока шёл запрос).
+pub fn commit_ping_planned(
+    st: &mut TelemetryState,
+    p: &Ping,
+    now: &Stamp,
+    planned_how: &Option<String>,
+    planned_outage: &Option<String>,
+) {
+    // Долгий сбой ушёл с этим пингом (или устарел и не ушёл вовсе).
+    if st.outage_day == *planned_outage {
+        st.outage_day = None;
+    }
     st.first_sent = true;
     st.last_day = Some(now.day.clone());
     if p.w {
@@ -536,6 +599,48 @@ pub fn note_used() {
     if settings::update_telemetry(|t| t.used_day = Some(day.clone())).is_ok() {
         *g = day;
         USED_NOTIFY.notify_one();
+    }
+}
+
+/// Сколько за сутки (UTC) может не отвечать ни один прокси, прежде чем сбой
+/// считается долгим.
+const LONG_OUTAGE_SECS: u64 = 3600;
+
+/// Время сбоя за текущие сутки. Живёт в памяти: перезапуск программы
+/// начинает счёт заново, а сон компьютера не считается.
+#[derive(Debug, PartialEq, Eq)]
+struct OutageAcc {
+    day: String,
+    secs: u64,
+    /// День долгого сбоя уже записан в настройки.
+    written: bool,
+}
+
+impl OutageAcc {
+    const fn new() -> OutageAcc {
+        OutageAcc { day: String::new(), secs: 0, written: false }
+    }
+
+    /// Прибавить `secs` сбоя за день `day`. true - сбой только что стал
+    /// долгим (или прошлая запись не удалась): пора записать день.
+    fn add(&mut self, day: &str, secs: u64) -> bool {
+        if self.day != day {
+            *self = OutageAcc { day: day.to_string(), secs: 0, written: false };
+        }
+        self.secs = self.secs.saturating_add(secs);
+        !self.written && self.secs >= LONG_OUTAGE_SECS
+    }
+}
+
+/// Монитор: ни один прокси не отвечает (сбой подтверждён, интернет был), и
+/// прошло ещё `secs`. Набрался за сутки час - день пишется в настройки один
+/// раз и уходит в ближайший пинг флагом `out`.
+pub fn note_outage(secs: u64) {
+    static ACC: Mutex<OutageAcc> = Mutex::new(OutageAcc::new());
+    let day = Stamp::now().day;
+    let Ok(mut g) = ACC.lock() else { return };
+    if g.add(&day, secs) && settings::update_telemetry(|t| t.outage_day = Some(day.clone())).is_ok() {
+        g.written = true;
     }
 }
 
@@ -601,18 +706,18 @@ async fn ping_if_due() {
     if sent_today(&now.day) || base().is_none() || ping_arch().is_none() || !ping_version_ok(env!("CARGO_PKG_VERSION")) {
         return;
     }
-    // Чтение файла и реестра (задача моста) - не в потоке async-задачи.
-    let Ok(Some((s, bridge_autostart))) =
-        tokio::task::spawn_blocking(|| load_if_stats_on().map(|s| (s, crate::tasks::status().registered))).await
-    else {
+    // Чтение файла, реестра и сетевых адаптеров (задача моста, политика,
+    // VPN) - не в потоке async-задачи.
+    let Ok(Some((s, sys))) = tokio::task::spawn_blocking(|| load_if_stats_on().map(|s| (s, sys_flags()))).await else {
         return;
     };
     if s.telemetry.last_day.as_deref() == Some(&now.day) {
         return;
     }
     let planned_how = s.telemetry.pending_how.clone();
+    let planned_outage = s.telemetry.outage_day.clone();
     let mut p = plan_ping(&s.telemetry, &now, env!("CARGO_PKG_VERSION"), s.auto_update == Some(true));
-    p.cfg = Some(ping_cfg(&s, bridge_autostart));
+    p.cfg = Some(ping_cfg(&s, sys, &now));
     let Ok(body) = serde_json::to_value(&p) else { return };
     if body.to_string().len() > PING_BODY_MAX {
         return;
@@ -622,7 +727,7 @@ async fn ping_if_due() {
             mark_sent_today(&now.day);
             let day = now.day.clone();
             let res = tokio::task::spawn_blocking(move || {
-                settings::update_telemetry(|t| commit_ping_planned(t, &p, &now, &planned_how))
+                settings::update_telemetry(|t| commit_ping_planned(t, &p, &now, &planned_how, &planned_outage))
             })
             .await;
             match res {
@@ -1194,14 +1299,72 @@ mod tests {
         let p = plan_ping(&s, &now, "0.9.0", false);
         // Пока шёл запрос, установщик записал новое значение.
         s.pending_how = Some("auto".into());
-        commit_ping_planned(&mut s, &p, &now, &planned);
+        commit_ping_planned(&mut s, &p, &now, &planned, &None);
         assert_eq!(s.pending_how.as_deref(), Some("auto"), "новое значение не затираем");
         assert_eq!(s.how_version.as_deref(), Some("0.9.0"));
         // Не менялось - очищается.
         let mut s2 = TelemetryState { pending_how: Some("manual".into()), ..st() };
         let planned = s2.pending_how.clone();
-        commit_ping_planned(&mut s2, &p, &now, &planned);
+        commit_ping_planned(&mut s2, &p, &now, &planned, &None);
         assert_eq!(s2.pending_how, None);
+    }
+
+    #[test]
+    fn outage_reported_once_today_or_yesterday() {
+        let now = at(2026, 11, 20);
+        let sys = SysFlags::default();
+        let with = |day: Option<&str>| settings::Settings {
+            telemetry: TelemetryState { outage_day: day.map(str::to_string), ..st() },
+            ..settings::Settings::default()
+        };
+        assert!(!ping_cfg(&with(None), sys, &now).out);
+        assert!(ping_cfg(&with(Some("2026-11-20")), sys, &now).out, "сегодня");
+        assert!(ping_cfg(&with(Some("2026-11-19")), sys, &now).out, "вчера: пинг дня ушёл раньше сбоя");
+        assert!(!ping_cfg(&with(Some("2026-11-18")), sys, &now).out, "позавчера - уже не про последние сутки");
+        assert!(!ping_cfg(&with(Some("2026-11-21")), sys, &now).out, "день из будущего не в счёт");
+        assert!(!ping_cfg(&with(Some("мусор")), sys, &now).out);
+
+        // После ответа сервера отметка стирается: следующий день без флага.
+        let mut s = with(Some("2026-11-20")).telemetry;
+        let p = plan_ping(&s, &now, "1.1.0", false);
+        commit_ping(&mut s, &p, &now);
+        assert_eq!(s.outage_day, None);
+        // Пока шёл запрос, монитор отметил новый сбой - его не затираем.
+        let mut s = with(Some("2026-11-19")).telemetry;
+        let planned = s.outage_day.clone();
+        s.outage_day = Some("2026-11-20".into());
+        commit_ping_planned(&mut s, &p, &now, &None, &planned);
+        assert_eq!(s.outage_day.as_deref(), Some("2026-11-20"));
+        // Устаревшая отметка тоже стирается, хотя флаг с ней не ушёл.
+        let mut s = with(Some("2026-11-01")).telemetry;
+        commit_ping(&mut s, &p, &now);
+        assert_eq!(s.outage_day, None);
+        // Без ответа сервера ничего не меняется.
+        let s = with(Some("2026-11-20")).telemetry;
+        let _ = plan_ping(&s, &now, "1.1.0", false);
+        assert_eq!(s.outage_day.as_deref(), Some("2026-11-20"));
+    }
+
+    #[test]
+    fn outage_becomes_long_after_an_hour_per_day() {
+        let mut a = OutageAcc::new();
+        // 5 секунд за тик, как у монитора: час - это 720 тиков.
+        let ticks = (LONG_OUTAGE_SECS / 5) as usize;
+        assert!((1..ticks).all(|_| !a.add("2026-11-20", 5)), "меньше часа - не долгий");
+        assert!(a.add("2026-11-20", 5), "ровно час - долгий");
+        // Запись не удалась - пробуем на следующем тике.
+        assert!(a.add("2026-11-20", 5));
+        a.written = true;
+        assert!(!a.add("2026-11-20", 5), "день уже записан - второй раз не пишем");
+        // Новые сутки - счёт с нуля.
+        assert!(!a.add("2026-11-21", 5));
+        assert_eq!((a.day.as_str(), a.secs, a.written), ("2026-11-21", 5, false));
+        // Короткие сбои за день складываются.
+        let mut b = OutageAcc::new();
+        assert!(!b.add("2026-11-22", 1800));
+        assert!(!b.add("2026-11-22", 1799));
+        assert!(b.add("2026-11-22", 1));
+        assert!(!OutageAcc::new().add("2026-11-22", 0));
     }
 
     #[test]
@@ -1662,28 +1825,60 @@ mod tests {
         serde_json::from_value(json!({ "id": id, "name": "x", "kind": "exe_flag", "enabled": enabled })).unwrap()
     }
 
+    /// cfg с выключенными флагами - основа для тестов.
+    fn cfg_off(au: AutoUpdateChoice) -> PingCfg {
+        PingCfg { au, cr: false, ab: false, pac: false, cd: false, cdp: false, out: false, np: 0, vpn: false }
+    }
+
     #[test]
     fn ping_cfg_reads_settings() {
+        let now = at(2026, 11, 20);
+        let none = SysFlags::default();
         // Старая установка: автообновление не выбрано, отчёты включены по умолчанию.
         let s = settings::Settings::default();
-        let c = ping_cfg(&s, false);
-        assert_eq!(c, PingCfg { au: AutoUpdateChoice::Unset, cr: true, ab: false, pac: false, cd: false });
+        let c = ping_cfg(&s, none, &now);
+        assert_eq!(c, PingCfg { cr: true, ..cfg_off(AutoUpdateChoice::Unset) });
         let s = settings::Settings {
             auto_update: Some(false),
             crash_reports: Some(false),
             system_pac: true,
             app_profiles: vec![profile("vscode", true), profile(crate::claude_desktop::PROFILE_ID, true)],
+            proxy_url: Some("http://u:p@1.2.3.4:8000".into()),
             ..settings::Settings::default()
         };
-        assert_eq!(ping_cfg(&s, true), PingCfg { au: AutoUpdateChoice::Off, cr: false, ab: true, pac: true, cd: true });
+        let all = SysFlags { bridge_autostart: true, claude_policy: true, vpn: true };
+        assert_eq!(
+            ping_cfg(&s, all, &now),
+            PingCfg { ab: true, pac: true, cd: true, cdp: true, np: 1, vpn: true, ..cfg_off(AutoUpdateChoice::Off) }
+        );
         // Профиль Claude Desktop есть, но выключен; включён другой - cd = false.
+        // Политика при этом настроена - cdp = true: флаги независимы.
         let s = settings::Settings {
             auto_update: Some(true),
             app_profiles: vec![profile(crate::claude_desktop::PROFILE_ID, false), profile("codex", true)],
             ..settings::Settings::default()
         };
-        let c = ping_cfg(&s, false);
-        assert_eq!((c.au, c.cd), (AutoUpdateChoice::On, false));
+        let c = ping_cfg(&s, SysFlags { claude_policy: true, ..none }, &now);
+        assert_eq!((c.au, c.cd, c.cdp), (AutoUpdateChoice::On, false, true));
+    }
+
+    #[test]
+    fn ping_cfg_counts_proxies_in_buckets() {
+        let now = at(2026, 11, 20);
+        let np = |s: &settings::Settings| ping_cfg(s, SysFlags::default(), &now).np;
+        let pool = |n: usize| (0..n).map(|i| format!("http://u:p@10.0.0.{i}:8000")).collect::<Vec<_>>();
+        assert_eq!(np(&settings::Settings::default()), 0, "прокси нет");
+        // Старая установка: пул пуст, есть только proxy_url.
+        let legacy = settings::Settings { proxy_url: Some("http://1.2.3.4:80".into()), ..settings::Settings::default() };
+        assert_eq!(np(&legacy), 1);
+        for (n, want) in [(1, 1), (2, 2), (3, 3), (5, 3)] {
+            assert_eq!(np(&settings::Settings { proxies: pool(n), ..settings::Settings::default() }), want, "{n} прокси");
+        }
+        // Резерв - тоже прокси в списке; тот же адрес второй раз не считается.
+        let mut s = settings::Settings { proxies: pool(1), ..settings::Settings::default() };
+        s.proxy_backups.insert(pool(1)[0].clone(), vec!["http://9.9.9.9:80".into(), pool(1)[0].clone()]);
+        assert_eq!(np(&s), 2);
+        assert_eq!((proxy_bucket(0), proxy_bucket(2), proxy_bucket(usize::MAX)), (0, 2, 3));
     }
 
     #[test]
@@ -1691,18 +1886,27 @@ mod tests {
         let mut p = plan_ping(&st(), &at(2026, 11, 20), "0.9.2", false);
         // Без cfg поля нет вовсе (как у старых версий).
         assert!(serde_json::to_value(&p).unwrap().get("cfg").is_none());
-        p.cfg = Some(PingCfg { au: AutoUpdateChoice::Unset, cr: true, ab: true, pac: false, cd: true });
+        p.cfg = Some(PingCfg { cr: true, ab: true, cd: true, cdp: true, out: true, np: 2, ..cfg_off(AutoUpdateChoice::Unset) });
         let v = serde_json::to_value(&p).unwrap();
         // au остаётся bool для серверов до 0.9.2, в cfg - три значения.
         assert_eq!(v["au"], json!(false));
-        assert_eq!(v["cfg"], json!({ "au": "unset", "cr": true, "ab": true, "pac": false, "cd": true }));
-        // В cfg только да/нет и одно из трёх слов: ни строк с данными, ни чисел.
+        assert_eq!(
+            v["cfg"],
+            json!({ "au": "unset", "cr": true, "ab": true, "pac": false, "cd": true, "cdp": true, "out": true, "np": 2, "vpn": false })
+        );
+        // В cfg только да/нет, одно из трёх слов у au и корзина 0-3 у np:
+        // ни строк с данными, ни других чисел.
         for (k, x) in v["cfg"].as_object().unwrap() {
-            assert!(x.is_boolean() || (k == "au" && ["on", "off", "unset"].contains(&x.as_str().unwrap())), "{k}: {x}");
+            let ok = match k.as_str() {
+                "au" => ["on", "off", "unset"].contains(&x.as_str().unwrap()),
+                "np" => x.as_u64().is_some_and(|n| n <= 3),
+                _ => x.is_boolean(),
+            };
+            assert!(ok, "{k}: {x}");
         }
         assert!(serde_json::to_vec(&p).unwrap().len() <= PING_BODY_MAX);
         for au in [AutoUpdateChoice::On, AutoUpdateChoice::Off] {
-            p.cfg = Some(PingCfg { au, cr: false, ab: false, pac: false, cd: false });
+            p.cfg = Some(cfg_off(au));
             assert!(["on", "off"].contains(&serde_json::to_value(&p).unwrap()["cfg"]["au"].as_str().unwrap()));
         }
     }

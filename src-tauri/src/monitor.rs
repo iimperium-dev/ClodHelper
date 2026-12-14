@@ -470,6 +470,11 @@ fn run(app: AppHandle, h: TrayHandles) {
             conn_log::record(Kind::NetUp, None, None);
             net_logged_down = false;
         }
+        // Статистика: подтверждённый сбой (как в журнале) копится за сутки -
+        // флаг «долгий сбой».
+        if net_logged_down && all_down {
+            crate::telemetry::note_outage(TICK.as_secs());
+        }
         if pool_names.len() > 1 {
             for (url, healthy) in &pool_names {
                 let n = proxy_bad_ticks.entry(url.clone()).or_insert(0);

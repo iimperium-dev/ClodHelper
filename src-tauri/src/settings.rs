@@ -297,6 +297,10 @@ pub struct TelemetryState {
     pub install_week: Option<String>,
     /// День, когда прокси реально работал.
     pub used_day: Option<String>,
+    /// День (UTC), когда ни один прокси не отвечал дольше часа за сутки.
+    /// Уходит в ближайший пинг (флаг `out`) и стирается после ответа 2xx.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outage_day: Option<String>,
     /// "auto" | "manual": как запущено обновление (пишет установщик).
     pub pending_how: Option<String>,
     /// Версия, для которой "how" уже отправлен.
