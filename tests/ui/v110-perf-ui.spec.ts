@@ -5,8 +5,8 @@ import { expect, test, type Page } from "@playwright/test";
   - Бесконечные петли (дыхание орба, волны и свечение окна обновления) - CSS:
     петля framer-motion после снятия элемента крутилась дальше вхолостую, и
     окно без фокуса просило кадры всё чаще.
-  - Снег: не чаще 30 кадров в секунду, холст и спрайты живут между циклами
-    «активно - простой», плотность холста не выше 1.5.
+  - Снег: около 30 кадров в секунду, холст и спрайты живут между циклами
+    «активно - простой», плотность холста не выше 1.5 и следует за масштабом экрана.
   - Кристалл поворачивается шагами: раскладка не на каждом кадре монитора.
 */
 
@@ -110,6 +110,52 @@ test("орб: дыхание - CSS-петля с прежним ритмом, п
   expect(errors).toEqual([]);
 });
 
+test("орб: пульс загрузки - CSS-петля, после циклов фокуса и загрузки в покое кадров нет", async ({ page }) => {
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+  await instrument(page);
+  // Статус моста приходит, только когда тест разрешит: до этого орб в загрузке.
+  await page.addInitScript(() => {
+    type Invoke = (cmd: string, ...rest: unknown[]) => Promise<unknown>;
+    const w = window as unknown as { __statusGate: Promise<void>; __releaseStatus: () => void };
+    w.__statusGate = new Promise((r) => (w.__releaseStatus = r));
+    let internals: { invoke: Invoke } | undefined;
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      configurable: true,
+      get: () => internals,
+      set(v: { invoke: Invoke }) {
+        const invoke = v.invoke;
+        v.invoke = async (cmd, ...rest) => {
+          if (cmd === "shim_status") await w.__statusGate;
+          return invoke.call(v, cmd, ...rest);
+        };
+        internals = v;
+      },
+    });
+  });
+  // Главное окно без статуса показывает заставку, а попап у трея - орб в загрузке.
+  await page.goto("/mock.html?nowinter&view=tray");
+  const loading = () => cssAnimations(page, "orb-loading");
+  await expect.poll(() => loading().then((a) => a.length), { timeout: 20_000 }).toBe(1);
+  expect(await loading()).toEqual([{ duration: 1400, iterations: Infinity }]);
+
+  for (let i = 0; i < 20; i++) {
+    await setFocus(page, false);
+    await expect(page.locator(".orb-loading")).toHaveCount(0);
+    await setFocus(page, true);
+    await expect(page.locator(".orb-loading")).toHaveCount(1);
+  }
+
+  // Статус пришёл: пульс сменился дыханием.
+  await page.evaluate(() => (window as unknown as { __releaseStatus: () => void }).__releaseStatus());
+  await expect(page.locator(".orb-breathe")).toHaveCount(1);
+  expect(await loading()).toEqual([]);
+
+  await expectAsleepWithoutFrames(page);
+  expect(errors).toEqual([]);
+});
+
 test("окно обновления: волны и свечение - CSS-петли, после закрытий окна в покое кадров нет", async ({ page }) => {
   const errors = await open(page, "nowinter");
   const dialog = page.getByRole("dialog", { name: "Обновление Clod Helper" });
@@ -153,7 +199,7 @@ test("окно обновления при «уменьшить движение
   expect(errors).toEqual([]);
 });
 
-test("снег: не чаще 30 кадров в секунду, холст не пересоздаётся, в покое кадров нет", async ({ page }) => {
+test("снег: около 30 кадров в секунду, холст не пересоздаётся, в покое кадров нет", async ({ page }) => {
   const errors = await open(page, "winter&still");
   const canvas = page.getByTestId("snowfall");
   await expect(canvas).toBeVisible();
@@ -191,6 +237,30 @@ test("снег: не чаще 30 кадров в секунду, холст не
   expect(await framesDuring(page, 500)).toBeGreaterThan(0);
 
   await expectAsleepWithoutFrames(page);
+  expect(errors).toEqual([]);
+});
+
+test("снег: перенос окна на экран с другим масштабом подгоняет плотность холста", async ({ page }) => {
+  const errors = await open(page, "winter&still");
+  const canvas = page.getByTestId("snowfall");
+  await expect(canvas).toBeVisible();
+  const size = () =>
+    canvas.evaluate((el) => {
+      const c = el as HTMLCanvasElement;
+      return { w: c.width, h: c.height };
+    });
+  const css = await canvas.evaluate((el) => ({ w: el.clientWidth, h: el.clientHeight }));
+  expect(await size()).toEqual({ w: Math.round(css.w * 1.5), h: Math.round(css.h * 1.5) });
+
+  // Размер окна в CSS-пикселях тот же, фокус не меняется - меняется только масштаб.
+  const view = page.viewportSize()!;
+  const cdp = await page.context().newCDPSession(page);
+  const scale = (deviceScaleFactor: number) =>
+    cdp.send("Emulation.setDeviceMetricsOverride", { ...view, deviceScaleFactor, mobile: false });
+  await scale(1);
+  await expect.poll(size).toEqual(css);
+  await scale(2);
+  await expect.poll(size).toEqual({ w: Math.round(css.w * 1.5), h: Math.round(css.h * 1.5) });
   expect(errors).toEqual([]);
 });
 

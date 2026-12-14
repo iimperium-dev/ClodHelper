@@ -12,7 +12,7 @@ import { useUiActive } from "../lib/uiLive";
   - курсор как фонарик: хлопья рядом с ним чуть светлее.
 
   Нагрузка: кристалл крутится CSS-анимацией (класс deco-loop, index.css).
-  Снег на canvas не чаще 30 кадров в секунду и только пока окно живо
+  Снег на canvas около 30 кадров в секунду и только пока окно живо
   (видно, в фокусе, им пользуются - lib/uiLive). Холст и спрайты живут,
   пока слой на экране: простой и фокус только останавливают и запускают
   петлю. При «уменьшить движение» снег неподвижен.
@@ -230,8 +230,22 @@ function Snowfall({ animate }: { animate: boolean }) {
     s.resize();
     const ro = new ResizeObserver(() => s.resize());
     ro.observe(c);
+    // Окно перенесли на экран с другим масштабом: размер в CSS-пикселях тот
+    // же, ResizeObserver молчит, а плотность холста надо подогнать.
+    let mq: MediaQueryList | null = null;
+    const onDpr = () => {
+      s.resize();
+      watchDpr();
+    };
+    const watchDpr = () => {
+      mq?.removeEventListener?.("change", onDpr);
+      mq = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+      mq.addEventListener?.("change", onDpr);
+    };
+    watchDpr();
     return () => {
       ro.disconnect();
+      mq?.removeEventListener?.("change", onDpr);
       snow.current = null;
     };
   }, []);
@@ -240,14 +254,19 @@ function Snowfall({ animate }: { animate: boolean }) {
   useEffect(() => {
     const s = snow.current;
     if (!s || !animate) return;
+    // Подстраховка к слежению за масштабом: буфер не трогается, если размер тот же.
+    s.resize();
     const onMove = (e: PointerEvent) => s.light({ x: e.clientX, y: e.clientY });
     const onLeave = () => s.light(null);
     window.addEventListener("pointermove", onMove, { passive: true });
     document.addEventListener("pointerleave", onLeave);
 
-    // Не чаще 30 кадров в секунду: таймер ждёт остаток до следующего кадра
+    // Около 30 кадров в секунду: таймер ждёт остаток до следующего кадра
     // и только потом просит кадр у браузера. Без таймера кадр просили бы на
-    // каждой частоте монитора (60-200 Гц), а лишние выбрасывали.
+    // каждой частоте монитора (60-200 Гц), а лишние выбрасывали. На 60 и
+    // 120 Гц это ровно каждый второй или четвёртый такт, на 100 и 165 Гц -
+    // до 33 кадров: кадр приходит в ближайший такт после таймера. Скорость
+    // снега от частоты не зависит - шаг считается по реальному времени.
     let timer = 0;
     let raf = 0;
     let last = performance.now();
