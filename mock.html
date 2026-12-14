@@ -24,7 +24,10 @@
   ?wizbrowser=on - уже идут через мост, =foreign - в системе чужой прокси (без кнопки), =selected - режим
   «только в выбранных», =empty - он выбран, но браузеров нет, =err - включить не вышло, =cancel - отказ
   в окне прав, =gone - пока смотрели, появился чужой прокси, =fail - команды нет.
-  ?claudeerr=long - самая длинная причина, почему Claude Desktop не подключился.
+  ?wizbrowserslow - wizard_browser отвечает через 1,5 с (macOS опрашивает каждую сеть).
+  ?noenv - переменные прокси не включились (env_on: false).
+  ?claudeerr=long - самая длинная причина, почему Claude Desktop не подключился;
+  ?claudeerr=bare - причины нет (claude_error: null), строка - запасной текст.
   window.__winSecurity - вызовы open_windows_security; ?loginapproval (macOS) - автозапуск ждёт
   разрешения в «Объектах входа», window.__loginItems - вызовы open_login_items.
   Мастер и приложения: ?noclaude / ?nocodex - их нет, шаг «Приложения» предложит
@@ -142,7 +145,8 @@
   ?restorefail - защита от утечек не снялась, отключение остановлено; ?restorepartial - переменные
   прокси не сняты, мост оставлен, отключение остановлено; ?restoreleft - отключено, но задача автозапуска
   моста осталась; ?restoreslow - команда идёт 1,5 с; ?off - программа уже отключена; ?offleft - уже
-  отключена, но задача осталась (полоса «не всё снято»). Ярлыки «<приложение> (proxy)» на стенде есть всегда.
+  отключена, но задача осталась (полоса «не всё снято»); ?restorebrowsers - сняты и политики браузеров.
+  Ярлыки «<приложение> (proxy)» на стенде есть всегда.
   window.__restoreRuns - вызовы restore_run. Запуск моста (shim_start, мастер) снимает отметку.
   Используется тестами tests/ui (Playwright).
 -->
@@ -595,6 +599,8 @@
       ? restoreOff.left.map((p) => step(p))
       : [step("claude_policy"), step("leak_guard"), ...user.map((p) => step(p))];
     if (params.has("restoreleft") && !restoreOff.off) steps[6] = step("task", "failed", "Не получилось подтвердить: настройка осталась");
+    // ?restorebrowsers - у браузеров были политики («Всегда через мост» или «только в выбранных»).
+    if (params.has("restorebrowsers") && !restoreOff.off) steps.splice(2, 0, step("browsers"));
     const done = steps.filter((s) => s.state === "done").map((s) => s.part);
     const left = steps.filter((s) => s.state === "failed").map((s) => s.part);
     Object.assign(restoreOff, {
@@ -1303,15 +1309,19 @@
           : structuredClone(R.shim_test);
         return {
           test,
-          env_on: true,
+          env_on: !params.has("noenv"),
           claude,
-          claude_error: claude === "err" ? (params.get("claudeerr") === "long" ? CLAUDE_LONG : CLAUDE_DENIED) : null,
+          claude_error:
+            claude !== "err" || params.get("claudeerr") === "bare"
+              ? null
+              : params.get("claudeerr") === "long" ? CLAUDE_LONG : CLAUDE_DENIED,
           claude_running: claude === "ok" && params.has("claudeopen"),
         };
       }
       // «Готово»: браузер мастер не включает сам, а спрашивает (wizard_browser, wizard_browser_enable).
       if (cmd === "wizard_browser") {
         if (wizBrowser.kind === "fail") throw "Command wizard_browser not found";
+        if (params.has("wizbrowserslow")) await wait(1500);
         return { ...wizBrowser.now };
       }
       if (cmd === "wizard_browser_enable") {

@@ -156,7 +156,7 @@ export function StepDone({ result, proxyUrl, privacy, onPrivacy, onFinish, onBac
               "Новые окна терминала идут через мост. VS Code закройте целиком и откройте снова"
             : "Терминал пока идёт напрямую. Включить: «Приложения», Claude Desktop, шестерёнка"}
         </Row>
-        {!needOther && <BrowserRow />}
+        {!needOther && <BrowserRow onGone={() => finishRef.current?.focus()} />}
         <ClaudeRow
           claude={result.claude}
           error={result.claude_error ?? null}
@@ -331,10 +331,15 @@ function browserError(e: unknown): string {
   до «Вернуть как было»), иначе «Во всех браузерах». Включать нельзя (в
   системе чужой прокси) - одна строка почему, без кнопки. Все тексты - в одну
   строку: экран «Готово» тесный.
+  Пока ответа нет (на macOS опрос каждой сети), место под кнопку занято
+  невидимой копией: строки ниже не прыгают. Кнопка ушла (включили или стало
+  нельзя) - фокус клавиатуры переходит на onGone, а не теряется.
 */
-function BrowserRow() {
+function BrowserRow({ onGone }: { onGone?: () => void }) {
   const [plan, setPlan] = useState<WizardBrowser | null>(null);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const btnRef = useRef<HTMLButtonElement | null>(null);
   const [err, setErr] = useState<string | null>(null);
   // Включили сейчас: выбранным браузерам нужен перезапуск, системную настройку браузеры подхватывают сами.
   const [justOn, setJustOn] = useState(false);
@@ -348,15 +353,21 @@ function BrowserRow() {
     };
   }, []);
   const enable = async () => {
+    // aria-disabled, а не disabled: фокус остаётся на кнопке, повторное нажатие - здесь.
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setErr(null);
     try {
       const p = await wizardBrowserEnable();
+      const focused = document.activeElement === btnRef.current;
       setPlan(p);
       setJustOn(p.state === "on");
+      if (p.state !== "offer" && focused) onGone?.();
     } catch (e) {
       setErr(browserError(e));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
@@ -367,7 +378,7 @@ function BrowserRow() {
     ? "Сайты claude.ai и chatgpt.com в браузере"
     : on
       ? justOn && selected
-        ? "Браузер: claude.ai и chatgpt.com идут через мост после его перезапуска"
+        ? "Браузер: claude.ai и chatgpt.com пойдут через мост после перезапуска браузера"
         : "Браузер: claude.ai и chatgpt.com идут через мост"
       : offer
         ? (err ?? (selected ? "Сайты claude.ai и chatgpt.com в выбранных браузерах" : "Сайты claude.ai и chatgpt.com в браузере"))
@@ -376,11 +387,26 @@ function BrowserRow() {
     <Row
       icon={<Globe className={cn("h-4 w-4", on ? "text-vb-emerald" : err ? "text-vb-warn" : "text-vb-silver-dim")} aria-hidden />}
       action={
-        offer && (
-          <Button size="sm" variant="secondary" onClick={() => void enable()} disabled={busy}>
-            {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />}
-            Включить
-          </Button>
+        !plan ? (
+          <span className="invisible" aria-hidden>
+            <Button size="sm" variant="secondary" tabIndex={-1}>
+              Включить
+            </Button>
+          </span>
+        ) : (
+          offer && (
+            <Button
+              ref={btnRef}
+              size="sm"
+              variant="secondary"
+              onClick={() => void enable()}
+              aria-disabled={busy}
+              className={cn(busy && "cursor-default opacity-60 active:scale-100")}
+            >
+              {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />}
+              Включить
+            </Button>
+          )
         )
       }
     >
@@ -425,7 +451,15 @@ function RouteLine({ ok, pending, reduce, delay }: { ok: boolean; pending?: bool
 
 function Row({ icon, children, action }: { icon: React.ReactNode; children: React.ReactNode; action?: React.ReactNode }) {
   return (
-    <li className="flex items-start gap-2.5 px-1 py-1 text-[13px] leading-snug text-vb-silver">
+    <li
+      // Кнопка занимает всю высоту строки: две строки с кнопками подряд
+      // разведены зазором, иначе кнопки слипаются.
+      data-action={action ? "" : undefined}
+      className={cn(
+        "flex items-start gap-2.5 px-1 py-1 text-[13px] leading-snug text-vb-silver",
+        action && "[[data-action]+&]:mt-1.5",
+      )}
+    >
       <span className="mt-px shrink-0">{icon}</span>
       <span className="min-w-0 flex-1">{children}</span>
       {action && <span className="-my-1 shrink-0 self-center">{action}</span>}

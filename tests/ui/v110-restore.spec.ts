@@ -76,6 +76,8 @@ test("отключить: подтверждение, итог по частям
     result.getByText("Сайты в браузере мастер сам не включает: в конце спросит, и «Включить» вернёт режим, выбранный в «Сайтах»"),
   ).toBeVisible();
   await expect(result.getByText("Открытие при входе мастер не включает: оно в «Настройках»")).toBeVisible();
+  // Политик браузеров не было - и про «Всегда через мост» ни слова.
+  await expect(result.getByText(/Всегда через мост/)).toHaveCount(0);
   await expect(result.getByText(/Мастер не включает сайты/)).toHaveCount(0);
   await expect(result.getByRole("button", { name: "Повторить" })).toHaveCount(0);
 
@@ -88,6 +90,15 @@ test("отключить: подтверждение, итог по частям
   await page.getByRole("tab", { name: "Настройки" }).click();
   await expect(card(page).getByRole("status").getByText("Clod Helper отключён", { exact: true })).toBeVisible();
   expect(errors).toEqual([]);
+});
+
+test("сняты политики браузеров: про «Всегда через мост» - с «если» (режим «только в выбранных» вернёт «Включить»)", async ({ page }) => {
+  await openSettings(page, "&restorebrowsers");
+  await confirmRestore(page);
+  const result = card(page).getByRole("status");
+  await expect(row(result, "Прокси в настройках браузеров")).toContainText("снято");
+  await expect(result.getByText("Если у браузеров было «Всегда через мост», включите его снова в «Приложениях»")).toBeVisible();
+  await expect(result.getByText(/мастер не возвращает/)).toHaveCount(0);
 });
 
 test("отказ в окне разрешения: честно сказано, что политика и защита остались", async ({ page }) => {

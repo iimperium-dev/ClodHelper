@@ -81,7 +81,8 @@ function inlineList(parts: RestorePart[]): string {
   на «Готово» спрашивает кнопкой «Включить», она включает режим, выбранный в
   «Сайтах» («Во всех браузерах» или только в выбранных - с теми же
   браузерами, что были до отключения). «Всегда через мост» у отдельных
-  браузеров и открытие при входе мастер не возвращает - про них отдельно.
+  браузеров и открытие при входе мастер не возвращает - про них отдельно
+  (про «Всегда через мост» - с «если»: было ли оно, отметка не помнит).
 */
 function afterOff(removed: RestorePart[], shortcuts: boolean, allRemoved: boolean): string[] {
   const out: string[] = [];
@@ -91,7 +92,7 @@ function afterOff(removed: RestorePart[], shortcuts: boolean, allRemoved: boolea
   out.push("Сайты в браузере мастер сам не включает: в конце спросит, и «Включить» вернёт режим, выбранный в «Сайтах»");
   const browsers = removed.includes("browsers");
   const login = removed.includes("autostart");
-  if (browsers) out.push("«Всегда через мост» у браузеров мастер не возвращает: это в «Приложениях»");
+  if (browsers) out.push("Если у браузеров было «Всегда через мост», включите его снова в «Приложениях»");
   if (login) out.push("Открытие при входе мастер не включает: оно в «Настройках»");
   return out;
 }

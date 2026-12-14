@@ -504,6 +504,13 @@ fn state() -> RestoreState {
 fn still_on() -> Vec<Part> {
     let settings = crate::settings::load();
     let mut on = Vec::new();
+    // «Во всех браузерах» включили в «Сайтах», пока программа отключена
+    // (режим «только в выбранных» после «Вернуть как было» остаётся, и выбор
+    // «Во всех браузерах» сразу включает системную настройку): полоса не
+    // должна говорить «ничего не меняет в системе».
+    if settings.system_pac {
+        on.push(Part::SystemPac);
+    }
     if env_on_bridge() || settings.env_paused || settings.proxy_env_ours {
         on.push(Part::Env);
     }
