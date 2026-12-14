@@ -1,5 +1,6 @@
 import { useEffect, useRef, type RefObject } from "react";
 import { motion, useReducedMotion } from "framer-motion";
+import { pauseMenuNote, type CutOff } from "../lib/pauseImpact";
 
 interface Props {
   /** null - без таймера. */
@@ -7,6 +8,8 @@ interface Props {
   onClose: () => void;
   /** Кнопка, что открыла меню: её клик меню не «мимо», а закрытие через саму кнопку. Фокус возвращается ей. */
   anchorRef: RefObject<HTMLElement | null>;
+  /** Кто без моста останется без связи (Claude, Telegram). */
+  cutOff: CutOff;
 }
 
 const ITEMS: { label: string; minutes: number | null }[] = [
@@ -21,7 +24,7 @@ const ITEMS: { label: string; minutes: number | null }[] = [
   Родитель держит position: relative и рисует меню только пока оно открыто
   (AnimatePresence снаружи даёт плавный уход).
 */
-export function PauseMenu({ onPick, onClose, anchorRef }: Props) {
+export function PauseMenu({ onPick, onClose, anchorRef, cutOff }: Props) {
   const ref = useRef<HTMLDivElement | null>(null);
   const reduced = !!useReducedMotion();
 
@@ -79,7 +82,7 @@ export function PauseMenu({ onPick, onClose, anchorRef }: Props) {
       }}
       className="absolute right-0 top-full z-40 mt-1 w-[220px] rounded-xl border border-vb-border bg-vb-surface/95 p-1 shadow-[0_12px_32px_rgba(0,0,0,0.55)] backdrop-blur-xl"
     >
-      <div className="px-2.5 pb-1 pt-1.5 text-[11px] text-vb-silver-faint">Приложения пойдут напрямую, без прокси</div>
+      <div className="px-2.5 pb-1 pt-1.5 text-[11px] leading-snug text-vb-silver-faint">{pauseMenuNote(cutOff)}</div>
       {ITEMS.map((it) => (
         <button
           key={it.label}

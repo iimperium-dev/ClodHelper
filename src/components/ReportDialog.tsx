@@ -33,6 +33,45 @@ const SLOW_AFTER_MS = 8000;
 const TEXT_MAX = 2000;
 const TEXT_WARN_AT = 1600;
 
+/**
+ * Отчёт текстом - переслать самому (Telegram, почта), если отправка не прошла.
+ * Берётся тело из «Посмотреть, что уйдёт»: адреса и пароли уже вырезаны.
+ * Служебный номер отчёта не нужен: по нему ничего не найти. null - тело не
+ * разобрать: лучше ничего, чем текст без очистки.
+ */
+function reportAsText(preview: string): string | null {
+  let b: { v?: unknown; os?: unknown; text?: unknown; diag?: unknown; contact?: unknown };
+  try {
+    b = JSON.parse(preview);
+  } catch {
+    return null;
+  }
+  if (!b || typeof b.text !== "string") return null;
+  const os = b.os === "windows" ? "Windows" : b.os === "macos" ? "macOS" : typeof b.os === "string" ? b.os : "";
+  const head = ["Clod Helper", typeof b.v === "string" ? b.v : ""].filter(Boolean).join(" ");
+  return [
+    os ? `${head}, ${os}` : head,
+    "",
+    "Что случилось:",
+    b.text,
+    ...(typeof b.contact === "string" && b.contact ? ["", `Как связаться: ${b.contact}`] : []),
+    ...(typeof b.diag === "string" && b.diag ? ["", "Состояние программы:", b.diag] : []),
+  ].join("\n");
+}
+
+/**
+ * Текст для «Скопировать отчёт», подготовленный заранее. value: undefined -
+ * ещё готовится, null - не вышло. key - что было в полях, когда готовили.
+ */
+interface CopyPrep {
+  key: string;
+  promise: Promise<string | null>;
+  value?: string | null;
+}
+
+/** Поля правят после ошибки: текст готовим заново, когда человек перестанет печатать. */
+const COPY_PREP_DEBOUNCE_MS = 300;
+
 const FIELD =
   "w-full rounded-lg border border-vb-border bg-vb-bg px-3 py-2 text-[13px] text-vb-fg placeholder:text-vb-silver-faint " +
   "focus-visible:border-vb-emerald/60 focus-visible:outline-none disabled:opacity-60";
@@ -53,6 +92,10 @@ export function ReportDialog({ open, onClose, returnFocusTo, initialText }: Prop
   const [preview, setPreview] = useState<string | null>(null);
   const [previewBusy, setPreviewBusy] = useState(false);
   const [slow, setSlow] = useState(false);
+  // «Скопировать отчёт» после ошибки отправки.
+  const [copied, setCopied] = useState<null | "done" | "fail">(null);
+  const copiedTimer = useRef(0);
+  const copyPrep = useRef<CopyPrep | null>(null);
   const nonce = useRef("");
   const sending = useRef(false);
   const backdropDown = useRef(false);
@@ -70,6 +113,8 @@ export function ReportDialog({ open, onClose, returnFocusTo, initialText }: Prop
       setError("");
       setPreview(null);
       setSlow(false);
+      setCopied(null);
+      copyPrep.current = null;
       nonce.current = makeNonce();
       sending.current = false;
       const t = window.setTimeout(() => textRef.current?.focus(), 60);
@@ -84,7 +129,11 @@ export function ReportDialog({ open, onClose, returnFocusTo, initialText }: Prop
 
   useEffect(() => {
     if (phase === "done") doneRef.current?.focus();
-    if (phase === "error") dialogRef.current?.querySelector<HTMLElement>("[data-retry]")?.focus();
+    // Лимит на сегодня: «Повторить» нет - фокус на «Скопировать отчёт».
+    if (phase === "error") {
+      const box = dialogRef.current;
+      (box?.querySelector<HTMLElement>("[data-retry]") ?? box?.querySelector<HTMLElement>("[data-copy]"))?.focus();
+    }
   }, [phase]);
 
   useEffect(() => {
@@ -131,6 +180,82 @@ export function ReportDialog({ open, onClose, returnFocusTo, initialText }: Prop
       setSlow(false);
       sending.current = false;
     }
+  };
+
+  useEffect(() => () => window.clearTimeout(copiedTimer.current), []);
+
+  /**
+   * Текст для «Скопировать отчёт» по тому, что сейчас в полях. Уже готовый
+   * для тех же полей - он и есть (не вышло - пробуем заново).
+   */
+  const prepareCopy = (t: string, c: string): CopyPrep => {
+    const body = t.trim();
+    const who = c.trim() || null;
+    const key = JSON.stringify([body, who]);
+    const old = copyPrep.current;
+    if (old && old.key === key && old.value !== null) return old;
+    const prep: CopyPrep = {
+      key,
+      promise: telemetryReportPreview(body, who, nonce.current).then(reportAsText, () => null),
+    };
+    void prep.promise.then((v) => {
+      prep.value = v;
+    });
+    copyPrep.current = prep;
+    return prep;
+  };
+
+  // Отправка не прошла - текст для копирования готовим сразу, не дожидаясь
+  // щелчка: WebKit (macOS) пускает в буфер обмена только прямо в обработчике
+  // щелчка, а после ожидания ответа программы уже нет.
+  useEffect(() => {
+    if (phase !== "error") return;
+    const t = window.setTimeout(() => prepareCopy(text, contact), copyPrep.current ? COPY_PREP_DEBOUNCE_MS : 0);
+    return () => window.clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase, text, contact]);
+
+  /** Отправить не вышло: очищенный отчёт - в буфер обмена, переслать самому. */
+  const copyReport = () => {
+    window.clearTimeout(copiedTimer.current);
+    const session = nonce.current;
+    const finish = (ok: boolean) => {
+      // Окно закрыли и открыли заново - это уже не про него.
+      if (nonce.current !== session) return;
+      setCopied(ok ? "done" : "fail");
+      copiedTimer.current = window.setTimeout(() => setCopied(null), ok ? 2000 : 4000);
+    };
+    let write: Promise<void>;
+    try {
+      const prep = prepareCopy(text, contact);
+      if (typeof prep.value === "string") {
+        // Готово заранее: пишем прямо в щелчке.
+        write = navigator.clipboard.writeText(prep.value);
+      } else if (typeof ClipboardItem !== "undefined" && typeof navigator.clipboard.write === "function") {
+        // Ещё готовится: в буфер уходит обещание текста, но сама запись - в
+        // щелчке. Так WebKit её пропускает, Chromium тоже умеет.
+        const blob = prep.promise.then((v) => {
+          if (v === null) throw new Error("отчёт не подготовлен");
+          return new Blob([v], { type: "text/plain" });
+        });
+        // Отказ и так придёт через write; без этого он ещё и «необработанный».
+        blob.catch(() => {});
+        write = navigator.clipboard.write([new ClipboardItem({ "text/plain": blob })]);
+      } else {
+        write = prep.promise.then((v) => {
+          if (v === null) throw new Error("отчёт не подготовлен");
+          return navigator.clipboard.writeText(v);
+        });
+      }
+    } catch {
+      // Буфера обмена нет совсем.
+      finish(false);
+      return;
+    }
+    write.then(
+      () => finish(true),
+      () => finish(false),
+    );
   };
 
   const togglePreview = async () => {
@@ -258,9 +383,24 @@ export function ReportDialog({ open, onClose, returnFocusTo, initialText }: Prop
                   </pre>
                 )}
                 {phase === "error" && (
-                  <p role="alert" className="mt-3 text-[12px] leading-snug text-vb-loss">
-                    {error}
-                  </p>
+                  <>
+                    <p role="alert" className="mt-3 text-[12px] leading-snug text-vb-loss">
+                      {error}
+                    </p>
+                    {/* Запасной путь: отчёт текстом, чтобы прислать его самому (Telegram, почта). */}
+                    <button
+                      type="button"
+                      data-copy
+                      onClick={copyReport}
+                      className="mt-1.5 inline-flex items-center gap-1.5 self-start rounded text-[12px] text-vb-silver-dim underline decoration-vb-border-strong underline-offset-2 transition-colors hover:text-vb-silver disabled:opacity-60"
+                    >
+                      {copied === "done" && <Check className="h-3.5 w-3.5 text-vb-emerald" strokeWidth={3} aria-hidden />}
+                      {copied === "done" ? "Скопировано" : copied === "fail" ? "Не получилось скопировать" : "Скопировать отчёт"}
+                    </button>
+                    <span role="status" className="sr-only">
+                      {copied === "done" ? "Отчёт скопирован" : copied === "fail" ? "Не получилось скопировать отчёт" : ""}
+                    </span>
+                  </>
                 )}
                 {locked && slow && (
                   <p className="mt-3 text-[12px] leading-snug text-vb-silver-faint">

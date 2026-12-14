@@ -24,7 +24,7 @@
   (плашка про отчёты; ?newinstall - без «С этой версии»); window.__noticeSeen() - флаг privacy_notice_seen.
   ?statsoff - ответ уже был; ?privacyfail - privacy_get падает, пока window.__privacyFailOff не true.
   ?reportlimit (429) и ?reportbusy (503) - ошибка отправки; ?reportslow - отправка 9 секунд; __reportNonces.
-  ?reportfail - отправка отчёта падает; window.__privacy(), __reports, __uiErrors - для тестов.
+  ?reportfail - отправка отчёта падает; ?previewslow - telemetry_report_preview отвечает за 800 мс (обычно за 20 мс: как настоящий вызов, уже не в том же щелчке); window.__privacy(), __reports, __uiErrors - для тестов.
   ?idle - через мост ничего не включено (строка «Через прокси сейчас ничего не идёт» на Обзоре);
   ?idle&noclaude - то же, и Claude Desktop не установлен; «Включить Claude Desktop» убирает строку.
   ?claudedirect - Claude Desktop открыт без прокси («Открыть» предлагает перезапуск); ?relaunchfail - перезапуск не вышел.
@@ -87,6 +87,11 @@
   running=false и таймер, по истечении стенд сам включает мост и шлёт событие bridge-pause;
   window.__pauseFinish() - время паузы вышло прямо сейчас (для тестов); window.__bridgeUpQuiet() - мост поднят без события; window.__pauseCalls - аргументы bridge_pause;
   ?nopause - команд паузы нет (старая программа), «Остановить» откатывается на shim_stop; ?pauseover=1 - с ?paused: мост не поднимется сам (срок вышел).
+  Кто без моста без связи (подписи паузы): по умолчанию политика Claude стоит и защита от утечек закрывает Claude;
+  ?guard=off - защиты нет, ?guard=tg - только Telegram, ?guard=all - Claude и Telegram; ?nopolicy - политика Claude не настроена;
+  ?guard=leaky - защита Claude стоит, но живая проверка видит, что она не держит (verified=false);
+  Telegram по умолчанию идёт через мост (telegram_status: via_bridge 4, при стоящем мосте 0), ?tg=other и ?tg=blocked - не через мост;
+  ?cutfail - claude_proxy_status и leak_guard_status падают (подписи прежние); window.__cutCalls - вызовы этих двух команд.
   «Проверка по шагам» («Claude не работает?» на «Обзоре», «Найти причину» в «Настройках»):
   ?nonet - нет выхода в интернет (internet_check), ?claudeblock - сайт Claude через прокси не открывается (при ?ru он тоже отказывает, как в жизни)
   (claude_reach); вместе с ними работают ?ru (прокси в России), ?down=all, ?cause=..., ?vpn=wg, ?paused=15.
@@ -225,8 +230,14 @@
     sota: { active: false, name: null, sota: true },
   };
   let layout = null;
-  let leak = params.get("tg") === "blocked"
+  let leak = params.get("tg") === "blocked" || params.get("guard") === "all"
     ? { enabled: true, services: "claude,telegram", auto_restore: true, verified: true }
+    : params.get("guard") === "off"
+    ? { enabled: false, services: "", auto_restore: false, verified: null }
+    : params.get("guard") === "tg"
+    ? { enabled: true, services: "telegram", auto_restore: true, verified: null }
+    : params.get("guard") === "leaky"
+    ? { enabled: true, services: "claude", auto_restore: true, verified: false }
     : { enabled: true, services: "claude", auto_restore: true, verified: true };
   // «Сайты»: список сайтов, браузеры и системная автонастройка прокси.
   const SITES = {
@@ -323,11 +334,17 @@
       { id: "custom-1", running: true, via_bridge: 0, direct: 9, proxy_extension: { id: "foxy", name: "FoxyProxy" } },
     ],
     apps_icons: BROWSERS_DEMO ? BROWSERS_DEMO.exe : APP_ICONS,
-    claude_proxy_status: {
-      policy: { configured: true, managed: true, conflict: null, proxy_url: "http://127.0.0.1:8890", pac_configured: false, notice: null, auto_restore: true },
-      bridge_ready: true, bridge_error: null, network_enforced: false,
-    },
-    telegram_status: { supported: true, app_path: "/Applications/Telegram.app", running: true, socks_ready: true, via_bridge: 4, direct: 0 },
+    claude_proxy_status: params.has("nopolicy")
+      ? {
+          policy: { configured: false, managed: false, conflict: null, proxy_url: null, pac_configured: false, notice: null, auto_restore: false },
+          bridge_ready: true, bridge_error: null, network_enforced: false,
+        }
+      : {
+          policy: { configured: true, managed: true, conflict: null, proxy_url: "http://127.0.0.1:8890", pac_configured: false, notice: null, auto_restore: true },
+          bridge_ready: true, bridge_error: null, network_enforced: false,
+        },
+    // ?tg=other и ?tg=blocked - Telegram не идёт через мост (как в apps_traffic).
+    telegram_status: { supported: true, app_path: "/Applications/Telegram.app", running: true, socks_ready: true, via_bridge: ["other", "blocked"].includes(params.get("tg")) ? 0 : 4, direct: 0 },
     // ?down=1 - один прокси пула не отвечает, ?down=2 - два, ?down=all - все.
     proxies_get: params.has("down")
       ? ["http://u:p@185.68.187.138:8000", "socks5://u:p@93.1.2.3:1080", "http://u:p@193.8.114.42:8080"]
@@ -517,6 +534,11 @@
       if (cmd === "claude_reach" && params.has("reachcmdfail")) throw "unknown command: claude_reach";
       if (cmd === "proxies_ping" && params.has("pingfail")) throw "unknown command: proxies_ping";
       if (cmd === "shim_start" && params.has("startfail")) { await wait(100); throw "os error 5: access denied (secret detail)"; }
+      // ?cutfail - статусы политики Claude и защиты от утечек не читаются; window.__cutCalls - сколько раз их спросили.
+      if (cmd === "claude_proxy_status" || cmd === "leak_guard_status") {
+        (window.__cutCalls ||= []).push(cmd);
+        if (params.has("cutfail")) throw "Политика Claude: нет доступа";
+      }
       // Остановка и запуск моста: остановка идёт заметное время (кнопка со спиннером).
       if (cmd === "shim_stop") { window.__stops = (window.__stops || 0) + 1; await wait(700); R.shim_status = { ...R.shim_status, running: false }; return 0; }
       if (cmd === "shim_start") {
@@ -649,7 +671,8 @@
       if (cmd === "leak_guard_status") return { ...leak, stale: R.leak_stale || "" };
       // Как бэкенд: статус Telegram знает, закрыт ли ему прямой выход.
       const tgGuarded = () => leak.enabled && leak.services.split(",").includes("telegram");
-      if (cmd === "telegram_status") return { ...structuredClone(R.telegram_status), guarded: tgGuarded() };
+      // Мост стоит - через него соединений нет.
+      if (cmd === "telegram_status") return { ...structuredClone(R.telegram_status), ...(R.shim_status.running ? {} : { via_bridge: 0 }), guarded: tgGuarded() };
       // «Подключить»: окно прокси в Telegram, ожидание подключения через мост,
       // и только потом защита от утечек.
       if (cmd === "telegram_setup") {
@@ -1009,6 +1032,7 @@
         return null;
       }
       if (cmd === "telemetry_report_preview") {
+        await wait(params.has("previewslow") ? 800 : 20);
         return JSON.stringify({ v: "0.9.1", os: win ? "windows" : "macos", nonce: args.nonce, text: args.text, diag: "Версия: 0.9.1\nПрокси: <proxy>", ...(args.contact ? { contact: args.contact } : {}) }, null, 2);
       }
       if (cmd === "privacy_set") {

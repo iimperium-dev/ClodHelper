@@ -143,7 +143,8 @@ export function Sidebar({ view, onNavigate }: Props) {
       : paused && !loading
         ? pauseAt !== null
           ? pauseResumePhrase(pauseAt, pause.now, true)
-          : "приложения напрямую"
+          : // Не «приложения напрямую»: Claude и Telegram без моста бывают без связи (подробно - на «Обзоре»).
+            "пока не включите"
         : null);
 
   return (
