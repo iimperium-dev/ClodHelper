@@ -16,12 +16,15 @@ const OWN_PROXY_GUIDE = "https://clodhelper.com/proxy/";
 /**
  * Что было в поле по «Дальше». Вернулись с установки («Другой прокси») с тем
  * же адресом - в поле снова исходная строка: без схемы SOCKS5 определится
- * заново, запасные из списка на месте.
+ * заново, запасные из списка и выбор «Поменять местами» на месте.
  */
-let lastSubmit: { url: string; input: string; useBackups: boolean } | null = null;
+let lastSubmit: { url: string; input: string; useBackups: boolean; swapped: boolean } | null = null;
 
 interface Props {
   initialUrl: string | null;
+  /** Вернулись кнопкой «Другой прокси» в том же проходе мастера: прежняя строка в поле.
+      Мастер открыт заново («Включить снова», купленный прокси) - строка не восстанавливается. */
+  restore?: boolean;
   /** backups - остальные прокси из вставленного списка: в пул запасными после установки. */
   onNext: (url: string, backups: string[]) => void;
   /** «Сначала очистка»: открыть программу на «Инструментах» без прокси. */
@@ -47,10 +50,10 @@ const fade = {
   Enter в поле = «Дальше». Ссылки «Нет прокси?» и «Сначала очистка» - тихо
   в подвале слева, чтобы не спорить с полем ввода.
 */
-export function StepProxy({ initialUrl, onNext, onSkipToTools }: Props) {
-  const [restored] = useState(() => (initialUrl && lastSubmit?.url === initialUrl ? lastSubmit : null));
+export function StepProxy({ initialUrl, restore = false, onNext, onSkipToTools }: Props) {
+  const [restored] = useState(() => (restore && initialUrl && lastSubmit?.url === initialUrl ? lastSubmit : null));
   const [input, setInput] = useState(restored?.input ?? initialUrl ?? "");
-  const [swapped, setSwapped] = useState(false);
+  const [swapped, setSwapped] = useState(restored?.swapped ?? false);
 
   // Ключ из магазина: вместо разбора - окно покупки, прокси вернётся в поле.
   const shopKey = useMemo(() => shopKeyFrom(input), [input]);
@@ -135,7 +138,7 @@ export function StepProxy({ initialUrl, onNext, onSkipToTools }: Props) {
     }
     const socks = q?.socksUrl;
     const url = socks ?? p.url;
-    lastSubmit = { url, input, useBackups: useBackupsNow.current };
+    lastSubmit = { url, input, useBackups: useBackupsNow.current, swapped };
     onNext(url, useBackupsNow.current ? backupUrls(p, rest, !!socks) : []);
   };
   const hasInput = !!input.trim();

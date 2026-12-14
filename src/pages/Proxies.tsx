@@ -552,7 +552,7 @@ export function Proxies() {
                 Для <span className="font-mono">{hostOnly(replacing)}</span>. Вставьте строку прокси от продавца целиком.
                 Имя, резервы и закреплённые программы останутся.
               </p>
-              <ProxyInputField input={replaceInput} autoFocus onEnter={() => void handleReplace()} />
+              <ProxyInputField input={replaceInput} autoFocus replace onEnter={() => void handleReplace()} />
               <div className="mt-4 flex items-center justify-end gap-2">
                 <Button
                   variant="ghost"

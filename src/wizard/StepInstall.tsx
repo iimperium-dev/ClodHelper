@@ -13,7 +13,8 @@ import { isMac } from "../lib/platform";
 interface Props {
   proxyUrl: string;
   onBack: () => void;
-  onDone: (result: WizardInstallResult) => void;
+  /** Установка прошла. Промис - шаг занят (и «Другой прокси» недоступна), пока он не закончится. */
+  onDone: (result: WizardInstallResult) => Promise<void> | void;
 }
 
 const PHASES: { id: string; label: string }[] = [
@@ -86,7 +87,10 @@ export function StepInstall({ proxyUrl, onBack, onDone }: Props) {
     setStates({});
     setRunning(true);
     try {
-      onDone(await wizardInstall(proxyUrl));
+      const result = await wizardInstall(proxyUrl);
+      // Пока программа дописывает запасные и решает, какой шаг следующий,
+      // шаг занят: иначе «Другой прокси» перебил бы переход.
+      await onDone(result);
     } catch (e) {
       setError(String(e));
     } finally {

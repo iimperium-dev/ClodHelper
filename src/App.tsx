@@ -229,6 +229,16 @@ function App() {
   const [wizProxyUrl, setWizProxyUrl] = useState<string | null>(null);
   // Остальные прокси из вставленного в мастер списка: в пул после установки.
   const [wizBackups, setWizBackups] = useState<string[]>([]);
+  // Какие запасные дописал прошлый проход мастера: после «Другой прокси»
+  // лишние из них уходят из пула. Мастер закончили или открыли заново - забыто.
+  const wizAdded = useRef<string[]>([]);
+  // Шаг «Прокси» открыт кнопкой «Другой прокси»: в поле прежняя строка.
+  const [wizBack, setWizBack] = useState(false);
+  const toWizProxy = useCallback((back: boolean) => {
+    if (!back) wizAdded.current = [];
+    setWizBack(back);
+    setStep("proxy");
+  }, []);
   const [wizResult, setWizResult] = useState<WizardInstallResult | null>(null);
   // Claude Desktop и Codex: чего нет - шаг «Приложения» предложит поставить.
   // Проверяется при входе в мастер (сколько шагов в шапке) и ещё раз после
@@ -292,12 +302,12 @@ function App() {
         .then((s) => {
           setWizProxyUrl(s?.proxy_url ?? null);
           setWizFill((n) => n + 1);
-          setStep("proxy");
+          toWizProxy(false);
           showView("wizard");
         });
     window.addEventListener(REWIZARD_EVENT, onRewizard);
     return () => window.removeEventListener(REWIZARD_EVENT, onRewizard);
-  }, [showView]);
+  }, [showView, toWizProxy]);
 
   // «Показано» ставится, только когда человек правда мог это увидеть: окно
   // видимо и в фокусе (не --tray и не тихий перезапуск после установки),
@@ -349,6 +359,12 @@ function App() {
     setWizResult((r) => (r ? { ...r, claude, claude_running: running, claude_error: error ?? null } : r));
   }, []);
   const toWizDone = useCallback(() => setStep("done"), []);
+  // Каждый уход с шага установки - новый счёт: запоздалый переход после
+  // прежней установки шаг уже не перебьёт.
+  const wizRun = useRef(0);
+  useEffect(() => {
+    if (step !== "install") wizRun.current += 1;
+  }, [step]);
 
   useEffect(() => {
     if (view !== "wizard") return;
@@ -423,7 +439,7 @@ function App() {
         closeShop();
         setWizProxyUrl(url);
         setWizFill((n) => n + 1);
-        setStep("proxy");
+        toWizProxy(false);
         showView("wizard");
       }}
       onOpenProxies={
@@ -480,6 +496,7 @@ function App() {
                   <StepProxy
                     key={wizFill}
                     initialUrl={wizProxyUrl}
+                    restore={wizBack}
                     onSkipToTools={() => {
                       // Мастер открыт из отключённой программы: прокси есть,
                       // сверху остаётся полоса «отключён», а не «прокси нет».
@@ -497,15 +514,21 @@ function App() {
                 {step === "install" && wizProxyUrl && (
                   <StepInstall
                     proxyUrl={wizProxyUrl}
-                    onBack={() => setStep("proxy")}
+                    onBack={() => toWizProxy(true)}
                     onDone={(r) => {
                       setWizResult(r);
+                      const run = wizRun.current;
                       // Запасные - до следующего шага: мост перезапускается с новым списком.
-                      void addBackups(wizBackups)
+                      // Шаг установки ждёт всю цепочку (промис), «Другой прокси» до её конца недоступна.
+                      return addBackups(wizBackups, wizAdded.current)
+                        .then((added) => {
+                          wizAdded.current = added;
+                        })
                         .catch(() => {})
                         .then(() => wizardApps())
                         .catch(() => wizApps)
                         .then((now) => {
+                          if (wizRun.current !== run) return;
                           if (now) setWizApps(now);
                           setStep(now && (!now.claude || !now.codex) ? "apps" : "done");
                         });
@@ -519,13 +542,15 @@ function App() {
                   <StepDone
                     result={wizResult}
                     proxyUrl={wizProxyUrl}
-                    onBack={() => setStep("proxy")}
+                    onBack={() => toWizProxy(true)}
                     privacy={wizPrivacy}
                     onPrivacy={(key, on) => {
                       setWizPrivacy((p) => ({ ...p, [key]: on }));
                       void privacySet(key, on).catch(() => {});
                     }}
                     onFinish={(to) => {
+                      wizAdded.current = [];
+                      setWizBack(false);
                       markWizard();
                       setNoProxy(false);
                       setOfferAuto(false);
@@ -557,7 +582,7 @@ function App() {
               <Button
                 size="sm"
                 onClick={() => {
-                  setStep("proxy");
+                  toWizProxy(false);
                   showView("wizard");
                 }}
               >

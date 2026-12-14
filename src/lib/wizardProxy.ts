@@ -117,15 +117,23 @@ export function withBackups(pool: string[], backups: string[]): string[] {
  * Мастер поставил основной прокси - запасные дописываются в пул (мост
  * перезапускается с новым списком). Пул не прочитался - ничего не трогаем.
  * Не вышло - запись в журнал интерфейса: мастер из-за этого не встаёт.
+ *
+ * prev - что дописал прошлый проход мастера (до «Другой прокси»): чего нет в
+ * новом списке, уходит из пула. Основной ([0]) не трогаем никогда. Ответ -
+ * запасные мастера в пуле после записи: их передать следующему проходу.
  */
-export async function addBackups(backups: string[]): Promise<void> {
-  if (!backups.length) return;
+export async function addBackups(backups: string[], prev: string[] = []): Promise<string[]> {
+  if (!backups.length && !prev.length) return [];
+  const same = (a: string) => (b: string) => hostPortOf(a) === hostPortOf(b);
   try {
     const pool = await proxiesGet();
-    if (!pool.length) return;
-    const next = withBackups(pool, backups);
-    if (next.length > pool.length) await proxiesSet(next);
+    if (!pool.length) return prev;
+    const base = pool.filter((u, i) => i === 0 || !prev.some(same(u)) || backups.some(same(u)));
+    const next = withBackups(base, backups);
+    if (next.length !== pool.length || next.some((u, i) => u !== pool[i])) await proxiesSet(next);
+    return next.filter((u, i) => i > 0 && backups.some(same(u)) && (prev.some(same(u)) || !pool.some(same(u))));
   } catch (e) {
     void invoke("ui_log", { level: "warn", message: `мастер: запасные прокси не добавились: ${String(e)}` }).catch(() => {});
+    return prev;
   }
 }

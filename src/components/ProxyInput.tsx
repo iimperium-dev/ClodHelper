@@ -51,10 +51,13 @@ export function ProxyInputField({
   onEnter,
   compact,
   shopKeys,
+  replace,
 }: {
   input: ProxyInputState;
   /** Узнавать ключ из магазина (пул: да, резервы: нет). */
   shopKeys?: boolean;
+  /** Форма замены: вставили список - берётся первый, остальные не нужны. */
+  replace?: boolean;
   autoFocus?: boolean;
   onEnter?: () => void;
   /** Внутри строки прокси - поменьше. */
@@ -225,9 +228,11 @@ export function ProxyInputField({
                 </div>
                 {input.more > 0 && (
                   <p className="mt-2 text-[12px] text-vb-silver-dim">
-                    {input.more === 1
-                      ? "Из двух прокси добавлю первый, второй вставьте отдельно"
-                      : `Из списка добавлю первый, остальные ${input.more} вставьте по одному`}
+                    {replace
+                      ? "Возьму первый из списка"
+                      : input.more === 1
+                        ? "Из двух прокси добавлю первый, второй вставьте отдельно"
+                        : `Из списка добавлю первый, остальные ${input.more} вставьте по одному`}
                   </p>
                 )}
               </>
