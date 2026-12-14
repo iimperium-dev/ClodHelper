@@ -178,6 +178,19 @@
   отключена, но задача осталась (полоса «не всё снято»); ?restorebrowsers - сняты и политики браузеров.
   Ярлыки «<приложение> (proxy)» на стенде есть всегда.
   window.__restoreRuns - вызовы restore_run. Запуск моста (shim_start, мастер) снимает отметку.
+  Программы из магазина Windows (1.1.0f): с ?platform=win поиск «Своя программа» находит WhatsApp (спросит
+  разрешение Windows; находится и по «вацап», «ватсап», «вотсап»), Калькулятор (тихая строка «пока нельзя»)
+  и Slack (магазинная программа на Electron, добавляется сразу). Без ?platform=win (Mac) WhatsApp находится
+  тихой строкой «На Mac эту программу пока нельзя пустить через прокси». WhatsApp, добавленный поиском, -
+  строка «Нужно разрешение Windows» с «Разрешить» (apps_store_route_apply, окно прав - 0,6 с), он открыт
+  без прокси, поэтому после разрешения строка спрашивает «Перезапустить WhatsApp?».
+  ?wa=ask|ready|direct|closed|conflict|forbidden (с ?platform=win) - WhatsApp уже в списке (custom-2):
+  ждёт разрешения и открыт напрямую / настроен и идёт через мост / настроен, но открыт до настройки
+  («Открыт без прокси» и «Перезапустить» с вопросом) / настроен и закрыт / чужая настройка Windows /
+  первый прокси не пускает WhatsApp (403 PROXY_TARGET_FORBIDDEN): «Выбрать другой» открывает настройки.
+  ?storeforbidden - так же не пускает первый прокси у WhatsApp, добавленного поиском. ?storefail - отказ в
+  окне прав («Разрешение не дано»); ?storehold - окно прав ждёт window.__storeRelease(). window.__storeApplied - вызовы apps_store_route_apply,
+  window.__storeAdded - AppID, добавленные поиском.
   Используется тестами tests/ui (Playwright).
 -->
 <script>
@@ -281,7 +294,12 @@
   if (appsMode === "claude") { chooseOnly(["claude-desktop"]); dropOwn(); }
   if (params.has("fresh")) { chooseOnly([]); dropOwn(); }
   // Как apps::statuses: встроенной строки без программы в интерфейсе нет (и у Claude Desktop тоже).
-  const shownApps = (list) => list.filter((a) => a.installed || !a.builtin);
+  // Строка программы из магазина: «не пускает» считается по нынешнему прокси группы, как в программе.
+  const storeNow = (a) =>
+    a.store && a.store.group
+      ? { ...a, store: { ...a.store, forbidden: a.store.state !== "conflict" && a.store.blocked.includes(R.proxy_assignments_get[a.store.group] ?? 0) } }
+      : a;
+  const shownApps = (list) => list.filter((a) => a.installed || !a.builtin).map(storeNow);
   window.__mockApps = apps; // тест может дописать приложение и прислать tauri://focus
   const health = {
     status: "ok", version: "1.8.0", uptime_sec: 28000, listen: "127.0.0.1:8889", mode: "smart",
@@ -334,6 +352,36 @@
       .filter((a) => a.location && !(params.has("noicon") && a.id === "antigravity"))
       .map((a) => [a.location, ICO(...(APP_ICO[a.id] || ["#8aa0b4", "#4a5a6a"]))]),
   );
+  // Программы из магазина Windows: что находит поиск (как store_apps::items), с Mac - честная тихая строка.
+  const WA_AUMID = "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App";
+  const WA_ALIASES = ["вацап", "ватсап", "вотсап", "ватцап"];
+  const STORE_FOUND = win
+    ? [
+        { name: "WhatsApp", path: WA_AUMID, store: "ask", icon: ICO("#8ef0a8", "#1fa855"), aliases: WA_ALIASES },
+        { name: "Калькулятор", path: "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", store: "no", why: "container", icon: ICO("#a9b4c0", "#4a5563") },
+        { name: "Slack", path: "91750D7E.Slack_8she8kybcnzg4!Slack", store: "ok", icon: ICO("#f6c77a", "#6b2f7f") },
+      ]
+    : [{ name: "WhatsApp", path: "/Applications/WhatsApp.app", store: "no", why: "mac", icon: ICO("#8ef0a8", "#1fa855"), aliases: WA_ALIASES }];
+  const STORE_ROUTE = {
+    [WA_AUMID]: { route: "webview", calls_direct: true, group: "whatsapp", exe: "WhatsApp.Root.exe" },
+    "91750D7E.Slack_8she8kybcnzg4!Slack": { route: "exe", calls_direct: false, exe: "slack.exe" },
+  };
+  for (const f of STORE_FOUND) APP_ICONS[f.path] = f.icon;
+  const storeRow = (over) => ({ route: "webview", state: "needs_apply", calls_direct: true, group: "whatsapp", blocked: [], forbidden: false, ...over });
+  const waMode = win ? params.get("wa") : null;
+  const WA_BLOCKED = params.has("storeforbidden") || waMode === "forbidden" ? [0] : [];
+  if (waMode) {
+    const state = waMode === "ask" ? "needs_apply" : waMode === "conflict" ? "conflict" : "ready";
+    apps.push(app("custom-2", "WhatsApp", "msix", false, WA_AUMID, {
+      process_names: ["WhatsApp.Root.exe"],
+      store: storeRow({ state, blocked: WA_BLOCKED, ...(waMode === "conflict" ? { conflict: "foreign" } : {}) }),
+    }));
+  }
+  // Как store_apps::next_custom_id: наибольший номер + 1 (убранные не дают повторов).
+  const nextCustomId = () =>
+    `custom-${Math.max(0, ...apps.map((a) => Number(/^custom-(\d+)$/.exec(a.id)?.[1] ?? 0))) + 1}`;
+  window.__storeApplied = [];
+  window.__storeAdded = [];
   // ?cause - почему не работает второй прокси (строки - как у proxies_ping и моста).
   // stall - соединение замирает (итог полной проверки, программа его помнит); denied - прокси
   // отказал в доступе (403): не оплачен или доступ по IP.
@@ -529,6 +577,13 @@
   }
   // ?pin2 - Claude закреплён за вторым прокси (с ?cause=... - причина на шаге прокси «Проверки по шагам»).
   if (params.has("pin2")) R.proxy_assignments_get = { anthropic: 1 };
+  // ?wa=... - соединения WhatsApp: открыт напрямую (до настройки, чужая настройка), через мост, закрыт.
+  if (waMode) {
+    const t = { id: "custom-2", running: waMode !== "closed", via_bridge: 0, direct: 0, proxy_extension: null };
+    if (waMode === "ask" || waMode === "direct" || waMode === "conflict") t.direct = 7;
+    if (waMode === "ready") t.via_bridge = 5;
+    R.apps_traffic.push(t);
+  }
   // ?auto - Claude ни за чем не закреплён: идёт через основной («Авто»).
   if (params.has("auto")) R.proxy_assignments_get = {};
   // ?rupin - Claude закреплён за вторым прокси, и именно он в России (первый - не в России).
@@ -1047,12 +1102,47 @@
       if (cmd === "apps_search") {
         const q = String(args.query).toLowerCase();
         const back = apps.filter((a) => a.hidden && a.name.toLowerCase().includes(q)).map((a) => ({ name: a.name, path: a.location }));
-        return [...back, ...R.apps_search.filter((f) => f.name.toLowerCase().includes(q))];
+        // Программы из магазина: по имени и по русским названиям (от 3 букв), как store_apps::alias_needles.
+        const alias = (f) => q.length >= 3 && (f.aliases || []).some((a) => a.startsWith(q) || q.startsWith(a));
+        const store = STORE_FOUND.filter((f) => f.name.toLowerCase().includes(q) || alias(f)).map(({ aliases, ...f }) => f);
+        return [...back, ...R.apps_search.filter((f) => f.name.toLowerCase().includes(q)), ...store];
+      }
+      // Программа из магазина ведёт окно через прокси: одно окно прав Windows.
+      // ?storefail - отказ в окне прав.
+      if (cmd === "apps_store_route_apply") {
+        window.__storeApplied.push(args.id);
+        // ?storehold - окно прав «открыто», пока тест не позовёт window.__storeRelease().
+        if (params.has("storehold")) await new Promise((r) => (window.__storeRelease = r));
+        else await wait(params.has("still") ? 300 : 600);
+        const a = apps.find((x) => x.id === args.id);
+        if (!a || !a.store) throw "Нет такой программы";
+        if (a.store.state === "conflict") throw "Другая программа уже задала настройки для таких приложений. Прокси не включится";
+        if (params.has("storefail")) throw "Разрешение не дано";
+        a.store.state = "ready";
+        return structuredClone(shownApps(apps));
       }
       if (cmd === "apps_add_custom") {
+        // Программа из магазина (AppID): строка msix со своим способом. «Пока нельзя» - отказ.
+        const found = STORE_FOUND.find((f) => f.path === args.exePath);
+        if (found && found.store === "no") {
+          throw found.why === "mac" ? "На Mac эту программу пока нельзя пустить через прокси" : "Эту программу пока нельзя пустить через прокси";
+        }
+        if (found && !apps.some((x) => x.location === found.path)) {
+          window.__storeAdded.push(found.path);
+          const route = STORE_ROUTE[found.path];
+          const id = nextCustomId();
+          const webview = route.route === "webview";
+          apps.push(app(id, found.name, "msix", false, found.path, {
+            process_names: [route.exe],
+            store: storeRow({ route: route.route, calls_direct: route.calls_direct, group: route.group, state: webview ? "needs_apply" : "ready", blocked: route.group ? WA_BLOCKED : [] }),
+          }));
+          // WhatsApp открыт - напрямую, пока Windows не разрешила настройку.
+          if (webview) R.apps_traffic.push({ id, running: !params.has("noapps"), via_bridge: 0, direct: 7, proxy_extension: null });
+          return structuredClone(shownApps(apps));
+        }
         const a = apps.find((x) => x.hidden && x.location === args.exePath);
         if (a) Object.assign(a, a.builtin && a.id !== "claude-desktop" && a.id !== "telegram" ? { hidden: false, enabled: true } : { hidden: false });
-        else apps.push(app(`custom-${apps.length + 1}`, args.name, "custom", false, args.exePath));
+        else apps.push(app(nextCustomId(), args.name, "custom", false, args.exePath));
         return structuredClone(shownApps(apps));
       }
       // Инструменты → очистка Claude и архив чатов.
@@ -1116,6 +1206,8 @@
         await new Promise((r) => setTimeout(r, params.has("relaunchslow") ? 1000 : params.has("still") ? 60 : 700));
         (window.__relaunched ||= []).push(args.id);
         if (params.has("relaunchfail")) throw "Claude Desktop не закрылся - закройте его и нажмите «Открыть»";
+        const sa = apps.find((x) => x.id === args.id);
+        if (sa?.store?.route === "webview" && sa.store.state !== "ready") throw `Нужно разрешение Windows: нажмите «Разрешить» в строке ${sa.name}`;
         if (args.id === "claude-desktop") window.__claudeRelaunched = true;
         // Перезапущена через мост: соединения идут через него, напрямую - ни одного.
         R.apps_traffic = R.apps_traffic.map((t) => (t.id === args.id ? { ...t, running: true, via_bridge: Math.max(t.via_bridge, 3), direct: 0, other_proxy: null } : t));
