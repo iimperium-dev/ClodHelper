@@ -250,6 +250,75 @@
     8%, 20% { opacity: 1; }
   }
 
+  /* Бесконечные декоративные петли - только CSS на transform и opacity:
+     их ведёт компоновщик без главного потока, а со снятием элемента они
+     исчезают. У framer-motion петля с repeat: Infinity после снятия
+     элемента оставалась крутиться вхолостую.
+     Ритм прежний. Масштаб - ease-in-out на каждой половине цикла.
+     Прозрачность раньше шла одной кривой ease-in-out на весь цикл (так
+     framer отдаёт её браузеру), поэтому здесь две половины этой кривой:
+     cubic-bezier(0.42, 0, 0.71, 0.5) и cubic-bezier(0.29, 0.5, 0.58, 1). */
+
+  /* Дыхание орба статуса (StatusOrb): кольцо расходится и гаснет за 3,2 с. */
+  .orb-breathe {
+    animation:
+      orb-breathe-scale 3.2s ease-in-out infinite,
+      orb-breathe-fade 3.2s infinite;
+  }
+  @keyframes orb-breathe-scale {
+    0%, 100% { transform: scale(1); }
+    50% { transform: scale(1.28); }
+  }
+  @keyframes orb-breathe-fade {
+    0% { opacity: 0.7; animation-timing-function: cubic-bezier(0.42, 0, 0.71, 0.5); }
+    50% { opacity: 0; animation-timing-function: cubic-bezier(0.29, 0.5, 0.58, 1); }
+    100% { opacity: 0.7; }
+  }
+  /* Пульс орба, пока статус загружается. */
+  .orb-loading {
+    animation: orb-loading 1.4s infinite;
+  }
+  @keyframes orb-loading {
+    0% { opacity: 0.3; animation-timing-function: cubic-bezier(0.42, 0, 0.71, 0.5); }
+    50% { opacity: 0.9; animation-timing-function: cubic-bezier(0.29, 0.5, 0.58, 1); }
+    100% { opacity: 0.3; }
+  }
+
+  /* Окно обновления (UpdateDialog): волны от логотипа, вторая с задержкой
+     1,1 с (до старта стоит на первом кадре), и свечение за кольцом. */
+  .update-wave {
+    animation: update-wave 2.2s ease-out infinite both;
+  }
+  @keyframes update-wave {
+    from { opacity: 0.6; transform: scale(1); }
+    to { opacity: 0; transform: scale(1.55); }
+  }
+  .update-glow {
+    animation:
+      update-glow-scale 2.4s ease-in-out infinite,
+      update-glow-fade 2.4s infinite;
+  }
+  @keyframes update-glow-scale {
+    0%, 100% { transform: scale(0.95); }
+    50% { transform: scale(1.05); }
+  }
+  @keyframes update-glow-fade {
+    0% { opacity: 0.5; animation-timing-function: cubic-bezier(0.42, 0, 0.71, 0.5); }
+    50% { opacity: 1; animation-timing-function: cubic-bezier(0.29, 0.5, 0.58, 1); }
+    100% { opacity: 0.5; }
+  }
+  /* «Уменьшить движение»: волн нет, свечение ровное. */
+  @media (prefers-reduced-motion: reduce) {
+    .update-wave {
+      animation: none;
+      opacity: 0;
+    }
+    .update-glow {
+      animation: none;
+      opacity: 0.75;
+    }
+  }
+
   /* Строка приложения, к которой перешли с другого экрана: мягкая подсветка ~1.5 с. */
   .app-flash {
     animation: app-flash 1.5s ease-out both;

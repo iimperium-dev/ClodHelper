@@ -1,4 +1,4 @@
-import { motion, useReducedMotion } from "framer-motion";
+import { useReducedMotion } from "framer-motion";
 import { cn } from "../lib/cn";
 import { useUiActive } from "../lib/uiLive";
 
@@ -61,21 +61,19 @@ export function StatusOrb({ state, pulse, size = 14, className }: Props) {
         className={cn("absolute inset-0 rounded-full border", ring)}
         aria-hidden
       />
-      {/* Дыхание - только для активного состояния */}
+      {/* Дыхание - только для активного состояния. Петли на CSS (index.css):
+          бесконечная анимация framer-motion после снятия орба продолжала
+          крутиться без элемента, и каждая потеря фокуса добавляла ещё одну. */}
       {state === "ok" && !still && (
-        <motion.span
-          className="absolute inset-0 rounded-full border border-vb-emerald/25"
-          animate={{ scale: [1, 1.28, 1], opacity: [0.7, 0, 0.7] }}
-          transition={{ duration: 3.2, repeat: Infinity, ease: "easeInOut" }}
+        <span
+          className="orb-breathe deco-loop absolute inset-0 rounded-full border border-vb-emerald/25"
           aria-hidden
         />
       )}
       {/* Пульс загрузки */}
       {state === "loading" && !still && (
-        <motion.span
-          className="absolute inset-0 rounded-full border border-vb-border-strong"
-          animate={{ opacity: [0.3, 0.9, 0.3] }}
-          transition={{ duration: 1.4, repeat: Infinity, ease: "easeInOut" }}
+        <span
+          className="orb-loading deco-loop absolute inset-0 rounded-full border border-vb-border-strong"
           aria-hidden
         />
       )}
