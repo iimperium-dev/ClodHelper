@@ -333,6 +333,10 @@ export function StatusProvider({ children }: { children: ReactNode }) {
       refresh после действия) не должен перезатирать более свежее состояние -
       иначе UI на 5с «откатывается» и sparkline рисует ложные всплески. */
   const gen = useRef(0);
+  /** Поколение полного refresh: автозапуск, переменные и версии читает только
+      он. Интервальный тик их не читает - и не должен отменять их ответ (иначе
+      после мастера «Мост не запустится сам» висело бы до следующего полного). */
+  const fullGen = useRef(0);
 
   /** Повторный замер, если какой-то прокси не ответил: короткий сбой у
       провайдера не должен висеть красным «нет связи» до следующего круга. */
@@ -531,13 +535,15 @@ export function StatusProvider({ children }: { children: ReactNode }) {
   const refresh = useCallback(async (full = true) => {
     const g = ++gen.current;
     const fresh = () => gen.current === g;
+    const fg = full ? ++fullGen.current : fullGen.current;
+    const freshFull = () => fullGen.current === fg;
     const t = tick.current++;
     const slow: Promise<unknown>[] = full
       ? [
-          bridgeTaskStatus().then((v) => fresh() && setTask(v)).catch(() => {}),
-          globalProxyEnv().then((v) => fresh() && setEnv(v)).catch(() => {}),
-          bridgeExeLegacy().then((v) => fresh() && setExeLegacy(v)).catch(() => {}),
-          bridgeVersions().then((v) => fresh() && setVersions(v)).catch(() => {}),
+          bridgeTaskStatus().then((v) => freshFull() && setTask(v)).catch(() => {}),
+          globalProxyEnv().then((v) => freshFull() && setEnv(v)).catch(() => {}),
+          bridgeExeLegacy().then((v) => freshFull() && setExeLegacy(v)).catch(() => {}),
+          bridgeVersions().then((v) => freshFull() && setVersions(v)).catch(() => {}),
           // Сразу, не дожидаясь моста: при показе скрытого окна (трей-попап)
           // «работает / остановлен» иначе висел бы прежним, пока идёт опрос.
           shimStatus().then((v) => fresh() && setStatus(v)).catch(() => {}),

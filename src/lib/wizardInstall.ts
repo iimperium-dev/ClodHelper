@@ -4,8 +4,9 @@
   выбранного и переход на «Готово» её ждут. Отдельным файлом, а не в шаге:
   App.tsx запускает установку, не загружая сам шаг.
 */
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { shimTest, wizardInstall } from "./api";
+import { useStatus } from "./status";
 import type { ShimTestResult, WizardInstallResult } from "./types";
 
 export type WizardInstall =
@@ -91,4 +92,18 @@ export function useWizardInstall(): WizardInstaller {
   }, []);
 
   return { state, start, wait, retest, reset };
+}
+
+/**
+ * Установка закончилась (done - её итог): общий статус окна перечитать целиком.
+ * Автозапуск моста, переменные прокси и версии он читает только при открытии
+ * окна, а мастер их как раз поставил. Без этого «Обзор» после мастера писал
+ * «Мост не запустится сам после перезагрузки», хотя задача уже стоит.
+ * Только внутри StatusProvider (шаги мастера).
+ */
+export function useRefreshWhenInstalled(done: unknown) {
+  const { refresh } = useStatus();
+  useEffect(() => {
+    if (done) void refresh();
+  }, [done, refresh]);
 }

@@ -13,6 +13,7 @@ import { WizardFooter, WizardTitle } from "../components/WizardShell";
 import { TrayLegend, TrayPicture, TrayPinControl, useTrayPin } from "./TrayHint";
 import { WizardReport } from "./WizardReport";
 import { useFailureCause } from "./failureCause";
+import { useRefreshWhenInstalled } from "../lib/wizardInstall";
 import { BROWSER_ID, type Outcome } from "../lib/wizardChoices";
 import type { AppView, PrivacyKey, ProxyCheckResult, ReachResult, ShimTestResult, WizardInstallResult } from "../lib/types";
 import { isMac, osName } from "../lib/platform";
@@ -47,6 +48,8 @@ export const NOTHING_ON = "Ничего не включено. Включить 
   отчёты, статистика). Окна 700x580 и 600x520 - без прокрутки.
 */
 export function StepDone({ result, outcomes, proxyUrl, privacy, onPrivacy, onFinish, onBack }: Props) {
+  // Мост и его автозапуск только что поставлены: «Обзор» после «Готово» - со свежим статусом.
+  useRefreshWhenInstalled(result);
   const [test, setTest] = useState<ShimTestResult>(result.test);
   const [rechecking, setRechecking] = useState(false);
   // Каждая проверка заново ищет причину и заново спрашивает сайт Claude.
