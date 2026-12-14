@@ -150,8 +150,29 @@ mod tests {
         // Отказ Планировщика уже объяснён (другой пользователь или антивирус) - не переписываем.
         let owner = "Windows не дала включить автозапуск моста: не хватает прав. Так бывает, если задачу раньше создал другой пользователь или её блокирует антивирус.";
         assert_eq!(task_error_text(owner), owner);
+        // Тот же отказ после самовосстановления задачи - внутри «Не удалось запустить мост: ...».
+        let healed = task_error_text(&format!("Не удалось запустить мост: {owner}; мост не запускается"));
+        assert_eq!(healed, owner);
         let raw = task_error_text("write C:\\Users\\u\\settings.json.tmp: The device is not ready. (os error 21)");
         assert!(raw.starts_with("Мост не запустился") && !raw.contains("os error"), "{raw}");
+    }
+
+    /// Причины из Планировщика (tasks::exit_hint) точнее общего «Повторите»:
+    /// Smart App Control, антивирус, политика - каждой свой совет.
+    #[test]
+    fn task_exit_hints_keep_their_reason() {
+        let sac = task_error_text(
+            "Не удалось запустить мост: новая задача запущена, но процесс моста не появился; итог задачи 0x800711C7 - Windows не пускает мост: его заблокировал Smart App Control или политика организации",
+        );
+        assert!(sac.starts_with("Windows не пускает мост") && sac.contains("Smart App Control"), "{sac}");
+        assert!(!sac.contains("0x"), "{sac}");
+        let policy = task_error_text("Не удалось запустить мост: задача запущена; мост не запускается: итог задачи 0x800704EC - запуск запрещён политикой");
+        assert_eq!(policy, sac);
+        let av = task_error_text("Не удалось запустить мост: задача запущена, но процесс моста не появился; итог задачи 0x800700E1 - файл заблокирован антивирусом");
+        assert!(av.starts_with("Антивирус") && !av.contains("0x"), "{av}");
+        // Нет прав - тоже со словом «антивирус»: мастер покажет «Безопасность Windows».
+        let rights = task_error_text("Не удалось запустить мост: что-то; не хватает прав на папку");
+        assert!(rights.contains("не хватает прав") && rights.contains("антивирус"), "{rights}");
     }
 
     #[test]
@@ -159,7 +180,13 @@ mod tests {
         assert!(claude_error_text("Мост Claude не отвечает на порту 8890").starts_with("Мост ещё не запустился"));
         let policy = "Claude Desktop уже настроен на другой прокси. Clod Helper эту настройку не трогает.";
         assert_eq!(claude_error_text(policy), policy);
-        assert!(claude_error_text("Не удалось обновить мост: os error 32").starts_with("Не получилось подключить Claude Desktop"));
+        // Мост запущен, но не подтвердил режим - это не «ещё не запустился».
+        let mode = claude_error_text("Мост Claude не подтвердил режим без прямых соединений. Обновите мост и проверьте HTTP-прокси.");
+        assert!(!mode.contains("не запустился"), "{mode}");
+        let other = claude_error_text("Не удалось обновить мост: os error 32");
+        assert_eq!(other, mode);
+        // Совет «Подключите в «Приложениях»» уже есть в строке над причиной.
+        assert!(!other.contains("os error") && !other.contains("«Приложениях»"), "{other}");
     }
 
     /// Браузер: чужой прокси или сценарий в системе мастер не заменяет.
@@ -175,6 +202,25 @@ mod tests {
         let corp = ProxyConf { flags: 1 | 4, pac_url: Some("http://corp/wpad.dat".into()), ..Default::default() };
         assert!(browser_plan(&corp, false).unwrap_err().contains("«Сайтах»"));
         assert!(browser_plan(&clean, true).is_err(), "режим «только в выбранных» не трогаем");
+    }
+
+    /// macOS: своя настройка у любой сетевой службы - по выводу networksetup.
+    #[test]
+    fn mac_service_with_own_proxy_is_foreign() {
+        let off = "Enabled: No\nServer: \nPort: 0\nAuthenticated Proxy Enabled: 0\n";
+        let no_pac = "URL: (null)\nEnabled: No\n";
+        assert!(!mac_service_foreign(no_pac, &[off, off, off]));
+        let corp_pac = "URL: http://corp.example/wpad.dat\nEnabled: Yes\n";
+        assert!(mac_service_foreign(corp_pac, &[off, off, off]));
+        // Сценарий записан, но выключен - не в счёт.
+        assert!(!mac_service_foreign("URL: http://corp.example/wpad.dat\nEnabled: No\n", &[off, off, off]));
+        let ours = format!("URL: {}?v=1\nEnabled: Yes\n", crate::system_pac::PAC_BASE);
+        assert!(!mac_service_foreign(&ours, &[off, off, off]));
+        let web = "Enabled: Yes\nServer: 10.0.0.1\nPort: 3128\nAuthenticated Proxy Enabled: 0\n";
+        assert!(mac_service_foreign(no_pac, &[off, web, off]));
+        // «Authenticated Proxy Enabled: 1» - не включённый прокси.
+        let auth_only = "Enabled: No\nServer: 10.0.0.1\nPort: 3128\nAuthenticated Proxy Enabled: 1\n";
+        assert!(!mac_service_foreign(no_pac, &[auth_only, off, off]));
     }
 }
 
@@ -198,16 +244,17 @@ pub(crate) async fn connect_claude(app: &AppHandle) -> Result<(), String> {
 
 /// Причина отказа подключения Claude Desktop для итога мастера. Тексты
 /// политики (чужой прокси, отказ в окне прав) уже для человека и называют
-/// Claude Desktop. Проверки моста пишут о портах и режимах, прочие ошибки
-/// (обновление моста, реестр) - технические: человеку важнее, что делать.
+/// Claude Desktop. Мост только что перезапущен и может ещё подниматься;
+/// прочие ошибки (режим моста, обновление моста, реестр) - технические.
+/// Совет «Подключите в «Приложениях»» уже стоит в строке над причиной.
 fn claude_error_text(e: &str) -> String {
-    if e.starts_with("Мост Claude") {
-        return "Мост ещё не запустился. Подключите Claude Desktop через минуту в «Приложениях».".into();
+    if e.starts_with("Мост Claude не отвечает") {
+        return "Мост ещё не запустился. Попробуйте через минуту.".into();
     }
     if e.contains("Claude Desktop") {
         return e.to_string();
     }
-    "Не получилось подключить Claude Desktop. Подключите его позже в «Приложениях».".into()
+    "Подключение не удалось. Если повторится, сообщите о проблеме.".into()
 }
 
 /// Понятная причина, по которой не установился файл моста. Сырой текст -
@@ -248,21 +295,38 @@ fn install_error_text(code: Option<i32>, kind: std::io::ErrorKind) -> String {
 
 /// Мост не встал в автозапуск или не запустился: понятный текст. Готовые
 /// тексты (автозапуск, служба Планировщика, антивирус, «файл в карантине»)
-/// идут как есть, коды системы - только в журнал.
+/// идут как есть, даже внутри «Не удалось запустить мост: ...» после
+/// самовосстановления задачи. Причины из Планировщика (tasks::exit_hint:
+/// Smart App Control, антивирус, нет прав) - своим советом. Коды системы -
+/// только в журнал.
 fn task_error_text(raw: &str) -> String {
     tracing::warn!("мастер: автозапуск и запуск моста: {raw}");
-    let human = ["Windows не дала включить автозапуск моста", "Служба «Планировщик заданий»", "Антивирус", "Не найден "];
-    if human.iter().any(|p| raw.starts_with(p)) {
+    if raw.starts_with("Антивирус") || raw.starts_with("Не найден ") {
         return raw.to_string();
     }
+    for p in ["Windows не дала включить автозапуск моста", "Служба «Планировщик заданий»"] {
+        if let Some(i) = raw.find(p) {
+            // Хвост после «; » - подробности для журнала (итог задачи, запуск напрямую).
+            return raw[i..].split("; ").next().unwrap_or(&raw[i..]).to_string();
+        }
+    }
     let low = raw.to_lowercase();
-    let denied = ["os error 5)", "os error 13)", "access is denied", "отказано в доступе", "нет доступа", "0x80070005"]
-        .iter()
-        .any(|m| low.contains(m));
-    if denied {
+    let has = |marks: &[&str]| marks.iter().any(|m| low.contains(m));
+    if has(&["smart app control", "политика организации", "запрещён политикой"]) {
+        return concat!(
+            "Windows не пускает мост: его заблокировал Smart App Control или политика организации. ",
+            "Настройка - в «Безопасности Windows», раздел «Управление приложениями и браузером». ",
+            "На рабочем компьютере спросите администратора."
+        )
+        .into();
+    }
+    if has(&["os error 5)", "os error 13)", "access is denied", "отказано в доступе", "нет доступа", "не хватает прав", "0x80070005"]) {
         return format!(
             "{OS_NAME} не дала запустить мост: не хватает прав. Часто так делает антивирус: проверьте его журнал, разрешите Clod Helper и нажмите «Повторить»."
         );
+    }
+    if has(&["антивирус", "карантин"]) {
+        return "Антивирус не даёт запустить мост. Проверьте его журнал, разрешите Clod Helper и нажмите «Повторить».".into();
     }
     "Мост не запустился. Нажмите «Повторить». Не поможет - перезагрузите компьютер или сообщите о проблеме.".into()
 }
@@ -407,11 +471,63 @@ fn browser_plan(conf: &crate::system_pac::ProxyConf, selected_only: bool) -> Res
         return Err("Браузеры настроены раньше в «Сайтах», мастер их не трогал.");
     }
     if conf.foreign().is_some() {
-        return Err(
-            "В системе уже есть другой прокси, браузер оставлен как есть. Включить можно в «Сайтах».",
-        );
+        return Err(BROWSER_FOREIGN);
     }
     Ok(())
+}
+
+/// В системе чужой прокси или сценарий - браузер мастер не трогает.
+const BROWSER_FOREIGN: &str = "В системе уже есть другой прокси, браузер оставлен как есть. Включить можно в «Сайтах».";
+
+/// Значение строки «Ключ: значение» из вывода `networksetup -get...`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn networksetup_field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    text.lines().find_map(|l| l.trim().strip_prefix(key)?.strip_prefix(':').map(str::trim))
+}
+
+/// macOS: своя настройка прокси у одной сетевой службы по выводу
+/// `networksetup -getautoproxyurl` и `-getwebproxy`/`-getsecurewebproxy`/
+/// `-getsocksfirewallproxy`. Наш PAC - не в счёт.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn mac_service_foreign(autoproxy: &str, manual: &[&str]) -> bool {
+    let on = |t: &str| networksetup_field(t, "Enabled").is_some_and(|v| v.eq_ignore_ascii_case("yes") || v == "1");
+    let pac = networksetup_field(autoproxy, "URL").filter(|u| !u.is_empty() && *u != "(null)");
+    if on(autoproxy) && pac.is_some_and(|u| !u.starts_with(crate::system_pac::PAC_BASE)) {
+        return true;
+    }
+    manual.iter().any(|t| on(t) && networksetup_field(t, "Server").is_some_and(|s| !s.is_empty()))
+}
+
+/// macOS: system_pac::read видит только основную сеть, а включение пишет во
+/// все включённые (Wi-Fi, Ethernet, службы VPN). Чужой прокси или сценарий
+/// у любой из них затёрся бы, а при выключении вернулась бы только настройка
+/// основной сети. Поэтому мастер смотрит каждую службу.
+#[cfg(target_os = "macos")]
+fn mac_any_service_foreign() -> Result<bool, String> {
+    let run = |args: &[&str]| -> Result<String, String> {
+        let out = std::process::Command::new("/usr/sbin/networksetup")
+            .args(args)
+            .output()
+            .map_err(|e| format!("networksetup: {e}"))?;
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        // networksetup пишет ошибки в stdout и всё равно выходит с 0.
+        if !out.status.success() || text.contains("** Error") {
+            return Err(format!("networksetup {}: {}", args.join(" "), text.trim()));
+        }
+        Ok(text)
+    };
+    // Первая строка - пояснение, службы со «*» выключены (в них не пишем).
+    let list = run(&["-listallnetworkservices"])?;
+    for svc in list.lines().skip(1).filter(|l| !l.trim().is_empty() && !l.starts_with('*')) {
+        let pac = run(&["-getautoproxyurl", svc])?;
+        let web = run(&["-getwebproxy", svc])?;
+        let secure = run(&["-getsecurewebproxy", svc])?;
+        let socks = run(&["-getsocksfirewallproxy", svc])?;
+        if mac_service_foreign(&pac, &[&web, &secure, &socks]) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Включить «Во всех браузерах» для мастера: ("ok" | "skip" | "err", причина).
@@ -427,6 +543,17 @@ fn connect_browser() -> (&'static str, Option<String>) {
     };
     if let Err(why) = browser_plan(&conf, settings::load().sites_scope_selected) {
         return ("skip", Some(why.into()));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        match mac_any_service_foreign() {
+            Ok(false) => {}
+            Ok(true) => return ("skip", Some(BROWSER_FOREIGN.into())),
+            Err(e) => {
+                tracing::warn!("мастер: настройки прокси сетей macOS не читаются: {e}");
+                return ("skip", Some(BROWSER_LATER.into()));
+            }
+        }
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
     while !crate::tasks::sites_listener_up() {

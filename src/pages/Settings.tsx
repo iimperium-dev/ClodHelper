@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
-import { ChevronRight, Loader2, MessageSquareWarning, Stethoscope } from "lucide-react";
+import { ChevronRight, Loader2, MessageSquareWarning, ShieldAlert, Stethoscope } from "lucide-react";
 import { getVersion } from "@tauri-apps/api/app";
 import { Toggle } from "../components/Toggle";
 import { PrivacyCard } from "../components/PrivacyCard";
@@ -10,7 +10,7 @@ import { Button } from "../components/Button";
 import { UpdateBanner } from "../components/UpdateBanner";
 import { SettingsTransfer } from "../components/SettingsTransfer";
 import { useStatus } from "../lib/status";
-import { autostartGet, autostartSet, bridgeTaskRegister, openLoginItems } from "../lib/api";
+import { autostartGet, autostartSet, bridgeTaskRegister, openLoginItems, openWindowsSecurity } from "../lib/api";
 import { fadeInUp, staggerContainer } from "../lib/motion";
 import { isMac } from "../lib/platform";
 import { cn } from "../lib/cn";
@@ -156,6 +156,13 @@ export function Settings() {
               <p role="alert" className="mt-2 text-[12px] leading-snug text-vb-loss">
                 {taskError}
               </p>
+            )}
+            {/* Планировщику мешает антивирус: сразу в «Безопасность Windows», как в мастере. */}
+            {!isMac && taskError && /антивирус|карантин|журнал защиты/i.test(taskError) && (
+              <Button size="sm" variant="secondary" className="mt-2" onClick={() => void openWindowsSecurity().catch(() => {})}>
+                <ShieldAlert className="h-3.5 w-3.5" aria-hidden />
+                Безопасность Windows
+              </Button>
             )}
           </div>
         </div>

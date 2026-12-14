@@ -60,7 +60,7 @@ export function StepDone({ result, proxyUrl, privacy, onPrivacy, onFinish, onBac
   const geo = useExitGeo(ok ? (proxyUrl ?? null) : null);
   // Мост работает, а сайт Claude через прокси не открывается: в России -
   // понятная причина, иначе - ответ проверки.
-  const reachBad = ok && reach !== null && !reach.ok;
+  const reachBad = ok && reach !== null && reach !== "unknown" && !reach.ok;
   const reachText = reachBad
     ? geo?.country_code?.toUpperCase() === "RU"
       ? causeOf({ url: proxyUrl ?? "", host: "", state: "ok" }, { inRussia: true, canAddSpare: false }).text
@@ -111,7 +111,7 @@ export function StepDone({ result, proxyUrl, privacy, onPrivacy, onFinish, onBac
             {ok ? (test.external_ip ?? "выход через прокси") : "нет ответа"}
           </span>
         </span>
-        {ok && (
+        {ok && reach !== "unknown" && (
           <>
             <RouteLine ok={reach?.ok ?? false} pending={reach === null} reduce={!!reduce} delay={0} />
             <ReachNode reach={reach} />
@@ -126,7 +126,8 @@ export function StepDone({ result, proxyUrl, privacy, onPrivacy, onFinish, onBac
         </Row>
         <Row icon={<Globe className={cn("h-4 w-4", result.env_on ? "text-vb-emerald" : "text-vb-warn")} aria-hidden />}>
           {result.env_on
-            ? "Новые окна терминала и VS Code идут через мост, открытые нужно перезапустить"
+            ? // VS Code и его терминалы помнят старое окружение, пока не закрыть его целиком.
+              "Новые окна терминала идут через мост. VS Code закройте целиком и откройте снова"
             : "Терминал пока идёт напрямую. Включить его можно в «Приложениях», в настройках Claude Desktop (шестерёнка)"}
           <BrowserLine result={result} />
         </Row>
@@ -153,7 +154,13 @@ export function StepDone({ result, proxyUrl, privacy, onPrivacy, onFinish, onBac
               <WizardReport text={reportText.trim()} />
             </>
           ) : (
-            <TrayPinControl pin={tray.pin} run={tray.run} msg={tray.msg} onGone={() => finishRef.current?.focus()} />
+            <>
+              <TrayPinControl pin={tray.pin} run={tray.run} msg={tray.msg} onGone={() => finishRef.current?.focus()} />
+              {/* «Почти готово» из-за Claude Desktop: причину тоже можно отправить. */}
+              {claudeErr && (
+                <WizardReport text={`Мастер: Claude Desktop не подключился. ${result.claude_error ?? ""}`.trim()} />
+              )}
+            </>
           )
         }
       >
@@ -209,17 +216,17 @@ function useFailureCause(failed: boolean, proxyUrl: string | null, testError: st
   return failed ? cause : undefined;
 }
 
-/** Открывается ли сайт Claude через мост. null - ещё проверяем. */
+/** Открывается ли сайт Claude через мост. null - ещё проверяем, "unknown" - проверить не вышло. */
 function useClaudeReach(enabled: boolean, attempt: number) {
-  const [reach, setReach] = useState<ReachResult | null>(null);
+  const [reach, setReach] = useState<ReachResult | "unknown" | null>(null);
   useEffect(() => {
     if (!enabled) return;
     let alive = true;
     setReach(null);
-    // Команды нет или она упала - не пугаем: просто не показываем узел.
+    // Команды нет или она упала - не пугаем и не выдумываем успех: просто не показываем узел.
     void claudeReach()
       .then((r) => alive && setReach(r))
-      .catch(() => alive && setReach({ ok: true, ms: null, error: null }));
+      .catch(() => alive && setReach("unknown"));
     return () => {
       alive = false;
     };

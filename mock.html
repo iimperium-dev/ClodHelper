@@ -15,7 +15,8 @@
   проверка через мост не прошла, как в жизни: установка доходит до «Готово»,
   proxies_ping видит первый прокси выключенным, &wizfail=auth - с отказом в
   пароле (407); window.__wizHeal = true - «Проверить снова» пройдёт; ?wizfail=denied -
-  установка падает на запуске моста (антивирус, кнопка «Безопасность Windows»);
+  установка падает на запуске моста (антивирус, кнопка «Безопасность Windows»), ?wizfail=sac -
+  мост не пускает Smart App Control;
   ?wizbrowser=foreign|err - браузер не подключён: в системе чужой прокси или
   включить не вышло; ?wizslow - фазы идут медленно, ?wizhold - после
   всех фаз шаг ждёт window.__wizRelease(), чтобы тест успел прочитать строки).
@@ -57,7 +58,8 @@
   программы); ?live=same - один и тот же снимок; ?livems=1000 - другой период.
   window.__healthEvents - сколько событий отправлено. ?slowboot - settings_get отвечает 1,5 с
   (заставка «Проверяю…» при запуске).
-  ?notask - задача автозапуска моста пропала (?taskfail - «Исправить» падает); ?checkfail - проверка
+  ?notask - задача автозапуска моста пропала (?taskfail - «Исправить» падает, ?taskfail=denied - отказ
+  Планировщика в правах, как у бэкенда); ?checkfail - проверка
   приватности падает, связь есть; ?testfail - тест соединения не прошёл; ?removefail - «Убрать из
   списка» падает. Остановка моста идёт 0,7 с (видно спиннер).
   Трей (?view=tray): ?down=all - трей пишет «Прокси не отвечает», ?cause=auth|silent|... и ?down=1 - перебои
@@ -514,7 +516,7 @@
       }
       if (cmd === "shim_test" && params.has("wizfail") && !window.__wizHeal) {
         await wait(params.has("still") ? 50 : 600);
-        return { ok: false, error: params.get("wizfail") === "auth" ? "Прокси не принял логин или пароль" : "Мост не смог подключиться через прокси: сервер прокси не отвечает" };
+        return { ok: false, error: params.get("wizfail") === "auth" ? "Прокси не принял логин или пароль" : "Мост не смог открыть соединение через прокси" };
       }
       if (cmd === "open_windows_security") { (window.__winSecurity ||= []).push(Date.now()); return null; }
       if (cmd === "open_login_items") { (window.__loginItems ||= []).push(Date.now()); return null; }
@@ -543,6 +545,8 @@
       // ?notask - задача автозапуска моста пропала; ?taskfail - «Исправить» не вышло.
       if (cmd === "bridge_task_register") {
         await wait(params.has("still") ? 200 : 600);
+        if (params.get("taskfail") === "denied")
+          throw "Windows не дала включить автозапуск моста: не хватает прав. Так бывает, если задачу раньше создал другой пользователь или её блокирует антивирус.";
         if (params.has("taskfail")) throw "Планировщик заданий отказал: нет прав администратора";
         return (R.bridge_task_status = { registered: true, state: "Ready" });
       }
@@ -1080,6 +1084,10 @@
             window.__emit("wizard:step", "task:err");
             throw "Windows не дала запустить мост: не хватает прав. Часто так делает антивирус: проверьте его журнал, разрешите Clod Helper и нажмите «Повторить».";
           }
+          if (ph === "task" && wizfail === "sac") {
+            window.__emit("wizard:step", "task:err");
+            throw "Windows не пускает мост: его заблокировал Smart App Control или политика организации. Настройка - в «Безопасности Windows», раздел «Управление приложениями и браузером». На рабочем компьютере спросите администратора.";
+          }
           if (ph === "browser" && wizbrowser) {
             window.__emit("wizard:step", wizbrowser === "err" ? "browser:err" : "browser:skip");
             continue;
@@ -1098,7 +1106,7 @@
         if (params.has("wizhold")) await new Promise((r) => (window.__wizRelease = r));
         const claude = !wizApps.claude ? "absent" : params.has("claudeerr") ? "err" : "ok";
         const test = params.has("wizfail") && !window.__wizHeal
-          ? { ok: false, error: wizfail === "auth" ? "Прокси не принял логин или пароль" : "Мост не смог подключиться через прокси: сервер прокси не отвечает" }
+          ? { ok: false, error: wizfail === "auth" ? "Прокси не принял логин или пароль" : "Мост не смог открыть соединение через прокси" }
           : structuredClone(R.shim_test);
         return {
           test,

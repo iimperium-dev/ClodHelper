@@ -53,8 +53,8 @@ const LATER: Record<string, string> = {
   claude: "Не подключился, можно позже: «Приложения», Claude Desktop, «Подключить»",
 };
 
-/** Совет проверить антивирус: тогда рядом кнопка «Безопасность Windows». */
-const AV_HINT = /антивирус|карантин|журнал защиты/i;
+/** Совет проверить антивирус или Smart App Control: тогда рядом кнопка «Безопасность Windows». */
+const AV_HINT = /антивирус|карантин|журнал защиты|smart app control/i;
 
 type PhaseState = "pending" | "run" | "ok" | "err" | "skip";
 
@@ -231,7 +231,7 @@ export function StepInstall({ proxyUrl, onBack, onDone }: Props) {
             className="mb-3 mt-4 rounded-xl border border-vb-loss/35 bg-vb-loss/[0.06] px-4 py-3 text-[12px] leading-relaxed text-vb-loss"
           >
             <p>{error}</p>
-            {/* Антивирус не дал записать или запустить мост: сразу в его журнал. */}
+            {/* Антивирус или Smart App Control не дали записать или запустить мост: сразу в «Безопасность Windows». */}
             {!isMac && AV_HINT.test(error) && (
               <Button
                 size="sm"

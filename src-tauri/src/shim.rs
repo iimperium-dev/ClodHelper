@@ -767,9 +767,11 @@ fn test_error_text(chain: &str, timeout: bool, limit: Duration) -> String {
     if t.contains("authorization required") || t.contains("proxyauthrequired") {
         return "Прокси не принял логин или пароль".into();
     }
-    // Мост отказал на CONNECT (502): ни один прокси не открыл соединение.
+    // Отказ на CONNECT без кода (reqwest его не отдаёт): 502 моста, когда ни
+    // один прокси не открыл соединение, или ответ 5xx самого прокси, который
+    // жив, но не пускает к сайту проверки. Поэтому без «прокси не отвечает».
     if t.contains("tunnel error: unsuccessful") || t.contains("tunnelunsuccessful") {
-        return "Мост не смог подключиться через прокси: сервер прокси не отвечает".into();
+        return "Мост не смог открыть соединение через прокси".into();
     }
     // Сам мост не слушает: не запущен или его закрыл антивирус.
     if t.contains("refused") || t.contains("10061") || t.contains("os error 111") || t.contains("os error 61") {
@@ -856,7 +858,7 @@ mod tests {
         // Ни один прокси не открыл соединение - мост отвечает 502.
         let bad = fake_bridge(Some(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"));
         let r = test_via(&bad, "https://ip.test/", t).await;
-        assert!(r.error.as_deref().unwrap().starts_with("Мост не смог подключиться через прокси"), "{r:?}");
+        assert_eq!(r.error.as_deref(), Some("Мост не смог открыть соединение через прокси"), "{r:?}");
         let r = test_via(&bad, "http://ip.test/", t).await;
         assert!(r.error.as_deref().unwrap().contains("ошибкой 502"), "{r:?}");
 
