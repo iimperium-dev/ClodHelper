@@ -102,6 +102,12 @@ export function Proxies() {
   // Пришли с «Обзора» с готовым действием: заменить пароль или добавить прокси.
   const [intent] = useState(takeProxyIntent);
   const [adding, setAdding] = useState(intent?.kind === "add");
+  // Соединение через основной замирает, а мост с него не уходит: новый
+  // прокси встаёт основным, а не в конец.
+  const [addFirst, setAddFirst] = useState(intent?.kind === "add" && intent.primary === true);
+  useEffect(() => {
+    if (!adding) setAddFirst(false);
+  }, [adding]);
   const addInput = useProxyInput();
   // Замена прокси (новый логин или пароль): URL заменяемого.
   const [replacing, setReplacing] = useState<string | null>(intent?.kind === "replace" ? intent.url : null);
@@ -274,7 +280,7 @@ export function Proxies() {
       return;
     }
     // Ввод чистим только при успехе - иначе пользователь перенабирает строку.
-    if (await applyPool([...pool, parsed.url], "add")) {
+    if (await applyPool(addFirst ? [parsed.url, ...pool] : [...pool, parsed.url], "add")) {
       addInput.reset();
       setAdding(false);
     }
@@ -493,7 +499,14 @@ export function Proxies() {
             className="overflow-hidden"
           >
             <div className="surface-card mt-4 p-4">
-              <div className="mb-3 text-[13px] font-semibold text-vb-fg">Новый прокси</div>
+              <div className={addFirst ? "text-[13px] font-semibold text-vb-fg" : "mb-3 text-[13px] font-semibold text-vb-fg"}>
+                Новый прокси
+              </div>
+              {addFirst && (
+                <p className="mb-3 mt-0.5 text-[12px] text-vb-silver-faint">
+                  Станет основным: через него пойдёт всё, у чего нет своего прокси.
+                </p>
+              )}
               <ProxyInputField input={addInput} autoFocus shopKeys onEnter={() => void handleAdd()} />
 
               <div className="mt-4 flex items-center justify-end gap-2">

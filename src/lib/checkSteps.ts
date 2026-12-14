@@ -15,7 +15,7 @@ import {
   shimStatus,
   vpnStatus,
 } from "./api";
-import { causeOf, isIpOnly } from "./proxyCause";
+import { causeOf, isRefusedReason } from "./proxyCause";
 import { hostPort, loadGeoCache } from "./proxyGeo";
 import { pauseResumePhrase } from "./pause";
 import { poolOnly, proxyStatesOf, type ProxyState } from "./status";
@@ -48,7 +48,8 @@ export type StepAction =
   | { kind: "startBridge"; label: string }
   | { kind: "restartBridge"; label: string }
   | { kind: "openProxies"; label: string }
-  | { kind: "addProxy"; label: string }
+  /** primary - новый прокси встаёт основным. */
+  | { kind: "addProxy"; label: string; primary?: boolean }
   | { kind: "openApps"; label: string }
   | { kind: "connect"; label: string; desktop: boolean; env: boolean }
   | { kind: "vpnHelp"; label: string };
@@ -178,11 +179,18 @@ async function stepProxy(ctx: Ctx): Promise<Outcome> {
     // Маленький запрос прошёл, большой встал: дело в сети до сервера, а не в
     // VPN, и Claude проверять дальше незачем - через этот прокси он не откроется.
     if (carrier.stalled) {
+      // Мост с него не уходит: помогает другой основной. Claude закреплён за
+      // этим прокси - смена основного его не переведёт, совет общий.
+      const c = causeOf(carrier, {
+        canAddSpare: pool.length < 5,
+        carries: assign.anthropic === undefined && carrier === pool[0],
+        otherWorks: pool.some((p) => p !== carrier && p.state !== "down"),
+      });
       return bad(
         "Соединение замирает",
         "соединение с прокси замирает",
-        causeOf(carrier, { canAddSpare: false }).text,
-        ctx.poolCount > 1 ? open : { kind: "addProxy", label: "Добавить прокси" },
+        c.text,
+        c.action === "addPrimary" ? { kind: "addProxy", label: "Добавить прокси", primary: true } : open,
         "proxy",
       );
     }
@@ -198,8 +206,8 @@ async function stepProxy(ctx: Ctx): Promise<Outcome> {
     if (spares.length > 0 && spares.every((s) => s.state === "down")) {
       text += " Запасные прокси тоже не отвечают.";
     }
-    // Отвечает, но не пускает с этого адреса: «не отвечает» было бы неправдой.
-    if (isIpOnly(carrier)) return bad("Не пускает с вашего IP", "прокси не пускает с вашего IP", text, open, "proxy");
+    // Отвечает, но отказывает: «не отвечает» было бы неправдой.
+    if (isRefusedReason(carrier.reason)) return bad("Не пускает", "прокси не пускает", text, open, "proxy");
     return bad("Не отвечает", "прокси не отвечает", text, open, "proxy");
   }
   if (carrier.state === "down") return done("Основной не отвечает, Claude идёт через запасной");

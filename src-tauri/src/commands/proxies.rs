@@ -42,15 +42,16 @@ pub struct ProxyPing {
     /// открываются, - поэтому окно здесь верит проверке, а не мосту.
     pub stalled: bool,
     /// Ваш IP напрямую - для совета вписать его у продавца. Только когда
-    /// прокси пускает лишь с разрешённых адресов (IP_ONLY).
+    /// прокси отказал в доступе (REFUSED): у продавца бывает доступ по IP.
     pub home_ip: Option<String>,
     /// Каким путём шла проверка (для отчёта поддержки, в UI не уходит).
     #[serde(skip)]
     pub path: crate::diagnostics::CheckPath,
 }
 
-/// Прокси без логина ответил 403 или 407: пускает только с разрешённых адресов.
-pub(crate) const IP_ONLY: &str = "Прокси пускает только с разрешённого IP";
+/// Прокси ответил 403 вместо сайта: не оплачен или пускает только с
+/// разрешённых адресов (логин у прокси есть всегда: без него адрес не сохранить).
+pub(crate) const REFUSED: &str = "Прокси отказал в доступе";
 /// Через прокси проходят первые килобайты, потом данные встают.
 pub(crate) const STALL_TEXT: &str = "Соединение с сервером замирает: сеть этого хостинга ограничена";
 
@@ -67,13 +68,12 @@ fn remote_dns(url: &str) -> String {
 /// Настоящий запрос через прокси: маленький ответ 204 без TLS (быстро и
 /// дёшево по трафику). Работает - если ответил сам сайт (2xx).
 #[cfg(test)]
-async fn probe_through(url: &str, login: bool) -> Result<(), String> {
-    probe_through_path(url, login).await.0
+async fn probe_through(url: &str) -> Result<(), String> {
+    probe_through_path(url).await.0
 }
 
-/// То же и каким путём шла проверка (для отчёта поддержки). `login` - есть
-/// ли у прокси логин: без него отказ 403 или 407 значит «не тот IP».
-async fn probe_through_path(url: &str, login: bool) -> (Result<(), String>, crate::diagnostics::CheckPath) {
+/// То же и каким путём шла проверка (для отчёта поддержки).
+async fn probe_through_path(url: &str) -> (Result<(), String>, crate::diagnostics::CheckPath) {
     use crate::diagnostics::CheckPath;
     let url = remote_dns(url);
     let builder = || -> Result<reqwest::ClientBuilder, String> {
@@ -95,12 +95,12 @@ async fn probe_through_path(url: &str, login: bool) -> (Result<(), String>, crat
     // ещё раз обычным путём.
     let (b, bound) = crate::net_bypass::apply(first, &proxy_host(&url));
     let r = match client(b) {
-        Ok(c) => probe_with(c, login).await,
+        Ok(c) => probe_with(c).await,
         Err(e) => Err(e),
     };
     if bound && r.is_err() {
         let plain = match builder().and_then(client) {
-            Ok(c) => probe_with(c, login).await,
+            Ok(c) => probe_with(c).await,
             Err(e) => Err(e),
         };
         if plain.is_ok() {
@@ -133,11 +133,10 @@ const PROBE_TARGETS: &[&str] = &[
 ];
 
 /// Прокси отказал сам (код вместо ответа сайта) - причина по-русски.
-fn refusal_text(code: u16, login: bool) -> String {
+fn refusal_text(code: u16) -> String {
     match code {
-        403 | 407 if !login => IP_ONLY.into(),
         407 => "Прокси не принял логин или пароль".into(),
-        403 => "Прокси отказал в доступе (403)".into(),
+        403 => format!("{REFUSED} (403)"),
         _ => format!("Прокси ответил кодом {code} вместо ответа сайта"),
     }
 }
@@ -147,7 +146,7 @@ fn is_tunnel_refused(e: &reqwest::Error) -> bool {
     format!("{e:?}").to_lowercase().contains("tunnelunsuccessful")
 }
 
-async fn probe_with(client: reqwest::Client, login: bool) -> Result<(), String> {
+async fn probe_with(client: reqwest::Client) -> Result<(), String> {
     let mut last = String::new();
     // Отказ самого прокси (403 и т.п.): важнее, чем «не подключился» к другой цели.
     let mut refused: Option<u16> = None;
@@ -155,12 +154,12 @@ async fn probe_with(client: reqwest::Client, login: bool) -> Result<(), String> 
         match client.get(*target).send().await {
             // Цели отвечают 204: работает, только если ответил сам сайт.
             Ok(r) if r.status().is_success() => return Ok(()),
-            Ok(r) if r.status().as_u16() == 407 => return Err(refusal_text(407, login)),
+            Ok(r) if r.status().as_u16() == 407 => return Err(refusal_text(407)),
             Ok(r) if r.status().is_server_error() => last = format!("Прокси ответил ошибкой {}", r.status().as_u16()),
             Ok(r) => {
                 refused.get_or_insert(r.status().as_u16());
             }
-            Err(e) if is_bad_auth(&e) => return Err(refusal_text(407, login)),
+            Err(e) if is_bad_auth(&e) => return Err(refusal_text(407)),
             // Молчит - другие цели не помогут, а ожидание умножится. Так бывает,
             // если сервер завис, или провайдер не пропускает к нему данные.
             Err(e) if e.is_timeout() => return Err("Порт открыт, но прокси молчит: сервер завис или ваш провайдер не пропускает к нему данные".into()),
@@ -179,34 +178,51 @@ async fn probe_with(client: reqwest::Client, login: bool) -> Result<(), String> 
         }
     }
     match refused {
-        Some(code) => Err(refusal_text(code, login)),
+        Some(code) => Err(refusal_text(code)),
         None => Err(last),
     }
 }
 
 /// Ваш IP напрямую, мимо моста и прокси, - его вписывают в кабинете
-/// продавца, когда прокси пускает только с разрешённых адресов. Мимо VPN,
-/// если мост ходит так же: прокси видит именно этот адрес. Помним 10 минут -
-/// проверка пула идёт часто.
-async fn fetch_home_ip() -> Option<String> {
-    static CACHE: Mutex<Option<(String, std::time::Instant)>> = Mutex::new(None);
+/// продавца, когда доступ к прокси по IP. Путь - как у моста к прокси: мимо
+/// VPN, если мост ходит так, и той же версии IP (прокси с адресом IPv4 видит
+/// ваш IPv4, совет с IPv6 не помог бы). Узнаём только по действию человека
+/// (`fetch`): это запрос на сторонний сайт. Фоновая проверка берёт
+/// запомненный адрес, пока он свежий: сеть могла смениться.
+async fn home_ip(proxy_host: &str, fetch: bool) -> Option<String> {
+    use std::net::{IpAddr, Ipv4Addr};
+    static CACHE: Mutex<Option<(bool, String, std::time::Instant)>> = Mutex::new(None);
     const KEEP: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+    let v6 = wants_v6(proxy_host);
     let cached = CACHE.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if let Some((ip, at)) = cached {
-        if at.elapsed() < KEEP {
+    if let Some((was_v6, ip, at)) = cached {
+        if was_v6 == v6 && at.elapsed() < KEEP {
             return Some(ip);
         }
+    }
+    if !fetch {
+        return None;
     }
     #[derive(Deserialize)]
     struct Echo {
         ip: String,
     }
-    let b = reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(5));
-    let (b, _) = crate::net_bypass::apply(b, "ipleak.net");
+    let mut b = reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(5));
+    if !v6 {
+        // Только IPv4: на сети с IPv6 запрос иначе ушёл бы по нему.
+        b = b.local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    }
+    let (b, _) = crate::net_bypass::apply(b, proxy_host);
     let echo: Echo = b.build().ok()?.get("https://ipleak.net/json/").send().await.ok()?.json().await.ok()?;
-    let ip = echo.ip.trim().parse::<std::net::IpAddr>().ok()?.to_string();
-    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((ip.clone(), std::time::Instant::now()));
+    let ip = echo.ip.trim().parse::<IpAddr>().ok().filter(|ip| ip.is_ipv6() == v6)?.to_string();
+    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((v6, ip.clone(), std::time::Instant::now()));
     Some(ip)
+}
+
+/// Прокси с адресом IPv6 видит ваш IPv6, с IPv4 или именем - IPv4 (у прокси
+/// почти всегда IPv4).
+fn wants_v6(proxy_host: &str) -> bool {
+    proxy_host.trim_matches(['[', ']']).parse::<std::net::Ipv6Addr>().is_ok()
 }
 
 // ─── Соединение замирает ─────────────────────────────────────────
@@ -226,9 +242,6 @@ const STALL_ANSWER: std::time::Duration = std::time::Duration::from_secs(8);
 /// параметром, у OVH - заголовком Range. Обе загрузки разом: дошла хоть одна -
 /// соединение не замирает.
 const STALL_TARGETS: &[&str] = &["https://speed.cloudflare.com/__down?bytes=131072", "https://proof.ovh.net/files/100Mb.dat"];
-/// Замеченное замирание перепроверяем не чаще: у замирающего прокси это
-/// несколько десятков килобайт, а заработал - снимаем пометку.
-const STALL_RECHECK: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 /// Чем кончилась загрузка проверки на замирание.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -314,59 +327,40 @@ async fn stall_through(url: &str, targets: &[&str], idle: std::time::Duration) -
     stall_verdict(&flows)
 }
 
-/// Прокси, у которых замечено замирание, и когда проверяли последний раз.
-/// Обычная проверка пула (раз в 5 минут) дорогую проверку не повторяет, а
-/// берёт итог отсюда - иначе прокси через 5 минут снова стал бы «рабочим».
-static STALLED: Mutex<Vec<(String, std::time::Instant)>> = Mutex::new(Vec::new());
+/// Прокси, у которых полная проверка заметила замирание. Обычная проверка
+/// пула (в фоне) дорогую проверку не повторяет, а берёт итог отсюда - иначе
+/// прокси через 5 минут снова стал бы «рабочим». Снимает пометку только
+/// следующая полная проверка: она идёт по действию человека.
+static STALLED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// Что помним о замирании прокси.
-#[derive(Debug, PartialEq, Eq)]
-enum StallMark {
-    None,
-    Fresh,
-    /// Пора перепроверить.
-    Due,
-}
-
-fn stall_mark(url: &str) -> StallMark {
-    let list = STALLED.lock().unwrap_or_else(|e| e.into_inner());
-    match list.iter().find(|(u, _)| u == url) {
-        None => StallMark::None,
-        Some((_, at)) if at.elapsed() >= STALL_RECHECK => StallMark::Due,
-        Some(_) => StallMark::Fresh,
-    }
+fn stall_marked(url: &str) -> bool {
+    STALLED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|u| u == url)
 }
 
 fn set_stall_mark(url: &str, stalled: bool) {
     let mut list = STALLED.lock().unwrap_or_else(|e| e.into_inner());
-    list.retain(|(u, _)| u != url);
+    list.retain(|u| u != url);
     if stalled {
-        list.push((url.to_string(), std::time::Instant::now()));
+        list.push(url.to_string());
     }
 }
 
-/// Замирает ли соединение через прокси. Дорогая проверка - только по
-/// просьбе человека (`deep`) или чтобы перепроверить замеченное; иначе -
-/// что помним.
+/// Замирает ли после полной проверки: её итог, а понять не вышло (серверы
+/// замера не ответили) - что было.
+fn stall_after(marked: bool, verdict: Option<bool>) -> bool {
+    verdict.unwrap_or(marked)
+}
+
+/// Замирает ли соединение через прокси. Качаем только по просьбе человека
+/// (`deep`): это трафик. Иначе - что помним.
 async fn stall_status(url: &str, deep: bool) -> bool {
-    let mark = stall_mark(url);
-    if !deep && mark != StallMark::Due {
-        return mark == StallMark::Fresh;
+    let marked = stall_marked(url);
+    if !deep {
+        return marked;
     }
-    match stall_through(url, STALL_TARGETS, STALL_IDLE).await {
-        Some(stalled) => {
-            set_stall_mark(url, stalled);
-            stalled
-        }
-        // Понять не вышло: остаётся, что было, а перепроверка - позже.
-        None => {
-            let known = mark != StallMark::None;
-            if known {
-                set_stall_mark(url, true);
-            }
-            known
-        }
-    }
+    let stalled = stall_after(marked, stall_through(url, STALL_TARGETS, STALL_IDLE).await);
+    set_stall_mark(url, stalled);
+    stalled
 }
 
 /// Замер скорости скачивания через прокси.
@@ -657,7 +651,7 @@ mod tests {
             }
         });
         let t = std::time::Instant::now();
-        let err = probe_through(&format!("http://127.0.0.1:{port}"), false).await.unwrap_err();
+        let err = probe_through(&format!("http://127.0.0.1:{port}")).await.unwrap_err();
         assert!(err.contains("молчит"), "{err}");
         assert!(t.elapsed() < std::time::Duration::from_secs(12), "одна цель - не ждём дважды");
     }
@@ -681,37 +675,34 @@ mod tests {
     #[tokio::test]
     async fn answering_proxy_is_alive() {
         let port = proxy_answering(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
-        probe_through(&format!("http://127.0.0.1:{port}"), false).await.unwrap();
+        probe_through(&format!("http://127.0.0.1:{port}")).await.unwrap();
         let port = proxy_answering(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
-        probe_through(&format!("http://127.0.0.1:{port}"), false).await.unwrap();
+        probe_through(&format!("http://127.0.0.1:{port}")).await.unwrap();
     }
 
-    /// 403 от самого прокси - не «работает». Без логина это доступ по IP.
+    /// 403 от самого прокси - не «работает», а отказ: по нему окно узнаёт
+    /// причину и подсказывает ваш IP.
     #[tokio::test]
     async fn forbidden_proxy_is_not_alive() {
         let port = proxy_answering(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
-        let err = probe_through(&format!("http://u:p@127.0.0.1:{port}"), true).await.unwrap_err();
+        let err = probe_through(&format!("http://u:p@127.0.0.1:{port}")).await.unwrap_err();
         assert_eq!(err, "Прокси отказал в доступе (403)");
-        let err = probe_through(&format!("http://127.0.0.1:{port}"), false).await.unwrap_err();
-        assert_eq!(err, IP_ONLY);
+        assert!(err.starts_with(REFUSED));
     }
 
-    /// 407 у прокси с логином - неверный пароль; без логина - доступ по IP,
-    /// а не «возьмите новый пароль», которого нет.
+    /// 407 - неверный логин или пароль.
     #[tokio::test]
-    async fn auth_required_without_login_means_ip() {
+    async fn auth_required_is_bad_password() {
         let port = proxy_answering(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n");
-        let err = probe_through(&format!("http://u:p@127.0.0.1:{port}"), true).await.unwrap_err();
+        let err = probe_through(&format!("http://u:p@127.0.0.1:{port}")).await.unwrap_err();
         assert!(err.contains("логин или пароль"), "{err}");
-        let err = probe_through(&format!("http://127.0.0.1:{port}"), false).await.unwrap_err();
-        assert_eq!(err, IP_ONLY);
     }
 
     /// Перенаправление на свою страницу (вход, оплата) - не ответ сайта.
     #[tokio::test]
     async fn redirect_is_not_alive() {
         let port = proxy_answering(b"HTTP/1.1 302 Found\r\nLocation: http://login.example/\r\nContent-Length: 0\r\n\r\n");
-        let err = probe_through(&format!("http://u:p@127.0.0.1:{port}"), true).await.unwrap_err();
+        let err = probe_through(&format!("http://u:p@127.0.0.1:{port}")).await.unwrap_err();
         assert!(err.contains("302"), "{err}");
     }
 
@@ -732,10 +723,11 @@ mod tests {
 
     #[test]
     fn refusal_texts() {
-        assert_eq!(refusal_text(403, false), IP_ONLY);
-        assert_eq!(refusal_text(407, false), IP_ONLY);
-        assert!(refusal_text(407, true).contains("логин или пароль"));
-        assert!(!IP_ONLY.contains("логин") && !IP_ONLY.contains("407"), "окно не должно принять это за неверный пароль");
+        assert!(refusal_text(407).contains("логин или пароль"));
+        let denied = refusal_text(403);
+        assert!(denied.starts_with(REFUSED), "{denied}");
+        assert!(!denied.contains("логин") && !denied.contains("407"), "окно не должно принять это за неверный пароль");
+        assert!(refusal_text(302).contains("302"));
     }
 
     /// Как ведёт себя сервер за прокси в проверке на замирание.
@@ -833,13 +825,46 @@ mod tests {
     #[test]
     fn stall_mark_is_remembered() {
         let url = "http://u:p@203.0.113.9:8000";
-        assert_eq!(stall_mark(url), StallMark::None);
+        assert!(!stall_marked(url));
         set_stall_mark(url, true);
-        assert_eq!(stall_mark(url), StallMark::Fresh);
+        assert!(stall_marked(url));
         set_stall_mark(url, true);
-        assert_eq!(STALLED.lock().unwrap().iter().filter(|(u, _)| u == url).count(), 1);
+        assert_eq!(STALLED.lock().unwrap().iter().filter(|u| *u == url).count(), 1);
         set_stall_mark(url, false);
-        assert_eq!(stall_mark(url), StallMark::None);
+        assert!(!stall_marked(url));
+    }
+
+    /// Обычная проверка пула не качает и отдаёт, что помним (это не сеть:
+    /// пометок у адреса нет - ответ сразу, без загрузки).
+    #[tokio::test]
+    async fn background_check_does_not_download() {
+        let url = "http://u:p@203.0.113.10:8000";
+        let t = std::time::Instant::now();
+        assert!(!stall_status(url, false).await);
+        set_stall_mark(url, true);
+        assert!(stall_status(url, false).await, "помним замирание");
+        assert!(t.elapsed() < std::time::Duration::from_millis(500), "без загрузки");
+        set_stall_mark(url, false);
+    }
+
+    /// Итог полной проверки: ответ серверов замера главнее пометки, а не
+    /// понять - пометка остаётся как была.
+    #[test]
+    fn stall_after_full_check() {
+        assert!(stall_after(false, Some(true)));
+        assert!(!stall_after(true, Some(false)), "заработал - пометку снимаем");
+        assert!(stall_after(true, None), "не понять - помним замирание");
+        assert!(!stall_after(false, None), "не понять - и не было - не замирает");
+    }
+
+    /// Ваш IP - той же версии, что адрес прокси: у прокси с IPv4 совет с
+    /// IPv6 не помог бы.
+    #[test]
+    fn home_ip_family_follows_proxy() {
+        assert!(!wants_v6("203.0.113.9"));
+        assert!(!wants_v6("proxy.example.com"));
+        assert!(wants_v6("[2001:db8::1]"));
+        assert!(wants_v6("2001:db8::1"));
     }
 
     /// Живая проверка на замирание: адрес прокси - в CLOD_SPEED_URL.
@@ -1071,8 +1096,8 @@ pub async fn proxy_assignments_set(
 
 /// Проверка всего пула параллельно: TCP-пинг и маленький запрос через
 /// каждый прокси. `deep` - ещё и не замирает ли соединение (качает 128 КБ
-/// через каждый рабочий прокси): только по действию человека, в фоне -
-/// трафик.
+/// через каждый рабочий прокси) и ваш IP для прокси, отказавшего в доступе:
+/// только по действию человека, в фоне - трафик и запрос на сторонний сайт.
 #[tauri::command]
 pub async fn proxies_ping(deep: Option<bool>) -> Vec<ProxyPing> {
     let deep = deep.unwrap_or(false);
@@ -1094,8 +1119,8 @@ pub async fn proxies_ping(deep: Option<bool>) -> Vec<ProxyPing> {
         .into_iter()
         .map(|(url, backup_of)| {
             tokio::spawn(async move {
-                let (host, port, login) = match proxy::parse(&url) {
-                    Ok(c) => (c.host, c.port, !c.username.is_empty()),
+                let (host, port) = match proxy::parse(&url) {
+                    Ok(c) => (c.host, c.port),
                     Err(e) => {
                         return ProxyPing {
                             url,
@@ -1141,15 +1166,18 @@ pub async fn proxies_ping(deep: Option<bool>) -> Vec<ProxyPing> {
                     let why = "Прокси не отвечает - порт закрыт, сервер выключен или провайдер не пускает к нему";
                     (None, Some(why.to_string()), crate::diagnostics::CheckPath::Plain, false)
                 } else {
-                    match probe_through_path(&url, login).await {
+                    match probe_through_path(&url).await {
                         // Маленький запрос прошёл - а большой не встаёт ли?
                         (Ok(()), p) if stall_status(&url, deep).await => (Some(false), Some(STALL_TEXT.to_string()), p, true),
                         (Ok(()), p) => (Some(true), None, p, false),
                         (Err(e), p) => (Some(false), Some(e), p, false),
                     }
                 };
-                // Пускает только с разрешённых адресов - подскажем ваш.
-                let home_ip = if error.as_deref() == Some(IP_ONLY) { fetch_home_ip().await } else { None };
+                // Отказал в доступе: если у продавца доступ по IP, нужен ваш.
+                let home_ip = match &error {
+                    Some(e) if e.starts_with(REFUSED) => home_ip(&host, deep).await,
+                    _ => None,
+                };
                 ProxyPing { url, host, port, ms, alive, error, backup_of, stalled, home_ip, path }
             })
         })

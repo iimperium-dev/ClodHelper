@@ -4,8 +4,8 @@ import { TRAY_PROXY_INTENT } from "./api";
 import { setProxyIntent, type ProxyIntent } from "./proxyCause";
 
 /*
-  Трей - отдельное окно: кнопка «Заменить пароль» или «Добавить запасной
-  прокси» шлёт сюда событие, а главное окно делает то же, что «Обзор» по
+  Трей - отдельное окно: кнопка «Заменить пароль», «Добавить запасной
+  прокси», «Добавить прокси» или «Открыть прокси» шлёт сюда событие, а главное окно делает то же, что «Обзор» по
   такой кнопке: кладёт просьбу для «Прокси» и открывает этот раздел.
 */
 export function useTrayProxyIntent(onIntent: () => void, accepts: () => boolean = () => true) {
@@ -16,7 +16,7 @@ export function useTrayProxyIntent(onIntent: () => void, accepts: () => boolean 
   useEffect(() => {
     const un = listen<ProxyIntent>(TRAY_PROXY_INTENT, (e) => {
       const i = e.payload;
-      if (i?.kind !== "add" && !(i?.kind === "replace" && typeof i.url === "string")) return;
+      if (i?.kind !== "add" && i?.kind !== "open" && !(i?.kind === "replace" && typeof i.url === "string")) return;
       // Пока нельзя (например, идёт мастер) - просьбу не запоминаем совсем.
       if (!ok.current()) return;
       setProxyIntent(i);

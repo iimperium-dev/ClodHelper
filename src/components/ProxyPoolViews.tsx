@@ -6,7 +6,7 @@ import { CopyIp } from "./CopyIp";
 import type { ProxyLive } from "../lib/status";
 import { cn } from "../lib/cn";
 import { ConfirmStrip as SharedConfirmStrip } from "./ConfirmStrip";
-import { causeLabel, causeOf, isAuthReason, isIpOnly } from "../lib/proxyCause";
+import { causeLabel, causeOf, isAuthReason } from "../lib/proxyCause";
 import type { ProxyState } from "../lib/status";
 
 /* ───────────────────────── Модель строки ───────────────────────── */
@@ -29,7 +29,7 @@ export interface PoolRow {
   ms?: number | null;
   live: ProxyLive;
   reason?: string;
-  /** Ваш IP напрямую - когда прокси пускает только с разрешённых адресов. */
+  /** Ваш IP напрямую - когда прокси отказал в доступе (бывает доступ по IP). */
   homeIp?: string;
   /** Не работает, но его подменяет резерв (хост резерва). */
   coverHost?: string;
@@ -120,9 +120,9 @@ function Problem({ row, a }: { row: PoolRow; a: PoolActions }) {
   // Свёрнуто причина видна справа, вместо цифр; раскрыто - здесь, одной
   // понятной фразой с советом.
   if (!row.open || !(row.live === "down" || row.live === "unstable") || !row.reason) return null;
-  const auth = isAuthReason(row.reason) && !isIpOnly(row);
+  const auth = isAuthReason(row.reason);
   const text =
-    causeOf({ state: row.live, reason: row.reason, url: row.url, homeIp: row.homeIp } as ProxyState, { canAddSpare: false }).text +
+    causeOf({ state: row.live, reason: row.reason, homeIp: row.homeIp } as ProxyState, { canAddSpare: false }).text +
     (row.coverHost ? ` Пока работает резерв ${row.coverHost}.` : "");
   return (
     <>
@@ -522,7 +522,7 @@ function RowA({ row, a }: { row: PoolRow; a: PoolActions }) {
               // Не работает: вместо прочерков - что случилось.
               <>
                 {/* Тихо, в размер цифр соседних строк: точка слева уже красная. */}
-                <span className="text-vb-loss/75">{causeLabel(row.reason, row.url).toLowerCase()}</span>
+                <span className="text-vb-loss/75">{causeLabel(row.reason).toLowerCase()}</span>
                 {row.coverHost && <span className="text-vb-warn">работает резерв</span>}
               </>
             ) : (

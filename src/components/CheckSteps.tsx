@@ -175,7 +175,7 @@ function CheckSteps({
     setActionError(null);
     if (a.kind === "openProxies") return onNavigate("proxies");
     if (a.kind === "addProxy") {
-      setProxyIntent({ kind: "add" });
+      setProxyIntent({ kind: "add", ...(a.primary ? { primary: true } : {}) });
       return onNavigate("proxies");
     }
     if (a.kind === "openApps") return onNavigate("apps");
