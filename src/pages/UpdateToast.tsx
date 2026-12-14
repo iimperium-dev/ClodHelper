@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import { Check, TriangleAlert, X } from "lucide-react";
 import { LogoTile } from "../components/LogoTile";
@@ -14,6 +14,8 @@ const BACK_LIFETIME_MS = 6_000;
 /** После удачной проверки в самом уведомлении. */
 const RECOVERED_MS = 3_000;
 const EASE = [0.22, 1, 0.36, 1] as const;
+/** Шаг отсчёта: полоска едет плавно (transition того же шага), React при этом не перерисовывается. */
+const TICK_MS = 200;
 
 /*
   Уведомление в углу экрана - как у Telegram: карточка с логотипом, въезжает
@@ -50,7 +52,11 @@ export function UpdateToast() {
   const life = useRef(isOk ? BACK_LIFETIME_MS : LIFETIME_MS);
   const left = useRef(life.current);
   const action = useRef<"open" | "close">("close");
-  const [, tick] = useState(0);
+  /** Полоска остатка: её ширину (scaleX) пишет отсчёт напрямую, без перерисовки React. */
+  const bar = useRef<HTMLSpanElement>(null);
+  const paintBar = () => {
+    if (bar.current) bar.current.style.transform = `scaleX(${Math.max(0, left.current / life.current)})`;
+  };
 
   useEffect(() => {
     if (isOwn) return;
@@ -93,11 +99,13 @@ export function UpdateToast() {
       const now = performance.now();
       left.current -= now - last;
       last = now;
-      tick((n) => n + 1);
+      paintBar();
       if (left.current <= 0) dismiss("close");
-    }, 100);
+    }, TICK_MS);
     return () => window.clearInterval(timer);
   }, [paused, shown]);
+  // Срок могли поменять кнопки (onBusy, onRecovered) - после любой перерисовки полоска по нему.
+  useLayoutEffect(() => paintBar());
 
   // Esc - закрыть.
   useEffect(() => {
@@ -106,7 +114,6 @@ export function UpdateToast() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const remaining = Math.max(0, left.current / life.current);
   const hasActions = isUpdate || isDown;
   const tone = isWarn && !recovered ? "bg-vb-warn/70" : "bg-vb-emerald/70";
 
@@ -160,7 +167,7 @@ export function UpdateToast() {
                   }
             }
             // Тень не больше отступа окна (16 px): иначе её режет край прозрачного окна.
-            className="group relative w-[340px] cursor-pointer select-none overflow-hidden rounded-2xl border border-vb-border bg-vb-surface/95 px-4 py-4 shadow-[0_4px_12px_rgba(0,0,0,0.35)] backdrop-blur-md transition-colors hover:border-vb-border-strong"
+            className="group relative w-[340px] cursor-pointer select-none overflow-hidden rounded-2xl border border-vb-border bg-vb-surface/95 px-4 py-4 shadow-[0_4px_12px_rgba(0,0,0,0.35)] transition-colors hover:border-vb-border-strong"
           >
             <div className="flex items-center gap-3">
               <ToastIcon down={isWarn && !recovered} check={isOk || recovered} />
@@ -197,11 +204,12 @@ export function UpdateToast() {
             >
               <X className="h-3.5 w-3.5" />
             </button>
-            {/* Остаток времени до автоскрытия */}
+            {/* Остаток времени до автоскрытия: scaleX без раскладки на каждом кадре (пишет paintBar). */}
             <span
+              ref={bar}
               aria-hidden
-              className={`absolute bottom-0 left-0 h-[2px] ${tone}`}
-              style={{ width: `${remaining * 100}%`, transition: "width 100ms linear" }}
+              className={`absolute inset-x-0 bottom-0 h-[2px] origin-left ${tone}`}
+              style={{ transition: `transform ${TICK_MS}ms linear` }}
             />
           </motion.div>
         )}
