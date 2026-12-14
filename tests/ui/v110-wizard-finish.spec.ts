@@ -88,7 +88,7 @@ test("проверка не прошла: причина, «Другой про�
   const errors = collectErrors(page);
   await start(page, "&platform=win&wizfail");
   await expect(page.getByRole("heading", { name: "Мост установлен, но проверка не прошла" })).toBeVisible({ timeout: 15_000 });
-  await expect(page.getByText("Сервер прокси не отвечает. Он выключен, сменил адрес или закончилась оплата")).toBeVisible();
+  await expect(page.getByText("Сервер прокси не отвечает. Либо он выключен, сменил адрес или закончилась оплата")).toBeVisible();
   await expect(page.getByText("нет ответа")).toBeVisible();
   await expect(page.getByRole("button", { name: "Проверить снова" })).toBeVisible();
   await page.getByRole("button", { name: "Другой прокси" }).click();
