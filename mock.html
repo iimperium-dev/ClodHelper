@@ -12,8 +12,16 @@
   npm run mock → http://localhost:1420/mock.html (в vite build не входит).
   ?still - без анимаций (для снимков), ?platform=win - интерфейс Windows,
   ?fresh - первый запуск: моста ещё нет, открывается мастер (?wizfail -
-  установка падает на проверке, ?wizslow - фазы идут медленно, ?wizhold - после
+  проверка через мост не прошла, как в жизни: установка доходит до «Готово»,
+  proxies_ping видит первый прокси выключенным, &wizfail=auth - с отказом в
+  пароле (407); window.__wizHeal = true - «Проверить снова» пройдёт; ?wizfail=denied -
+  установка падает на запуске моста (антивирус, кнопка «Безопасность Windows»), ?wizfail=sac -
+  мост не пускает Smart App Control;
+  ?wizbrowser=foreign|err - браузер не подключён: в системе чужой прокси или
+  включить не вышло; ?wizslow - фазы идут медленно, ?wizhold - после
   всех фаз шаг ждёт window.__wizRelease(), чтобы тест успел прочитать строки).
+  window.__winSecurity - вызовы open_windows_security; ?loginapproval (macOS) - автозапуск ждёт
+  разрешения в «Объектах входа», window.__loginItems - вызовы open_login_items.
   Мастер и приложения: ?noclaude / ?nocodex - их нет, шаг «Приложения» предложит
   поставить; window.__install("claude"|"codex") - установка закончилась (?autoinstall -
   сама через 2 с после «Установить»); window.__opened - открытые магазины;
@@ -50,7 +58,8 @@
   программы); ?live=same - один и тот же снимок; ?livems=1000 - другой период.
   window.__healthEvents - сколько событий отправлено. ?slowboot - settings_get отвечает 1,5 с
   (заставка «Проверяю…» при запуске).
-  ?notask - задача автозапуска моста пропала (?taskfail - «Исправить» падает); ?checkfail - проверка
+  ?notask - задача автозапуска моста пропала (?taskfail - «Исправить» падает, ?taskfail=denied - отказ
+  Планировщика в правах, как у бэкенда); ?checkfail - проверка
   приватности падает, связь есть; ?testfail - тест соединения не прошёл; ?removefail - «Убрать из
   списка» падает. Остановка моста идёт 0,7 с (видно спиннер).
   Трей (?view=tray): ?down=all - трей пишет «Прокси не отвечает», ?cause=auth|silent|... и ?down=1 - перебои
@@ -125,6 +134,10 @@
 <script>
   const params = new URLSearchParams(location.search);
   const win = params.get("platform") === "win";
+  // ?claudeerr: почему Claude Desktop не подключился (тексты как у бэкенда).
+  const CLAUDE_DENIED = win
+    ? "В окне Windows не дали разрешения, Claude Desktop остался как был."
+    : "Пароль Mac не ввели, Claude Desktop остался как был.";
   if (!win) {
     Object.defineProperty(navigator, "userAgent", {
       get: () => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141 Safari/537.36",
@@ -536,6 +549,19 @@
       if (cmd === "internet_check" && params.has("netcmdfail")) throw "unknown command: internet_check";
       if (cmd === "claude_reach" && params.has("reachcmdfail")) throw "unknown command: claude_reach";
       if (cmd === "proxies_ping" && params.has("pingfail")) throw "unknown command: proxies_ping";
+      // Мастер, ?wizfail: проверка через мост не прошла - прокси выключен или не принял пароль.
+      if (cmd === "proxies_ping" && params.has("wizfail") && !window.__wizHeal) {
+        const auth = params.get("wizfail") === "auth";
+        return R.proxies_ping.map((x, i) =>
+          i === 0 ? { ...x, ms: auth ? 80 : null, alive: false, error: auth ? "Прокси не принял логин или пароль (407)" : "Порт закрыт или сервер выключен" } : x);
+      }
+      if (cmd === "shim_test" && params.has("wizfail") && !window.__wizHeal) {
+        await wait(params.has("still") ? 50 : 600);
+        return { ok: false, error: params.get("wizfail") === "auth" ? "Прокси не принял логин или пароль" : "Мост не смог открыть соединение через прокси" };
+      }
+      if (cmd === "open_windows_security") { (window.__winSecurity ||= []).push(Date.now()); return null; }
+      if (cmd === "open_login_items") { (window.__loginItems ||= []).push(Date.now()); return null; }
+      if (cmd === "autostart_get" && params.has("loginapproval")) return { enabled: true, needs_approval: true };
       if (cmd === "shim_start" && params.has("startfail")) { await wait(100); throw "os error 5: access denied (secret detail)"; }
       // ?cutfail - статусы политики Claude и защиты от утечек не читаются; window.__cutCalls - сколько раз их спросили.
       if (cmd === "claude_proxy_status" || cmd === "leak_guard_status") {
@@ -565,6 +591,8 @@
       // ?notask - задача автозапуска моста пропала; ?taskfail - «Исправить» не вышло.
       if (cmd === "bridge_task_register") {
         await wait(params.has("still") ? 200 : 600);
+        if (params.get("taskfail") === "denied")
+          throw "Windows не дала включить автозапуск моста: не хватает прав. Так бывает, если задачу раньше создал другой пользователь или её блокирует антивирус.";
         if (params.has("taskfail")) throw "Планировщик заданий отказал: нет прав администратора";
         return (R.bridge_task_status = { registered: true, state: "Ready" });
       }
@@ -1106,7 +1134,7 @@
       }
       if (cmd === "wizard_connect_claude") {
         await wait(params.has("still") ? 60 : 900);
-        return { ok: !params.has("claudeerr"), running: params.has("claudeopen") };
+        return { ok: !params.has("claudeerr"), running: params.has("claudeopen"), error: params.has("claudeerr") ? CLAUDE_DENIED : null };
       }
       if (cmd === "telemetry_ui_error") {
         window.__uiErrors.push({ msg: args.msg, stack: args.stack });
@@ -1120,7 +1148,13 @@
       if (cmd === "wizard_install") {
         (window.__wizInstalls ||= []).push(args.proxyUrl);
         const step = params.has("wizslow") ? 900 : params.has("still") ? 40 : 420;
-        const phases = ["bridge", "task", "env", "presets", "claude", "test"];
+        const phases = ["bridge", "task", "env", "browser", "presets", "claude", "test"];
+        const wizfail = params.get("wizfail");
+        const wizbrowser = params.get("wizbrowser");
+        const BROWSER_NOTE = {
+          foreign: "В системе уже есть другой прокси, браузер оставлен как есть. Включить можно в «Сайтах».",
+          err: "Браузер не подключился. Включить можно в «Сайтах», «Во всех браузерах».",
+        };
         for (const ph of phases) {
           if (ph === "claude" && !wizApps.claude) {
             window.__emit("wizard:step", "claude:skip");
@@ -1128,13 +1162,26 @@
           }
           window.__emit("wizard:step", ph + ":start");
           await wait(step);
-          if (ph === "bridge" && params.get("wizfail") === "bridge") {
+          if (ph === "bridge" && wizfail === "bridge") {
             window.__emit("wizard:step", "bridge:err");
-            throw "Не удалось установить мост: файл занят другой программой";
+            throw "Файл моста занят другой программой. Подождите минуту и нажмите «Повторить». Не поможет - перезагрузите компьютер.";
           }
-          if (ph === "test" && params.has("wizfail")) {
+          if (ph === "task" && wizfail === "denied") {
+            window.__emit("wizard:step", "task:err");
+            throw "Windows не дала запустить мост: не хватает прав. Часто так делает антивирус: проверьте его журнал, разрешите Clod Helper и нажмите «Повторить».";
+          }
+          if (ph === "task" && wizfail === "sac") {
+            window.__emit("wizard:step", "task:err");
+            throw "Windows не пускает мост: его заблокировал Smart App Control или политика организации. Настройка - в «Безопасности Windows», раздел «Управление приложениями и браузером». На рабочем компьютере спросите администратора.";
+          }
+          if (ph === "browser" && wizbrowser) {
+            window.__emit("wizard:step", wizbrowser === "err" ? "browser:err" : "browser:skip");
+            continue;
+          }
+          // Проверка через мост не прошла: как бэкенд - ответ, а не исключение.
+          if (ph === "test" && params.has("wizfail") && !window.__wizHeal) {
             window.__emit("wizard:step", "test:err");
-            throw "Прокси не ответил за 10 секунд (185.68.187.138:8000)";
+            continue;
           }
           if (ph === "claude" && params.has("claudeerr")) {
             window.__emit("wizard:step", "claude:err");
@@ -1144,7 +1191,18 @@
         }
         if (params.has("wizhold")) await new Promise((r) => (window.__wizRelease = r));
         const claude = !wizApps.claude ? "absent" : params.has("claudeerr") ? "err" : "ok";
-        return { test: structuredClone(R.shim_test), env_on: true, claude, claude_running: claude === "ok" && params.has("claudeopen") };
+        const test = params.has("wizfail") && !window.__wizHeal
+          ? { ok: false, error: wizfail === "auth" ? "Прокси не принял логин или пароль" : "Мост не смог открыть соединение через прокси" }
+          : structuredClone(R.shim_test);
+        return {
+          test,
+          env_on: true,
+          browser: wizbrowser === "err" ? "err" : wizbrowser ? "skip" : "ok",
+          browser_note: wizbrowser ? BROWSER_NOTE[wizbrowser] ?? BROWSER_NOTE.foreign : null,
+          claude,
+          claude_error: claude === "err" ? CLAUDE_DENIED : null,
+          claude_running: claude === "ok" && params.has("claudeopen"),
+        };
       }
       // «Сайты»: список запоминается, чтобы «В список» и «Включить» были видны.
       // Подмена из __mockOverrides для этих трёх команд работает тоже (по ней стенд список не ведёт).

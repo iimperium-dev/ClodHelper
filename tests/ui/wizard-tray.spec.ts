@@ -163,13 +163,14 @@ test("мастер: Claude не подключился - «Почти готов
 test("мастер: ошибка установки видна целиком над подвалом и с советом", async ({ page }) => {
   const errors = collectErrors(page);
   await page.setViewportSize({ width: 700, height: 580 });
-  await page.goto("/mock.html?still&fresh&platform=win&wizfail");
+  await page.goto("/mock.html?still&fresh&platform=win&wizfail=denied");
   const input = page.getByLabel("Строка прокси");
   await input.fill("185.68.187.138:8000:user:pass");
   await input.press("Enter");
-  const plate = page.getByRole("alert").filter({ hasText: "Прокси не ответил" });
+  const plate = page.getByRole("alert").filter({ hasText: "не хватает прав" });
   await expect(plate).toBeVisible({ timeout: 15_000 });
-  await expect(plate.getByText("Проверьте, что прокси оплачен, или напишите продавцу")).toBeVisible();
+  await expect(plate.getByText("проверьте его журнал, разрешите Clod Helper")).toBeVisible();
+  await expect(plate.getByRole("button", { name: "Безопасность Windows" })).toBeVisible();
   await page.waitForTimeout(300);
   const ok = await page.evaluate(() => {
     const p = document.querySelector('[role="alert"]')!.getBoundingClientRect();
@@ -188,11 +189,18 @@ test("?pinfail=human: понятный текст из программы пок
   await expect(page.getByText("Или перетащите значок из-под")).toBeVisible();
 });
 
-test("мастер: совет «напишите продавцу» только при ошибке проверки прокси", async ({ page }) => {
-  await page.goto("/mock.html?still&fresh&platform=win&wizfail=bridge");
-  const input = page.getByLabel("Строка прокси");
-  await input.fill("185.68.187.138:8000:user:pass");
-  await input.press("Enter");
-  await expect(page.getByRole("alert").filter({ hasText: "Не удалось установить мост" })).toBeVisible({ timeout: 15_000 });
-  await expect(page.getByText("напишите продавцу")).toHaveCount(0);
+test("мастер: совет про оплату прокси - только когда не прошла проверка прокси", async ({ page }) => {
+  const enter = async (query: string) => {
+    await page.goto(`/mock.html?still&fresh&platform=win${query}`);
+    const input = page.getByLabel("Строка прокси");
+    await input.fill("185.68.187.138:8000:user:pass");
+    await input.press("Enter");
+  };
+  // Установка упала на мосте: прокси ни при чём, про оплату ни слова.
+  await enter("&wizfail=bridge");
+  await expect(page.getByRole("alert").filter({ hasText: "Файл моста занят" })).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText(/оплат/)).toHaveCount(0);
+  // Проверка через мост не прошла, прокси молчит: совет про оплату на «Готово».
+  await enter("&wizfail");
+  await expect(page.getByText(/закончилась оплата/)).toBeVisible({ timeout: 15_000 });
 });

@@ -326,8 +326,8 @@ function App() {
       .then(setWizApps)
       .catch(() => {});
   }, [view]);
-  const onWizClaude = useCallback((claude: WizardInstallResult["claude"], running: boolean) => {
-    setWizResult((r) => (r ? { ...r, claude, claude_running: running } : r));
+  const onWizClaude = useCallback((claude: WizardInstallResult["claude"], running: boolean, error?: string | null) => {
+    setWizResult((r) => (r ? { ...r, claude, claude_running: running, claude_error: error ?? null } : r));
   }, []);
   const toWizDone = useCallback(() => setStep("done"), []);
 
@@ -497,6 +497,8 @@ function App() {
                 {step === "done" && wizResult && (
                   <StepDone
                     result={wizResult}
+                    proxyUrl={wizProxyUrl}
+                    onBack={() => setStep("proxy")}
                     privacy={wizPrivacy}
                     onPrivacy={(key, on) => {
                       setWizPrivacy((p) => ({ ...p, [key]: on }));

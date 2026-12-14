@@ -168,12 +168,42 @@ pub(crate) fn register_task(name: &str, command: &str, arguments: &str) -> Resul
         Ok(()) => Ok(()),
         Err(e) => {
             tracing::warn!("регистрация задачи через schtasks не удалась ({e}), пробую Планировщик через COM");
-            // Оба пути отказали - в ошибку и ответ schtasks: часто он
-            // точнее (нет прав, служба планировщика выключена).
-            register_via_com(name, command, arguments)
-                .map_err(|com| format!("Не удалось зарегистрировать задачу: {com} (schtasks: {e})"))
+            register_via_com(name, command, arguments).map_err(|com| {
+                // Тексты schtasks и COM - в журнал, человеку - понятная причина.
+                tracing::warn!("регистрация задачи через COM не удалась: {com}");
+                register_error_text(&com, &e)
+            })
         }
     }
+}
+
+/// Планировщик отказал в правах: задачу создал другой пользователь или
+/// администратор, или запись блокирует антивирус.
+const DENIED: &str = concat!(
+    "Windows не дала включить автозапуск моста: не хватает прав. ",
+    "Так бывает, если задачу раньше создал другой пользователь или её блокирует антивирус."
+);
+
+/// Отказ в правах - по коду COM, тексту schtasks или уже готовому тексту.
+pub(crate) fn register_denied(text: &str) -> bool {
+    let t = text.to_lowercase();
+    t.contains("0x80070005") || t.contains("access is denied") || t.contains("отказано в доступе") || text.starts_with(DENIED)
+}
+
+/// Оба пути регистрации отказали: причина для человека. В ответах COM и
+/// schtasks часто точнее одно из двух, поэтому смотрим оба.
+fn register_error_text(com: &str, schtasks: &str) -> String {
+    if register_denied(com) || register_denied(schtasks) {
+        return DENIED.into();
+    }
+    let both = format!("{com} {schtasks}").to_lowercase();
+    // SCHED_E_SERVICE_NOT_RUNNING, служба отключена (ERROR_SERVICE_DISABLED).
+    if both.contains("0x80041315") || both.contains("0x80070422") || both.contains("service is not running")
+        || both.contains("служба планировщика")
+    {
+        return "Служба «Планировщик заданий» в Windows выключена, поэтому автозапуск моста не включился.".into();
+    }
+    "Windows не дала включить автозапуск моста. Повторите или перезагрузите компьютер.".into()
 }
 
 /// Тот же XML через COM Планировщика - запасной путь.
@@ -193,5 +223,25 @@ mod tests {
         assert!(xml.contains(r"<Command>C:\Users\Мария &amp; Co\clod-bridge.exe</Command>"));
         assert!(xml.contains(r"<Arguments>--rules &quot;C:\a&lt;b&gt;.json&quot;</Arguments>"));
         assert!(!xml.contains("\n\n") && xml.matches('\n').count() == xml.matches("\r\n").count());
+    }
+
+    /// Отказ регистрации - понятный текст без «schtasks» и кодов; отказ в
+    /// правах узнаётся и по готовому тексту (по нему мост поднимают напрямую).
+    #[test]
+    fn register_errors_are_human() {
+        let denied = register_error_text(
+            "Отказано в доступе. (0x80070005)",
+            "schtasks exit code: 1: ОШИБКА: Отказано в доступе.",
+        );
+        assert!(denied.starts_with("Windows не дала включить автозапуск моста: не хватает прав"));
+        assert!(register_denied(&denied), "готовый текст тоже узнаётся");
+        assert!(register_denied("Не удалось запустить задачу: Access is denied. (0x80070005)"));
+        let off = register_error_text("Служба планировщика заданий не запущена. (0x80041315)", "schtasks exit code: 1:");
+        assert!(off.contains("«Планировщик заданий»") && !register_denied(&off));
+        let other = register_error_text("код 0x80004005", "schtasks exit code: 1: ОШИБКА: что-то");
+        assert_eq!(other, "Windows не дала включить автозапуск моста. Повторите или перезагрузите компьютер.");
+        for t in [denied, off, other] {
+            assert!(!t.contains("schtasks") && !t.contains("0x"), "{t}");
+        }
     }
 }

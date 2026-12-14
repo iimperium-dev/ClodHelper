@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
-import { AlertTriangle, ArrowLeft, Check, Loader2, Minus, RotateCw } from "lucide-react";
+import { AlertTriangle, ArrowLeft, Check, Loader2, Minus, RotateCw, ShieldAlert } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { Button } from "../components/Button";
 import { WizardFooter, WizardTitle } from "../components/WizardShell";
-import { wizardInstall } from "../lib/api";
+import { WizardReport } from "./WizardReport";
+import { openWindowsSecurity, wizardInstall } from "../lib/api";
 import type { WizardInstallResult } from "../lib/types";
 import { cn } from "../lib/cn";
 import { isMac } from "../lib/platform";
@@ -19,6 +20,9 @@ const PHASES: { id: string; label: string }[] = [
   { id: "bridge", label: "Устанавливаю мост" },
   { id: "task", label: "Включаю автозапуск" },
   { id: "env", label: "Направляю терминал и VS Code через мост" },
+  // Браузер: сайты Claude и ChatGPT через мост («Во всех браузерах»). Чужой
+  // прокси в системе мастер не трогает - фаза пропускается.
+  { id: "browser", label: "Направляю claude.ai и chatgpt.com в браузере через мост" },
   { id: "presets", label: "Готовлю профили приложений" },
   // Claude Desktop: одна просьба системы (Windows - окно разрешения, macOS -
   // пароль). Нет Claude Desktop - фаза пропускается, следующий шаг предложит
@@ -34,7 +38,23 @@ const PHASES: { id: string; label: string }[] = [
 ];
 
 /** Фазы, ошибка которых не останавливает установку. */
-const SOFT = new Set(["env", "claude"]);
+const SOFT = new Set(["env", "browser", "claude"]);
+
+/** Пропущенная фаза: почему её нет. */
+const SKIPPED: Record<string, string> = {
+  claude: "Claude Desktop не установлен",
+  browser: "Браузер оставил как есть",
+};
+
+/** Где включить нефатальную фазу потом. */
+const LATER: Record<string, string> = {
+  env: "Не включилось, можно позже: «Приложения», Claude Desktop, шестерёнка",
+  browser: "Не включилось, можно позже: «Сайты», «Во всех браузерах»",
+  claude: "Не подключился, можно позже: «Приложения», Claude Desktop, «Подключить»",
+};
+
+/** Совет проверить антивирус или Smart App Control: тогда рядом кнопка «Безопасность Windows». */
+const AV_HINT = /антивирус|карантин|журнал защиты|smart app control/i;
 
 type PhaseState = "pending" | "run" | "ok" | "err" | "skip";
 
@@ -181,16 +201,16 @@ export function StepInstall({ proxyUrl, onBack, onDone }: Props) {
                         : "text-vb-silver",
                   )}
                 >
-                  {skipped && id === "claude" ? "Claude Desktop не установлен" : label}
+                  {skipped ? (SKIPPED[id] ?? label) : label}
                   <span className="sr-only">
                     {st === "run" ? " - идёт" : st === "ok" ? " - готово" : st === "err" ? " - ошибка" : ""}
                   </span>
                 </span>
-                {softErr && (
-                  <span className="mt-0.5 block text-[12px] text-vb-warn">
-                    {id === "claude"
-                      ? "Не подключился, можно позже: «Приложения», Claude Desktop, «Подключить»"
-                      : "Не включилось, можно позже: «Приложения», Claude Desktop, шестерёнка"}
+                {softErr && <span className="mt-0.5 block text-[12px] text-vb-warn">{LATER[id]}</span>}
+                {/* Подключение Claude Desktop включает и защиту от утечек - говорим честно. */}
+                {id === "claude" && (st === "run" || st === "ok") && (
+                  <span className="mt-0.5 block text-[12px] text-vb-silver-faint">
+                    Вместе с ним включается защита от утечек: к Anthropic все программы ходят только через мост
                   </span>
                 )}
               </span>
@@ -211,9 +231,17 @@ export function StepInstall({ proxyUrl, onBack, onDone }: Props) {
             className="mb-3 mt-4 rounded-xl border border-vb-loss/35 bg-vb-loss/[0.06] px-4 py-3 text-[12px] leading-relaxed text-vb-loss"
           >
             <p>{error}</p>
-            {/* Совет про оплату и продавца - только когда не прошла проверка соединения через прокси. */}
-            {states.test === "err" && (
-              <p className="mt-1 text-vb-silver-dim">Проверьте, что прокси оплачен, или напишите продавцу.</p>
+            {/* Антивирус или Smart App Control не дали записать или запустить мост: сразу в «Безопасность Windows». */}
+            {!isMac && AV_HINT.test(error) && (
+              <Button
+                size="sm"
+                variant="secondary"
+                className="mt-2"
+                onClick={() => void openWindowsSecurity().catch(() => {})}
+              >
+                <ShieldAlert className="h-3.5 w-3.5" aria-hidden />
+                Безопасность Windows
+              </Button>
             )}
           </motion.div>
         )}
@@ -221,10 +249,13 @@ export function StepInstall({ proxyUrl, onBack, onDone }: Props) {
 
       <WizardFooter
         left={
-          <Button variant="ghost" size="sm" onClick={onBack} disabled={running} className="-ml-3">
-            <ArrowLeft className="h-3.5 w-3.5" aria-hidden />
-            Другой прокси
-          </Button>
+          <>
+            <Button variant="ghost" size="sm" onClick={onBack} disabled={running} className="-ml-3">
+              <ArrowLeft className="h-3.5 w-3.5" aria-hidden />
+              Другой прокси
+            </Button>
+            {error && !running && <WizardReport text={`Мастер настройки не закончился: ${error}`} />}
+          </>
         }
       >
         {error && (

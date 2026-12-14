@@ -773,7 +773,7 @@ pub fn register(proxy_url: &str) -> Result<(), String> {
 #[path = "tasks_xml.rs"]
 mod xml;
 #[cfg(target_os = "windows")]
-pub(crate) use xml::register_task;
+pub(crate) use xml::{register_denied, register_task};
 
 /// Запустить задачу (мост поднимется скрыто). schtasks - десятки
 /// миллисекунд; при отказе - COM Планировщика ради понятного текста ошибки.
