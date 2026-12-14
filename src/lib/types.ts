@@ -17,7 +17,7 @@ export interface ProxyCheckResult {
   cause?: "auth" | "refused" | "timeout" | "protocol" | "denied";
 }
 
-/** Новый мастер: 3 шага (прокси → установка → готово). */
+/** Мастер: 3 шага - прокси, что пустить через прокси, готово. */
 export type WizardStep = "proxy" | "apps" | "done";
 
 /**
@@ -30,6 +30,8 @@ export interface WizardBrowser {
   /** Режим из «Сайтов»: all - «Во всех браузерах», selected - только в выбранных (спросит права). */
   mode: "all" | "selected";
   note?: string | null;
+  /** «Только в выбранных»: браузеры, запомненные до «Вернуть как было» (домены из «Сайтов»). */
+  browsers?: string[];
 }
 
 /** Результат wizard_install: честная проверка через мост. */

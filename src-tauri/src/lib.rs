@@ -250,8 +250,6 @@ pub fn run() {
             commands::bridge_set_route_mode,
             commands::bridge_update,
             commands::wizard_install,
-            commands::wizard_apps,
-            commands::wizard_open_store,
             commands::wizard_connect_claude,
             commands::wizard_browser,
             commands::wizard_browser_enable,

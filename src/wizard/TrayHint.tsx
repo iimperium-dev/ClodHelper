@@ -105,7 +105,14 @@ export function TrayPinControl({ pin, run, msg, onGone }: { pin: PinState; run: 
           {pin === "busy" ? "Закрепляю…" : pin === "done" ? "Закреплено" : "Закрепить значок"}
         </Button>
       )}
-      <div className={cn("min-w-0", pin === "err" && msg ? "max-w-[26rem]" : "max-w-[15rem]")} aria-live="polite">
+      {/* Подсказка - в одну строку; в узком окне (600 px) её нет: «Готово» без прокрутки. */}
+      <div
+        className={cn(
+          "min-w-0",
+          pin === "err" && msg ? "max-w-[26rem]" : pin === "idle" || pin === "busy" ? "whitespace-nowrap max-[639px]:hidden" : "max-w-[15rem]",
+        )}
+        aria-live="polite"
+      >
         <AnimatePresence mode="wait" initial={false}>
           {pin === "err"
             ? note(

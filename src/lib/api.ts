@@ -58,7 +58,7 @@ export async function checkProxy(url: string): Promise<ProxyCheckResult> {
   return invoke<ProxyCheckResult>("check_proxy", { url });
 }
 
-/** Установка нового мастера одним вызовом (прогресс - событие "wizard:step"). */
+/** Установка нового мастера одним вызовом: мост, автозапуск и честная проверка. */
 export async function wizardInstall(proxyUrl: string): Promise<WizardInstallResult> {
   return invoke<WizardInstallResult>("wizard_install", { proxyUrl });
 }

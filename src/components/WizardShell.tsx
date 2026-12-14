@@ -1,4 +1,5 @@
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { AlertTriangle } from "lucide-react";
 import type { WizardStep } from "../lib/types";
 import { cn } from "../lib/cn";
 
@@ -27,7 +28,9 @@ interface Props {
   - После смены шага фокус - на заголовок шага (tabIndex -1): читалка
     экрана объявляет новый шаг, Tab идёт с начала шага.
   - Кнопки шага - в <WizardFooter>: прилипают к низу прокрутки, на
-    маленьком окне всегда видны.
+    маленьком окне всегда видны. Подвал сплошной: строки под ним не
+    просвечивают. Ниже края есть ещё строки - над подвалом мягкое
+    затухание (data-more у main), дошли до конца - его нет.
 */
 export function WizardShell({ step, children }: Props) {
   const STEPS = STEP_IDS.map((id) => ({ id, label: LABELS[id] }));
@@ -35,6 +38,7 @@ export function WizardShell({ step, children }: Props) {
   const prev = useRef(idx);
   const dir = idx >= prev.current ? 1 : -1;
   const mainRef = useRef<HTMLElement>(null);
+  const more = useMoreBelow(mainRef);
 
   useEffect(() => {
     prev.current = idx;
@@ -83,7 +87,8 @@ export function WizardShell({ step, children }: Props) {
       </header>
       <main
         ref={mainRef}
-        className="relative flex min-h-0 flex-1 flex-col overflow-y-auto"
+        data-more={more}
+        className="group/main relative flex min-h-0 flex-1 flex-col overflow-y-auto"
       >
         <div
           key={step}
@@ -97,15 +102,39 @@ export function WizardShell({ step, children }: Props) {
   );
 }
 
-/** Заголовок шага: получает фокус при смене шага. */
-export function WizardTitle({ children, sub, tight }: { children: ReactNode; sub?: ReactNode; tight?: boolean }) {
+/** Ниже края прокрутки есть ещё что-то: для затухания над подвалом. */
+function useMoreBelow(ref: React.RefObject<HTMLElement | null>) {
+  const [more, setMore] = useState(false);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const update = () => setMore(el.scrollHeight - el.clientHeight - el.scrollTop > 4);
+    update();
+    el.addEventListener("scroll", update, { passive: true });
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    // Содержимое шага меняет высоту (строки, итог проверки) - следим за ним тоже.
+    const mo = new MutationObserver(update);
+    mo.observe(el, { childList: true, subtree: true });
+    return () => {
+      el.removeEventListener("scroll", update);
+      ro.disconnect();
+      mo.disconnect();
+    };
+  }, [ref]);
+  return more;
+}
+
+/** Заголовок шага: получает фокус при смене шага. tone="warn" - со знаком предупреждения. */
+export function WizardTitle({ children, sub, tone }: { children: ReactNode; sub?: ReactNode; tone?: "warn" }) {
   return (
-    <div className={tight ? "pt-3" : "pt-6"}>
+    <div className="pt-6">
       <h2
         data-wizard-title
         tabIndex={-1}
-        className="text-[20px] font-semibold leading-tight tracking-[-0.01em] text-vb-fg outline-none"
+        className="flex items-center gap-2 text-[20px] font-semibold leading-tight tracking-[-0.01em] text-vb-fg outline-none"
       >
+        {tone === "warn" && <AlertTriangle className="h-5 w-5 shrink-0 text-vb-warn" aria-hidden />}
         {children}
       </h2>
       {sub && <p className="mt-1.5 max-w-[62ch] text-[13px] leading-relaxed text-vb-silver-dim">{sub}</p>}
@@ -116,7 +145,11 @@ export function WizardTitle({ children, sub, tight }: { children: ReactNode; sub
 /** Кнопки шага: прилипают к низу окна, слева - тихие ссылки, справа - действие. */
 export function WizardFooter({ left, children }: { left?: ReactNode; children?: ReactNode }) {
   return (
-    <div className="sticky bottom-0 -mx-8 mt-auto flex items-center justify-between gap-3 border-t border-vb-border/60 bg-vb-bg/95 px-8 py-4 backdrop-blur-sm">
+    <div className="sticky bottom-0 -mx-8 mt-auto flex items-center justify-between gap-3 border-t border-vb-border/60 bg-vb-bg px-8 py-4">
+      <div
+        aria-hidden
+        className="pointer-events-none absolute inset-x-0 -top-px h-8 -translate-y-full bg-gradient-to-t from-vb-bg to-transparent opacity-0 transition-opacity duration-200 group-data-[more=true]/main:opacity-100"
+      />
       <div className="flex min-w-0 flex-col items-start gap-1">{left}</div>
       <div className="flex shrink-0 items-center gap-2">{children}</div>
     </div>

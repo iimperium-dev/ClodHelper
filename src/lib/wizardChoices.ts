@@ -4,9 +4,9 @@
 
   В списке только то, что есть на компьютере: Claude Desktop, Telegram и
   программы - если стоят; терминал и браузер есть всегда. Что уже идёт через
-  прокси - строкой «Уже идёт через прокси», без переключателя. Нельзя
-  включить (чужой прокси в системе, свой прокси у Claude Desktop) - одна
-  строка почему.
+  прокси (по живым соединениям, а не по флагу) - строкой «Уже идёт через
+  прокси», без переключателя. Нельзя включить (чужой прокси в системе, свои
+  переменные прокси, свой прокси у Claude Desktop) - одна строка почему.
 */
 import type {
   AppProfileStatus,
@@ -45,6 +45,8 @@ export interface Choice {
   line: string;
   /** Программа открыта: включение её перезапустит. */
   running?: boolean;
+  /** Claude Desktop уже настроен, но открыт до настройки: окна прав не будет, только перезапуск. */
+  configured?: boolean;
 }
 
 export interface ChoiceFacts {
@@ -61,6 +63,13 @@ export interface ChoiceFacts {
 
 export const ALREADY = "Уже идёт через прокси";
 const BROWSER_LATER = "Браузер не подключён. Включить можно в «Сайтах»";
+/** Программа закрыта: Clod Helper откроет её через прокси. */
+export const OPEN_FROM_APP = "Открывайте из Clod Helper - пойдёт через прокси";
+
+/** Идёт через прокси по живым соединениям: открыта, через мост, напрямую - ничего. */
+const through = (t: AppTraffic | undefined) => !!t?.running && t.via_bridge > 0 && t.direct === 0;
+/** Открыта, а идёт напрямую. */
+const direct = (t: AppTraffic | undefined) => !!t?.running && t.direct > 0 && t.via_bridge === 0;
 
 export function buildChoices(f: ChoiceFacts): Choice[] {
   const out: Choice[] = [];
@@ -71,9 +80,21 @@ export function buildChoices(f: ChoiceFacts): Choice[] {
   const claude = app(CLAUDE_ID);
   if (claude) {
     const policy = f.claude?.policy;
-    const running = !!traffic(CLAUDE_ID)?.running;
+    const t = traffic(CLAUDE_ID);
+    const running = !!t?.running;
     out.push(
-      policy?.configured
+      policy?.configured && direct(t)
+        ? // Настроен, но открыт до настройки и идёт напрямую: нужен только перезапуск.
+          {
+            id: CLAUDE_ID,
+            name: "Claude Desktop",
+            location: claude.location,
+            state: "offer",
+            running: true,
+            configured: true,
+            line: "Открыт до настройки, перезапустится через прокси",
+          }
+        : policy?.configured
         ? { id: CLAUDE_ID, name: "Claude Desktop", location: claude.location, state: "on", line: ALREADY }
         : policy?.conflict
           ? {
@@ -97,7 +118,16 @@ export function buildChoices(f: ChoiceFacts): Choice[] {
   out.push(
     f.env?.present && f.env.points_to_bridge
       ? { id: TERMINAL_ID, name: TERMINAL_NAME, glyph: "terminal", state: "on", line: ALREADY }
-      : {
+      : f.env?.present
+        ? // Свои переменные прокси (другая программа или человек сам): не заменяем, как чужой прокси у браузера.
+          {
+            id: TERMINAL_ID,
+            name: TERMINAL_NAME,
+            glyph: "terminal",
+            state: "blocked",
+            line: "В системе свои переменные прокси, Clod Helper их не трогает",
+          }
+        : {
           id: TERMINAL_ID,
           name: TERMINAL_NAME,
           glyph: "terminal",
@@ -128,7 +158,8 @@ export function buildChoices(f: ChoiceFacts): Choice[] {
             name: tg.name,
             location: tg.location,
             state: "offer",
-            line: "Telegram покажет окно прокси - нажмите «Подключить»",
+            // После «Подключить» в окне Telegram включается защита от утечек - второе окно прав.
+            line: `Покажет окно прокси, потом ${os}`,
           },
     );
   }
@@ -138,9 +169,9 @@ export function buildChoices(f: ChoiceFacts): Choice[] {
     if (!a) continue;
     const t = traffic(id);
     const running = !!t?.running;
-    const through = running && (t?.via_bridge ?? 0) > 0 && (t?.direct ?? 0) === 0;
     out.push(
-      through && a.enabled
+      // Уже идёт через мост (открыли из Clod Helper) - включать и перезапускать незачем.
+      through(t)
         ? { id, name: a.name, location: a.location, state: "on", line: ALREADY }
         : {
             id,
@@ -148,7 +179,7 @@ export function buildChoices(f: ChoiceFacts): Choice[] {
             location: a.location,
             state: "offer",
             running,
-            line: running ? "Перезапустится через прокси" : "Откроется через прокси из Clod Helper",
+            line: running ? "Перезапустится через прокси" : OPEN_FROM_APP,
           },
     );
   }

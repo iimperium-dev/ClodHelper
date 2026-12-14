@@ -1,5 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, ArrowRight, Check, Globe, Loader2, RotateCw, ShieldAlert, SquareTerminal } from "lucide-react";
+import { useReducedMotion } from "framer-motion";
+import {
+  AlertTriangle,
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  Globe,
+  Loader2,
+  RotateCw,
+  ShieldAlert,
+  SquareTerminal,
+} from "lucide-react";
 import {
   appsList,
   appsRelaunch,
@@ -20,6 +31,7 @@ import {
   BROWSER_ID,
   CLAUDE_ID,
   NO_PICKS,
+  OPEN_FROM_APP,
   TELEGRAM_ID,
   TERMINAL_ID,
   buildChoices,
@@ -30,19 +42,22 @@ import {
   type Picks,
 } from "../lib/wizardChoices";
 import type { WizardInstaller } from "../lib/wizardInstall";
-import type { SitesScope } from "../lib/types";
+import type { SitesScope, WizardBrowser } from "../lib/types";
 import { AppIcon } from "../components/AppTile";
 import { Button } from "../components/Button";
 import { ProgramIcon, useProgramIcons } from "../components/ProgramIcon";
 import { Toggle } from "../components/Toggle";
 import { WizardFooter, WizardTitle } from "../components/WizardShell";
 import { WizardReport } from "./WizardReport";
+import { useFailureCause } from "./failureCause";
 import { AV_HINT } from "../lib/winSecurity";
 import { cn } from "../lib/cn";
 import { isMac } from "../lib/platform";
 
 interface Props {
   install: WizardInstaller;
+  /** Прокси с первого шага: по нему ищем причину, если проверка не прошла. */
+  proxyUrl: string;
   picks: Picks;
   onPicks: (p: Picks) => void;
   /** «Назад» и «Другой прокси»: к шагу прокси с прежней строкой. */
@@ -53,7 +68,8 @@ interface Props {
   onDone: (outcomes: Outcome[]) => void;
 }
 
-type RowRun = { s: "queue" | "run" | "ok" | "err"; note?: string };
+/** note - одна строка в строке списка, full - полный текст ошибки (подсказка и отчёт). */
+type RowRun = { s: "queue" | "run" | "ok" | "err"; note?: string; full?: string };
 
 /** Всё включилось: «Готово» само через этот срок, чтобы галочки успели показаться. */
 const ADVANCE_MS = 900;
@@ -61,22 +77,56 @@ const ADVANCE_MS = 900;
 /** Текст ошибки из программы - без «Error:». */
 const human = (e: unknown) => String(e).replace(/^Error:\s*/i, "").trim();
 
+/** Ошибка в строке - одной строкой: полный текст программы бывает в три строки. */
+const ROW_ERROR_MAX = 52;
+const ROW_ERROR: Record<string, string> = {
+  [CLAUDE_ID]: "Claude Desktop не подключился",
+  [TERMINAL_ID]: "Переменные прокси не записались",
+  [BROWSER_ID]: "Браузер не подключился",
+  [TELEGRAM_ID]: "Telegram не подключился",
+};
+export function shortRowError(id: string, full: string): string {
+  if (id === TELEGRAM_ID && /«Подключить»/.test(full)) return "Нажмите «Подключить» в окне Telegram и «Повторить»";
+  if (/не дали разрешения|не ввели|Разрешение не дано|отменён/i.test(full)) return "Разрешение не дано";
+  if (/уже есть другой прокси/i.test(full)) return "В системе уже есть другой прокси";
+  const t = full.replace(/\.$/, "");
+  return t.length <= ROW_ERROR_MAX ? t : (ROW_ERROR[id] ?? "Не включилась");
+}
+
+/** Первое предложение ошибки - отдельно: оно красное, остальное спокойное. */
+function splitFirst(text: string): [string, string] {
+  const m = /^(.+?[.!?])\s+(.+)$/s.exec(text);
+  return m ? [m[1], m[2]] : [text, ""];
+}
+
+type Facts = Omit<ChoiceFacts, "mac"> & { scope: SitesScope | null };
+
+/** Браузеры «только в выбранных» по умолчанию: запомненные до отключения, иначе все найденные. */
+function defaultBrowsers(browser: WizardBrowser | null, chips: { domain: string }[]): string[] {
+  const all = chips.map((b) => b.domain);
+  const saved = (browser?.browsers ?? []).filter((d) => all.includes(d));
+  return saved.length ? saved : all;
+}
+
 /*
   Шаг 2: что пустить через прокси. Одна строка на то, что есть на компьютере
   (lib/wizardChoices): значок, имя, что произойдёт, переключатель. По
   умолчанию всё выключено - включается только выбранное. «Включить» включает
   выбранное по очереди прямо в строках: окно прав Windows (пароль macOS),
-  перезапуск программ, окно прокси в Telegram - здесь. Не вышло - причина в
-  строке и «Повторить». Всё вышло - «Готово» само.
+  перезапуск программ, окно прокси в Telegram - здесь. Невыбранные строки
+  в это время приглушены, ждущие - «В очереди». Не вышло - причина одной
+  строкой и «Повторить». Всё вышло - «Готово» само.
   Мост в это время ставится фоном (lib/wizardInstall): включение его ждёт.
-  Установка упала - вместо списка причина и «Повторить».
+  Установка упала - причина и «Повторить». Проверка через мост не прошла -
+  ничего не включаем (иначе Claude и сайты остались бы без связи): причина,
+  «Другой прокси» и «Проверить снова».
 */
-export function StepChoose({ install, picks, onPicks, onBack, onRetryInstall, onDone }: Props) {
+export function StepChoose({ install, proxyUrl, picks, onPicks, onBack, onRetryInstall, onDone }: Props) {
   const picksNow = useRef(picks);
   picksNow.current = picks;
   const onPicksNow = useRef(onPicks);
   onPicksNow.current = onPicks;
-  const [facts, setFacts] = useState<(Omit<ChoiceFacts, "mac"> & { scope: SitesScope | null }) | null>(null);
+  const [facts, setFacts] = useState<Facts | null>(null);
   useEffect(() => {
     let alive = true;
     void Promise.all([
@@ -90,21 +140,30 @@ export function StepChoose({ install, picks, onPicks, onBack, onRetryInstall, on
     ]).then(([apps, traffic, claude, env, browser, telegram, scope]) => {
       if (!alive) return;
       setFacts({ apps, traffic, claude, env, browser, telegram, scope });
-      // В «Сайтах» уже выбран режим «Только в выбранных» - он и по умолчанию,
-      // с теми браузерами, где сайты уже идут через прокси. Выбор человека не перебиваем.
+      // В «Сайтах» выбран режим «Только в выбранных» - он и по умолчанию,
+      // с запомненными браузерами (или со всеми). Выбор человека не перебиваем.
       const list = scopeChoices(scope);
       if (browser?.mode === "selected" && list.length && picksNow.current === NO_PICKS) {
-        onPicksNow.current({
-          ...picksNow.current,
-          browserMode: "selected",
-          browsers: list.filter((b) => b.state === "pac").map((b) => b.domain),
-        });
+        onPicksNow.current({ ...picksNow.current, browserMode: "selected", browsers: defaultBrowsers(browser, list) });
       }
     });
     return () => {
       alive = false;
     };
   }, []);
+  // Мост встал: строку браузера и браузеры спрашиваем заново - система могла
+  // измениться (отключённая программа снова включена, мост принимает сайты).
+  const installOk = install.state.kind === "ok";
+  useEffect(() => {
+    if (!installOk) return;
+    let alive = true;
+    void Promise.all([wizardBrowser().catch(() => null), sitesScopeGet().catch(() => null)]).then(([browser, scope]) => {
+      if (alive && browser) setFacts((f) => (f ? { ...f, browser, scope: scope ?? f.scope } : f));
+    });
+    return () => {
+      alive = false;
+    };
+  }, [installOk]);
   const choices = useMemo(() => (facts ? buildChoices({ ...facts, mac: isMac }) : null), [facts]);
   const chips = scopeChoices(facts?.scope ?? null);
   const icons = useProgramIcons([...(choices ?? []).map((c) => c.location), ...chips.map((b) => b.exe)]);
@@ -114,9 +173,11 @@ export function StepChoose({ install, picks, onPicks, onBack, onRetryInstall, on
   const [phase, setPhase] = useState<"pick" | "enabling" | "skipping" | "finished">("pick");
 
   const isOn = (id: string) => picks.on.includes(id);
-  const browserReady = picks.browserMode === "all" || picks.browsers.length > 0;
   const offer = choices?.filter((c) => c.state === "offer") ?? [];
-  const chosen = offer.filter((c) => isOn(c.id) && (c.id !== BROWSER_ID || browserReady));
+  const chosen = offer.filter((c) => isOn(c.id));
+  // «Только в выбранных», а браузер не выбран: «Включить» ждёт выбора, а не пропускает строку молча.
+  const browserIncomplete =
+    chosen.some((c) => c.id === BROWSER_ID) && picks.browserMode === "selected" && !picks.browsers.length && chips.length > 0;
   const toggle = (id: string, on: boolean) =>
     onPicks({ ...picks, on: on ? [...picks.on.filter((x) => x !== id), id] : picks.on.filter((x) => x !== id) });
 
@@ -128,6 +189,13 @@ export function StepChoose({ install, picks, onPicks, onBack, onRetryInstall, on
     };
   }, []);
 
+  /** Программа открыта сейчас (перечитываем перед включением: её могли открыть или закрыть). */
+  const trafficNow = async (id: string, fallback?: boolean) => {
+    const t = (await appsTraffic().catch(() => null))?.find((x) => x.id === id);
+    if (!t) return { running: !!fallback, through: false };
+    return { running: t.running, through: t.running && t.via_bridge > 0 && t.direct === 0 };
+  };
+
   /** Включить одну строку. Ответ - итог одной строкой; ошибка - причина. */
   const enableOne = async (c: Choice): Promise<string> => {
     const note = (n: string) => setRow(c.id, { s: "run", note: n });
@@ -137,7 +205,10 @@ export function StepChoose({ install, picks, onPicks, onBack, onRetryInstall, on
         // VS Code и его терминалы помнят старое окружение, пока не закрыть его целиком.
         return "Новые окна терминала идут через прокси";
       case CLAUDE_ID: {
-        note(isMac ? "Введите пароль Mac в окне системы" : "Разрешите в окне Windows");
+        // Подключение Claude Desktop включает и защиту от утечек - говорим честно.
+        if (!c.configured) {
+          note(`${isMac ? "Введите пароль Mac" : "Разрешите в окне Windows"}. Включится и защита от утечек`);
+        }
         const r = await wizardConnectClaude();
         if (!r.ok) throw r.error ?? "Claude Desktop не подключился. Подключить можно в «Приложениях»";
         if (!r.running) return "Откроется через прокси";
@@ -146,9 +217,9 @@ export function StepChoose({ install, picks, onPicks, onBack, onRetryInstall, on
         return "Перезапущен через прокси";
       }
       case BROWSER_ID: {
-        const selected = picks.browserMode === "selected";
+        const selected = picks.browserMode === "selected" && chips.length > 0;
         if (selected) note(isMac ? "Введите пароль Mac в окне системы" : "Разрешите в окне Windows");
-        const p = await wizardBrowserEnable(picks.browserMode, selected ? picks.browsers : undefined);
+        const p = await wizardBrowserEnable(selected ? "selected" : "all", selected ? picks.browsers : undefined);
         if (p.state !== "on") throw p.note ?? "Браузер не подключён. Включить можно в «Сайтах»";
         return selected ? "Пойдут через прокси после перезапуска браузера" : "claude.ai и chatgpt.com идут через прокси";
       }
@@ -156,12 +227,15 @@ export function StepChoose({ install, picks, onPicks, onBack, onRetryInstall, on
         note("В окне Telegram нажмите «Подключить»");
         await telegramSetup();
         return "Идёт через прокси";
-      default:
+      default: {
         await wizardAppOn(c.id);
-        if (!c.running) return "Откроется через прокси из Clod Helper";
+        const now = await trafficNow(c.id, c.running);
+        if (!now.running) return OPEN_FROM_APP;
+        if (now.through) return "Идёт через прокси";
         note("Перезапускаю…");
         await appsRelaunch(c.id);
         return "Перезапущен через прокси";
+      }
     }
   };
 
@@ -172,7 +246,8 @@ export function StepChoose({ install, picks, onPicks, onBack, onRetryInstall, on
       setRow(c.id, { s: "ok", note: done });
       return true;
     } catch (e) {
-      setRow(c.id, { s: "err", note: human(e) });
+      const full = human(e);
+      setRow(c.id, { s: "err", note: shortRowError(c.id, full), full });
       return false;
     }
   };
@@ -183,21 +258,31 @@ export function StepChoose({ install, picks, onPicks, onBack, onRetryInstall, on
       const base = { id: c.id, name: c.name, location: c.location, glyph: c.glyph };
       if (c.state === "on") return [{ ...base, ok: true, note: c.line }];
       if (r?.s === "ok") return [{ ...base, ok: true, note: r.note ?? "" }];
-      if (r?.s === "err") return [{ ...base, ok: false, note: r.note ?? "" }];
+      if (r?.s === "err") return [{ ...base, ok: false, note: r.full ?? r.note ?? "" }];
       return [];
     });
   const rowsNow = useRef(rows);
   rowsNow.current = rows;
+  const listRef = useRef<HTMLUListElement | null>(null);
 
   const enable = async () => {
-    if (phase !== "pick" || !chosen.length) return;
+    if (phase !== "pick" || !chosen.length || browserIncomplete) return;
     const list = chosen;
+    const ready0 = install.state.kind === "ok";
     setPhase("enabling");
-    setRows(Object.fromEntries(list.map((c) => [c.id, { s: "queue" } as RowRun])));
-    // Включать можно, когда мост поставлен: Claude Desktop, браузер и Telegram идут через него.
+    // Кнопка станет недоступной: фокус - на список, читалка слышит строки.
+    listRef.current?.focus({ preventScroll: true });
+    // Мост ещё ставится: первая строка говорит, что ждём, остальные - в очереди.
+    setRows(
+      Object.fromEntries(
+        list.map((c, i) => [c.id, (i === 0 && !ready0 ? { s: "run", note: "Готовлю Clod Helper…" } : { s: "queue" }) as RowRun]),
+      ),
+    );
+    // Включать можно, когда мост поставлен и прокси через него работает:
+    // иначе Claude Desktop, браузер и терминал остались бы без связи.
     const ready = await install.wait();
     if (!alive.current) return;
-    if (!ready) {
+    if (!ready || !ready.test.ok) {
       setRows({});
       setPhase("pick");
       return;
@@ -218,6 +303,26 @@ export function StepChoose({ install, picks, onPicks, onBack, onRetryInstall, on
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [allOk]);
 
+  // Не всё вышло: фокус - на первую «Повторить».
+  useEffect(() => {
+    if (phase !== "finished" || allOk) return;
+    listRef.current?.querySelector<HTMLButtonElement>("[data-retry]")?.focus({ preventScroll: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase]);
+
+  // Строка, что сейчас включается (или первая с ошибкой), - в окне: ниже края
+  // её «Включаю…» и указания (окно Telegram) никто бы не увидел.
+  const reduce = useReducedMotion();
+  const focusRow =
+    Object.entries(rows).find(([, r]) => r.s === "run")?.[0] ??
+    (phase === "finished" ? Object.entries(rows).find(([, r]) => r.s === "err")?.[0] : undefined);
+  useEffect(() => {
+    if (!focusRow) return;
+    listRef.current
+      ?.querySelector(`[data-choice="${focusRow}"]`)
+      ?.scrollIntoView({ block: "nearest", behavior: reduce ? "auto" : "smooth" });
+  }, [focusRow, reduce]);
+
   const skip = async () => {
     if (phase !== "pick") return;
     setPhase("skipping");
@@ -227,25 +332,41 @@ export function StepChoose({ install, picks, onPicks, onBack, onRetryInstall, on
     onDone(outcomes({}));
   };
 
+  // Проверка через мост не прошла: «Проверить снова» - только проверка, без переустановки.
+  const [rechecking, setRechecking] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const installing = install.state.kind === "run";
   const busy = phase === "enabling" || phase === "skipping";
   const failed = install.state.kind === "err" && !busy ? install.state.error : null;
+  const badTest = install.state.kind === "ok" && !install.state.result.test.ok && !busy ? install.state.result.test : null;
+  const cause = useFailureCause(!!badTest, proxyUrl, badTest?.error, attempt);
+  const retest = async () => {
+    setRechecking(true);
+    await install.retest();
+    if (!alive.current) return;
+    setAttempt((a) => a + 1);
+    setRechecking(false);
+  };
 
   if (failed) {
+    const [first, rest] = splitFirst(failed);
     return (
       <>
-        <WizardTitle sub="Причина - ниже. Проверьте прокси или просто повторите.">Настройка не закончилась</WizardTitle>
-        <div
-          role="alert"
-          className="mt-5 rounded-xl border border-vb-loss/35 bg-vb-loss/[0.06] px-4 py-3 text-[13px] leading-relaxed text-vb-loss"
-        >
-          <p>{failed}</p>
+        <WizardTitle sub="Проверьте прокси или повторите">Настройка не закончилась</WizardTitle>
+        <div role="alert" className="mt-5 rounded-xl border border-vb-border bg-vb-surface px-4 py-3 text-[13px] leading-relaxed">
+          <p className="flex items-start gap-2.5">
+            <AlertTriangle className="mt-[3px] h-4 w-4 shrink-0 text-vb-loss" aria-hidden />
+            <span>
+              <span className="text-vb-loss">{first}</span>
+              {rest && <span className="text-vb-silver"> {rest}</span>}
+            </span>
+          </p>
           {/* Антивирус или Smart App Control не дали записать или запустить мост: сразу в «Безопасность Windows». */}
           {!isMac && AV_HINT.test(failed) && (
             <Button
               size="sm"
               variant="secondary"
-              className="mt-2"
+              className="mt-2.5 ml-[26px]"
               onClick={() => void openWindowsSecurity().catch(() => {})}
             >
               <ShieldAlert className="h-3.5 w-3.5" aria-hidden />
@@ -273,8 +394,43 @@ export function StepChoose({ install, picks, onPicks, onBack, onRetryInstall, on
     );
   }
 
+  if (badTest) {
+    return (
+      <>
+        <WizardTitle tone="warn" sub={cause ?? "Ищу причину…"}>
+          Прокси не прошёл проверку
+        </WizardTitle>
+        <p className="mt-4 max-w-[62ch] text-[13px] leading-relaxed text-vb-silver">
+          Пока прокси не работает, ничего не включаю: иначе Claude и сайты остались бы без связи.
+        </p>
+        <WizardFooter
+          left={
+            <>
+              <Button variant="ghost" size="sm" onClick={onBack} disabled={rechecking} className="-ml-3">
+                <ArrowLeft className="h-3.5 w-3.5" aria-hidden />
+                Другой прокси
+              </Button>
+              <WizardReport text={`Мастер: проверка через мост не прошла. ${cause ?? badTest.error ?? ""}`.trim()} />
+            </>
+          }
+        >
+          <Button variant="ghost" onClick={() => onDone(outcomes({}))} disabled={rechecking}>
+            Пропустить
+          </Button>
+          <Button onClick={() => void retest()} disabled={rechecking} aria-busy={rechecking}>
+            {rechecking ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : <RotateCw className="h-4 w-4" aria-hidden />}
+            {rechecking ? "Проверяю…" : "Проверить снова"}
+          </Button>
+        </WizardFooter>
+      </>
+    );
+  }
+
   const retrying = Object.values(rows).some((r) => r.s === "run");
   const nothingToPick = !!choices && offer.length === 0;
+  const errors = (choices ?? []).filter((c) => rows[c.id]?.s === "err");
+  const reportText = `Мастер: не включилось: ${errors.map((c) => `${c.name} - ${rows[c.id]?.full ?? rows[c.id]?.note}`).join("; ")}`;
+  const browserChips = chips.map((b) => ({ id: b.domain, name: b.name, icon: b.exe ? icons[b.exe] : null }));
 
   return (
     <>
@@ -289,8 +445,10 @@ export function StepChoose({ install, picks, onPicks, onBack, onRetryInstall, on
         </p>
       ) : (
         <ul
+          ref={listRef}
+          tabIndex={-1}
           aria-label="Что пустить через прокси"
-          className="mt-4 mb-4 divide-y divide-vb-border/60 overflow-hidden rounded-xl border border-vb-border bg-vb-surface"
+          className="mt-4 divide-y divide-vb-border/60 overflow-hidden rounded-xl border border-vb-border bg-vb-surface outline-none"
         >
           {choices.map((c) => (
             <ChoiceRow
@@ -300,6 +458,7 @@ export function StepChoose({ install, picks, onPicks, onBack, onRetryInstall, on
               on={isOn(c.id)}
               run={rows[c.id]}
               locked={busy || phase === "finished"}
+              dim={phase !== "pick" && !rows[c.id] && c.state !== "on"}
               onToggle={(v) => toggle(c.id, v)}
               onRetry={() => void runOne(c)}
               retryLocked={retrying}
@@ -308,34 +467,42 @@ export function StepChoose({ install, picks, onPicks, onBack, onRetryInstall, on
                 <BrowserWhere
                   picks={picks}
                   onPicks={onPicks}
-                  chips={chips.map((b) => ({ id: b.domain, name: b.name, icon: b.exe ? icons[b.exe] : null }))}
+                  chips={browserChips}
+                  defaults={() => defaultBrowsers(facts?.browser ?? null, chips)}
                 />
               )}
             </ChoiceRow>
           ))}
         </ul>
       )}
+      {/* Отступ под списком - внутри прокрутки, над подвалом. */}
+      <div className="h-2 shrink-0" aria-hidden />
 
       <WizardFooter
         left={
-          <>
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={onBack}
-              disabled={installing || busy || phase === "finished"}
-              className="-ml-3"
-            >
-              <ArrowLeft className="h-3.5 w-3.5" aria-hidden />
-              Назад
-            </Button>
-            {installing && (
-              <span className="flex items-center gap-1.5 text-[12px] text-vb-silver-faint" role="status">
-                <Loader2 className="h-3 w-3 animate-spin" aria-hidden />
-                Настраиваю Clod Helper…
-              </span>
-            )}
-          </>
+          phase === "finished" && errors.length ? (
+            <WizardReport text={reportText} />
+          ) : (
+            // Ход установки - в той же строке, что «Назад»: подвал не меняет высоту.
+            <div className="flex min-w-0 items-center gap-3">
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={onBack}
+                disabled={busy || phase === "finished"}
+                className="-ml-3 shrink-0"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" aria-hidden />
+                Назад
+              </Button>
+              {installing && phase === "pick" && (
+                <span className="flex min-w-0 items-center gap-1.5 text-[12px] text-vb-silver-faint" role="status">
+                  <Loader2 className="h-3 w-3 shrink-0 animate-spin" aria-hidden />
+                  <span className="truncate">Настраиваю Clod Helper…</span>
+                </span>
+              )}
+            </div>
+          )
         }
       >
         {phase === "finished" ? (
@@ -364,7 +531,11 @@ export function StepChoose({ install, picks, onPicks, onBack, onRetryInstall, on
                 Пропустить
               </Button>
             )}
-            <Button onClick={() => void enable()} disabled={busy || !chosen.length} aria-busy={phase === "enabling"}>
+            <Button
+              onClick={() => void enable()}
+              disabled={busy || !chosen.length || browserIncomplete}
+              aria-busy={phase === "enabling"}
+            >
               {phase === "enabling" ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
@@ -391,12 +562,12 @@ function RowIcon({ c, icon }: { c: Choice; icon?: string }) {
   if (c.glyph) {
     const G = c.glyph === "terminal" ? SquareTerminal : Globe;
     return (
-      <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[22%] bg-vb-surface-2 text-vb-silver">
-        <G className="h-4 w-4" aria-hidden />
+      <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[22%] bg-vb-surface-2 text-vb-silver">
+        <G className="h-3.5 w-3.5" aria-hidden />
       </span>
     );
   }
-  return <AppIcon name={c.name} icon={icon} size={28} />;
+  return <AppIcon name={c.name} icon={icon} size={24} />;
 }
 
 function ChoiceRow({
@@ -405,6 +576,7 @@ function ChoiceRow({
   on,
   run,
   locked,
+  dim,
   retryLocked,
   onToggle,
   onRetry,
@@ -415,6 +587,8 @@ function ChoiceRow({
   on: boolean;
   run?: RowRun;
   locked: boolean;
+  /** Строку не выбрали, а выбранное уже включается: приглушена. */
+  dim: boolean;
   retryLocked: boolean;
   onToggle: (on: boolean) => void;
   onRetry: () => void;
@@ -425,17 +599,25 @@ function ChoiceRow({
   const done = already || run?.s === "ok";
   const line = run?.s === "run" || run?.s === "ok" || run?.s === "err" ? (run.note ?? c.line) : c.line;
   return (
-    <li data-choice={c.id} className="flex items-start gap-3 px-4 py-2">
-      <span className="mt-0.5">
+    <li
+      data-choice={c.id}
+      // Прокрутка к строке оставляет место под подвалом.
+      className={cn(
+        "flex scroll-mt-4 scroll-mb-28 items-start gap-3 px-4 py-[5px] transition-opacity duration-200",
+        dim && "opacity-40",
+      )}
+    >
+      <span className="mt-[5px]">
         <RowIcon c={c} icon={icon} />
       </span>
       <div className="min-w-0 flex-1">
-        <p className="truncate text-[13px] font-medium leading-5 text-vb-fg">{c.name}</p>
+        <p className="truncate text-[13px] font-medium leading-[18px] text-vb-fg">{c.name}</p>
         <p
           id={`${id}-line`}
           aria-live="polite"
+          title={run?.s === "err" ? run.full : undefined}
           className={cn(
-            "text-[12px] leading-[18px]",
+            "truncate text-[12px] leading-4",
             run?.s === "err" ? "text-vb-warn" : c.state === "blocked" ? "text-vb-silver-faint" : "text-vb-silver-dim",
           )}
         >
@@ -443,23 +625,25 @@ function ChoiceRow({
         </p>
         {children}
       </div>
-      <div className="flex min-h-[32px] shrink-0 items-center">
+      <div className="flex min-h-[34px] shrink-0 items-center">
         {run?.s === "run" ? (
-          <Loader2 className="h-4 w-4 animate-spin text-vb-silver" aria-label="Включаю" />
+          <Loader2 role="img" className="h-4 w-4 animate-spin text-vb-silver" aria-label="Включаю" />
         ) : done ? (
           <span className="flex items-center gap-1 text-[12px] text-vb-emerald">
             <Check className="h-4 w-4" strokeWidth={2.5} aria-hidden />
             {already ? "Включено" : "Готово"}
           </span>
         ) : run?.s === "err" ? (
-          <Button size="sm" variant="secondary" onClick={onRetry} disabled={retryLocked}>
+          <Button size="sm" variant="secondary" data-retry onClick={onRetry} disabled={retryLocked}>
             Повторить
           </Button>
+        ) : run?.s === "queue" ? (
+          <span className="text-[12px] text-vb-silver-faint">В очереди</span>
         ) : (
           <Toggle
             label={c.name}
             describedBy={`${id}-line`}
-            checked={c.state === "offer" && (on || run?.s === "queue")}
+            checked={c.state === "offer" && on}
             disabled={c.state !== "offer" || locked}
             onChange={onToggle}
           />
@@ -469,40 +653,60 @@ function ChoiceRow({
   );
 }
 
+const WHERE = [
+  ["all", "Во всех браузерах"],
+  ["selected", "Только в выбранных"],
+] as const;
+
 /** Сайты в браузерах: во всех или только в выбранных (политикой браузера). */
 function BrowserWhere({
   picks,
   onPicks,
   chips,
+  defaults,
 }: {
   picks: Picks;
   onPicks: (p: Picks) => void;
   chips: { id: string; name: string; icon: string | null }[];
+  /** Какие браузеры отметить, когда выбрали «Только в выбранных», а отмеченных нет. */
+  defaults: () => string[];
 }) {
   const selected = picks.browserMode === "selected";
-  const mode = (m: Picks["browserMode"]) => onPicks({ ...picks, browserMode: m });
+  const radios = useRef<(HTMLButtonElement | null)[]>([]);
+  // Сразу отмечаем браузеры: число на «Включить» совпадает с переключателями.
+  const mode = (m: Picks["browserMode"]) =>
+    onPicks({ ...picks, browserMode: m, browsers: m === "selected" && !picks.browsers.length ? defaults() : picks.browsers });
   const flip = (id: string) =>
     onPicks({
       ...picks,
       browsers: picks.browsers.includes(id) ? picks.browsers.filter((x) => x !== id) : [...picks.browsers, id],
     });
+  // Стрелки двигают выбор, Tab - одна остановка на группу (как у радиокнопок).
+  const onKey = (e: React.KeyboardEvent, i: number) => {
+    const step = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 0;
+    if (!step) return;
+    e.preventDefault();
+    const next = (i + step + WHERE.length) % WHERE.length;
+    mode(WHERE[next][0]);
+    radios.current[next]?.focus();
+  };
   // Выбирать не из чего (macOS без браузеров с политикой и т. п.): только «во всех».
   if (!chips.length) return null;
   return (
-    <div className="mt-2">
+    <div className="mt-1.5 mb-1">
       <div role="radiogroup" aria-label="Где включить" className="inline-flex rounded-lg border border-vb-border bg-vb-bg p-0.5">
-        {(
-          [
-            ["all", "Во всех браузерах"],
-            ["selected", "Только в выбранных"],
-          ] as const
-        ).map(([m, label]) => (
+        {WHERE.map(([m, label], i) => (
           <button
             key={m}
+            ref={(el) => {
+              radios.current[i] = el;
+            }}
             type="button"
             role="radio"
             aria-checked={picks.browserMode === m}
+            tabIndex={picks.browserMode === m ? 0 : -1}
             onClick={() => mode(m)}
+            onKeyDown={(e) => onKey(e, i)}
             className={cn(
               "rounded-md px-2.5 py-1 text-[12px] transition-colors duration-150",
               picks.browserMode === m ? "bg-vb-surface-2 text-vb-fg" : "text-vb-silver-dim hover:text-vb-silver",
@@ -513,7 +717,7 @@ function BrowserWhere({
         ))}
       </div>
       {selected && (
-        <div className="mt-2 flex flex-wrap gap-1.5" role="group" aria-label="Браузеры">
+        <div className="mt-1.5 flex flex-wrap gap-1.5" role="group" aria-label="Браузеры">
           {chips.map((b) => {
             const on = picks.browsers.includes(b.id);
             return (
@@ -534,9 +738,7 @@ function BrowserWhere({
               </button>
             );
           })}
-          {!picks.browsers.length && (
-            <span className="self-center text-[12px] text-vb-silver-faint">Выберите хотя бы один</span>
-          )}
+          {!picks.browsers.length && <span className="self-center text-[12px] text-vb-warn">Выберите хотя бы один</span>}
         </div>
       )}
     </div>

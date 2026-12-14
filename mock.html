@@ -12,29 +12,33 @@
   npm run mock → http://localhost:1420/mock.html (в vite build не входит).
   ?still - без анимаций (для снимков), ?platform=win - интерфейс Windows,
   ?fresh - первый запуск: моста ещё нет, открывается мастер (?wizfail -
-  проверка через мост не прошла, как в жизни: установка доходит до «Готово»,
-  proxies_ping видит первый прокси выключенным, &wizfail=auth - с отказом в
-  пароле (407); window.__wizHeal = true - «Проверить снова» пройдёт; ?wizfail=denied -
-  установка падает на запуске моста (антивирус, кнопка «Безопасность Windows»), ?wizfail=sac -
-  мост не пускает Smart App Control;
-  ?wizslow - фазы идут медленно, ?wizhold - после
-  всех фаз шаг ждёт window.__wizRelease(), чтобы тест успел прочитать строки).
+  проверка через мост не прошла, как в жизни: установка доходит до конца, шаг выбора
+  ничего не включает и показывает причину, proxies_ping видит первый прокси выключенным,
+  &wizfail=auth - с отказом в пароле (407); window.__wizHeal = true - «Проверить снова»
+  пройдёт; ?wizfail=denied - установка падает на запуске моста (антивирус, кнопка
+  «Безопасность Windows»), ?wizfail=sac - мост не пускает Smart App Control;
+  ?wizhold - в конце установка ждёт window.__wizRelease(), чтобы тест успел прочитать строки).
   Мастер, шаг «Что пустить через прокси» (с ?fresh): строки - из apps_list, apps_traffic, claude_proxy_status,
   global_proxy_env, telegram_status и wizard_browser. С ?fresh политики Claude Desktop и переменных
   прокси ещё нет, Claude Desktop, Codex и Telegram открыты (?noapps - ничего не открыто).
   ?wizfound=none - программ нет (Claude Desktop, Telegram и редакторов нет на компьютере: остаются терминал
   и браузеры), ?wizfound=all - стоит всё, что мастер умеет (ещё Cursor и Devin Desktop),
-  ?noclaude / ?nocodex - нет Claude Desktop / Codex.
+  ?noclaude / ?nocodex - нет Claude Desktop / Codex; ?wizenv=foreign - в системе свои переменные прокси
+  (строка терминала без переключателя); ?wizclaude=early - Claude Desktop уже настроен, но открыт
+  до настройки и идёт напрямую (строка предлагает перезапуск).
   ?wizenablefail=claude|terminal|browser|telegram|vscode|codex|... (можно через запятую) - включение этой
   строки не выходит (тексты как у программы), window.__enableHeal = true - «Повторить» пройдёт.
   window.__claudeConnects, __envSets, __appsOn, __telegramSetups, __browserEnables (режимы),
   __browserPicks (браузеры «только в выбранных»), __relaunched - что включалось.
   Браузер: wizard_browser по умолчанию «можно включить»; ?wizbrowser=on - уже идут через мост,
-  =selected - в «Сайтах» выбран режим «только в выбранных» (он и по умолчанию на шаге),
-  =foreign - в системе чужой прокси (строка без переключателя), =empty - выбран режим «только в выбранных»,
-  а браузеров нет, =err - включить не вышло, =cancel - отказ в окне прав, =gone - пока выбирали, появился
-  чужой прокси, =fail - команды нет; ?wizbrowserslow - wizard_browser отвечает через 1,5 с (macOS опрашивает
-  каждую сеть). С ?fresh в «Сайтах» есть Chrome и Edge (выбор «Только в выбранных»).
+  =selected - в «Сайтах» выбран режим «только в выбранных» (он и по умолчанию на шаге, отмечены все
+  найденные браузеры), =saved - то же, и до отключения был выбран Edge (отмечен только он),
+  =foreign - в системе чужой прокси (строка без переключателя), =empty - как =selected (запомненных нет,
+  браузеры выбирают на шаге), =err - включить не вышло, =cancel - отказ в окне прав, =gone - пока выбирали,
+  появился чужой прокси, =fail - команды нет; ?wizbrowserslow - wizard_browser отвечает через 1,5 с (macOS
+  опрашивает каждую сеть). С ?fresh в «Сайтах» есть Chrome и Edge (выбор «Только в выбранных»).
+  Как в программе, отключённая программа (?off) строке браузера не мешает: мастер запускает мост раньше,
+  чем включает выбранное.
   ?claudeerr - Claude Desktop не подключился (=long - самая длинная причина, =bare - причины нет).
   window.__winSecurity - вызовы open_windows_security; ?loginapproval (macOS) - автозапуск ждёт
   разрешения в «Объектах входа», window.__loginItems - вызовы open_login_items.
@@ -174,12 +178,13 @@
   const wizBrowser = (() => {
     const kind = params.get("wizbrowser") ?? "";
     const foreign = "В системе уже есть другой прокси, браузер не трогаю. Включить можно в «Сайтах»";
-    const selected = kind === "selected" || kind === "cancel" || kind === "empty";
+    const selected = kind === "selected" || kind === "cancel" || kind === "empty" || kind === "saved";
+    // =saved - запомненный до «Вернуть как было» браузер (Edge), его шаг отметит сам.
+    const browsers = kind === "saved" ? [win ? "Microsoft\\Edge" : "com.microsoft.Edge"] : [];
     const now =
-      kind === "on" ? { state: "on", mode: "all", note: null }
-      : kind === "foreign" ? { state: "blocked", mode: "all", note: foreign }
-      : kind === "empty" ? { state: "blocked", mode: "selected", note: "Браузеры для сайтов не выбраны. Выбрать можно в «Сайтах»" }
-      : { state: "offer", mode: selected ? "selected" : "all", note: null };
+      kind === "on" ? { state: "on", mode: "all", note: null, browsers: [] }
+      : kind === "foreign" ? { state: "blocked", mode: "all", note: foreign, browsers: [] }
+      : { state: "offer", mode: selected ? "selected" : "all", note: null, browsers };
     return { kind, foreign, now };
   })();
   if (!win) {
@@ -529,7 +534,13 @@
       policy: { configured: false, managed: false, conflict: null, proxy_url: null, pac_configured: false, notice: null, auto_restore: false },
       bridge_ready: false, bridge_error: null, network_enforced: false,
     };
-    R.global_proxy_env = { present: false, points_to_bridge: false, values: [] };
+    if (params.get("wizclaude") === "early") {
+      R.claude_proxy_status.policy.configured = true;
+      R.apps_traffic = R.apps_traffic.map((t) => (t.id === "claude-desktop" ? { ...t, via_bridge: 0, direct: 5 } : t));
+    }
+    R.global_proxy_env = params.get("wizenv") === "foreign"
+      ? { present: true, points_to_bridge: false, values: [["HTTPS_PROXY", "http://127.0.0.1:2080"]] }
+      : { present: false, points_to_bridge: false, values: [] };
     // «Сайты»: браузеры для режима «Только в выбранных» (с иконками).
     if (!BROWSERS_DEMO) {
       const chromeExe = win ? "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" : "/Applications/Google Chrome.app";
@@ -1356,34 +1367,24 @@
         autoUpdate = !!args.enabled;
         return { enabled: autoUpdate, offer: false };
       }
-      // Мастер: фазы установки событиями "wizard:step", как wizard_install. Терминал,
-      // Claude Desktop и браузер установка не трогает - их включает шаг выбора.
+      // Мастер: установка идёт фоном, как wizard_install (мост, автозапуск, пресеты,
+      // проверка). Терминал, Claude Desktop и браузер установка не трогает - их
+      // включает шаг выбора. Проверка через мост не прошла - ответ, а не исключение.
       if (cmd === "wizard_install") {
         (window.__wizInstalls ||= []).push(args.proxyUrl);
-        const step = params.has("wizslow") ? 900 : params.has("still") ? 40 : 420;
-        const phases = ["bridge", "task", "presets", "test"];
+        const step = params.has("still") ? 40 : 420;
         const wizfail = params.get("wizfail");
-        for (const ph of phases) {
-          window.__emit("wizard:step", ph + ":start");
+        for (const ph of ["bridge", "task", "presets", "test"]) {
           await wait(step);
           if (ph === "bridge" && wizfail === "bridge") {
-            window.__emit("wizard:step", "bridge:err");
             throw "Файл моста занят другой программой. Подождите минуту и нажмите «Повторить». Не поможет - перезагрузите компьютер.";
           }
           if (ph === "task" && wizfail === "denied") {
-            window.__emit("wizard:step", "task:err");
             throw "Windows не дала запустить мост: не хватает прав. Часто так делает антивирус: проверьте его журнал, разрешите Clod Helper и нажмите «Повторить».";
           }
           if (ph === "task" && wizfail === "sac") {
-            window.__emit("wizard:step", "task:err");
             throw "Windows не пускает мост: его заблокировал Smart App Control или политика организации. Настройка - в «Безопасности Windows», раздел «Управление приложениями и браузером». На рабочем компьютере спросите администратора.";
           }
-          // Проверка через мост не прошла: как бэкенд - ответ, а не исключение.
-          if (ph === "test" && params.has("wizfail") && !window.__wizHeal) {
-            window.__emit("wizard:step", "test:err");
-            continue;
-          }
-          window.__emit("wizard:step", ph + ":ok");
         }
         if (params.has("wizhold")) await new Promise((r) => (window.__wizRelease = r));
         // Установка запускает мост: отключённая программа снова включена.
@@ -1397,7 +1398,7 @@
           : structuredClone(R.shim_test);
         return { test };
       }
-      // «Готово»: браузер мастер не включает сам, а спрашивает (wizard_browser, wizard_browser_enable).
+      // Шаг выбора: строка «Сайты в браузерах» (wizard_browser) и её включение (wizard_browser_enable).
       if (cmd === "wizard_browser") {
         if (wizBrowser.kind === "fail") throw "Command wizard_browser not found";
         if (params.has("wizbrowserslow")) await wait(1500);

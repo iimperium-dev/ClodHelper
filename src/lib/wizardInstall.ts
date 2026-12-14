@@ -5,8 +5,8 @@
   App.tsx запускает установку, не загружая сам шаг.
 */
 import { useCallback, useRef, useState } from "react";
-import { wizardInstall } from "./api";
-import type { WizardInstallResult } from "./types";
+import { shimTest, wizardInstall } from "./api";
+import type { ShimTestResult, WizardInstallResult } from "./types";
 
 export type WizardInstall =
   | { kind: "idle" }
@@ -20,6 +20,8 @@ export interface WizardInstaller {
   start: (proxyUrl: string, after?: () => Promise<void>) => void;
   /** Дождаться установки: результат или null (не вышло, ошибка - в state). */
   wait: () => Promise<WizardInstallResult | null>;
+  /** Мост поставлен, а проверка через него не прошла: проверить ещё раз. Ответ - новая проверка. */
+  retest: () => Promise<ShimTestResult>;
   /** Забыть прошлую установку (мастер открыт заново). */
   reset: () => void;
 }
@@ -29,21 +31,35 @@ export function useWizardInstall(): WizardInstaller {
   // Каждый запуск - новый номер: ответ прежней установки новый не перебьёт.
   const seq = useRef(0);
   const job = useRef<Promise<WizardInstallResult | null>>(Promise.resolve(null));
+  // Установки идут по одной: «Назад» во время установки и снова «Дальше» -
+  // новая ждёт конца прежней (обе останавливают и запускают мост).
+  const tail = useRef<Promise<unknown>>(Promise.resolve());
+  // Итог последней установки: «Проверить снова» меняет в нём только проверку.
+  const last = useRef<WizardInstallResult | null>(null);
 
   const start = useCallback((proxyUrl: string, after?: () => Promise<void>) => {
     const id = ++seq.current;
+    last.current = null;
     setState({ kind: "run" });
-    job.current = (async () => {
+    const before = tail.current;
+    const run = (async () => {
+      await before;
+      if (seq.current !== id) return null;
       try {
         const result = await wizardInstall(proxyUrl);
         await after?.().catch(() => {});
-        if (seq.current === id) setState({ kind: "ok", result });
+        if (seq.current === id) {
+          last.current = result;
+          setState({ kind: "ok", result });
+        }
         return result;
       } catch (e) {
         if (seq.current === id) setState({ kind: "err", error: String(e).replace(/^Error:\s*/, "") });
         return null;
       }
     })();
+    job.current = run;
+    tail.current = run.catch(() => null);
   }, []);
 
   const wait = useCallback(async () => {
@@ -55,11 +71,24 @@ export function useWizardInstall(): WizardInstaller {
     }
   }, []);
 
+  const retest = useCallback(async () => {
+    const id = seq.current;
+    const test = await shimTest().catch((e) => ({ ok: false, error: String(e) }) as ShimTestResult);
+    if (seq.current === id && last.current) {
+      const result = { ...last.current, test };
+      last.current = result;
+      job.current = Promise.resolve(result);
+      setState({ kind: "ok", result });
+    }
+    return test;
+  }, []);
+
   const reset = useCallback(() => {
     seq.current += 1;
+    last.current = null;
     job.current = Promise.resolve(null);
     setState({ kind: "idle" });
   }, []);
 
-  return { state, start, wait, reset };
+  return { state, start, wait, retest, reset };
 }

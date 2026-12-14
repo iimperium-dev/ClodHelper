@@ -3,7 +3,8 @@ import { expect, test, type Page } from "@playwright/test";
 /*
   Мастер 1.1.0: «Другой прокси» и повторный вход без сюрпризов.
   - Пока идёт установка и дописываются запасные, «Назад» на шаге выбора
-    недоступна, и мастер сам не перескакивает на «Готово» поверх выбора человека.
+    доступна: установки идут по одной, и мастер сам не перескакивает на
+    «Готово» поверх выбора человека.
   - Запасные прошлой попытки уходят из пула, если в новой их нет.
   - Прежняя строка и «Поменять местами» восстанавливаются только кнопкой
     «Другой прокси», а «Включить снова» начинает с прокси из настроек.
@@ -20,7 +21,7 @@ type W = Window & {
 
 const PROXY = "185.68.187.138:8000:user:pass";
 const SPARE = "1.2.3.5:8000:u2:p2";
-const FAIL = "Мост установлен, но проверка не прошла";
+const FAIL = "Прокси не прошёл проверку";
 
 function collectErrors(page: Page) {
   const errors: string[] = [];
@@ -41,7 +42,7 @@ async function skip(page: Page) {
   await page.getByRole("button", { name: "Пропустить" }).click({ timeout: 10_000 });
 }
 
-test("пока дописываются запасные, «Другой прокси» недоступна, а выбор человека не перебивается", async ({ page }) => {
+test("пока дописываются запасные, «Назад» доступна, а выбор человека не перебивается", async ({ page }) => {
   const errors = collectErrors(page);
   await openWizard(page, "&wizfail");
   // Запись пула как в программе: задача и перезапуск моста - секунды.
@@ -57,26 +58,20 @@ test("пока дописываются запасные, «Другой про�
   await expect(page.getByRole("checkbox", { name: /Добавить второй как запасной/ })).toBeChecked();
   await page.getByRole("button", { name: "Дальше" }).click();
   await expect(page.getByRole("heading", { name: "Что пустить через прокси" })).toBeVisible({ timeout: 10_000 });
-  // Вся установка, вместе с записью запасных, - «Назад» недоступна.
-  const enabledOnInstall = await page.evaluate(async () => {
-    const until = Date.now() + 8000;
-    while (Date.now() < until) {
-      const busy = [...document.querySelectorAll('[role="status"]')].some((x) => x.textContent?.includes("Настраиваю Clod Helper"));
-      const b = [...document.querySelectorAll("button")].find((x) => x.textContent?.trim() === "Назад");
-      if (!busy) return null;
-      if (b && !(b as HTMLButtonElement).disabled) return true;
-      await new Promise((r) => setTimeout(r, 30));
-    }
-    return false;
-  });
-  expect(enabledOnInstall).toBe(null);
+  // Установка с записью запасных идёт - «Назад» доступна, и шаг прокси держится,
+  // когда установка кончится.
+  await expect(page.getByText("Настраиваю Clod Helper…")).toBeVisible();
+  await page.getByRole("button", { name: "Назад" }).click();
+  await expect(page.getByRole("heading", { name: "Вставьте прокси" })).toBeVisible();
+  await page.waitForTimeout(2500);
+  await expect(page.getByRole("heading", { name: "Вставьте прокси" })).toBeVisible();
   expect((await poolWrites(page)).at(-1)).toContain("http://u2:p2@1.2.3.5:8000");
+  await page.getByRole("button", { name: "Дальше" }).click();
   await skip(page);
   await expect(page.getByRole("heading", { name: FAIL })).toBeVisible({ timeout: 10_000 });
-  const back = page.getByRole("button", { name: "Другой прокси" });
 
   // «Другой прокси» на «Готово»: шаг прокси держится, сам никуда не уходит.
-  await back.click();
+  await page.getByRole("button", { name: "Другой прокси" }).click();
   await expect(page.getByRole("heading", { name: "Вставьте прокси" })).toBeVisible();
   await page.waitForTimeout(2500);
   await expect(page.getByRole("heading", { name: "Вставьте прокси" })).toBeVisible();

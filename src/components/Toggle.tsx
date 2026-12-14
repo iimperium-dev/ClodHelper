@@ -5,8 +5,9 @@ interface Props {
   checked: boolean;
   onChange: (next: boolean) => void;
   disabled?: boolean;
-  /** Цвет включённого состояния: emerald (по умолчанию) или loss (для killswitch-опасности). */
-  tone?: "emerald" | "loss";
+  /** Цвет включённого состояния: emerald (по умолчанию), loss (для killswitch-опасности)
+      или quiet - приглушённый зелёный для второстепенных настроек рядом с главным. */
+  tone?: "emerald" | "loss" | "quiet";
   label?: string;
   id?: string;
   /** id элемента с пояснением (aria-describedby). */
@@ -33,7 +34,7 @@ export function Toggle({
   size = "md",
 }: Props) {
   const reduce = useReducedMotion();
-  const onColor = tone === "loss" ? "bg-vb-loss" : "bg-vb-emerald";
+  const onColor = tone === "loss" ? "bg-vb-loss" : tone === "quiet" ? "bg-vb-emerald/50" : "bg-vb-emerald";
 
   return (
     <button

@@ -34,6 +34,9 @@ interface Props {
   dense?: boolean;
   /** Размер переключателей (в настройках sm). */
   toggleSize?: "md" | "sm";
+  /** Тише и плотнее: каждая строка - в одну строку (пояснение обрезается), переключатели
+      маленькие и приглушённые. Для «Готово», где главное - что включено. */
+  quiet?: boolean;
   className?: string;
 }
 
@@ -43,21 +46,42 @@ interface Props {
   прокрутки). Вся строка кликабельна (label), пояснение связано через
   aria-describedby.
 */
-export function PrivacySwitches({ values, onChange, keys, idPrefix = "privacy", dense, toggleSize = "md", className }: Props) {
+export function PrivacySwitches({ values, onChange, keys, idPrefix = "privacy", dense, toggleSize = "md", quiet, className }: Props) {
   const items = PRIVACY_ITEMS.filter((i) => !keys || keys.includes(i.key));
+  const tight = dense || quiet;
   return (
     <ul className={cn("divide-y divide-vb-border/60", className)}>
       {items.map((i) => {
         const id = `${idPrefix}-${i.key}`;
+        const hint = (tight && i.denseHint) || i.hint;
         return (
-          <li key={i.key} className={cn("flex items-center gap-3 first:pt-0 last:pb-0", dense ? "py-1.5" : "py-2")}>
-            <label htmlFor={id} className={cn("min-w-0 flex-1 cursor-pointer", dense && "flex flex-wrap items-baseline gap-x-2")}>
-              <span className={cn("text-[13px] text-vb-fg", !dense && "block")}>{i.title}</span>
-              <span id={`${id}-hint`} className={cn("text-[12px] leading-snug text-vb-silver-faint", !dense && "block")}>
-                {(dense && i.denseHint) || i.hint}
+          <li key={i.key} className={cn("flex items-center gap-3 first:pt-0 last:pb-0", quiet ? "py-1" : dense ? "py-1.5" : "py-2")}>
+            <label
+              htmlFor={id}
+              title={quiet ? `${i.title}. ${hint}` : undefined}
+              className={cn(
+                "min-w-0 flex-1 cursor-pointer",
+                quiet ? "flex items-baseline gap-x-2" : dense && "flex flex-wrap items-baseline gap-x-2",
+              )}
+            >
+              <span className={cn("text-[13px]", quiet ? "shrink-0 text-vb-silver" : "text-vb-fg", !tight && "block")}>
+                {i.title}
+              </span>
+              <span
+                id={`${id}-hint`}
+                className={cn("text-[12px] leading-snug text-vb-silver-faint", !tight && "block", quiet && "min-w-0 truncate")}
+              >
+                {hint}
               </span>
             </label>
-            <Toggle size={toggleSize} id={id} describedBy={`${id}-hint`} checked={values[i.key]} onChange={(on) => onChange(i.key, on)} />
+            <Toggle
+              size={quiet ? "sm" : toggleSize}
+              tone={quiet ? "quiet" : undefined}
+              id={id}
+              describedBy={`${id}-hint`}
+              checked={values[i.key]}
+              onChange={(on) => onChange(i.key, on)}
+            />
           </li>
         );
       })}

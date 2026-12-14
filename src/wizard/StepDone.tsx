@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, ArrowLeft, ArrowRight, Check, Globe, Loader2, RotateCw, SquareTerminal } from "lucide-react";
-import { checkProxy, claudeReach, proxiesPing, shimTest } from "../lib/api";
+import { checkProxy, claudeReach, shimTest } from "../lib/api";
 import { causeOf } from "../lib/proxyCause";
 import { hostPort, loadGeoCache, saveGeoCache } from "../lib/proxyGeo";
-import { poolOnly, proxyStatesOf } from "../lib/status";
+import { countryName } from "../lib/shopClaim";
 import { AppIcon } from "../components/AppTile";
 import { Button } from "../components/Button";
 import { CountryFlag } from "../components/CountryFlag";
@@ -12,6 +12,7 @@ import { useProgramIcons } from "../components/ProgramIcon";
 import { WizardFooter, WizardTitle } from "../components/WizardShell";
 import { TrayLegend, TrayPicture, TrayPinControl, useTrayPin } from "./TrayHint";
 import { WizardReport } from "./WizardReport";
+import { useFailureCause } from "./failureCause";
 import { BROWSER_ID, type Outcome } from "../lib/wizardChoices";
 import type { AppView, PrivacyKey, ProxyCheckResult, ReachResult, ShimTestResult, WizardInstallResult } from "../lib/types";
 import { isMac, osName } from "../lib/platform";
@@ -31,21 +32,19 @@ interface Props {
   onBack?: () => void;
 }
 
-/** Причина не нашлась: что проверить и что сделать (как в «Проверке по шагам»). */
-const GENERIC_CAUSE =
-  "Прокси выключен, сменил адрес или закончилась оплата. Проверьте у продавца или нажмите «Другой прокси».";
-
 export const NOTHING_ON = "Ничего не включено. Включить можно в любой момент в «Приложениях».";
 
 /*
   Шаг 3: коротко, что включено и что всё работает. «Работает» - по
   настоящей проверке через мост (wizard_install), а не по выбранным
-  переключателям. Прошла - флаг страны выхода и открывается ли сайт Claude
-  (claude_reach), IP не показываем. Не прошла - причина из проверки прокси
-  (proxies_ping) и «Другой прокси», «Проверить снова», «Сообщить о проблеме».
-  Что не включилось на прошлом шаге - одной строкой, включить можно в
-  «Приложениях». Здесь же - три переключателя (автообновление, отчёты,
-  статистика). Окно 700x580 - без прокрутки.
+  переключателям. Прошла - строка «Прокси работает», флаг страны выхода и
+  открывается ли сайт Claude (claude_reach), IP не показываем; сайт не
+  открывается - причина строкой ниже. Не прошла - причина из проверки прокси
+  (proxies_ping) и «Другой прокси», «Проверить снова», «Сообщить о проблеме»;
+  ничего нового при этом не включалось (шаг выбора ждёт рабочий прокси).
+  Что не включилось на прошлом шаге - одной рамкой: где включить и
+  «Сообщить о проблеме». Здесь же - три тихих переключателя (автообновление,
+  отчёты, статистика). Окна 700x580 и 600x520 - без прокрутки.
 */
 export function StepDone({ result, outcomes, proxyUrl, privacy, onPrivacy, onFinish, onBack }: Props) {
   const [test, setTest] = useState<ShimTestResult>(result.test);
@@ -80,13 +79,12 @@ export function StepDone({ result, outcomes, proxyUrl, privacy, onPrivacy, onFin
 
   const needOther = !ok || reachBad;
   const title = !ok
-    ? "Мост установлен, но проверка не прошла"
+    ? "Прокси не прошёл проверку"
     : reachBad || missed.length
       ? "Почти готово"
       : on.length
         ? "Всё работает"
         : "Clod Helper готов";
-  const sub = !ok ? (cause ?? "Ищу причину…") : reachText;
   // В отчёт - причина, а пока её ищем - ответ самой проверки.
   const reportText = !ok
     ? `Мастер: проверка через мост не прошла. ${cause ?? test.error ?? ""}`
@@ -97,17 +95,23 @@ export function StepDone({ result, outcomes, proxyUrl, privacy, onPrivacy, onFin
 
   return (
     <>
-      <WizardTitle tight sub={sub ?? undefined}>
+      <WizardTitle tone={!ok ? "warn" : undefined} sub={!ok ? (cause ?? "Ищу причину…") : undefined}>
         {title}
       </WizardTitle>
 
       {ok && <Health geo={geo} reach={reach} />}
+      {/* Сначала строка здоровья, под ней - почему сайт Claude не открывается. */}
+      {reachText && <p className="mt-1 max-w-[62ch] text-[12px] leading-snug text-vb-silver-dim">{reachText}</p>}
 
-      <section aria-label="Что включено" className="mt-3">
+      {/* В узком окне (600x520) отступы плотнее: девять программ и рамка «Не включилось» без прокрутки. */}
+      <section aria-label="Что включено" className="mt-4 max-[639px]:mt-3">
         {on.length ? (
           <>
-            <p className="text-[12px] text-vb-silver-dim">Через прокси идут</p>
-            {/* Строкой с переносом: семь программ занимают две строки и на 600x520. */}
+            <p className="text-[12px] text-vb-silver-dim">
+              {/* Проверка не прошла: включённое раньше заработает, когда заработает прокси. */}
+              {ok ? "Через прокси идут" : "Включено, заработает с рабочим прокси"}
+            </p>
+            {/* Строкой с переносом: девять программ занимают две строки и на 600x520. */}
             <ul className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1.5">
               {on.map((o) => (
                 <li key={o.id} className="flex min-w-0 max-w-full items-center gap-2 text-[13px] text-vb-fg">
@@ -124,35 +128,28 @@ export function StepDone({ result, outcomes, proxyUrl, privacy, onPrivacy, onFin
           <p className="text-[13px] leading-relaxed text-vb-silver">{NOTHING_ON}</p>
         )}
         {missed.length > 0 && (
-          <div className="mt-2 flex items-center gap-3 rounded-lg border border-vb-warn/25 bg-vb-warn/[0.05] px-3 py-2">
-            <AlertTriangle className="h-4 w-4 shrink-0 text-vb-warn" aria-hidden />
-            <p className="min-w-0 flex-1 text-[12px] leading-snug text-vb-silver">
-              Не включилось: {missed.map((m) => m.name).join(", ")}. Включить можно в «Приложениях»
-            </p>
-            <Button size="sm" variant="secondary" onClick={() => onFinish("apps")}>
-              Открыть
-            </Button>
-          </div>
+          <Missed missed={missed} onOpen={onFinish} report={needOther ? null : reportText.trim()} />
         )}
       </section>
 
-      {/* Не вышло - экран о причине: значок в трее покажем, когда всё заработает
-          (окно 700x580 без прокрутки, переключатели не уходят под подвал). */}
+      {/* Не вышло - экран о причине: значок в трее покажем, когда всё заработает. */}
       {!needOther && (
-        <div className="mt-3 flex items-center gap-3 border-t border-vb-border/60 pt-3">
+        <div className="mt-4 flex items-center gap-3 border-t border-vb-border/60 pt-3 max-[639px]:mt-2.5 max-[639px]:pt-2">
           <div className="min-w-0 flex-1 text-[13px] leading-snug text-vb-silver">
-            Мост запускается сам при входе в {osName}
-            <TrayLegend />
+            Clod Helper включается сам при входе в {osName}
+            {/* В узком окне (600 px) - только эта строка: «Готово» без прокрутки. */}
+            <div className="max-[639px]:hidden">
+              <TrayLegend />
+            </div>
           </div>
-          {/* В узком окне (600 px) картинку убираем: подпись встаёт в одну строку, «Готово» без прокрутки. */}
           <div className="shrink-0 max-[639px]:hidden">
             <TrayPicture mac={isMac} />
           </div>
         </div>
       )}
 
-      <div className="mt-3 border-t border-vb-border/60 pt-2">
-        <PrivacySwitches dense idPrefix="wizard" values={privacy} onChange={onPrivacy} />
+      <div className="mt-3 border-t border-vb-border/60 pt-2.5 max-[639px]:mt-2 max-[639px]:pt-1.5">
+        <PrivacySwitches quiet idPrefix="wizard" values={privacy} onChange={onPrivacy} />
       </div>
 
       <WizardFooter
@@ -166,10 +163,7 @@ export function StepDone({ result, outcomes, proxyUrl, privacy, onPrivacy, onFin
               <WizardReport text={reportText.trim()} />
             </>
           ) : (
-            <>
-              <TrayPinControl pin={tray.pin} run={tray.run} msg={tray.msg} onGone={() => finishRef.current?.focus()} />
-              {missed.length > 0 && <WizardReport text={reportText.trim()} />}
-            </>
+            <TrayPinControl pin={tray.pin} run={tray.run} msg={tray.msg} onGone={() => finishRef.current?.focus()} />
           )
         }
       >
@@ -192,7 +186,34 @@ export function StepDone({ result, outcomes, proxyUrl, privacy, onPrivacy, onFin
   );
 }
 
-/** Одна строка «работает»: прокси на связи, страна выхода, открывается ли Claude. Без IP. */
+/**
+ * Что не включилось - одной рамкой: где включить (браузер - в «Сайтах»,
+ * остальное - в «Приложениях»), «Открыть» и «Сообщить о проблеме».
+ */
+function Missed({ missed, onOpen, report }: { missed: Outcome[]; onOpen: (to: AppView) => void; report: string | null }) {
+  const sites = missed.filter((m) => m.id === BROWSER_ID).length;
+  const where = sites === missed.length ? "«Сайтах»" : sites ? "«Приложениях» и «Сайтах»" : "«Приложениях»";
+  const to: AppView = sites === missed.length ? "sites" : "apps";
+  return (
+    <div className="mt-3 flex items-center gap-3 rounded-lg border border-vb-warn/25 bg-vb-warn/[0.05] px-3 py-2 max-[639px]:mt-2 max-[639px]:py-1.5">
+      <AlertTriangle className="h-4 w-4 shrink-0 text-vb-warn" aria-hidden />
+      <p className="min-w-0 flex-1 text-[12px] leading-snug text-vb-silver">
+        Не включилось: {missed.map((m) => m.name).join(", ")}. Включить можно в {where}.
+        {report && (
+          <>
+            {" "}
+            <WizardReport text={report} />
+          </>
+        )}
+      </p>
+      <Button size="sm" variant="secondary" onClick={() => onOpen(to)}>
+        Открыть
+      </Button>
+    </div>
+  );
+}
+
+/** Одна строка «работает»: прокси на связи, страна выхода, открывается ли сайт Claude. Без IP. */
 function Health({ geo, reach }: { geo: ProxyCheckResult | null; reach: ReachResult | "unknown" | null }) {
   return (
     <p className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-vb-silver" role="status">
@@ -203,7 +224,7 @@ function Health({ geo, reach }: { geo: ProxyCheckResult | null; reach: ReachResu
       {geo?.country_code && (
         <span className="flex items-center gap-1.5 text-vb-silver-dim">
           <CountryFlag code={geo.country_code} />
-          {geo.country_name ?? geo.country_code}
+          {countryName(geo.country_code) ?? geo.country_name}
         </span>
       )}
       {/* Проверить не вышло - не пугаем и не выдумываем успех: просто молчим. */}
@@ -213,17 +234,17 @@ function Health({ geo, reach }: { geo: ProxyCheckResult | null; reach: ReachResu
           {reach === null ? (
             <>
               <Loader2 className="h-3 w-3 animate-spin" aria-hidden />
-              Проверяю Claude…
+              Проверяю сайт Claude…
             </>
           ) : reach.ok ? (
             <>
               <Check className="h-3.5 w-3.5 text-vb-emerald" aria-hidden />
-              Claude открывается
+              Сайт Claude открывается
             </>
           ) : (
             <>
               <AlertTriangle className="h-3.5 w-3.5 text-vb-warn" aria-hidden />
-              Claude не открывается
+              Сайт Claude не открывается
             </>
           )}
         </span>
@@ -242,40 +263,6 @@ function ItemIcon({ o, icon }: { o: Outcome; icon?: string }) {
     );
   }
   return <AppIcon name={o.name} icon={icon} size={20} />;
-}
-
-/*
-  Почему не прошла проверка: свежая проверка прокси (proxies_ping) и та же
-  разборка причин, что на «Обзоре» (causeOf). Прокси на связи, а мост не
-  прошёл - причина из самой проверки моста. undefined - ещё ищем.
-*/
-function useFailureCause(failed: boolean, proxyUrl: string | null, testError: string | null | undefined, attempt: number) {
-  const [cause, setCause] = useState<string | undefined>(undefined);
-  useEffect(() => {
-    if (!failed) return;
-    let alive = true;
-    setCause(undefined);
-    void (async () => {
-      const ping = await proxiesPing().catch(() => null);
-      const pool = ping ? poolOnly(proxyStatesOf(ping, null, [])) : [];
-      const key = proxyUrl ? hostPort(proxyUrl) : null;
-      const carrier = pool.find((p) => key !== null && hostPort(p.url) === key) ?? pool[0];
-      let text: string;
-      if (carrier?.state === "down") {
-        const c = causeOf(carrier, { canAddSpare: false });
-        // Голое «Прокси не отвечает» ничего не объясняет - говорим, что делать.
-        // Длинную причину - в две строки: экран итога тесный.
-        text = c.generic || /^Прокси не отвечает.?$/.test(c.text) ? GENERIC_CAUSE : (c.short ?? c.text);
-      } else {
-        text = testError ? `${testError.replace(/\.$/, "")}.` : GENERIC_CAUSE;
-      }
-      if (alive) setCause(text);
-    })();
-    return () => {
-      alive = false;
-    };
-  }, [failed, proxyUrl, testError, attempt]);
-  return failed ? cause : undefined;
 }
 
 /** Открывается ли сайт Claude через мост. null - ещё проверяем, "unknown" - проверить не вышло. */

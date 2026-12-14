@@ -20,6 +20,10 @@ async function enter(page: Page, query: string, turnOn: string[] = []) {
   await expect(input).toBeVisible({ timeout: 20_000 });
   await input.fill("185.68.187.138:8000:user:pass");
   await input.press("Enter");
+  // Прокси в России шаг держит: дальше - только «Всё равно дальше».
+  if (query.includes("&ru")) await page.getByRole("button", { name: "Всё равно дальше" }).click();
+  // Проверка через мост не прошла: шаг выбора ничего не включает, на «Готово» - «Пропустить».
+  if (query.includes("wizfail")) return page.getByRole("button", { name: "Пропустить" }).click({ timeout: 15_000 });
   await expect(page.locator("[data-choice]").first()).toBeVisible({ timeout: 15_000 });
   if (!turnOn.length) return page.getByRole("button", { name: "Пропустить" }).click();
   for (const n of turnOn) await page.getByRole("switch", { name: n, exact: true }).click();
@@ -134,8 +138,8 @@ for (const [name, q] of [["macOS", ""], ["Windows", "&platform=win"]] as const) 
 // причина, «Другой прокси» и переключатели помещаются без прокрутки, а
 // переключатели не уходят под подвал.
 for (const [name, q, heading] of [
-  ["прокси молчит", "&platform=win&wizfail", "Мост установлен, но проверка не прошла"],
-  ["неверный пароль", "&platform=win&wizfail=auth", "Мост установлен, но проверка не прошла"],
+  ["прокси молчит", "&platform=win&wizfail", "Прокси не прошёл проверку"],
+  ["неверный пароль", "&platform=win&wizfail=auth", "Прокси не прошёл проверку"],
   ["прокси в России", "&platform=win&ru", "Почти готово"],
 ] as const) {
   test(`«Готово» с ошибкой (${name}) помещается в 700x580 без прокрутки`, async ({ page }) => {

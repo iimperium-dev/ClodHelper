@@ -296,7 +296,7 @@ test("мастер: схемы нет, по HTTP не вышло - тихо пр
   const errors = collectErrors(page);
   await openWizard(page, "&pcheck=socks");
   await page.getByLabel("Строка прокси").fill(PROXY);
-  await expect(page.getByText("Finland")).toBeVisible();
+  await expect(page.getByText("Финляндия")).toBeVisible();
   await expect(page.getByText("Определил: это SOCKS5-прокси")).toBeVisible();
   expect(await read<string[]>(page, "__checked")).toEqual([
     "http://user:pass@185.68.187.138:8000",
@@ -311,7 +311,7 @@ test("мастер: «Дальше» сразу после вставки - жд
   const errors = collectErrors(page);
   await openWizard(page, "&pcheck=socks");
   await page.getByLabel("Строка прокси").fill(PROXY);
-  // Не ждём «Finland»: человек нажал «Дальше», пока проверка ещё не началась.
+  // Не ждём «Финляндия»: человек нажал «Дальше», пока проверка ещё не началась.
   await page.getByRole("button", { name: "Дальше" }).click();
   await installedWith(page, "socks5://user:pass@185.68.187.138:8000");
   expect(errors).toEqual([]);
@@ -340,7 +340,7 @@ test("мастер: вернулись с установки - в поле ис�
   await expect(page.getByText("Определил: это SOCKS5-прокси")).toBeVisible();
   await page.getByRole("checkbox", { name: /Добавить второй как запасной/ }).uncheck();
   await page.getByRole("button", { name: "Дальше" }).click();
-  await skipToDone(page, "Мост установлен, но проверка не прошла");
+  await skipToDone(page, "Прокси не прошёл проверку");
   await page.getByRole("button", { name: "Другой прокси" }).click();
   await expect(page.getByLabel("Строка прокси")).toHaveValue(raw);
   await expect(page.getByText("Определил: это SOCKS5-прокси")).toBeVisible();
@@ -423,7 +423,7 @@ test("мастер: вставка списка из буфера (перево�
   await page.keyboard.press("Control+V");
   await expect(input).toHaveValue("IP: 185.68.187.138 Порт: 8000 Логин: user Пароль: pass");
   await expect(page.locator("#wizard-proxy-result").getByText("185.68.187.138")).toBeVisible();
-  await expect(page.getByText("Finland")).toBeVisible();
+  await expect(page.getByText("Финляндия")).toBeVisible();
 });
 
 test("страница «Прокси»: вставили список - предлагает добавить и остальные", async ({ page }) => {

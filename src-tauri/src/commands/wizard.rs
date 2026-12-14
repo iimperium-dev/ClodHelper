@@ -27,55 +27,9 @@ pub struct WizardInstallResult {
     pub test: shim::ShimTestResult,
 }
 
-/// Какие приложения уже стоят: мастер предлагает поставить недостающие и
-/// опрашивает это раз в несколько секунд, пока идёт установка.
-#[derive(Debug, Serialize)]
-pub struct WizardApps {
-    pub claude: bool,
-    pub codex: bool,
-}
-
-/// Свежая проверка без кэша: человек только что поставил приложение.
-#[tauri::command]
-pub async fn wizard_apps() -> WizardApps {
-    tokio::task::spawn_blocking(|| WizardApps {
-        claude: crate::claude_desktop::detect_now().is_some(),
-        codex: apps::codex_installed(),
-    })
-    .await
-    .unwrap_or(WizardApps { claude: false, codex: false })
-}
-
-/// Где поставить приложение. Windows - страница в Microsoft Store (ID
-/// сверены с каталогом Store: пакеты AnthropicPBC.Claude и OpenAI.Codex,
-/// их же ищет детект), macOS - страница загрузки на сайте разработчика.
-fn store_url(id: &str) -> Option<&'static str> {
-    #[cfg(target_os = "windows")]
-    let url = match id {
-        "claude" => "ms-windows-store://pdp/?ProductId=9P6K58THS811",
-        "codex" => "ms-windows-store://pdp/?ProductId=9PLM9XGG6VKS",
-        _ => return None,
-    };
-    #[cfg(not(target_os = "windows"))]
-    let url = match id {
-        "claude" => "https://claude.com/download",
-        "codex" => "https://openai.com/codex/",
-        _ => return None,
-    };
-    Some(url)
-}
-
-/// Открыть страницу установки приложения. Адреса - только свои, из кода:
-/// схема ms-windows-store открывается отсюда, а не из интерфейса.
-#[tauri::command(async)]
-pub fn wizard_open_store(app: String) -> Result<(), String> {
-    let url = store_url(&app).ok_or("Неизвестное приложение")?;
-    tauri_plugin_opener::open_url(url, None::<&str>).map_err(|e| format!("Не удалось открыть магазин: {e}"))
-}
-
 /// macOS: «Объекты входа» в Системных настройках - там разрешают автозапуск
 /// программы (13+ - «Основные», 11-12 - «Пользователи и группы»). Адрес - из
-/// кода, как у магазина: интерфейс такие схемы сам не открывает.
+/// кода: интерфейс такие схемы сам не открывает.
 #[tauri::command(async)]
 pub fn open_login_items() -> Result<(), String> {
     #[cfg(target_os = "macos")]
@@ -92,19 +46,6 @@ pub fn open_login_items() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn store_urls_are_known_and_fixed() {
-        for id in ["claude", "codex"] {
-            let url = store_url(id).unwrap();
-            if cfg!(target_os = "windows") {
-                assert!(url.starts_with("ms-windows-store://pdp/?ProductId=9"));
-            } else {
-                assert!(url.starts_with("https://"));
-            }
-        }
-        assert!(store_url("https://evil.example").is_none());
-    }
 
     /// Ошибки установки моста - по-человечески, без «os error» и путей.
     #[test]
@@ -269,6 +210,29 @@ mod tests {
         assert_eq!(selected_state(&scope, &saved, None), (true, vec!["brave".to_string()]));
     }
 
+    /// Строка шага мастера: отключённая программа и «только в выбранных» без
+    /// запомненных браузеров - не помеха, запомненные браузеры - по умолчанию.
+    #[test]
+    fn step_plan_lets_the_wizard_choose() {
+        use crate::system_pac::ProxyConf;
+        let clean = ProxyConf { flags: 1, ..Default::default() };
+        // Отключена: включение снова проверит, а мост к тому времени запущен.
+        let off = BrowserFacts { switched_off: true, ..facts(clean.clone()) };
+        assert_eq!(browser_plan(&off).state, "blocked");
+        assert_eq!(step_plan(off).state, "offer");
+        // «Только в выбранных», а запомненных нет: выбирают на шаге.
+        let empty = BrowserFacts { selected: true, ..facts(clean.clone()) };
+        let plan = step_plan(empty);
+        assert_eq!((plan.state, plan.mode, plan.note), ("offer", "selected", None));
+        assert!(plan.browsers.is_empty());
+        // Запомненные - отметить по умолчанию.
+        let saved = BrowserFacts { selected: true, chosen: vec!["com.google.Chrome".into()], ..facts(clean.clone()) };
+        assert_eq!(step_plan(saved).browsers, ["com.google.Chrome"]);
+        // Чужой прокси - по-прежнему нельзя.
+        let manual = ProxyConf { flags: 1 | 2, server: Some("127.0.0.1:2080".into()), ..Default::default() };
+        assert_eq!(step_plan(facts(manual)).note.as_deref(), Some(BROWSER_FOREIGN));
+    }
+
     /// Программа на шаге мастера: включается только выбранная, Claude
     /// Desktop и Telegram - своими командами, неизвестный id - ошибка.
     #[test]
@@ -285,7 +249,7 @@ mod tests {
         }
     }
 
-    /// Тексты «Готово» - одной строкой, без точки в конце (как строки рядом).
+    /// Тексты строки браузера - одной строкой, без точки в конце (как строки рядом).
     #[test]
     fn browser_texts_fit_one_line() {
         for t in [BROWSER_LATER, BROWSER_FOREIGN, SCOPE_EMPTY, BRIDGE_NOT_READY, BROWSER_CANCELLED, BROWSER_FAILED] {
@@ -318,7 +282,7 @@ mod tests {
 
 /// Подключить Claude Desktop к мосту. Уже подключён - ничего не спрашиваем.
 /// Windows спросит разрешение администратора, macOS - пароль, один раз.
-/// Err - почему не вышло, для «Готово» (тексты политики уже для человека).
+/// Err - почему не вышло, для строки шага (тексты политики уже для человека).
 pub(crate) async fn connect_claude(app: &AppHandle) -> Result<(), String> {
     let configured = tokio::task::spawn_blocking(crate::claude_policy::status)
         .await
@@ -335,13 +299,12 @@ pub(crate) async fn connect_claude(app: &AppHandle) -> Result<(), String> {
     })
 }
 
-/// Причина отказа подключения Claude Desktop для итога мастера. Тексты
+/// Причина отказа подключения Claude Desktop для строки мастера. Тексты
 /// политики (чужой прокси, отказ в окне прав) уже для человека и называют
 /// Claude Desktop. Мост только что перезапущен и может ещё подниматься;
 /// прочие ошибки (режим моста, обновление моста, реестр) - технические.
-/// «Готово» показывает причину вместо общей строки «пока идёт напрямую»,
-/// поэтому каждая называет Claude Desktop; где подключить - кнопка рядом.
-/// Строка - одна (CLAUDE_TEXT_MAX знаков): экран «Готово» без прокрутки.
+/// Строка шага показывает причину вместо общей «не подключился», поэтому
+/// каждая называет Claude Desktop. Одна строка (CLAUDE_TEXT_MAX знаков).
 /// Длинные тексты чужой настройки - короче, тем же смыслом.
 fn claude_error_text(e: &str) -> String {
     let short = if e.starts_with("Мост Claude не отвечает") {
@@ -365,7 +328,7 @@ fn claude_error_text(e: &str) -> String {
     "Claude Desktop не подключился. Если повторится, сообщите о проблеме".into()
 }
 
-/// Длина причины на «Готово», чтобы она шла одной строкой рядом с кнопкой.
+/// Длина причины в строке шага, чтобы она шла одной строкой рядом с кнопкой.
 const CLAUDE_TEXT_MAX: usize = 68;
 
 /// Понятная причина, по которой не установился файл моста. Сырой текст -
@@ -443,23 +406,20 @@ fn task_error_text(raw: &str) -> String {
 }
 
 /// Установка для нового мастера: мост из ресурсов, настройки и задача
-/// автозапуска и старт, пресеты приложений, честная проверка соединения. Прогресс - события "wizard:step"
-/// ("<фаза>:start|ok|err"). Легаси PS-скрипты (python-мост, npm, режимы
+/// автозапуска и старт, пресеты приложений, честная проверка соединения.
+/// Идёт фоном, пока человек выбирает, что пустить через прокси: событий хода
+/// нет, мастер ждёт только итог. Легаси PS-скрипты (python-мост, npm, режимы
 /// установки) в этом пути не участвуют - всё делают существующие Rust-пути.
 #[tauri::command]
 pub async fn wizard_install(
     app: AppHandle,
     proxy_url: String,
 ) -> Result<WizardInstallResult, String> {
-    let step = |phase: &str, state: &str| {
-        let _ = app.emit("wizard:step", format!("{phase}:{state}"));
-    };
     // Пока идёт установка мастера, тихая установка обновления ждёт.
     let _busy = crate::auto_update::busy_guard();
     proxy::parse(&proxy_url)?;
 
     // 1) Мост: копия из ресурсов в %LOCALAPPDATA%\ClaudeDesktopProxy.
-    step("bridge", "start");
     let src = resolve_resource(&app, shim::BRIDGE_EXE)?;
     let dst = shim::bridge_exe_path()
         .ok_or_else(|| "Не нашёл папку ClaudeDesktopProxy".to_string())?;
@@ -489,14 +449,9 @@ pub async fn wizard_install(
     })
     .await
     .map_err(|e| format!("Внутренняя ошибка: {e}"))?;
-    if let Err(e) = copied {
-        step("bridge", "err");
-        return Err(e);
-    }
-    step("bridge", "ok");
+    copied?;
 
     // 2) Настройки + задача автозапуска + запуск моста.
-    step("task", "start");
     let url = proxy_url.clone();
     let started = tokio::task::spawn_blocking(move || -> Result<(), String> {
         settings::set_proxy_url(url.clone())?;
@@ -505,49 +460,44 @@ pub async fn wizard_install(
     })
     .await
     .map_err(|e| format!("Внутренняя ошибка: {e}"))?;
-    if let Err(e) = started {
-        step("task", "err");
-        return Err(task_error_text(&e));
-    }
-    step("task", "ok");
+    started.map_err(|e| task_error_text(&e))?;
 
     // Терминал (переменные прокси), Claude Desktop, браузер, Telegram и
     // программы установка сама не включает: что пустить через прокси,
     // человек выбирает на следующем шаге мастера.
 
     // 3) Пресеты профилей приложений - чтобы раздел «Приложения» был готов.
-    step("presets", "start");
     let _ = tokio::task::spawn_blocking(settings::load_with_presets).await;
-    step("presets", "ok");
 
     // 4) Честная проверка: реальный запрос через мост, не зелёный pill.
-    step("test", "start");
     tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
     let test = shim::test().await;
-    step("test", if test.ok { "ok" } else { "err" });
 
     Ok(WizardInstallResult { test })
 }
 
-// ─── «Готово»: сайты claude.ai и chatgpt.com в браузере ─────────
+// ─── Шаг мастера «Что пустить через прокси»: сайты в браузерах ────
 //
-// Мастер браузер сам не включает, а спрашивает на «Готово» кнопкой
-// «Включить». Кнопка - тот же механизм, что переключатель в «Сайтах»:
-// режим «только в выбранных браузерах», если он выбран там (браузеры - с
-// политикой PAC моста или запомненные «Вернуть как было»), иначе «Во всех
-// браузерах». Тексты - одной строкой: экран «Готово» тесный.
+// Мастер браузер сам не включает: строка «Сайты в браузерах» на шаге выбора,
+// включается только выбранная. Тот же механизм, что переключатель в
+// «Сайтах»: «Во всех браузерах» (системный сценарий) или «Только в
+// выбранных» (политика браузера). Тексты - одной строкой: строка шага тесная.
 
-/// Браузер на «Готово».
+/// Строка «Сайты в браузерах» на шаге мастера.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct WizardBrowser {
-    /// "on" - сайты уже идут через мост, "offer" - можно включить кнопкой,
+    /// "on" - сайты уже идут через мост, "offer" - можно включить,
     /// "blocked" - включать нельзя, почему - в note.
     pub state: &'static str,
-    /// Что включает кнопка: "all" - «Во всех браузерах», "selected" - только
+    /// Режим из «Сайтов»: "all" - «Во всех браузерах», "selected" - только
     /// в выбранных браузерах (их политикой: Windows спросит разрешение,
-    /// macOS - пароль).
+    /// macOS - пароль). На шаге - режим по умолчанию.
     pub mode: &'static str,
     pub note: Option<String>,
+    /// «Только в выбранных»: какие браузеры отметить по умолчанию -
+    /// запомненные до «Вернуть как было» (домены из «Сайтов»). Пусто - шаг
+    /// отметит все найденные.
+    pub browsers: Vec<String>,
 }
 
 /// Браузер не подключить: где включить потом.
@@ -568,15 +518,15 @@ const BROWSER_CANCELLED: &str = "Разрешение не дано, брауз�
 /// Включить не вышло: подробности - в журнал.
 const BROWSER_FAILED: &str = "Браузер не подключился. Попробуйте ещё раз или включите в «Сайтах»";
 
-/// Что известно о системе для ответа на «Готово» - отдельно от решения,
-/// чтобы решение проверялось тестом.
+/// Что известно о системе для строки браузера - отдельно от решения, чтобы
+/// решение проверялось тестом.
 struct BrowserFacts {
     /// В «Сайтах» выбран режим «только в выбранных браузерах».
     selected: bool,
     /// Выбранный режим уже работает: наш сценарий в системе или политика
     /// PAC моста хотя бы у одного браузера.
     on: bool,
-    /// «Только в выбранных»: какие браузеры включит кнопка.
+    /// «Только в выбранных»: какие браузеры включить.
     chosen: Vec<String>,
     /// Системные настройки прокси (основная сеть).
     conf: Result<crate::system_pac::ProxyConf, String>,
@@ -586,14 +536,15 @@ struct BrowserFacts {
     other_service: Result<bool, String>,
 }
 
-/// Что показать на «Готово». Чужой прокси или сценарий настройки в системе
+/// Можно ли включить сайты в браузере. Чужой прокси или сценарий настройки в системе
 /// (VPN, программа обхода блокировок, настройка компании) мастер не
 /// заменяет: это решение человека, а сценарий компании после замены не
 /// работал бы как запасной путь. Программа отключена - тоже нет: снимает
 /// отметку только запуск моста, а без него сценарий браузеру некому отдать.
 fn browser_plan(f: &BrowserFacts) -> WizardBrowser {
     let mode = if f.selected { "selected" } else { "all" };
-    let answer = |state: &'static str, note: Option<&str>| WizardBrowser { state, mode, note: note.map(String::from) };
+    let answer =
+        |state: &'static str, note: Option<&str>| WizardBrowser { state, mode, note: note.map(String::from), browsers: Vec::new() };
     if f.switched_off {
         return answer("blocked", Some(BROWSER_LATER));
     }
@@ -687,14 +638,31 @@ fn browser_facts(choice: Option<&BrowserChoice>) -> BrowserFacts {
     BrowserFacts { selected, on, chosen, conf, switched_off: crate::restore::is_off(), other_service }
 }
 
-/// «Готово»: идут ли сайты claude.ai и chatgpt.com в браузере через мост и
-/// можно ли включить это кнопкой.
+/// Строка «Сайты в браузерах» на шаге мастера. Отличия от `browser_plan`
+/// (по нему включение проверяет систему заново):
+/// - программа отключена («Вернуть как было») - не помеха: мастер запускает
+///   мост раньше, чем включает выбранное, и запуск снимает отметку;
+/// - в «Сайтах» режим «только в выбранных», а запомненных браузеров нет -
+///   тоже: браузеры выбирают тут же, на шаге.
+/// `browsers` - запомненные браузеры, их шаг отметит по умолчанию.
+fn step_plan(mut f: BrowserFacts) -> WizardBrowser {
+    f.switched_off = false;
+    let mut plan = browser_plan(&f);
+    if plan.note.as_deref() == Some(SCOPE_EMPTY) {
+        plan = WizardBrowser { state: "offer", note: None, ..plan };
+    }
+    WizardBrowser { browsers: f.chosen, ..plan }
+}
+
+/// Шаг мастера: идут ли сайты claude.ai и chatgpt.com в браузере через мост
+/// и можно ли это включить.
 #[tauri::command]
 pub async fn wizard_browser() -> WizardBrowser {
-    tokio::task::spawn_blocking(|| browser_plan(&browser_facts(None))).await.unwrap_or(WizardBrowser {
+    tokio::task::spawn_blocking(|| step_plan(browser_facts(None))).await.unwrap_or(WizardBrowser {
         state: "blocked",
         mode: "all",
         note: Some(BROWSER_LATER.into()),
+        browsers: Vec::new(),
     })
 }
 
@@ -821,20 +789,19 @@ fn mac_any_service_foreign() -> Result<bool, String> {
     Ok(false)
 }
 
-/// Подключение Claude Desktop из шага «Приложения».
+/// Подключение Claude Desktop со шага «Что пустить через прокси».
 #[derive(Debug, Serialize)]
 pub struct WizardClaudeConnect {
     /// false - отказ в окне системы или ошибка (можно позже в «Приложениях»).
     pub ok: bool,
-    /// Открыт (магазин часто сам запускает приложение после установки):
-    /// прокси подхватится после перезапуска.
+    /// Открыт: прокси подхватится после перезапуска.
     pub running: bool,
-    /// Почему не подключился - для «Готово».
+    /// Почему не подключился - для строки шага.
     pub error: Option<String>,
 }
 
-/// Мастер: Claude Desktop только что поставили - подключить к мосту.
-/// Err - Claude Desktop так и не нашёлся.
+/// Мастер: человек выбрал Claude Desktop - подключить к мосту (без
+/// переменных терминала). Err - Claude Desktop не нашёлся.
 #[tauri::command]
 pub async fn wizard_connect_claude(app: AppHandle) -> Result<WizardClaudeConnect, String> {
     let found = tokio::task::spawn_blocking(|| crate::claude_desktop::detect_now().is_some())

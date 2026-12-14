@@ -32,7 +32,7 @@ test("мастер: прокси, выбор, готово - три перекл
   const input = page.getByLabel("Строка прокси");
   await expect(input).toBeFocused();
   await input.fill("185.68.187.138:8000:user:pass");
-  await expect(page.getByText("Finland")).toBeVisible();
+  await expect(page.getByText("Финляндия")).toBeVisible();
   await expect(next).toBeEnabled();
   // Enter в поле - то же, что «Дальше».
   await input.press("Enter");

@@ -6,11 +6,12 @@ import { expect, test, type Page } from "@playwright/test";
   - Шаг «Что пустить через прокси»: строка «Сайты в браузерах» с переключателем
     (выключен). Включили - режим «Сайтов»: «Во всех браузерах» или «Только в
     выбранных»; уже выбран в «Сайтах» режим «только в выбранных»
-    (?wizbrowser=selected) - он и по умолчанию. Нельзя (чужой прокси) - одна
-    строка почему, переключатель недоступен. Ошибка - в строке и «Повторить».
+    (?wizbrowser=selected|empty) - он и по умолчанию, отмечены найденные браузеры
+    (или запомненные, ?wizbrowser=saved). Нельзя (чужой прокси) - одна строка
+    почему, переключатель недоступен. Ошибка - коротко в строке и «Повторить».
   - «Включить снова» из отключённой программы: на шаге прокси «Отмена» - назад,
     ничего не меняя.
-  Стенд: ?wizbrowser=on|foreign|selected|empty|err|cancel|gone|fail, ?wizbrowserslow,
+  Стенд: ?wizbrowser=on|foreign|selected|saved|empty|err|cancel|gone|fail, ?wizbrowserslow,
   window.__browserEnables - режимы нажатий, __browserPicks - браузеры,
   window.__invokes - все вызовы.
 */
@@ -56,18 +57,22 @@ test("установка не трогает браузер; включили с
   expect(errors).toEqual([]);
 });
 
-test("в «Сайтах» выбран режим «только в выбранных» - он и по умолчанию, честно про перезапуск", async ({ page }) => {
-  await start(page, "&platform=win&wizbrowser=selected");
-  await browserSwitch(page).click();
-  await expect(page.getByRole("radio", { name: "Только в выбранных" })).toHaveAttribute("aria-checked", "true");
-  await expect(enableBtn(page)).toBeDisabled();
-  await page.getByRole("group", { name: "Браузеры" }).getByRole("button", { name: "Microsoft Edge" }).click();
-  await enableBtn(page).click();
-  await expect(row(page)).toContainText("Пойдут через прокси после перезапуска браузера");
-  await expect(page.getByText("Выбранные браузеры подхватят прокси после перезапуска")).toBeVisible({ timeout: 10_000 });
-  expect(await enables(page)).toEqual(["selected"]);
-  expect(await page.evaluate(() => (window as unknown as W).__browserPicks)).toEqual([["Microsoft\\Edge"]]);
-});
+for (const kind of ["selected", "empty"]) {
+  test(`в «Сайтах» выбран режим «только в выбранных» (${kind}) - он и по умолчанию, честно про перезапуск`, async ({ page }) => {
+    await start(page, `&platform=win&wizbrowser=${kind}`);
+    await expect(browserSwitch(page)).toBeEnabled();
+    await browserSwitch(page).click();
+    await expect(page.getByRole("radio", { name: "Только в выбранных" })).toHaveAttribute("aria-checked", "true");
+    // Отмечены найденные браузеры - «Включить» сразу доступна; оставим только Edge.
+    await expect(enableBtn(page)).toBeEnabled();
+    await page.getByRole("group", { name: "Браузеры" }).getByRole("button", { name: "Google Chrome" }).click();
+    await enableBtn(page).click();
+    await expect(row(page)).toContainText("Пойдут через прокси после перезапуска браузера");
+    await expect(page.getByText("Выбранные браузеры подхватят прокси после перезапуска")).toBeVisible({ timeout: 10_000 });
+    expect(await enables(page)).toEqual(["selected"]);
+    expect(await page.evaluate(() => (window as unknown as W).__browserPicks)).toEqual([["Microsoft\\Edge"]]);
+  });
+}
 
 test("уже идут через прокси: «Включено» без переключателя", async ({ page }) => {
   await start(page, "&platform=win&wizbrowser=on");
@@ -78,7 +83,6 @@ test("уже идут через прокси: «Включено» без пе�
 
 for (const [kind, why] of [
   ["foreign", "В системе уже есть другой прокси, браузер не трогаю. Включить можно в «Сайтах»"],
-  ["empty", "Браузеры для сайтов не выбраны. Выбрать можно в «Сайтах»"],
   ["fail", "Браузер не подключён. Включить можно в «Сайтах»"],
 ] as const) {
   test(`включать нельзя (${kind}): одна строка почему, переключатель недоступен`, async ({ page }) => {
@@ -95,7 +99,8 @@ test("не вышло: коротко по-человечески в строк�
   await start(page, "&platform=win&wizbrowser=err");
   await browserSwitch(page).click();
   await enableBtn(page).click();
-  await expect(row(page)).toContainText("Браузер не подключился. Попробуйте ещё раз или включите в «Сайтах»");
+  await expect(row(page)).toContainText("Браузер не подключился");
+  await expect(row(page).locator("p[title]")).toHaveAttribute("title", "Браузер не подключился. Попробуйте ещё раз или включите в «Сайтах»");
   const again = row(page).getByRole("button", { name: "Повторить" });
   await expect(again).toBeEnabled();
   await again.click();
@@ -105,15 +110,16 @@ test("не вышло: коротко по-человечески в строк�
 test("отказ в окне прав и чужой прокси, появившийся после показа строки", async ({ page }) => {
   await start(page, "&platform=win&wizbrowser=cancel");
   await browserSwitch(page).click();
-  // Режим «только в выбранных» из «Сайтов» - выбрать браузер.
-  await page.getByRole("group", { name: "Браузеры" }).getByRole("button", { name: "Google Chrome" }).click();
+  // Режим «только в выбранных» из «Сайтов»: найденные браузеры уже отмечены.
   await enableBtn(page).click();
-  await expect(row(page)).toContainText("Разрешение не дано, браузеры остались как были");
+  await expect(row(page)).toContainText("Разрешение не дано");
+  await expect(row(page).locator("p[title]")).toHaveAttribute("title", "Разрешение не дано, браузеры остались как были");
 
   await start(page, "&platform=win&wizbrowser=gone");
   await browserSwitch(page).click();
   await enableBtn(page).click();
-  await expect(row(page)).toContainText("В системе уже есть другой прокси, браузер не трогаю. Включить можно в «Сайтах»");
+  await expect(row(page)).toContainText("В системе уже есть другой прокси");
+  await expect(row(page).locator("p[title]")).toHaveAttribute("title", "В системе уже есть другой прокси, браузер не трогаю. Включить можно в «Сайтах»");
 });
 
 test("клавиатура: пробел включает строку, Enter на «Включить» - и повтор не включает дважды", async ({ page }) => {

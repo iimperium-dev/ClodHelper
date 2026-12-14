@@ -209,13 +209,15 @@ const noticeSeen = (page: Page) => page.evaluate(() => (window as unknown as N).
 const writes = (page: Page) => page.evaluate(() => (window as unknown as N).__privacyWrites);
 
 test("мастер: первые шаги не пишут переключатели, «Готово» пишет их и ставит флаг", async ({ page }) => {
-  await page.goto("/mock.html?still&fresh&platform=win&wizslow");
+  await page.goto("/mock.html?still&fresh&platform=win&wizhold");
   await page.getByLabel("Строка прокси").fill("185.68.187.138:8000:user:pass");
   await page.getByRole("button", { name: "Дальше" }).click();
   await expect(page.getByRole("heading", { name: "Что пустить через прокси" })).toBeVisible();
   await expect(page.getByText("Настраиваю Clod Helper…")).toBeVisible();
   expect(await writes(page)).toEqual([]);
   expect(await noticeSeen(page)).toBe(false);
+  await page.waitForFunction(() => typeof (window as unknown as { __wizRelease?: () => void }).__wizRelease === "function");
+  await page.evaluate(() => (window as unknown as { __wizRelease: () => void }).__wizRelease());
   await page.getByRole("button", { name: "Пропустить" }).click({ timeout: 10_000 });
   await expect(page.getByRole("heading", { name: "Clod Helper готов" })).toBeVisible({ timeout: 15_000 });
   await expect.poll(() => noticeSeen(page)).toBe(true);
