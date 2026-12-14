@@ -91,12 +91,23 @@ pub fn toast_text(names: &[String], restart: bool) -> (String, &'static str) {
     (title, sub)
 }
 
+/// Есть ли что проверять: подключённое приложение, кроме браузеров «только
+/// сайты» (их не проверяем вовсе, см. browser_direct_by_design).
+fn any_to_check(profiles: &[AppProfile]) -> bool {
+    profiles.iter().any(|p| watched(p) && !browser_direct_by_design(p))
+}
+
 /// Проверить и, если пора, показать уведомление.
 pub fn check(app: &AppHandle, watch: &mut Watch) {
-    let mut s = crate::settings::load_with_presets();
-    if !s.app_profiles.iter().any(watched) {
+    // Сначала сохранённые профили, а поиск установленных программ
+    // (load_with_presets) - только если есть что проверять. Иначе он шёл
+    // каждые 30 секунд весь день, даже когда ничего не подключено.
+    // Встроенные профили приходят выключенными, поэтому подключённый
+    // профиль всегда уже лежит в настройках.
+    if !any_to_check(&crate::settings::load().app_profiles) {
         return;
     }
+    let mut s = crate::settings::load_with_presets();
     // Браузеры «только сайты» не проверяем вовсе (см. browser_direct_by_design).
     s.app_profiles.retain(|p| !(watched(p) && browser_direct_by_design(p)));
     if !s.app_profiles.iter().any(watched) {
@@ -251,5 +262,24 @@ mod tests {
         assert!(browser_direct_by_design(&chrome), "только сайты: прямые соединения - норма");
         chrome.full_proxy = Some(true);
         assert!(!browser_direct_by_design(&chrome), "весь трафик: мимо моста - повод сказать");
+    }
+
+    #[test]
+    fn nothing_to_check_without_connected_apps() {
+        assert!(!any_to_check(&[]));
+        let mut hidden = profile("codex", true);
+        hidden.hidden = true;
+        let quiet = [profile("codex", false), hidden, profile("telegram", true), profile("vscode", true)];
+        assert!(!any_to_check(&quiet), "выключенные, убранные и SKIP - поиск программ не нужен");
+        assert!(any_to_check(&[profile("codex", false), profile("custom-1", true)]));
+    }
+
+    /// check() смотрит сохранённые профили до поиска программ: встроенный
+    /// профиль, включённый с самого начала, проверка бы не увидела.
+    #[test]
+    fn builtin_presets_come_disabled() {
+        for p in crate::apps::builtin_presets() {
+            assert!(!p.enabled, "{} включён по умолчанию", p.id);
+        }
     }
 }
