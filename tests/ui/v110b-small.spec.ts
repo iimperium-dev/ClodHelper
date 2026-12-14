@@ -8,12 +8,18 @@ import { expect, test, type Page } from "@playwright/test";
   - тексты автообновления - как в auto_update::decide и целиком, без обрезки;
   - клик по уведомлению о сроке прокси открывает «Прокси» (Rust шлёт главному
     окну ту же просьбу, что кнопка трея: update_notify::open_from_toast);
-  - программа отключена: «Мост не запустится сам · Исправить» не показывается.
+  - программа отключена: «Мост не запустится сам · Исправить» не показывается;
+    это не авария - «Clod Helper отключён» спокойным цветом, а включают снова
+    мастером («Включить снова»), не одним запуском моста: на «Обзоре», в
+    трее, в боковой панели и в «Проверке по шагам».
   Напоминания о сроке и подсказка значка в трее при отключённой программе -
   юнит-тесты Rust (shop.rs, monitor.rs).
 */
 
-type W = { __poolWrites?: string[][]; __toastOpened?: string[]; __emit: (e: string, p: unknown) => void };
+type W = { __poolWrites?: string[][]; __toastOpened?: string[]; __invokes?: string[]; __emit: (e: string, p: unknown) => void };
+
+const starts = (page: Page) =>
+  page.evaluate(() => ((window as unknown as W).__invokes ?? []).filter((c) => c === "shim_start").length);
 
 async function open(page: Page, query = "") {
   const errors: string[] = [];
@@ -241,7 +247,8 @@ test("срок прокси: главное окно по просьбе из у
 test("отключена: «Мост не запустится сам · Исправить» нет ни на «Обзоре», ни в «Настройках»", async ({ page }) => {
   const errors = await open(page, "&off");
   await expect(page.getByRole("region", { name: "Clod Helper отключён" })).toBeVisible({ timeout: 20_000 });
-  await expect(page.getByText("Мост остановлен").first()).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Clod Helper отключён", level: 1 })).toBeVisible();
+  await expect(page.getByText("Мост остановлен")).toHaveCount(0);
   await expect(page.getByText("Мост не запустится сам после перезагрузки")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Исправить" })).toHaveCount(0);
 
@@ -251,6 +258,61 @@ test("отключена: «Мост не запустится сам · Исп�
   await expect(row.getByRole("button", { name: "Исправить" })).toHaveCount(0);
   // «нет» без жёлтого: так и задумано.
   expect(await row.getByText("нет", { exact: true }).evaluate((el) => el.className)).not.toContain("text-vb-warn");
+  expect(errors).toEqual([]);
+});
+
+test("отключена: «Обзор» спокойно, без «Запустить» - включают мастером из полосы сверху", async ({ page }) => {
+  const errors = await open(page, "&off");
+  const hero = page.getByRole("heading", { name: "Clod Helper отключён", level: 1 });
+  await expect(hero).toBeVisible({ timeout: 20_000 });
+  // Ни «Запустить», ни второй «Включить снова» под заголовком: она уже в полосе прямо над ним.
+  await expect(page.locator("main").getByRole("button", { name: /^Запустить$|Включить снова/ })).toHaveCount(0);
+  // Боковая панель и знак программы - то же, без красной точки.
+  await expect(page.getByRole("button", { name: "Clod Helper отключён - открыть Обзор" })).toBeVisible();
+  await expect(page.locator(".bg-vb-loss")).toHaveCount(0);
+  // «Включить снова» - мастер; мост сама не запускает.
+  await page.getByRole("region", { name: "Clod Helper отключён" }).getByRole("button", { name: "Включить снова" }).click();
+  await expect(page.getByRole("heading", { name: "Вставьте прокси" })).toBeVisible();
+  expect(await starts(page)).toBe(0);
+  expect(errors).toEqual([]);
+});
+
+test("отключена, но не всё снято: на «Обзоре» кнопки нет - «Подробнее» в полосе сверху", async ({ page }) => {
+  await open(page, "&offleft");
+  await expect(page.getByRole("heading", { name: "Clod Helper отключён", level: 1 })).toBeVisible({ timeout: 20_000 });
+  await expect(page.locator("main").getByRole("button", { name: /Включить снова|Запустить/ })).toHaveCount(0);
+  await expect(page.getByRole("region", { name: "Clod Helper отключён" }).getByRole("button", { name: "Подробнее" })).toBeVisible();
+});
+
+test("отключена: трей не зовёт «Запустить» и не пишет «Сначала запустите мост»", async ({ page }) => {
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+  await page.setViewportSize({ width: 332, height: 460 });
+  await page.goto("/mock.html?still&platform=win&off&view=tray");
+  await expect(page.getByText("Clod Helper отключён", { exact: true })).toBeVisible({ timeout: 20_000 });
+  // Под заголовком - кто без связи (на стенде политика Claude остаётся включённой), иначе - где включить.
+  await expect(page.getByText(/^Включить снова можно в окне программы$|без\s+связи$/)).toBeVisible();
+  await expect(page.getByText("Мост остановлен")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Запустить" })).toHaveCount(0);
+  await expect(page.getByText("Сначала запустите мост")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /Открыть приложение/ })).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test("отключена: «Проверка по шагам» - «Clod Helper отключён», «Включить снова» открывает мастер", async ({ page }) => {
+  const errors = await open(page, "&off");
+  await page.getByRole("button", { name: "Claude не работает?" }).click({ timeout: 20_000 });
+  const dialog = page.getByRole("dialog", { name: "Проверка по шагам" });
+  await expect(dialog.getByRole("button", { name: "Проверить ещё раз" })).toBeEnabled({ timeout: 15_000 });
+  const bridge = dialog.locator('[data-step="bridge"]');
+  await expect(bridge).toHaveAttribute("data-state", "bad");
+  await expect(dialog.getByText("Вы отключили программу, поэтому мост не работает. Включить снова можно кнопкой ниже.")).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Запустить мост" })).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Включить снова" }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByRole("heading", { name: "Вставьте прокси" })).toBeVisible();
+  expect(await starts(page)).toBe(0);
   expect(errors).toEqual([]);
 });
 

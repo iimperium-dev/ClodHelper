@@ -2,7 +2,9 @@
   «Отключить Clod Helper и вернуть как было» (Rust: src-tauri/src/restore.rs).
   Команда снимает всё, что программа поставила в систему, и отвечает итогом по
   каждой части. Отметка «отключено» живёт в программе: её видят «Настройки» и
-  полоса сверху окна, снимает её любой запуск моста (мастер, «Запустить»).
+  полоса сверху окна, снимает её любой запуск моста (мастер, смена прокси).
+  Пока отметка стоит, «Обзор», трей и «Проверка по шагам» не зовут
+  «Запустить»: включают снова мастером, он возвращает и терминал, и Claude Desktop.
 */
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -112,6 +114,14 @@ function fetchState() {
   });
 }
 
+/** Отметка прямо сейчас («Проверка по шагам»). Не узнали - считаем, что не отключена. */
+export function restoreStateNow(): Promise<RestoreState> {
+  return invoke<RestoreState>("restore_state").then(
+    (s) => ({ ...NOT_OFF, ...s, removed: s.removed ?? [], left: s.left ?? [] }),
+    () => NOT_OFF,
+  );
+}
+
 /** Отключение закончилось - перечитать отметку, не дожидаясь события. */
 export function refreshRestoreState() {
   return fetchState();
@@ -122,6 +132,16 @@ function start() {
   started = true;
   void fetchState();
   void listen<RestoreState>("restore:changed", (e) => publish(e.payload)).catch(() => {});
+}
+
+/**
+  Отключена и мост стоит: показываем спокойно («Clod Helper отключён», серая
+  точка), а не аварию «Мост остановлен» с красной. status - из useStatus
+  (null - ещё не знаем; тогда и не отключена).
+*/
+export function useSwitchedOffIdle(status: { running: boolean } | null): boolean {
+  const state = useSwitchedOff();
+  return state?.off === true && status !== null && !status.running;
 }
 
 /** Отключён ли Clod Helper кнопкой «Вернуть как было» (null - ещё не знаем). */

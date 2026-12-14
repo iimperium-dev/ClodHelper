@@ -4,6 +4,7 @@ import { useReducedMotion } from "framer-motion";
 import { useUiActive } from "../lib/uiLive";
 import { WarnPulse } from "./StatusOrb";
 import { useWinter } from "../lib/season";
+import { useSwitchedOffIdle } from "../lib/restore";
 
 interface Props {
   size?: number;
@@ -19,9 +20,10 @@ interface Props {
   у иконки в трее. Используется в titlebar и сайдбаре.
 */
 export function BrandMark({ size = 32, withStatus = true, className }: Props) {
-  const { orb, orbPulse, pause } = useStatus();
-  // Намеренная пауза - бейдж приглушённый, не красный.
-  const st = pause.paused ? "paused" : orb;
+  const { orb, orbPulse, pause, status } = useStatus();
+  // Намеренная пауза или отключённая программа - бейдж приглушённый, не красный.
+  const off = useSwitchedOffIdle(status);
+  const st = pause.paused || off ? "paused" : orb;
   const reduce = useReducedMotion();
   const active = useUiActive();
   const winter = useWinter();

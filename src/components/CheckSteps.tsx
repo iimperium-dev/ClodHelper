@@ -17,6 +17,7 @@ import {
   type StepView,
 } from "../lib/checkSteps";
 import { useStatus } from "../lib/status";
+import { openRewizard } from "../lib/restore";
 import { setProxyIntent } from "../lib/proxyCause";
 import { useDialogFocus } from "../lib/useDialogFocus";
 import { cn } from "../lib/cn";
@@ -44,6 +45,7 @@ const ACTION_FAIL: Record<StepAction["kind"], string> = {
   addProxy: "",
   openApps: "",
   vpnHelp: "",
+  rewizard: "",
 };
 
 const WAITING: Record<StepId, StepView> = Object.fromEntries(
@@ -182,6 +184,12 @@ function CheckSteps({
     if (a.kind === "vpnHelp") {
       onClose();
       return openVpnHelp();
+    }
+    // Программа отключена: включают мастером (он вернёт и терминал, и Claude
+    // Desktop), а не одним запуском моста.
+    if (a.kind === "rewizard") {
+      onClose();
+      return openRewizard();
     }
     setBusy(true);
     // Окно закрыли или проверку перезапустили, пока шло действие - дальше не продолжаем.
