@@ -15,43 +15,61 @@ export function rise(delayMs: number, style?: CSSProperties) {
   return { className: "wz-in", style: { "--wz-d": `${delayMs}ms`, ...style } as CSSProperties };
 }
 
-/** Блоки тела шага: с 170 мс через 28 мс. */
-export const blockDelay = (i: number) => 170 + 28 * i;
+/** Блоки тела шага: с 110 мс через 28 мс (заголовок - 30 мс, подзаголовок - 70 мс). */
+export const blockDelay = (i: number) => 110 + 28 * i;
+
+/*
+  Пустой onUpdate у motion-элемента: framer считает его анимацию в JS, а не
+  через WAAPI. Иначе в конце одиночного затухания (когда других анимаций нет,
+  например при «Уменьшить движение») браузер успевает нарисовать один кадр со
+  старой прозрачностью - элемент мигает.
+*/
+export const mainThread = () => {};
 
 type Variant = "primary" | "ghost" | "secondary" | "quiet";
 
 interface BtnProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: Variant;
   size?: "md" | "sm";
+  /** Недоступна, но фокус остаётся на ней (aria-disabled): нажатие ничего не делает. */
+  soft?: boolean;
 }
 
 /*
   Кнопка мастера. Главная - изумрудная без свечения: объём даёт только верхний
   блик и тень в 1-2 px. Нажатие - scale(.97) за 120 мс, наведение меняет только
-  цвет и фон. Неактивная главная - спокойная серая.
+  цвет и фон. Неактивная главная - спокойная серая. soft - недоступна, но не
+  disabled: кнопка, на которой стоит фокус, его не теряет (идёт проверка).
 */
 export const WizButton = forwardRef<HTMLButtonElement, BtnProps>(function WizButton(
-  { variant = "primary", size = "md", className, children, type = "button", ...rest },
+  { variant = "primary", size = "md", soft, className, children, type = "button", onClick, ...rest },
   ref,
 ) {
+  const off = !!rest.disabled || !!soft;
   return (
     <button
       ref={ref}
       type={type}
       {...rest}
+      aria-disabled={soft ? true : rest["aria-disabled"]}
+      onClick={soft ? (e) => e.preventDefault() : onClick}
       className={cn(
         "inline-flex shrink-0 items-center justify-center font-medium tracking-[-0.005em] whitespace-nowrap select-none",
-        "transition-[transform,background-color,color,box-shadow] duration-[160ms] ease-[cubic-bezier(0.22,1,0.36,1)]",
-        "active:scale-[0.97] active:duration-[120ms] disabled:cursor-default disabled:active:scale-100",
+        "transition-[transform,background-color,color,box-shadow,opacity] duration-[160ms] ease-[cubic-bezier(0.22,1,0.36,1)]",
+        off ? "cursor-default" : "active:scale-[0.97] active:duration-[120ms]",
         size === "md" ? "h-[38px] gap-2 rounded-[9px] px-4 text-[14px]" : "h-7 gap-1.5 rounded-[7px] px-2.5 text-[12.5px]",
         variant === "primary" &&
-          "bg-vb-emerald text-[oklch(17%_0.03_158)] shadow-[inset_0_1px_0_oklch(100%_0_0/0.2),0_1px_2px_oklch(0%_0_0/0.35)] hover:bg-vb-emerald-bright " +
-            "disabled:bg-vb-surface-2 disabled:text-vb-silver-faint disabled:shadow-[inset_0_0_0_1px_var(--color-vb-border)] disabled:hover:bg-vb-surface-2",
-        variant === "ghost" && "text-vb-silver-dim hover:bg-vb-surface-2/60 hover:text-vb-silver disabled:opacity-45 disabled:hover:bg-transparent",
+          (off
+            ? "bg-vb-surface-2 text-vb-silver-faint shadow-[inset_0_0_0_1px_var(--color-vb-border)]"
+            : "bg-vb-emerald text-[oklch(17%_0.03_158)] shadow-[inset_0_1px_0_oklch(100%_0_0/0.2),0_1px_2px_oklch(0%_0_0/0.35)] hover:bg-vb-emerald-bright"),
+        variant === "ghost" && (off ? "text-vb-silver-dim opacity-45" : "text-vb-silver-dim hover:bg-vb-surface-2/60 hover:text-vb-silver"),
         variant === "secondary" &&
-          "bg-vb-surface-2 text-vb-silver shadow-[inset_0_0_0_1px_var(--color-vb-border)] hover:shadow-[inset_0_0_0_1px_var(--color-vb-border-strong)] disabled:opacity-45",
+          cn(
+            "bg-vb-surface-2 text-vb-silver shadow-[inset_0_0_0_1px_var(--color-vb-border)]",
+            off ? "opacity-45" : "hover:shadow-[inset_0_0_0_1px_var(--color-vb-border-strong)]",
+          ),
         // Тихая: текстовая кнопка без подложки (в подвале, «Закрепить значок»).
-        variant === "quiet" && "text-vb-silver-dim hover:bg-vb-surface-2/55 hover:text-vb-silver disabled:opacity-45",
+        variant === "quiet" && (off ? "text-vb-silver-dim opacity-45" : "text-vb-silver-dim hover:bg-vb-surface-2/55 hover:text-vb-silver"),
         className,
       )}
     >
@@ -59,6 +77,29 @@ export const WizButton = forwardRef<HTMLButtonElement, BtnProps>(function WizBut
     </button>
   );
 });
+
+/*
+  Галочка мастера вместо системного флажка: 16 px, радиус 5. Выключена -
+  тонкая рамка vb-border-strong, включена - изумрудная с тёмной галочкой.
+  Цвет меняется за 160 мс. Подпись и пояснение - через aria.
+*/
+export function WizCheck({ checked, className }: { checked: boolean; className?: string }) {
+  return (
+    <span
+      aria-hidden
+      className={cn(
+        "flex h-4 w-4 shrink-0 items-center justify-center rounded-[5px]",
+        "transition-[background-color,box-shadow] duration-[160ms] ease-[cubic-bezier(0.22,1,0.36,1)]",
+        checked ? "bg-vb-emerald shadow-none" : "bg-transparent shadow-[inset_0_0_0_1px_var(--color-vb-border-strong)]",
+        className,
+      )}
+    >
+      <svg viewBox="0 0 16 16" width="12" height="12" className={cn("transition-opacity duration-[160ms]", checked ? "opacity-100" : "opacity-0")}>
+        <path d="M3.5 8.5 6.5 11.5 12.5 5" fill="none" stroke="oklch(17% 0.03 158)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    </span>
+  );
+}
 
 /*
   Кольцо «идёт работа»: дорожка vb-border-strong и серебряная дуга. Крутится
@@ -147,6 +188,8 @@ export const ProxyChip = forwardRef<HTMLSpanElement, { chip: ChipGeo; name: stri
         layoutDependency={`${chip.country_code ?? ""}|${chip.latency_ms ?? ""}`}
         initial={initial}
         animate={{ opacity: 1, x: 0, scale: 1 }}
+        // «Уменьшить движение»: остаётся только затухание - считаем его в JS, без мигания в конце.
+        onUpdate={reduce ? mainThread : undefined}
         transition={{
           layout: { type: "spring", bounce: 0, duration: 0.62 },
           default: reduce ? { duration: 0.16 } : { duration: 0.3, delay: enter === "appear" ? 0.09 : 0, ease: [0.16, 1, 0.3, 1] },
@@ -155,7 +198,10 @@ export const ProxyChip = forwardRef<HTMLSpanElement, { chip: ChipGeo; name: stri
       >
         {chip.country_code && (
           <span className="flex items-center gap-1.5 [&_img]:!h-[11px] [&_img]:!w-[15px]">
-            <CountryFlag code={chip.country_code} />
+            {/* Флаг - картинка к названию страны: читалка слышит только «Финляндия». */}
+            <span aria-hidden className="flex">
+              <CountryFlag code={chip.country_code} />
+            </span>
             {name}
           </span>
         )}
@@ -176,6 +222,7 @@ export function WizSwitch({
   onChange,
   disabled,
   label,
+  labelledBy,
   id,
   describedBy,
   size = "md",
@@ -184,6 +231,8 @@ export function WizSwitch({
   onChange: (on: boolean) => void;
   disabled?: boolean;
   label?: string;
+  /** id подписи: имя переключателя - только она, пояснение - через describedBy. */
+  labelledBy?: string;
   id?: string;
   describedBy?: string;
   size?: "md" | "sm";
@@ -200,6 +249,7 @@ export function WizSwitch({
       id={id}
       aria-checked={checked}
       aria-label={label}
+      aria-labelledby={labelledBy}
       aria-describedby={describedBy}
       disabled={disabled}
       onClick={() => !disabled && onChange(!checked)}

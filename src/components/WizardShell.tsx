@@ -34,13 +34,22 @@ interface Props {
   - Смена шага: старый снимается сразу (не framer AnimatePresence: в App.tsx
     описано, как он изредка оставлял экран в opacity 0). Части нового входят
     по очереди CSS-анимацией .wz-in (index.css), со стороны движения:
-    вперёд - снизу, назад - сверху. Reduced motion - без движения.
+    вперёд - снизу, назад - сверху. Reduced motion - без движения. Подвал
+    не анимируется: только что нажатая кнопка не гаснет и не мигает.
+  - С шага прокси вперёд фишка перелетает в строку шага. Пока она идёт
+    сквозь полосу заголовка, новый шаг ждёт (--wz-shift): фишка не
+    пересекает проявляющийся заголовок.
   - После смены шага фокус - на заголовок шага (tabIndex -1): читалка
     экрана объявляет новый шаг, Tab идёт с начала шага.
   - Кнопки шага - в <WizardFooter>: прилипают к низу прокрутки, на маленьком
     окне всегда видны. Подвал сплошной: строки под ним не просвечивают. Ниже
     края есть ещё строки - над подвалом мягкое затухание (data-more у main).
 */
+
+/** Сколько новый шаг ждёт перелёта фишки, и когда это ожидание снять (для строк, пришедших позже). */
+const FLIGHT_SHIFT_MS = 240;
+const FLIGHT_HOLD_MS = 1100;
+
 export function WizardShell({ step, chip, children }: Props) {
   const idx = STEP_IDS.indexOf(step);
   const prev = useRef(idx);
@@ -49,8 +58,17 @@ export function WizardShell({ step, chip, children }: Props) {
   const cameFrom = useRef<WizardStep>(step);
   const fromProxy = cameFrom.current === "proxy" && step !== "proxy";
   const mainRef = useRef<HTMLElement>(null);
+  const stepRef = useRef<HTMLDivElement>(null);
   const more = useMoreBelow(mainRef);
   const reduce = useReducedMotion();
+
+  const showChip = step !== "proxy" && !!chip;
+  // Ожидание перелёта считаем один раз на смену шага: перерисовки шага его не меняют.
+  const flight = useRef<{ step: WizardStep; shift: number }>({ step, shift: 0 });
+  if (flight.current.step !== step) {
+    flight.current = { step, shift: fromProxy && showChip && !reduce ? FLIGHT_SHIFT_MS : 0 };
+  }
+  const shift = flight.current.shift;
 
   useEffect(() => {
     prev.current = idx;
@@ -64,15 +82,26 @@ export function WizardShell({ step, chip, children }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [idx]);
 
-  const showChip = step !== "proxy" && !!chip;
+  // Шаг вошёл - ожидание перелёта снимаем: строки, что придут позже, не ждут лишнего.
+  useEffect(() => {
+    if (!flight.current.shift) return;
+    const t = window.setTimeout(() => {
+      flight.current.shift = 0;
+      stepRef.current?.style.setProperty("--wz-shift", "0ms");
+    }, FLIGHT_HOLD_MS);
+    return () => window.clearTimeout(t);
+  }, [step]);
 
   return (
     <div className="flex h-full flex-col text-vb-silver">
       <header className="mx-auto mt-[18px] flex h-[26px] w-[min(540px,calc(100%-64px))] shrink-0 items-center justify-between gap-4 max-[639px]:mt-3.5">
         <div className="flex items-center gap-3">
           <Rail idx={idx} reduce={!!reduce} />
-          <span key={idx} className="wz-dim-in tnum text-[12px] text-vb-silver-faint" aria-live="polite">
-            Шаг {idx + 1} из {STEP_IDS.length}
+          {/* Живая область одна и та же: меняется только текст внутри, читалка объявляет новый шаг. */}
+          <span className="tnum text-[12px] text-vb-silver-faint" aria-live="polite">
+            <span key={idx} className="wz-dim-in">
+              Шаг {idx + 1} из {STEP_IDS.length}
+            </span>
           </span>
         </div>
         {showChip && chip && (
@@ -80,7 +109,8 @@ export function WizardShell({ step, chip, children }: Props) {
             chip={chip}
             name={chip.country_code ? (countryName(chip.country_code) ?? chip.country_name) : null}
             layoutId={CHIP_LAYOUT_ID}
-            enter={fromProxy ? "none" : "fade"}
+            // «Уменьшить движение»: фишка не летит, а проявляется.
+            enter={fromProxy && !reduce ? "none" : "fade"}
           />
         )}
       </header>
@@ -91,8 +121,9 @@ export function WizardShell({ step, chip, children }: Props) {
       >
         <div
           key={step}
+          ref={stepRef}
           className="wizard-enter mx-auto flex w-[min(540px,calc(100%-64px))] flex-1 flex-col"
-          style={{ "--wizard-dir": dir } as React.CSSProperties}
+          style={{ "--wizard-dir": dir, "--wz-shift": `${shift}ms` } as React.CSSProperties}
         >
           {children}
         </div>
@@ -177,13 +208,15 @@ function useMoreBelow(ref: React.RefObject<HTMLElement | null>) {
 }
 
 /** Заголовок шага: получает фокус при смене шага. tone="warn" - со знаком предупреждения. */
-export function WizardTitle({ children, sub, tone }: { children: ReactNode; sub?: ReactNode; tone?: "warn" }) {
+export function WizardTitle({ children, sub, tone, id }: { children: ReactNode; sub?: ReactNode; tone?: "warn"; id?: string }) {
   return (
     <div className="mt-[30px] max-[639px]:mt-[22px]">
       <h2
+        id={id}
         data-wizard-title
         tabIndex={-1}
-        {...rise(90)}
+        // Заголовок входит почти сразу: между старым и новым шагом нет пустого кадра.
+        {...rise(30)}
         className={cn(
           "wz-in flex items-center gap-3 text-[32px] leading-[1.1] font-semibold tracking-[-0.028em] text-vb-fg outline-none",
           "max-[639px]:text-[27px] max-[639px]:tracking-[-0.024em]",
@@ -193,7 +226,7 @@ export function WizardTitle({ children, sub, tone }: { children: ReactNode; sub?
         {children}
       </h2>
       {sub && (
-        <p {...rise(130)} className="wz-in mt-2 max-w-[62ch] text-[14px] leading-[1.5] text-vb-silver-dim">
+        <p id={id ? `${id}-sub` : undefined} {...rise(70)} className="wz-in mt-2 max-w-[62ch] text-[14px] leading-[1.5] text-vb-silver-dim [text-wrap:pretty]">
           {sub}
         </p>
       )}
@@ -201,20 +234,22 @@ export function WizardTitle({ children, sub, tone }: { children: ReactNode; sub?
   );
 }
 
-/** Кнопки шага: прилипают к низу окна, слева - тихое, справа - ghost и одна главная. */
+/*
+  Кнопки шага: прилипают к низу окна, слева - тихое, справа - ghost и одна
+  главная. Обе группы прижаты к низу: главная кнопка на всех экранах стоит
+  в 22 px от нижнего края, сколько бы строк ни было слева. Одна короткая
+  строка слева («Назад») стоит по центру высоты кнопки, две - вровень с её
+  низом.
+*/
 export function WizardFooter({ left, children }: { left?: ReactNode; children?: ReactNode }) {
   return (
-    <div className="sticky bottom-0 z-[2] mt-auto flex min-h-[72px] items-center justify-between gap-3 bg-vb-bg pt-3 pb-[22px]">
+    <div className="sticky bottom-0 z-[2] mt-auto flex min-h-[72px] items-end justify-between gap-3 bg-vb-bg pt-3 pb-[22px]">
       <div
         aria-hidden
         className="pointer-events-none absolute inset-x-0 top-0 h-7 -translate-y-full bg-gradient-to-t from-vb-bg to-transparent opacity-0 transition-opacity duration-200 group-data-[more=true]/main:opacity-100"
       />
-      <div className="wz-fade flex min-w-0 flex-col items-start gap-1" style={{ "--wz-d": "80ms" } as React.CSSProperties}>
-        {left}
-      </div>
-      <div className="wz-fade flex shrink-0 items-center gap-2" style={{ "--wz-d": "80ms" } as React.CSSProperties}>
-        {children}
-      </div>
+      <div className="flex min-h-[38px] min-w-0 flex-col items-start justify-center gap-1">{left}</div>
+      <div className="flex shrink-0 items-center gap-2">{children}</div>
     </div>
   );
 }

@@ -38,7 +38,7 @@ import { ProgramIcon, useProgramIcons } from "../components/ProgramIcon";
 import { WizardFooter, WizardTitle } from "../components/WizardShell";
 import { WizardReport } from "./WizardReport";
 import { useFailureCause } from "./failureCause";
-import { BackLink, DrawCheck, Spinner, WizButton, WizSwitch, blockDelay, keepDash, rise } from "./ui";
+import { BackLink, DrawCheck, Spinner, WizButton, WizSwitch, blockDelay, keepDash, mainThread, rise } from "./ui";
 import { AV_HINT } from "../lib/winSecurity";
 import { cn } from "../lib/cn";
 import { isMac } from "../lib/platform";
@@ -293,6 +293,33 @@ export function StepChoose({ install, proxyUrl, picks, onPicks, onBack, onRetryI
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [allOk]);
 
+  /*
+    «Повторить» нажата с клавиатуры: кнопка уступает место кольцу, фокус -
+    на список (а не на body). Строка закончила - снова на её «Повторить»
+    (или на первую оставшуюся), если человек сам никуда не ушёл.
+  */
+  const refocus = useRef<string | null>(null);
+  const retry = (c: Choice) => {
+    const btn = listRef.current?.querySelector(`[data-choice="${c.id}"] [data-retry]`);
+    if (btn && btn === document.activeElement) {
+      refocus.current = c.id;
+      listRef.current?.focus({ preventScroll: true });
+    }
+    void runOne(c);
+  };
+  useEffect(() => {
+    const id = refocus.current;
+    const r = id ? rows[id] : undefined;
+    if (!id || !r || r.s === "run" || r.s === "queue") return;
+    refocus.current = null;
+    const list = listRef.current;
+    if (!list || document.activeElement !== list) return;
+    (
+      list.querySelector<HTMLButtonElement>(`[data-choice="${id}"] [data-retry]`) ??
+      list.querySelector<HTMLButtonElement>("[data-retry]")
+    )?.focus({ preventScroll: true });
+  }, [rows]);
+
   // Не всё вышло: фокус - на первую «Повторить».
   useEffect(() => {
     if (phase !== "finished" || allOk) return;
@@ -331,6 +358,7 @@ export function StepChoose({ install, proxyUrl, picks, onPicks, onBack, onRetryI
   const badTest = install.state.kind === "ok" && !install.state.result.test.ok && !busy ? install.state.result.test : null;
   const cause = useFailureCause(!!badTest, proxyUrl, badTest?.error, attempt);
   const retest = async () => {
+    if (rechecking) return;
     setRechecking(true);
     await install.retest();
     if (!alive.current) return;
@@ -339,7 +367,10 @@ export function StepChoose({ install, proxyUrl, picks, onPicks, onBack, onRetryI
   };
 
   if (failed) {
-    const [first, rest] = splitFirst(failed);
+    const [first0, rest] = splitFirst(failed);
+    // Первое предложение - заголовок причины: без точки в конце, как у других причин.
+    const first = first0.replace(/\.$/, "");
+    const report = <WizardReport text={`Мастер настройки не закончился: ${failed}`} />;
     return (
       <>
         <WizardTitle sub="Проверьте прокси или повторите">Настройка не закончилась</WizardTitle>
@@ -352,7 +383,10 @@ export function StepChoose({ install, proxyUrl, picks, onPicks, onBack, onRetryI
             <AlertTriangle className="mt-[2.5px] h-[15px] w-[15px] shrink-0 text-vb-warn" strokeWidth={2} aria-hidden />
             <span>
               <span className="font-medium text-vb-fg">{first}</span>
-              {rest && <span className="mt-1 block text-[12.5px] leading-snug text-vb-silver-dim">{rest}</span>}
+              {/* «Сообщить о проблеме» - тихой ссылкой сразу за причиной. */}
+              <span className="mt-1 block text-[12.5px] leading-[1.5] text-vb-silver-dim [text-wrap:pretty]">
+                {rest} {report}
+              </span>
             </span>
           </p>
           {/* Антивирус или Smart App Control не дали записать или запустить мост: сразу в «Безопасность Windows». */}
@@ -368,14 +402,7 @@ export function StepChoose({ install, proxyUrl, picks, onPicks, onBack, onRetryI
             </WizButton>
           )}
         </div>
-        <WizardFooter
-          left={
-            <>
-              <BackLink onClick={onBack}>Другой прокси</BackLink>
-              <WizardReport text={`Мастер настройки не закончился: ${failed}`} />
-            </>
-          }
-        >
+        <WizardFooter left={<BackLink onClick={onBack}>Другой прокси</BackLink>}>
           <WizButton onClick={onRetryInstall}>
             <RotateCw className="h-4 w-4" aria-hidden />
             Повторить
@@ -388,26 +415,37 @@ export function StepChoose({ install, proxyUrl, picks, onPicks, onBack, onRetryI
   if (badTest) {
     return (
       <>
-        <WizardTitle tone="warn" sub={cause ?? "Ищу причину…"}>
+        <WizardTitle
+          tone="warn"
+          sub={
+            cause ? (
+              <>
+                {/* «Сообщить о проблеме» - тихой ссылкой сразу за причиной. */}
+                {cause} <WizardReport text={`Мастер: проверка через мост не прошла. ${cause}`} />
+              </>
+            ) : (
+              "Ищу причину…"
+            )
+          }
+        >
           Прокси не прошёл проверку
         </WizardTitle>
-        <p {...rise(blockDelay(0))} className="wz-in mt-[22px] max-w-[54ch] text-[13px] leading-relaxed text-vb-silver-dim">
+        {/* Та же ширина и интерлиньяж, что у причины выше: у двух абзацев один правый край. */}
+        <p {...rise(blockDelay(0))} className="wz-in mt-[22px] max-w-[62ch] text-[13px] leading-[1.5] text-vb-silver-dim [text-wrap:pretty]">
           Пока прокси не работает, ничего не включаю: иначе Claude и сайты остались бы без связи.
         </p>
         <WizardFooter
           left={
-            <>
-              <BackLink onClick={onBack} disabled={rechecking}>
-                Другой прокси
-              </BackLink>
-              <WizardReport text={`Мастер: проверка через мост не прошла. ${cause ?? badTest.error ?? ""}`.trim()} />
-            </>
+            <BackLink onClick={onBack} disabled={rechecking}>
+              Другой прокси
+            </BackLink>
           }
         >
           <WizButton variant="ghost" onClick={() => onDone(outcomes({}))} disabled={rechecking}>
             Пропустить
           </WizButton>
-          <WizButton onClick={() => void retest()} disabled={rechecking} aria-busy={rechecking}>
+          {/* soft, а не disabled: фокус остаётся на кнопке, пока идёт проверка. */}
+          <WizButton onClick={() => void retest()} soft={rechecking} aria-busy={rechecking}>
             {rechecking ? <Spinner size={15} /> : <RotateCw className="h-4 w-4" aria-hidden />}
             {rechecking ? "Проверяю…" : "Проверить снова"}
           </WizButton>
@@ -455,7 +493,7 @@ export function StepChoose({ install, proxyUrl, picks, onPicks, onBack, onRetryI
               locked={busy || phase === "finished"}
               dim={phase !== "pick" && !rows[c.id] && c.state !== "on"}
               onToggle={(v) => toggle(c.id, v)}
-              onRetry={() => void runOne(c)}
+              onRetry={() => retry(c)}
               retryLocked={retrying}
             >
               <AnimatePresence initial={false}>
@@ -535,13 +573,11 @@ export function StepChoose({ install, proxyUrl, picks, onPicks, onBack, onRetryI
                   <Spinner size={15} />
                   Включаю…
                 </>
-              ) : chosen.length ? (
-                <>
-                  Включить
-                  <Count n={chosen.length} />
-                </>
               ) : (
-                "Включить"
+                <span className="flex items-center">
+                  Включить
+                  <CountSlot n={chosen.length} />
+                </span>
               )}
             </WizButton>
           </>
@@ -555,8 +591,35 @@ const EXPO = [0.16, 1, 0.3, 1] as const;
 const QUINT = [0.22, 1, 0.36, 1] as const;
 
 /*
+  Место счётчика в «Включить»: выбрали первое - кнопка плавно раздаётся
+  вширь (220 мс), «Пропустить» рядом отъезжает, а не прыгает. Ничего не
+  выбрано - места нет, читалка слышит просто «Включить».
+*/
+function CountSlot({ n }: { n: number }) {
+  const reduce = useReducedMotion();
+  // Пока место схлопывается, в нём остаётся прежнее число, а не ноль.
+  const last = useRef(n || 1);
+  if (n) last.current = n;
+  return (
+    <motion.span
+      aria-hidden={n ? undefined : true}
+      className="flex overflow-hidden"
+      initial={false}
+      animate={{ width: n ? "auto" : 0, opacity: n ? 1 : 0 }}
+      transition={reduce ? { duration: 0 } : { width: { duration: 0.22, ease: EXPO }, opacity: { duration: 0.16, ease: QUINT } }}
+      onUpdate={mainThread}
+    >
+      <span className="flex pl-2">
+        <Count n={last.current} />
+      </span>
+    </motion.span>
+  );
+}
+
+/*
   Счётчик в «Включить N»: квадрат 20 px, цифра катится вверх, когда выбрали
-  больше, и вниз, когда меньше. Читалка слышит только число.
+  больше, и вниз, когда меньше. Читалка слышит только число. «Уменьшить
+  движение» - число меняется сразу.
 */
 function Count({ n }: { n: number }) {
   const reduce = useReducedMotion();
@@ -577,14 +640,14 @@ function Count({ n }: { n: number }) {
             key={n}
             custom={dir}
             variants={{
-              in: (d: number) => (reduce ? { opacity: 0 } : { opacity: 0, y: 6 * d }),
+              in: (d: number) => ({ opacity: 0, y: 6 * d }),
               on: { opacity: 1, y: 0 },
-              out: (d: number) => (reduce ? { opacity: 0 } : { opacity: 0, y: -6 * d }),
+              out: (d: number) => ({ opacity: 0, y: -6 * d }),
             }}
-            initial="in"
+            initial={reduce ? false : "in"}
             animate="on"
-            exit="out"
-            transition={{ duration: reduce ? 0.12 : 0.22, ease: EXPO }}
+            exit={reduce ? { opacity: 0, transition: { duration: 0 } } : "out"}
+            transition={{ duration: 0.22, ease: EXPO }}
             className="block"
           >
             {n}
@@ -595,15 +658,16 @@ function Count({ n }: { n: number }) {
   );
 }
 
-/** Варианты под строкой раскрываются по высоте, при «Уменьшить движение» - сразу. */
+/** Варианты под строкой раскрываются по высоте, при «Уменьшить движение» - сразу, без затухания. */
 function Unfold({ children }: { children: ReactNode }) {
   const reduce = useReducedMotion();
   return (
     <motion.div
-      initial={reduce ? { opacity: 0 } : { height: 0, opacity: 0 }}
-      animate={reduce ? { opacity: 1 } : { height: "auto", opacity: 1 }}
+      initial={reduce ? false : { height: 0, opacity: 0 }}
+      animate={{ height: "auto", opacity: 1 }}
       exit={reduce ? { opacity: 0, transition: { duration: 0 } } : { height: 0, opacity: 0, transition: { duration: 0.2, ease: QUINT } }}
-      transition={reduce ? { duration: 0.12 } : { height: { duration: 0.32, ease: EXPO }, opacity: { duration: 0.22, ease: QUINT } }}
+      transition={{ height: { duration: 0.32, ease: EXPO }, opacity: { duration: 0.22, ease: QUINT } }}
+      onUpdate={mainThread}
       className="overflow-hidden"
     >
       {children}
@@ -669,8 +733,10 @@ function ChoiceRow({
       data-choice={c.id}
       {...rise(blockDelay(i))}
       // Прокрутка к строке оставляет место под подвалом.
+      // Сетка, а не flex: переключатель стоит в DOM раньше вариантов под строкой
+      // («Где включить») - Tab идёт от переключателя к ним, а не мимо.
       className={cn(
-        "wz-in relative flex min-h-[44px] scroll-mt-4 scroll-mb-28 items-start gap-3 border-b border-vb-border/62 py-1",
+        "wz-in relative grid min-h-[44px] scroll-mt-4 scroll-mb-28 grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-x-3 border-b border-vb-border/62 py-1",
         "transition-opacity duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)]",
         dim && "opacity-[0.36]",
       )}
@@ -705,7 +771,6 @@ function ChoiceRow({
         >
           {keepDash(line)}
         </p>
-        {children}
       </div>
       <div className="flex min-h-[34px] shrink-0 items-center justify-end">
         {edge === "toggle" ? (
@@ -719,7 +784,7 @@ function ChoiceRow({
         ) : (
           <motion.span
             key={edge}
-            initial={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.96 }}
+            initial={reduce ? false : { opacity: 0, scale: 0.96 }}
             animate={{ opacity: 1, scale: 1 }}
             transition={{ duration: 0.18, ease: QUINT }}
             className="flex items-center"
@@ -741,6 +806,8 @@ function ChoiceRow({
           </motion.span>
         )}
       </div>
+      {/* Варианты под строкой - под колонкой текста. */}
+      <div className="col-start-2 min-w-0">{children}</div>
       {/* Нижняя черта строки - индикатор: бежит, пока включается; изумрудная, когда готово. */}
       {run?.s === "run" && (
         <span aria-hidden className="pointer-events-none absolute inset-x-0 -bottom-px h-px overflow-hidden">
@@ -773,6 +840,7 @@ function BrowserWhere({
   defaults: () => string[];
 }) {
   const selected = picks.browserMode === "selected";
+  const reduce = useReducedMotion();
   const radios = useRef<(HTMLButtonElement | null)[]>([]);
   // Сразу отмечаем браузеры: число на «Включить» совпадает с переключателями.
   const mode = (m: Picks["browserMode"]) =>
@@ -820,8 +888,9 @@ function BrowserWhere({
               )}
             >
               {on && (
+                // «Уменьшить движение»: подложка не едет, а сразу на месте.
                 <motion.span
-                  layoutId="wizard-browser-where"
+                  layoutId={reduce ? undefined : "wizard-browser-where"}
                   aria-hidden
                   transition={{ type: "spring", bounce: 0, duration: 0.36 }}
                   className="absolute inset-0 rounded-[6px] bg-vb-surface-2 shadow-[inset_0_0_0_1px_var(--color-vb-border-strong)]"

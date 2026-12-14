@@ -96,7 +96,8 @@ test("шаг 1: вставка - проверка сразу, «Прокси р�
   await expect.poll(() => read<string[]>(page, "__checked"), { timeout: 500 }).toEqual(["http://user:pass@1.2.3.4:8000"]);
   await expect(page.getByText("Прокси работает")).toBeVisible();
   await expect(page.getByText("74 мс")).toBeVisible();
-  await expect(page.getByRole("img", { name: "FI" })).toBeVisible();
+  // Флаг - картинка к названию страны: для читалки он скрыт, на экране виден.
+  await expect(page.locator('img[alt="FI"]')).toBeVisible();
   // Страна по-русски.
   await expect(page.getByText("Финляндия")).toBeVisible();
   await expect(page.getByText(EXIT_IP)).toHaveCount(0);
@@ -333,7 +334,13 @@ test("шаг 2: Claude Desktop - окно прав Windows и перезапус
   const claude = row(page, "claude-desktop");
   await expect(claude).toContainText("Разрешите в окне Windows", { timeout: 10_000 });
   await expect(page.getByRole("button", { name: "Включаю…" })).toBeDisabled();
-  await expect(claude).toContainText("Перезапущен через прокси", { timeout: 10_000 });
+  // Итог строки виден 0,9 с до перехода на «Готово» - короче шага опроса expect (1 с),
+  // поэтому ловим его каждым кадром, а не опросом.
+  await page.waitForFunction(
+    () => document.querySelector('[data-choice="claude-desktop"]')?.textContent?.includes("Перезапущен через прокси"),
+    null,
+    { polling: "raf", timeout: 10_000 },
+  );
   expect(await read<string[]>(page, "__relaunched")).toEqual(["claude-desktop"]);
   await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 10_000 });
   // Терминал не трогали: Claude Desktop включается без переменных окружения.

@@ -16,7 +16,7 @@ import {
 } from "../lib/wizardProxy";
 import { cn } from "../lib/cn";
 import { isMac } from "../lib/platform";
-import { DrawCheck, Measure, ProxyChip, Spinner, WizButton, blockDelay, chipOf, rise, type ChipGeo } from "./ui";
+import { DrawCheck, Measure, ProxyChip, Spinner, WizButton, WizCheck, blockDelay, chipOf, mainThread, rise, type ChipGeo } from "./ui";
 
 /** Инструкция «Свой прокси» на сайте проекта. */
 const OWN_PROXY_GUIDE = "https://clodhelper.com/proxy/";
@@ -50,12 +50,20 @@ const EXPO = [0.16, 1, 0.3, 1] as const;
 const QUINT = [0.22, 1, 0.36, 1] as const;
 
 // Новый итог проявляется, прежний уходит быстро (110 мс): кнопки в подвале и
-// строка итога меняются почти одновременно.
+// строка итога меняются почти одновременно. Затухание - в JS (mainThread):
+// без кадра со старой прозрачностью в конце.
 const fade = {
   initial: { opacity: 0 },
   animate: { opacity: 1 },
   exit: { opacity: 0, transition: { duration: 0.11 } },
   transition: { duration: 0.2, ease: QUINT },
+  onUpdate: mainThread,
+};
+// «Уменьшить движение»: итог меняется сразу, без затуханий.
+const still = {
+  initial: false as const,
+  animate: { opacity: 1 },
+  exit: { opacity: 0, transition: { duration: 0 } },
 };
 
 /** Что мешает идти дальше: проверка не прошла или прокси в России. */
@@ -99,6 +107,9 @@ export function StepProxy({ initialUrl, restore = false, onNext, onSkipToTools, 
   const [opened] = useState(input);
   const [swapped, setSwapped] = useState(restored?.swapped ?? false);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const edges = useEdgeFade(inputRef, input);
+  const reduce = useReducedMotion();
+  const fx = reduce ? still : fade;
 
   // Ключ из магазина: вместо разбора - окно покупки, прокси вернётся в поле.
   const shopKey = useMemo(() => shopKeyFrom(input), [input]);
@@ -305,16 +316,23 @@ export function StepProxy({ initialUrl, restore = false, onNext, onSkipToTools, 
                   settleTimer.current = window.setTimeout(() => setSettled(true), TYPING_PAUSE_MS);
                 }
               }}
-              onBlur={settleNow}
+              onBlur={(e) => {
+                settleNow();
+                // Ушли из поля - видно начало строки (адрес), а не её хвост.
+                e.currentTarget.scrollLeft = 0;
+              }}
               onKeyDown={(e) => {
                 if (e.key === "Enter") primary();
               }}
               aria-invalid={unparsed}
-              aria-describedby="wizard-proxy-result"
+              aria-describedby="wizard-proxy-parsed wizard-proxy-result"
               placeholder="1.2.3.4:8000:логин:пароль или ключ из магазина"
+              // Строка длиннее поля: края мягко гаснут, а не режут знак пополам.
+              style={edgeMask(edges)}
               className={cn(
+                // Набранное - моно, подсказка - обычным шрифтом: русские слова в моно выглядят как терминал.
                 "h-full min-w-0 flex-1 bg-transparent font-mono text-[14.5px] text-vb-fg caret-vb-emerald",
-                "outline-none placeholder:text-vb-silver-faint focus-visible:outline-none",
+                "outline-none placeholder:font-sans placeholder:text-vb-silver-faint focus-visible:outline-none",
               )}
               autoFocus
             />
@@ -323,9 +341,10 @@ export function StepProxy({ initialUrl, restore = false, onNext, onSkipToTools, 
                 <motion.span
                   key="keys"
                   aria-hidden
-                  initial={{ opacity: 0 }}
+                  initial={reduce ? false : { opacity: 0 }}
                   animate={{ opacity: 1 }}
-                  exit={{ opacity: 0, transition: { duration: 0.12 } }}
+                  exit={{ opacity: 0, transition: { duration: reduce ? 0 : 0.12 } }}
+                  onUpdate={mainThread}
                   className="flex shrink-0 items-center gap-1"
                 >
                   <Kbd>{isMac ? "⌘" : "Ctrl"}</Kbd>
@@ -335,7 +354,9 @@ export function StepProxy({ initialUrl, restore = false, onNext, onSkipToTools, 
             </AnimatePresence>
           </div>
 
-          {/* Разбор строки - в той же панели, раскрывается по высоте. */}
+          {/* Разбор строки - в той же панели, раскрывается по высоте. Живая область стоит
+              всегда: читалка слышит ключ магазина, разбор и сомнения в нём. */}
+          <div aria-live="polite">
           <AnimatePresence initial={false}>
             {hasInput && (shopKey || parsed) && (
               <Unfold key="parsed">
@@ -391,30 +412,32 @@ export function StepProxy({ initialUrl, restore = false, onNext, onSkipToTools, 
               </Unfold>
             )}
           </AnimatePresence>
+          </div>
 
           <ProgressLine phase={line} run={started?.n ?? 0} />
         </div>
       </div>
 
       {/* Итог проверки - живой ответ под панелью, объявляется читалкой. */}
-      <div id="wizard-proxy-result" aria-live="polite" className="mt-3 min-h-[26px]">
+      <div id="wizard-proxy-result" aria-live="polite" {...rise(blockDelay(1))} className="wz-in mt-3 min-h-[26px]">
         {hasInput && !shopKey && (
           <AnimatePresence mode="wait" initial={false}>
             {parsed ? (
               !verdict ? (
-                <motion.div key="checking" exit={{ opacity: 0, transition: { duration: 0.11 } }}>
+                // «Проверяю…» уходит сразу: итог и «Дальше» появляются в одном кадре.
+                <motion.div key="checking" exit={{ opacity: 0, transition: { duration: 0 } }}>
                   <Checking />
                 </motion.div>
               ) : problem?.kind === "fail" ? (
-                <motion.div key={problem.reason} {...fade}>
+                <motion.div key={problem.reason} {...fx}>
                   <Trouble reason={problem.reason} hint={problem.hint} />
                 </motion.div>
               ) : problem?.kind === "ru" ? (
-                <motion.div key="ru" {...fade}>
+                <motion.div key="ru" {...fx}>
                   <Trouble reason="Прокси в России - Claude через него не откроется" hint="Нужен зарубежный прокси" />
                 </motion.div>
               ) : verdict.kind === "ok" ? (
-                <motion.div key="ok" {...fade}>
+                <motion.div key="ok" {...fx}>
                   <div className="flex min-h-[26px] flex-wrap items-center gap-x-3 gap-y-1.5">
                     <span className="flex items-center gap-2 text-[13.5px] font-medium text-vb-fg">
                       <DrawCheck size={16} />
@@ -432,16 +455,16 @@ export function StepProxy({ initialUrl, restore = false, onNext, onSkipToTools, 
                   {socksUrl && <p className="mt-1 pl-6 text-[12.5px] text-vb-silver-dim">Определил: это SOCKS5-прокси</p>}
                 </motion.div>
               ) : (
-                <motion.p key="unknown" {...fade} className="pt-1 text-[12.5px] leading-snug text-vb-silver-dim">
+                <motion.p key="unknown" {...fx} className="pt-1 text-[12.5px] leading-snug text-vb-silver-dim">
                   {verdict.kind === "unknown" ? verdict.text : null}
                 </motion.p>
               )
             ) : !settled ? null : parseError ? (
-              <motion.div key={`err-${parseError}`} {...fade}>
+              <motion.div key={`err-${parseError}`} {...fx}>
                 <Trouble reason={parseError} />
               </motion.div>
             ) : (
-              <motion.div key="unparsed" {...fade}>
+              <motion.div key="unparsed" {...fx}>
                 <Trouble
                   reason="Не получилось разобрать"
                   hint={
@@ -458,33 +481,42 @@ export function StepProxy({ initialUrl, restore = false, onNext, onSkipToTools, 
       </div>
 
       {/* Остальные прокси из вставленного списка. */}
+      {/* Своя галочка мастера, а не системный флажок: одинаковая на Windows и macOS. */}
       {hasInput && !shopKey && backups.length > 0 && (
-        <label className="wz-fade mt-3 flex cursor-pointer items-start gap-2.5 py-1 text-[13px] text-vb-silver">
-          <input
-            type="checkbox"
-            checked={useBackups}
-            onChange={(e) => setUseBackups(e.target.checked)}
-            className="mt-0.5 h-[15px] w-[15px] shrink-0 accent-[var(--color-vb-emerald)]"
-          />
+        <button
+          type="button"
+          role="checkbox"
+          aria-checked={useBackups}
+          aria-labelledby="wizard-backups-title"
+          aria-describedby="wizard-backups-list"
+          onClick={() => setUseBackups((v) => !v)}
+          {...rise(blockDelay(2))}
+          className="wz-in group -mx-2 mt-2 flex items-start gap-2.5 rounded-[8px] px-2 py-1.5 text-left text-[13px] text-vb-silver transition-colors duration-[160ms] hover:bg-vb-surface-2/40"
+        >
+          <WizCheck checked={useBackups} className="mt-px" />
           <span className="min-w-0">
-            {backups.length === 1
-              ? "Добавить второй как запасной"
-              : overflow
-                ? `Добавить ещё ${backups.length} как запасные`
-                : `Добавить остальные ${backups.length} как запасные`}
-            <span className="block truncate font-mono text-[12px] leading-snug text-vb-silver-dim">
-              {backups.map(hostPortOf).join(", ")}
+            <span id="wizard-backups-title" className="block leading-[18px]">
+              {backups.length === 1
+                ? "Добавить второй как запасной"
+                : overflow
+                  ? `Добавить ещё ${backups.length} как запасные`
+                  : `Добавить остальные ${backups.length} как запасные`}
             </span>
-            {overflow && (
-              <span className="block text-[12px] leading-snug text-vb-silver-dim">Всего в программе до 5 прокси</span>
-            )}
+            <span id="wizard-backups-list" className="block">
+              <span className="block truncate font-mono text-[12px] leading-snug text-vb-silver-dim">
+                {backups.map(hostPortOf).join(", ")}
+              </span>
+              {overflow && (
+                <span className="block text-[12px] leading-snug text-vb-silver-dim">Всего в программе до 5 прокси</span>
+              )}
+            </span>
           </span>
-        </label>
+        </button>
       )}
 
       {/* Предложение из админки «в мастере» (например, купить готовый прокси). Нет - ничего. */}
       {!hasInput && (
-        <div {...rise(blockDelay(1))} className="wz-in">
+        <div {...rise(blockDelay(2))} className="wz-in">
           <PromoBanner place="setup" className="mt-4" />
         </div>
       )}
@@ -492,18 +524,32 @@ export function StepProxy({ initialUrl, restore = false, onNext, onSkipToTools, 
       <WizardFooter
         left={
           <>
-            <FooterLink
-              onClick={() => import("@tauri-apps/plugin-opener").then((m) => m.openUrl(OWN_PROXY_GUIDE))}
-              lead="Нет прокси?"
-            >
-              Свой за 15 минут
-            </FooterLink>
-            {/* Человек уже вставил строку - вопрос про другой аккаунт лишний. */}
-            {onSkipToTools && (!hasInput || input === opened) && (
-              <FooterLink onClick={onSkipToTools} lead="Был другой аккаунт Claude?">
-                Сначала очистка
+            {/* Человек уже вставил строку - вопрос про другой аккаунт лишний: тихо гаснет,
+                а «Нет прокси?» плавно встаёт по центру высоты кнопки (не прыгает). */}
+            <AnimatePresence initial={false} mode="popLayout">
+              {onSkipToTools && (!hasInput || input === opened) && (
+                <motion.div
+                  key="clean"
+                  initial={reduce ? false : { opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0, transition: { duration: reduce ? 0 : 0.14, ease: QUINT } }}
+                  transition={{ duration: 0.18, ease: QUINT }}
+                  onUpdate={mainThread}
+                >
+                  <FooterLink onClick={onSkipToTools} lead="Был другой аккаунт Claude?">
+                    Сначала очистка
+                  </FooterLink>
+                </motion.div>
+              )}
+            </AnimatePresence>
+            <motion.div layout={reduce ? false : "position"} transition={{ layout: { type: "spring", bounce: 0, duration: 0.32 } }}>
+              <FooterLink
+                onClick={() => import("@tauri-apps/plugin-opener").then((m) => m.openUrl(OWN_PROXY_GUIDE))}
+                lead="Нет прокси?"
+              >
+                Свой за 15 минут
               </FooterLink>
-            )}
+            </motion.div>
           </>
         }
       >
@@ -515,11 +561,13 @@ export function StepProxy({ initialUrl, restore = false, onNext, onSkipToTools, 
         {held ? (
           <>
             {/* Быстрая проверка бывает неправа: настоящая пройдёт при настройке. */}
-            <WizButton variant="ghost" onClick={() => void submit(true)}>
+            {/* Прокси в России - это единственное действие: не голый текст, а вторичная кнопка. */}
+            <WizButton variant={problem?.kind === "ru" ? "secondary" : "ghost"} onClick={() => void submit(true)}>
               Всё равно дальше
             </WizButton>
             {problem?.kind !== "ru" && (
-              <WizButton onClick={recheck} disabled={recheckingFail} aria-busy={recheckingFail}>
+              // soft, а не disabled: фокус остаётся на кнопке, пока идёт повторная проверка.
+              <WizButton onClick={recheck} soft={recheckingFail} aria-busy={recheckingFail}>
                 {recheckingFail ? <Spinner size={15} /> : <RotateCw className="h-4 w-4" aria-hidden />}
                 Проверить снова
               </WizButton>
@@ -540,6 +588,51 @@ export function StepProxy({ initialUrl, restore = false, onNext, onSkipToTools, 
   );
 }
 
+/*
+  Строка длиннее поля: какой край сейчас обрезан. Слева - только когда
+  строку прокрутили (scrollLeft > 0), справа - пока конец не виден.
+*/
+function useEdgeFade(ref: React.RefObject<HTMLInputElement | null>, value: string) {
+  const [edges, setEdges] = useState({ left: false, right: false });
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const update = () => {
+      const left = el.scrollLeft > 0.5;
+      const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 0.5;
+      setEdges((e) => (e.left === left && e.right === right ? e : { left, right }));
+    };
+    // Меряем в следующем кадре, а не прямо в событии: перерисовка посреди ввода
+    // вернула бы управляемому полю прежнее значение. Новое значение - сам эффект.
+    let raf = requestAnimationFrame(update);
+    const later = () => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(update);
+    };
+    // Каретка двигает строку без события scroll у части движков - смотрим и на клавиши и мышь.
+    const evs = ["scroll", "keyup", "mouseup", "focus", "blur"] as const;
+    for (const ev of evs) el.addEventListener(ev, later);
+    const ro = new ResizeObserver(later);
+    ro.observe(el);
+    return () => {
+      for (const ev of evs) el.removeEventListener(ev, later);
+      ro.disconnect();
+      cancelAnimationFrame(raf);
+    };
+  }, [ref, value]);
+  return edges;
+}
+
+const FADE_PX = 14;
+/** Маска поля: обрезанный край гаснет на 14 px. */
+function edgeMask({ left, right }: { left: boolean; right: boolean }): React.CSSProperties | undefined {
+  if (!left && !right) return undefined;
+  const from = left ? `transparent, #000 ${FADE_PX}px` : "#000, #000";
+  const to = right ? `#000 calc(100% - ${FADE_PX}px), transparent` : "#000";
+  const mask = `linear-gradient(to right, ${from}, ${to})`;
+  return { maskImage: mask, WebkitMaskImage: mask };
+}
+
 /** Клавиши «Ctrl V» в пустом поле: тихая подсказка, как вставить. */
 function Kbd({ children }: { children: ReactNode }) {
   return (
@@ -549,15 +642,16 @@ function Kbd({ children }: { children: ReactNode }) {
   );
 }
 
-/** Разбор раскрывается по высоте из поля (320 мс), при «Уменьшить движение» - сразу. */
+/** Разбор раскрывается по высоте из поля (320 мс), при «Уменьшить движение» - сразу, без затухания. */
 function Unfold({ children }: { children: ReactNode }) {
   const reduce = useReducedMotion();
   return (
     <motion.div
-      initial={reduce ? { opacity: 0 } : { height: 0, opacity: 0 }}
-      animate={reduce ? { opacity: 1 } : { height: "auto", opacity: 1 }}
+      initial={reduce ? false : { height: 0, opacity: 0 }}
+      animate={{ height: "auto", opacity: 1 }}
       exit={reduce ? { opacity: 0, transition: { duration: 0 } } : { height: 0, opacity: 0, transition: { duration: 0.2, ease: QUINT } }}
-      transition={reduce ? { duration: 0.12 } : { height: { duration: 0.32, ease: EXPO }, opacity: { duration: 0.2, ease: QUINT } }}
+      transition={{ height: { duration: 0.32, ease: EXPO }, opacity: { duration: 0.2, ease: QUINT } }}
+      onUpdate={mainThread}
       className="overflow-hidden"
     >
       {children}
@@ -568,10 +662,11 @@ function Unfold({ children }: { children: ReactNode }) {
 /** Пара «подпись - значение» разбора. warn - вероятный виновник провала: значение и точка цвета warn. */
 function Cell({ i, label, warn, children }: { i: number; label: string; warn?: boolean; children: ReactNode }) {
   const reduce = useReducedMotion();
+  // «Уменьшить движение»: ячейки сразу на месте.
   const enter = {
-    initial: reduce ? { opacity: 0 } : { opacity: 0, y: 4 },
+    initial: reduce ? (false as const) : { opacity: 0, y: 4 },
     animate: { opacity: 1, y: 0 },
-    transition: { duration: 0.24, delay: reduce ? 0 : i * 0.044, ease: QUINT },
+    transition: { duration: 0.24, delay: i * 0.044, ease: QUINT },
   };
   return (
     <>
@@ -584,7 +679,7 @@ function Cell({ i, label, warn, children }: { i: number; label: string; warn?: b
       </motion.dt>
       <motion.dd
         {...enter}
-        transition={{ ...enter.transition, delay: reduce ? 0 : i * 0.044 + 0.022 }}
+        transition={{ ...enter.transition, delay: i * 0.044 + 0.022 }}
         className={cn(
           "flex min-w-0 font-mono text-[12.5px] transition-colors duration-[220ms]",
           warn ? "text-vb-warn" : "text-vb-fg",
@@ -607,10 +702,11 @@ function Trouble({ reason, hint }: { reason: string; hint?: ReactNode }) {
       </p>
       {hint && (
         <motion.p
-          initial={{ opacity: 0 }}
+          initial={reduce ? false : { opacity: 0 }}
           animate={{ opacity: 1 }}
-          transition={{ duration: 0.2, delay: reduce ? 0 : 0.06, ease: QUINT }}
-          className="mt-0.5 pl-[23px] text-[12.5px] leading-snug text-vb-silver-dim"
+          transition={{ duration: 0.2, delay: 0.06, ease: QUINT }}
+          onUpdate={mainThread}
+          className="mt-0.5 pl-[23px] text-[12.5px] leading-snug text-vb-silver-dim [text-wrap:pretty]"
         >
           {hint}
         </motion.p>
@@ -620,12 +716,19 @@ function Trouble({ reason, hint }: { reason: string; hint?: ReactNode }) {
 }
 
 /*
-  «Проверяю…»: появляется через 120 мс (быстрые проверки не мигают). Дольше
-  1,5 с - справа тихий счётчик секунд: меняется только текст.
+  «Проверяю…»: появляется через 120 мс (быстрые проверки не мигают, и при
+  «Уменьшить движение» тоже - это таймер, а не задержка анимации). Дольше
+  1,5 с - справа тихий счётчик секунд: меняется только текст, читалка его
+  не слышит (иначе живая область объявляла бы каждую десятую секунды).
 */
 function Checking() {
   const [t0] = useState(() => performance.now());
+  const [shown, setShown] = useState(false);
   const [secs, setSecs] = useState<number | null>(null);
+  useEffect(() => {
+    const t = window.setTimeout(() => setShown(true), 120);
+    return () => window.clearTimeout(t);
+  }, []);
   useEffect(() => {
     let tick = 0;
     const start = window.setTimeout(() => {
@@ -638,14 +741,16 @@ function Checking() {
       window.clearInterval(tick);
     };
   }, [t0]);
+  if (!shown) return <p className="min-h-[26px]" />;
   return (
-    <p
-      className="wz-fade flex min-h-[26px] items-center gap-2 text-[13.5px] text-vb-silver-dim"
-      style={{ "--wz-d": "120ms" } as React.CSSProperties}
-    >
+    <p className="wz-fade flex min-h-[26px] items-center gap-2 text-[13.5px] text-vb-silver-dim">
       <Spinner size={14} />
       Проверяю…
-      {secs !== null && <Measure className="ml-auto" value={secs.toFixed(1).replace(".", ",")} unit="с" />}
+      {secs !== null && (
+        <span aria-hidden className="ml-auto">
+          <Measure value={secs.toFixed(1).replace(".", ",")} unit="с" />
+        </span>
+      )}
     </p>
   );
 }

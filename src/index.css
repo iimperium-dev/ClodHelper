@@ -212,7 +212,8 @@
      назад - сверху (--wizard-dir = ±1). Только transform и opacity. */
   .wz-in {
     animation: wz-in 360ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
-    animation-delay: var(--wz-d, 0ms);
+    /* --wz-shift: шаг ждёт, пока фишка прокси пролетит полосу заголовка. */
+    animation-delay: calc(var(--wz-d, 0ms) + var(--wz-shift, 0ms));
   }
   @keyframes wz-in {
     from {
@@ -220,7 +221,7 @@
       transform: translateY(calc(10px * var(--wizard-dir, 1)));
     }
   }
-  /* Подвал шага, новые строки итога: только прозрачность. */
+  /* Новые строки итога и подвала: только прозрачность. */
   .wz-fade {
     animation: wz-fade 200ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
     animation-delay: var(--wz-d, 0ms);

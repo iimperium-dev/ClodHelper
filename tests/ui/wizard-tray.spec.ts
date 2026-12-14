@@ -48,8 +48,9 @@ async function imagesLoaded(page: Page, sel: string, count: number) {
 test("Windows: блок виден, «Закрепить значок» вызывает tray_pin и меняется на «Закреплено»", async ({ page }) => {
   const errors = collectErrors(page);
   await toDone(page, "&platform=win");
-  await expect(page.getByText("Программа остаётся у часов:")).toBeVisible();
-  await expect(page.getByText("Значок может спрятаться под")).toBeVisible();
+  await expect(page.getByText("Значок у часов:")).toBeVisible();
+  // Где прячется значок («^»), показывает рисунок справа - отдельной подсказки нет.
+  await expect(page.getByText("Значок может спрятаться под")).toHaveCount(0);
   const legend = page.getByRole("list", { name: "Цвет значка" });
   await expect(legend.getByText("работает")).toBeVisible();
   await expect(legend.getByText("перебои")).toBeVisible();
@@ -106,19 +107,25 @@ test("macOS: без кнопки, текст про строку меню, зн�
   expect(errors).toEqual([]);
 });
 
-/** Без прокрутки на окне 700x580 и с воздухом над подвалом (последний переключатель не вплотную). */
+/** Без прокрутки на окне 700x580 и с воздухом над подвалом (последний блок не вплотную к его кнопкам). */
 async function noScroll(page: Page) {
   const m = await page.evaluate(() => {
     const main = document.querySelector("main")!;
-    const footer = document.querySelector("main .sticky")!.getBoundingClientRect();
+    const footer = document.querySelector("main .sticky")!;
+    // Верх содержимого подвала: строки и кнопки, без затухания над ним.
+    const top = Math.min(
+      ...[...footer.children]
+        .filter((e) => e.getAttribute("aria-hidden") !== "true" && e.getBoundingClientRect().height > 0)
+        .map((e) => e.getBoundingClientRect().top),
+    );
     // Последний блок содержимого шага (над подвалом) не уходит под подвал.
     const step = document.querySelector("main .wizard-enter")!;
     const last = [...step.children].filter((e) => !e.classList.contains("sticky") && e.getBoundingClientRect().height > 0).at(-1)!;
-    return { sh: main.scrollHeight, ch: main.clientHeight, gap: footer.top - last.getBoundingClientRect().bottom };
+    return { sh: main.scrollHeight, ch: main.clientHeight, gap: top - last.getBoundingClientRect().bottom };
   });
   expect(m.sh).toBeLessThanOrEqual(m.ch);
-  // Нижний блок стоит прямо над подвалом (распорка отодвигает его вниз), отступ 12 px держит сам подвал.
-  expect(m.gap).toBeGreaterThanOrEqual(0);
+  // Нижний блок стоит над подвалом (распорка отодвигает его вниз), до строк и кнопок подвала - воздух.
+  expect(m.gap).toBeGreaterThanOrEqual(4);
 }
 
 for (const [name, q] of [["macOS", ""], ["Windows", "&platform=win"]] as const) {
