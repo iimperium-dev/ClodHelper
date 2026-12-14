@@ -90,14 +90,14 @@ pub fn wizard_open_store(app: String) -> Result<(), String> {
     tauri_plugin_opener::open_url(url, None::<&str>).map_err(|e| format!("Не удалось открыть магазин: {e}"))
 }
 
-/// macOS: «Системные настройки → Основные → Объекты входа» - там разрешают
-/// автозапуск программы. Адрес - из кода, как у магазина: интерфейс такие
-/// схемы сам не открывает.
+/// macOS: «Объекты входа» в Системных настройках - там разрешают автозапуск
+/// программы (13+ - «Основные», 11-12 - «Пользователи и группы»). Адрес - из
+/// кода, как у магазина: интерфейс такие схемы сам не открывает.
 #[tauri::command(async)]
 pub fn open_login_items() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        tauri_plugin_opener::open_url("x-apple.systempreferences:com.apple.LoginItems-Settings.extension", None::<&str>)
+        tauri_plugin_opener::open_url(crate::autostart::login_items_url(), None::<&str>)
             .map_err(|e| format!("Не удалось открыть Системные настройки: {e}"))
     }
     #[cfg(not(target_os = "macos"))]

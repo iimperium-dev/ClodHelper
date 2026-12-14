@@ -393,16 +393,19 @@ pub fn run() {
             telemetry::mark_legacy();
             telemetry::spawn();
 
+            // Переменные на мосту без NODE_USE_ENV_PROXY или без «[::1]» в
+            // NO_PROXY (поставлены версией до них) - дописать, иначе
+            // Node-программы ходят напрямую. Первым: он же решает, чьи
+            // переменные, и сохраняет NODE_USE_ENV_PROXY человека, пока его
+            // не переписала миграция ниже.
             // macOS: агент переменных старого формата (`/bin/sh -c`, виден в
             // «Объектах входа» как безымянный «sh») → `clod-helper --apply-env`.
-            // Затем: переменные на мосту без NODE_USE_ENV_PROXY (поставлены
-            // версией до неё) - дописать, иначе Node-программы ходят напрямую.
             // Обе записи включают переменные: отключённую программу не трогаем.
             if !restore::is_off() {
                 std::thread::spawn(|| {
+                    env_proxy::ensure_node_flag();
                     #[cfg(not(target_os = "windows"))]
                     env_proxy::migrate_legacy_agent();
-                    env_proxy::ensure_node_flag();
                 });
             }
 

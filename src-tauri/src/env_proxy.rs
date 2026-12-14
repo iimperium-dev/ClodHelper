@@ -159,6 +159,7 @@ pub fn ensure_node_flag() {
     // Настройки не читаются - не гадаем, чьи переменные: до следующего запуска.
     let Ok(settings) = crate::settings::load_checked() else { return };
     let node = backend::read_user_env(NODE_KEY);
+    let no_proxy = backend::read_user_env("NO_PROXY").unwrap_or_default();
     if !settings.proxy_env_ours {
         // Переменные поставила версия до флага «наши» (1.0). Она
         // NODE_USE_ENV_PROXY не писала: если он есть, он человека - вернуть
@@ -168,12 +169,15 @@ pub fn ensure_node_flag() {
         }
         let _ = crate::settings::set_proxy_env_ours(true);
     }
-    if node.is_some() {
+    // Наш NO_PROXY без «[::1]» (поставлен версией до неё): fetch в Node иначе
+    // понёс бы запросы к http://[::1]:порт в мост.
+    let v6 = no_proxy.split(',').any(|p| p.trim() == LOOPBACK_V6_URL_HOST);
+    if node.is_some() && v6 {
         return;
     }
     match set(&format!("http://127.0.0.1:{}", crate::shim::LISTEN_PORT)) {
-        Ok(()) => tracing::info!("переменные прокси: добавлена {NODE_KEY}"),
-        Err(e) => tracing::warn!("{NODE_KEY} не добавлена: {e}"),
+        Ok(()) => tracing::info!("переменные прокси: дописаны {NODE_KEY} и адреса этого компьютера в NO_PROXY"),
+        Err(e) => tracing::warn!("переменные прокси не дописаны: {e}"),
     }
 }
 
@@ -195,7 +199,7 @@ fn merge_no_proxy(existing: &str) -> String {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    for r in THIS_COMPUTER {
+    for r in THIS_COMPUTER.iter().chain([&LOOPBACK_V6_URL_HOST]) {
         if !parts.iter().any(|p| p.eq_ignore_ascii_case(r)) {
             parts.push((*r).to_string());
         }
@@ -203,8 +207,20 @@ fn merge_no_proxy(existing: &str) -> String {
     parts.join(",")
 }
 
-/// Адреса этого компьютера: наш NO_PROXY всегда с ними.
+/// Адреса этого компьютера: наш NO_PROXY всегда с ними (по ним
+/// `covers_this_computer` узнаёт свой NO_PROXY, в том числе от прежних версий).
 const THIS_COMPUTER: &[&str] = &["localhost", "127.0.0.1", "::1"];
+
+/// «::1» в скобках, как в адресе http://[::1]:порт. fetch в Node (undici)
+/// сравнивает NO_PROXY с хостом в скобках, а запись «::1» понимает как хост
+/// «:» с портом 1: без этой записи запрос к своему серверу по [::1] ушёл бы
+/// в прокси. Дописывается к нашему NO_PROXY, но для «наш или чужой» не
+/// нужна: старое значение без неё - тоже наше.
+const LOOPBACK_V6_URL_HOST: &str = "[::1]";
+
+/// NO_PROXY для программ, которые Clod Helper сам запускает через мост:
+/// адреса этого компьютера - напрямую.
+pub const NO_PROXY_LOCAL: &str = "localhost,127.0.0.1,::1,[::1]";
 
 /// В NO_PROXY есть все адреса этого компьютера (так пишет merge_no_proxy).
 fn covers_this_computer(no_proxy: &str) -> bool {
@@ -516,10 +532,27 @@ mod tests {
 
     #[test]
     fn no_proxy_always_covers_this_computer() {
-        assert_eq!(merge_no_proxy(""), "localhost,127.0.0.1,::1");
+        assert_eq!(merge_no_proxy(""), NO_PROXY_LOCAL);
         // Свои исключения пользователя сохраняются, дублей нет.
-        assert_eq!(merge_no_proxy(" .corp.local , LOCALHOST,"), ".corp.local,LOCALHOST,127.0.0.1,::1");
-        assert_eq!(merge_no_proxy("localhost,127.0.0.1,::1"), "localhost,127.0.0.1,::1");
+        assert_eq!(merge_no_proxy(" .corp.local , LOCALHOST,"), ".corp.local,LOCALHOST,127.0.0.1,::1,[::1]");
+        assert_eq!(merge_no_proxy(NO_PROXY_LOCAL), NO_PROXY_LOCAL);
+        // Значение прежних версий дополняется адресом в скобках (fetch в Node).
+        assert_eq!(merge_no_proxy("localhost,127.0.0.1,::1"), NO_PROXY_LOCAL);
+        assert!(covers_this_computer(NO_PROXY_LOCAL));
+    }
+
+    #[test]
+    fn old_no_proxy_without_brackets_is_still_ours() {
+        // NO_PROXY от 1.0 («localhost,127.0.0.1,::1») при переписывании не
+        // должен сойти за чужой: иначе после «выключить» он вернулся бы в систему.
+        let current = env(&[
+            ("HTTP_PROXY", Some(BRIDGE)),
+            ("HTTPS_PROXY", Some(BRIDGE)),
+            ("NO_PROXY", Some("localhost,127.0.0.1,::1")),
+            (NODE_KEY, Some("1")),
+        ]);
+        assert!(foreign_values(&current, NEEDLE, true).is_empty());
+        assert!(foreign_values(&current, NEEDLE, false).is_empty());
     }
 
     #[test]

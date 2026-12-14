@@ -311,6 +311,8 @@ fn elevate(action: &str) -> Result<ClaudePolicyStatus, String> {
     // Enable кладёт копию скрипта в root-папку - её запускает служба
     // автовосстановления (LaunchDaemon). Пишет root в root-owned каталог:
     // пользовательский процесс подменить копию не может.
+    // Подпись окна пароля - про то, что сейчас правда делается.
+    let mut prompt = "Clod Helper отключает Claude от моста и возвращает прежние настройки.";
     let shell = if action == "Enable" {
         // В том же окне пароля - защита от утечек для Claude (по умолчанию):
         // из России Claude напрямую не работает, прямой выход только выдаёт IP.
@@ -319,6 +321,11 @@ fn elevate(action: &str) -> Result<ClaudePolicyStatus, String> {
             .and_then(|st| crate::leak_guard::with_service(&st, "claude", true).ok())
             .map(|list| format!("{}; ", crate::leak_guard::shell_enable(&list)))
             .unwrap_or_default();
+        prompt = if guard.is_empty() {
+            "Clod Helper подключает Claude через мост."
+        } else {
+            "Clod Helper подключает Claude через мост и включает защиту от утечек."
+        };
         format!(
             "/bin/mkdir -p '{dir}' && /usr/sbin/chown root:wheel '{dir}' && /bin/chmod 755 '{dir}' && \
              /bin/echo {encoded} | /usr/bin/base64 -D > '{dir}/claude-proxy-policy.sh'; \
@@ -328,9 +335,7 @@ fn elevate(action: &str) -> Result<ClaudePolicyStatus, String> {
     } else {
         format!("/bin/echo {encoded} | /usr/bin/base64 -D | /bin/sh -s -- {action}; exit 0")
     };
-    let apple = format!(
-        "do shell script \"{shell}\" with prompt \"Clod Helper подключает Claude через мост и включает защиту от утечек.\" with administrator privileges"
-    );
+    let apple = format!("do shell script \"{shell}\" with prompt \"{prompt}\" with administrator privileges");
     let output = Command::new("/usr/bin/osascript")
         .args(["-e", &apple])
         .output()

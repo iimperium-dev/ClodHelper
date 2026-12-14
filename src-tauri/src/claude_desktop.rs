@@ -222,7 +222,7 @@ pub fn launch() -> Result<(), String> {
         .env("HTTP_PROXY", &proxy)
         .env("HTTPS_PROXY", &proxy)
         .env("ALL_PROXY", &proxy)
-        .env("NO_PROXY", "localhost,127.0.0.1,::1")
+        .env("NO_PROXY", crate::env_proxy::NO_PROXY_LOCAL)
         .env(crate::env_proxy::NODE_KEY, "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

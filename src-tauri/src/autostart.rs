@@ -80,7 +80,7 @@ pub fn set(app: &AppHandle, enabled: bool) -> Result<AutostartState, String> {
 pub fn migrate_legacy() {}
 
 #[cfg(target_os = "macos")]
-pub use mac::{get, migrate_legacy, set};
+pub use mac::{get, login_items_url, migrate_legacy, set};
 
 #[cfg(target_os = "macos")]
 mod mac {
@@ -103,6 +103,16 @@ mod mac {
 
     fn launch_agent(name: &str) -> Option<PathBuf> {
         macos::launch_agents_dir().map(|d| d.join(name))
+    }
+
+    /// Где в Системных настройках «Объекты входа»: macOS 13+ - раздел
+    /// «Основные», 11-12 - «Пользователи и группы» (тогда и SMAppService нет).
+    pub fn login_items_url() -> &'static str {
+        if AnyClass::get(c"SMAppService").is_some() {
+            "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
+        } else {
+            "x-apple.systempreferences:com.apple.preferences.users"
+        }
     }
 
     /// Агент SMAppService; None - macOS < 13 (класса ещё нет).
