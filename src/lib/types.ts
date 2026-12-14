@@ -15,11 +15,20 @@ export type WizardStep = "proxy" | "install" | "apps" | "done";
 /** Claude Desktop в мастере: подключён, не вышло, не установлен. */
 export type WizardClaude = "ok" | "err" | "absent";
 
-/** Результат wizard_install: честная проверка + состояние env и Claude Desktop. */
+/** Браузер в мастере («Во всех браузерах»): подключён, не включали, не вышло. */
+export type WizardBrowser = "ok" | "skip" | "err";
+
+/** Результат wizard_install: честная проверка + состояние env, браузера и Claude Desktop. */
 export interface WizardInstallResult {
   test: ShimTestResult;
   env_on: boolean;
+  /** Нет у старой программы - считаем, что браузер не трогали. */
+  browser?: WizardBrowser;
+  /** Почему браузер не подключён - одной строкой. */
+  browser_note?: string | null;
   claude: WizardClaude;
+  /** Почему Claude Desktop не подключился. */
+  claude_error?: string | null;
   /** Claude Desktop был открыт: прокси подхватится после перезапуска. */
   claude_running: boolean;
 }

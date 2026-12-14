@@ -12,7 +12,7 @@ interface Props {
   /** Что было при входе на шаг: показываем только недостающее и уже стоящее. */
   initial: WizardApps;
   /** Итог Claude Desktop для шага «Готово» (только что поставили и подключили). */
-  onClaude: (claude: WizardClaude, running: boolean) => void;
+  onClaude: (claude: WizardClaude, running: boolean, error?: string | null) => void;
   onDone: () => void;
 }
 
@@ -57,9 +57,9 @@ export function StepApps({ initial, onClaude, onDone }: Props) {
 
   const connectClaude = useCallback(async () => {
     set("claude", "connect");
-    const r = await wizardConnectClaude().catch(() => ({ ok: false, running: false }));
+    const r = await wizardConnectClaude().catch(() => ({ ok: false, running: false, error: null }));
     set("claude", r.ok ? "ok" : "soft");
-    onClaude(r.ok ? "ok" : "err", r.running);
+    onClaude(r.ok ? "ok" : "err", r.running, r.error);
   }, [onClaude]);
 
   // Опрос детекта, пока что-то ставится. Плюс сразу при возврате в окно:
@@ -129,7 +129,12 @@ export function StepApps({ initial, onClaude, onDone }: Props) {
             <li key={id} className="flex min-h-[60px] items-center gap-3 px-4 py-3" data-app={id}>
               <span className="min-w-0 flex-1">
                 <span className="block text-[13px] font-medium text-vb-fg">{name}</span>
-                <span className="block text-[12px] text-vb-silver-faint">{what}</span>
+                {/* Подключение Claude Desktop включает и защиту от утечек - говорим честно. */}
+                <span className="block text-[12px] text-vb-silver-faint">
+                  {id === "claude" && r === "connect"
+                    ? "Вместе с ним включается защита от утечек: к Anthropic все программы ходят только через мост"
+                    : what}
+                </span>
               </span>
               <span className="shrink-0" aria-live="polite">
                 {r === "missing" ? (

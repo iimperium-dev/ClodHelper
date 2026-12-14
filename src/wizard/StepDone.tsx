@@ -1,72 +1,122 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { motion, useReducedMotion } from "framer-motion";
-import { AppWindow, ArrowRight, Check, Globe, Loader2, Monitor, Power } from "lucide-react";
-import { appsLaunch, appsRelaunch } from "../lib/api";
+import { AlertTriangle, AppWindow, ArrowLeft, ArrowRight, Check, Globe, Loader2, Monitor, Power, RotateCw } from "lucide-react";
+import { appsLaunch, appsRelaunch, checkProxy, claudeReach, proxiesPing, shimTest } from "../lib/api";
 import { isRestartOffer } from "../lib/launch";
+import { causeOf } from "../lib/proxyCause";
+import { hostPort, loadGeoCache, saveGeoCache } from "../lib/proxyGeo";
+import { poolOnly, proxyStatesOf } from "../lib/status";
 import { Button } from "../components/Button";
+import { CountryFlag } from "../components/CountryFlag";
 import { PrivacySwitches } from "../components/PrivacySwitches";
 import { WizardFooter, WizardTitle } from "../components/WizardShell";
 import { TrayLegend, TrayPicture, TrayPinControl, useTrayPin } from "./TrayHint";
-import type { AppView, PrivacyKey, WizardClaude, WizardInstallResult } from "../lib/types";
+import { WizardReport } from "./WizardReport";
+import type {
+  AppView,
+  PrivacyKey,
+  ProxyCheckResult,
+  ReachResult,
+  ShimTestResult,
+  WizardClaude,
+  WizardInstallResult,
+} from "../lib/types";
 import { cn } from "../lib/cn";
 import { isMac, osName } from "../lib/platform";
 
 interface Props {
   result: WizardInstallResult;
+  /** Прокси из первого шага: по нему ищем причину провала и страну выхода. */
+  proxyUrl?: string | null;
   /** Автообновление, отчёты и статистика: по умолчанию включены, человек может снять. */
   privacy: Record<PrivacyKey, boolean>;
   onPrivacy: (key: PrivacyKey, on: boolean) => void;
   /** Закончить мастер; to - на какую страницу открыть программу (по умолчанию «Обзор»). */
   onFinish: (to?: AppView) => void;
+  /** «Другой прокси»: назад к первому шагу. */
+  onBack?: () => void;
 }
 
+/** Причина не нашлась: что проверить и что сделать (как в «Проверке по шагам»). */
+const GENERIC_CAUSE =
+  "Прокси выключен, сменил адрес или закончилась оплата. Проверьте у продавца или нажмите «Другой прокси».";
+
 /*
-  Шаг 3: честный итог. Маршрут «компьютер → мост → внешний IP» - из
-  РЕАЛЬНОГО shim-теста (запрос через мост), а не из выбранных галочек: если
-  проверка не прошла, говорим прямо и ведём в программу чинить.
+  Шаг 3: честный итог. Маршрут «компьютер → мост → внешний IP → Claude» -
+  из РЕАЛЬНОЙ проверки через мост, а не из выбранных галочек. Проверка не
+  прошла - причина из проверки прокси (proxies_ping) и кнопки «Другой
+  прокси», «Проверить снова», «Сообщить о проблеме». Прошла - флаг страны
+  выхода и открывается ли сайт Claude (claude_reach).
   Здесь же - три переключателя (автообновление, отчёты, статистика), все включены.
 */
-export function StepDone({ result, privacy, onPrivacy, onFinish }: Props) {
-  const ok = result.test.ok;
+export function StepDone({ result, proxyUrl, privacy, onPrivacy, onFinish, onBack }: Props) {
+  const [test, setTest] = useState<ShimTestResult>(result.test);
+  const [rechecking, setRechecking] = useState(false);
+  // Каждая проверка заново ищет причину и заново спрашивает сайт Claude.
+  const [attempt, setAttempt] = useState(0);
+  const ok = test.ok;
+  const cause = useFailureCause(!ok, proxyUrl ?? null, test.error, attempt);
+  const reach = useClaudeReach(ok, attempt);
+  const geo = useExitGeo(ok ? (proxyUrl ?? null) : null);
+  // Мост работает, а сайт Claude через прокси не открывается: в России -
+  // понятная причина, иначе - ответ проверки.
+  const reachBad = ok && reach !== null && !reach.ok;
+  const reachText = reachBad
+    ? geo?.country_code?.toUpperCase() === "RU"
+      ? causeOf({ url: proxyUrl ?? "", host: "", state: "ok" }, { inRussia: true, canAddSpare: false }).text
+      : (reach.error ?? "Сайт Claude через прокси не открывается.")
+    : null;
   // Мост работает, но Claude Desktop не подключился: «всё работает» было бы неправдой.
   const claudeErr = ok && result.claude === "err";
   const reduce = useReducedMotion();
   const tray = useTrayPin();
   const finishRef = useRef<HTMLButtonElement | null>(null);
 
+  const recheck = async () => {
+    setRechecking(true);
+    const r = await shimTest().catch((e) => ({ ok: false, error: String(e) }) as ShimTestResult);
+    setTest(r);
+    setAttempt((a) => a + 1);
+    setRechecking(false);
+  };
+
+  const failText = !ok ? (cause ?? "Ищу причину…") : reachText;
+  const needOther = !ok || reachBad;
+  // В отчёт - причина, а пока её ищем - ответ самой проверки.
+  const reportText = !ok
+    ? `Мастер: проверка через мост не прошла. ${cause ?? test.error ?? ""}`
+    : `Мастер: сайт Claude через прокси не открывается. ${reachText ?? ""}`;
+
   return (
     <>
-      <WizardTitle
-        tight
-        sub={
-          ok
-            ? undefined // успех виден по маршруту ниже; место нужно переключателям
-            : `${result.test.error ?? "Запрос через мост не прошёл."} Чаще всего прокси не отвечает. Его можно сменить в разделе «Прокси».`
-        }
-      >
-        {!ok ? "Мост установлен, но проверка не прошла" : claudeErr ? "Почти готово" : "Всё работает"}
+      <WizardTitle tight sub={failText ?? undefined /* успех виден по маршруту; место нужно переключателям */}>
+        {!ok ? "Мост установлен, но проверка не прошла" : claudeErr || reachBad ? "Почти готово" : "Всё работает"}
       </WizardTitle>
 
-      {/* Маршрут: этот компьютер → мост → выход в интернет. */}
+      {/* Маршрут: этот компьютер → мост → выход в интернет → сайт Claude. */}
       <div className="mt-2.5 flex items-center gap-2 rounded-xl border border-vb-border bg-vb-surface px-4 py-2">
         <RouteNode icon={<Monitor className="h-3.5 w-3.5" aria-hidden />} label="Этот компьютер" />
         <RouteLine ok reduce={!!reduce} delay={0.1} />
         <RouteNode icon={<Power className="h-3.5 w-3.5" aria-hidden />} label="Мост" />
         <RouteLine ok={ok} reduce={!!reduce} delay={0.35} />
-        <div className="flex min-w-0 items-center gap-2">
+        <span className="flex min-w-0 shrink items-center gap-1.5">
           <span
             aria-hidden
             className={cn("h-2 w-2 shrink-0 rounded-full", ok ? "bg-vb-emerald" : "bg-vb-warn")}
           />
-          <span className="min-w-0">
-            <span className="block truncate font-mono text-[12px] text-vb-fg">
-              {ok ? (result.test.external_ip ?? "выход через прокси") : "нет ответа"}
-            </span>
-            {ok && result.test.latency_ms != null && (
-              <span className="tnum block text-[11px] text-vb-silver-faint">{result.test.latency_ms} мс</span>
-            )}
+          {ok && geo?.country_code && <CountryFlag code={geo.country_code} />}
+          {/* Время проверочного запроса не показываем: это не пинг прокси (как и на «Обзоре»).
+              Место нужно узлу «Claude открывается». */}
+          <span className="min-w-0 truncate font-mono text-[12px] text-vb-fg">
+            {ok ? (test.external_ip ?? "выход через прокси") : "нет ответа"}
           </span>
-        </div>
+        </span>
+        {ok && (
+          <>
+            <RouteLine ok={reach?.ok ?? false} pending={reach === null} reduce={!!reduce} delay={0} />
+            <ReachNode reach={reach} />
+          </>
+        )}
       </div>
 
       <ul className="mt-2">
@@ -74,29 +124,170 @@ export function StepDone({ result, privacy, onPrivacy, onFinish }: Props) {
           Мост запускается сам при входе в {osName}
           <TrayLegend />
         </Row>
-        {result.env_on ? (
-          <Row icon={<Globe className="h-4 w-4 text-vb-emerald" aria-hidden />}>
-            Терминал, VS Code и Claude Code уже идут через мост
-          </Row>
-        ) : (
-          <Row icon={<Globe className="h-4 w-4 text-vb-warn" aria-hidden />}>
-            Терминал пока идёт напрямую. Включить его можно в «Приложениях», в настройках Claude Desktop (шестерёнка)
-          </Row>
-        )}
-        <ClaudeRow claude={result.claude} running={result.claude_running} onConnect={() => onFinish("apps")} />
+        <Row icon={<Globe className={cn("h-4 w-4", result.env_on ? "text-vb-emerald" : "text-vb-warn")} aria-hidden />}>
+          {result.env_on
+            ? "Новые окна терминала и VS Code идут через мост, открытые нужно перезапустить"
+            : "Терминал пока идёт напрямую. Включить его можно в «Приложениях», в настройках Claude Desktop (шестерёнка)"}
+          <BrowserLine result={result} />
+        </Row>
+        <ClaudeRow
+          claude={result.claude}
+          error={result.claude_error ?? null}
+          running={result.claude_running}
+          onConnect={() => onFinish("apps")}
+        />
       </ul>
 
       <div className="mt-1.5 border-t border-vb-border/60 pt-2">
         <PrivacySwitches dense idPrefix="wizard" values={privacy} onChange={onPrivacy} />
       </div>
 
-      <WizardFooter left={<TrayPinControl pin={tray.pin} run={tray.run} msg={tray.msg} onGone={() => finishRef.current?.focus()} />}>
+      <WizardFooter
+        left={
+          needOther && onBack ? (
+            <>
+              <Button variant="ghost" size="sm" onClick={onBack} disabled={rechecking} className="-ml-3">
+                <ArrowLeft className="h-3.5 w-3.5" aria-hidden />
+                Другой прокси
+              </Button>
+              <WizardReport text={reportText.trim()} />
+            </>
+          ) : (
+            <TrayPinControl pin={tray.pin} run={tray.run} msg={tray.msg} onGone={() => finishRef.current?.focus()} />
+          )
+        }
+      >
+        {needOther && (
+          <Button variant="secondary" onClick={() => void recheck()} disabled={rechecking}>
+            {rechecking ? (
+              <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+            ) : (
+              <RotateCw className="h-4 w-4" aria-hidden />
+            )}
+            Проверить снова
+          </Button>
+        )}
         <Button ref={finishRef} onClick={() => onFinish()} autoFocus>
           Открыть Clod Helper
           <ArrowRight className="h-4 w-4" aria-hidden />
         </Button>
       </WizardFooter>
     </>
+  );
+}
+
+/*
+  Почему не прошла проверка: свежая проверка прокси (proxies_ping) и та же
+  разборка причин, что на «Обзоре» (causeOf). Прокси на связи, а мост не
+  прошёл - причина из самой проверки моста. undefined - ещё ищем.
+*/
+function useFailureCause(failed: boolean, proxyUrl: string | null, testError: string | null | undefined, attempt: number) {
+  const [cause, setCause] = useState<string | undefined>(undefined);
+  useEffect(() => {
+    if (!failed) return;
+    let alive = true;
+    setCause(undefined);
+    void (async () => {
+      const ping = await proxiesPing().catch(() => null);
+      const pool = ping ? poolOnly(proxyStatesOf(ping, null, [])) : [];
+      const key = proxyUrl ? hostPort(proxyUrl) : null;
+      const carrier = pool.find((p) => key !== null && hostPort(p.url) === key) ?? pool[0];
+      let text: string;
+      if (carrier?.state === "down") {
+        const c = causeOf(carrier, { canAddSpare: false });
+        // Голое «Прокси не отвечает» ничего не объясняет - говорим, что делать.
+        text = c.generic || /^Прокси не отвечает.?$/.test(c.text) ? GENERIC_CAUSE : c.text;
+      } else {
+        text = testError ? `${testError.replace(/\.$/, "")}.` : GENERIC_CAUSE;
+      }
+      if (alive) setCause(text);
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [failed, proxyUrl, testError, attempt]);
+  return failed ? cause : undefined;
+}
+
+/** Открывается ли сайт Claude через мост. null - ещё проверяем. */
+function useClaudeReach(enabled: boolean, attempt: number) {
+  const [reach, setReach] = useState<ReachResult | null>(null);
+  useEffect(() => {
+    if (!enabled) return;
+    let alive = true;
+    setReach(null);
+    // Команды нет или она упала - не пугаем: просто не показываем узел.
+    void claudeReach()
+      .then((r) => alive && setReach(r))
+      .catch(() => alive && setReach({ ok: true, ms: null, error: null }));
+    return () => {
+      alive = false;
+    };
+  }, [enabled, attempt]);
+  return enabled ? reach : null;
+}
+
+/** Страна выхода: из кэша гео-проверок, иначе одна проверка прокси. */
+function useExitGeo(proxyUrl: string | null) {
+  const [geo, setGeo] = useState<ProxyCheckResult | null>(() =>
+    proxyUrl ? (loadGeoCache()[hostPort(proxyUrl)] ?? null) : null,
+  );
+  useEffect(() => {
+    if (!proxyUrl) return;
+    const key = hostPort(proxyUrl);
+    const cached = loadGeoCache()[key];
+    if (cached?.country_code) {
+      setGeo(cached);
+      return;
+    }
+    let alive = true;
+    void checkProxy(proxyUrl)
+      .then((r) => {
+        if (!r.country_code) return;
+        saveGeoCache({ ...loadGeoCache(), [key]: r });
+        if (alive) setGeo(r);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [proxyUrl]);
+  return proxyUrl ? geo : null;
+}
+
+/** Последний узел маршрута: сайт Claude. */
+function ReachNode({ reach }: { reach: ReachResult | null }) {
+  const icon =
+    reach === null ? (
+      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
+    ) : reach.ok ? (
+      <Check className="h-3.5 w-3.5 text-vb-emerald" aria-hidden />
+    ) : (
+      <AlertTriangle className="h-3.5 w-3.5 text-vb-warn" aria-hidden />
+    );
+  const label = reach === null ? "Проверяю Claude…" : reach.ok ? "Claude открывается" : "Claude не открывается";
+  return (
+    <span className="flex shrink-0 items-center gap-1.5 text-[12px] text-vb-silver" role="status">
+      <span className="flex h-6 w-6 items-center justify-center rounded-md bg-vb-surface-2 text-vb-silver-dim">{icon}</span>
+      {label}
+    </span>
+  );
+}
+
+/** Браузер: сайты Claude и ChatGPT через мост или почему нет. */
+function BrowserLine({ result }: { result: WizardInstallResult }) {
+  if (!result.browser) return null; // старая программа без этой фазы
+  if (result.browser === "ok") {
+    return (
+      <span className="mt-0.5 block text-[12px] text-vb-silver-faint">
+        Браузер: claude.ai и chatgpt.com идут через мост
+      </span>
+    );
+  }
+  return (
+    <span className={cn("mt-0.5 block text-[12px]", result.browser === "err" ? "text-vb-warn" : "text-vb-silver-faint")}>
+      {result.browser_note ?? "Браузер не подключился. Включить можно в «Сайтах», «Во всех браузерах»."}
+    </span>
   );
 }
 
@@ -112,11 +303,13 @@ function RouteNode({ icon, label }: { icon: React.ReactNode; label: string }) {
   );
 }
 
-/** Отрезок маршрута: прорисовывается слева направо (transform), обрыв - пунктир. */
-function RouteLine({ ok, reduce, delay }: { ok: boolean; reduce: boolean; delay: number }) {
+/** Отрезок маршрута: прорисовывается слева направо (transform), обрыв - пунктир, ожидание - тихий пунктир. */
+function RouteLine({ ok, pending, reduce, delay }: { ok: boolean; pending?: boolean; reduce: boolean; delay: number }) {
   return (
     <span aria-hidden className="relative h-px min-w-4 flex-1 overflow-hidden">
-      {ok ? (
+      {pending ? (
+        <span className="absolute inset-0 border-t border-dashed border-vb-border-strong" />
+      ) : ok ? (
         <motion.span
           className="absolute inset-0 origin-left bg-vb-emerald-dim"
           initial={reduce ? false : { scaleX: 0 }}
@@ -148,7 +341,18 @@ const CLAUDE_ID = "claude-desktop";
   кнопка «Перезапустить Claude». Не был открыт - «Открыть Claude», он сразу
   пойдёт через мост.
 */
-function ClaudeRow({ claude, running: wasRunning, onConnect }: { claude: WizardClaude; running: boolean; onConnect: () => void }) {
+function ClaudeRow({
+  claude,
+  error,
+  running: wasRunning,
+  onConnect,
+}: {
+  claude: WizardClaude;
+  /** Почему не подключился - строкой под текстом. */
+  error: string | null;
+  running: boolean;
+  onConnect: () => void;
+}) {
   // Открыли его уже после подключения, мимо моста: «Открыть» ответит
   // предложением перезапуска - кнопка становится «Перезапустить Claude».
   const [running, setRunning] = useState(wasRunning);
@@ -174,6 +378,7 @@ function ClaudeRow({ claude, running: wasRunning, onConnect }: { claude: WizardC
         }
       >
         Claude Desktop пока идёт напрямую. Подключите его в «Приложениях»
+        {error && <span className="mt-0.5 block text-[12px] text-vb-silver-dim">{error}</span>}
       </Row>
     );
   }

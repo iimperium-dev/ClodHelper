@@ -2,8 +2,8 @@ import { expect, test, type Page } from "@playwright/test";
 
 /*
   Мастер первого запуска и предложение автообновления на стенде mock.html.
-  ?fresh - моста нет, открывается мастер; ?wizfail - проверка соединения
-  падает; ?whatsnew - окно «Что нового»; ?autooffer - установка до функции
+  ?fresh - моста нет, открывается мастер; ?wizfail=bridge - установка падает
+  на мосте; ?whatsnew - окно «Что нового»; ?autooffer - установка до функции
   автообновления (ещё не спрашивали). window.__autoUpdate() - что записано.
 */
 
@@ -70,13 +70,15 @@ test("мастер: прокси → настройка → готово, три
   expect(errors).toEqual([]);
 });
 
-test("мастер: проверка не прошла - причина и «Повторить», назад к прокси", async ({ page }) => {
+// Провал проверки через мост ведёт на «Готово» (см. v110-wizard-finish.spec.ts),
+// здесь - установка, упавшая на мосте.
+test("мастер: установка не прошла - причина и «Повторить», назад к прокси", async ({ page }) => {
   const errors = collectErrors(page);
-  await openWizard(page, "&wizfail");
+  await openWizard(page, "&wizfail=bridge");
   await page.getByLabel("Строка прокси").fill("185.68.187.138:8000:user:pass");
   await page.getByRole("button", { name: "Дальше" }).click();
   await expect(page.getByRole("heading", { name: "Настройка не закончилась" })).toBeVisible({ timeout: 10_000 });
-  await expect(page.getByRole("alert")).toContainText("Прокси не ответил");
+  await expect(page.getByRole("alert")).toContainText("Файл моста занят другой программой");
   await expect(page.getByRole("button", { name: "Повторить" })).toBeVisible();
   await page.getByRole("button", { name: "Другой прокси" }).click();
   await expect(page.getByRole("heading", { name: "Вставьте прокси" })).toBeVisible();

@@ -252,6 +252,7 @@ pub fn run() {
             commands::wizard_apps,
             commands::wizard_open_store,
             commands::wizard_connect_claude,
+            commands::open_login_items,
             // Прокси-пул
             commands::proxies_get,
             commands::proxies_set,

@@ -74,9 +74,14 @@ export function wizardOpenStore(app: WizardAppId): Promise<void> {
   return invoke<void>("wizard_open_store", { app });
 }
 
-/** Мастер: подключить только что поставленный Claude Desktop. ok false - не вышло. */
-export function wizardConnectClaude(): Promise<{ ok: boolean; running: boolean }> {
-  return invoke<{ ok: boolean; running: boolean }>("wizard_connect_claude");
+/** Мастер: подключить только что поставленный Claude Desktop. ok false - не вышло, error - почему. */
+export function wizardConnectClaude(): Promise<{ ok: boolean; running: boolean; error?: string | null }> {
+  return invoke<{ ok: boolean; running: boolean; error?: string | null }>("wizard_connect_claude");
+}
+
+/** macOS: открыть «Объекты входа» в Системных настройках. */
+export function openLoginItems(): Promise<void> {
+  return invoke<void>("open_login_items");
 }
 
 // ─── Shim control ────────────────────────────────────────────────

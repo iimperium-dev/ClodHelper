@@ -10,7 +10,7 @@ import { Button } from "../components/Button";
 import { UpdateBanner } from "../components/UpdateBanner";
 import { SettingsTransfer } from "../components/SettingsTransfer";
 import { useStatus } from "../lib/status";
-import { autostartGet, autostartSet, bridgeTaskRegister } from "../lib/api";
+import { autostartGet, autostartSet, bridgeTaskRegister, openLoginItems } from "../lib/api";
 import { fadeInUp, staggerContainer } from "../lib/motion";
 import { isMac } from "../lib/platform";
 import { cn } from "../lib/cn";
@@ -127,6 +127,11 @@ export function Settings() {
               <p className="mt-2 text-[12px] leading-snug text-vb-warn">
                 Разрешите в Системных настройках, раздел «Объекты входа»
               </p>
+            )}
+            {isMac && (autostartError || needsApproval) && (
+              <Button size="sm" variant="secondary" className="mt-2" onClick={() => void openLoginItems().catch(() => {})}>
+                Открыть «Объекты входа»
+              </Button>
             )}
           </div>
           <div className="px-4 py-3">
