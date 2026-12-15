@@ -286,12 +286,26 @@ fn block_domains(s: &crate::settings::Settings) -> Vec<&'static str> {
 /// Вызывается при регистрации задачи и при изменениях в UI. Возвращает путь
 /// для аргумента --rules.
 pub fn write_rules_file() -> Result<PathBuf, String> {
-    write_rules_file_if_changed().map(|(p, _)| p)
+    write_rules().map(|w| w.path)
 }
 
-/// То же, но сообщает, изменился ли файл: при старте приложения правила
-/// новой версии (новые домены сервисов) применяются перезапуском моста.
-pub fn write_rules_file_if_changed() -> Result<(PathBuf, bool), String> {
+/// Итог записи rules-файла: прежний текст (None - файла не было) и новый.
+/// По ним bridge_rules решает, хватит ли мосту перечитать файл.
+pub struct RulesWrite {
+    pub path: PathBuf,
+    pub old: Option<String>,
+    pub new: String,
+}
+
+impl RulesWrite {
+    pub fn changed(&self) -> bool {
+        self.old.as_deref() != Some(self.new.as_str())
+    }
+}
+
+/// То же, что write_rules_file, но с прежним и новым текстом. Тот же текст
+/// не переписывается.
+pub fn write_rules() -> Result<RulesWrite, String> {
     let s = crate::settings::load();
     let json = rules_json(&s);
     let path = shim::install_dir()
@@ -302,16 +316,17 @@ pub fn write_rules_file_if_changed() -> Result<(PathBuf, bool), String> {
             .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
     }
     let text = serde_json::to_string_pretty(&json).map_err(|e| format!("serialize rules: {e}"))?;
-    if std::fs::read_to_string(&path).is_ok_and(|old| old == text) {
-        return Ok((path, false));
+    let old = std::fs::read_to_string(&path).ok();
+    if old.as_deref() == Some(text.as_str()) {
+        return Ok(RulesWrite { path, old, new: text });
     }
-    // Атомарно (tmp + rename): мост читает этот файл при старте, а супервизор
-    // может перезапустить его в любой момент - полузаписанный JSON для моста
-    // 1.2.0 означает отказ запуска (fail-fast), для старых - потерю правил.
+    // Атомарно (tmp + rename): мост перечитывает этот файл на ходу, а
+    // супервизор может перезапустить его в любой момент - полузаписанный JSON
+    // при старте означает отказ запуска (fail-fast), для старых - потерю правил.
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    std::fs::write(&tmp, &text).map_err(|e| format!("write {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, &path).map_err(|e| format!("replace {}: {e}", path.display()))?;
-    Ok((path, true))
+    Ok(RulesWrite { path, old, new: text })
 }
 
 /// Содержимое rules-файла моста по настройкам.
@@ -330,12 +345,16 @@ fn rules_json(s: &crate::settings::Settings) -> serde_json::Value {
     // Мост ≥1.13 перечитывает block_domains на лету; старый поле игнорирует.
     // Мост ≥1.14 ещё и ведёт их в себя через PAC «Сайтов».
     let block = block_domains(s);
+    // Для какого списка прокси составлены индексы: мост ≥1.19 на ходу не
+    // применит правила для другого списка (его применит перезапуск).
+    let pool = crate::bridge_rules::pool_digest(&crate::settings::bridge_upstreams(s));
     serde_json::json!({
         "mode": mode,
         "proxy_domains": proxy_domains,
         "assignments": assignments,
         "fallbacks": fallbacks,
         "block_domains": block,
+        "pool": pool,
     })
 }
 
@@ -1426,6 +1445,19 @@ mod route_mode_tests {
         assert_eq!(rules_json(&s)["mode"], "all");
         s.route_mode = Some("что-то странное".into());
         assert_eq!(rules_json(&s)["mode"], "smart");
+    }
+
+    /// Правила помечены списком прокси моста (пул, затем резервы): мост на
+    /// ходу не применит их к другому списку. Пароль на отметку не влияет.
+    #[test]
+    fn rules_carry_proxy_list_digest() {
+        let mut s = crate::settings::Settings::default();
+        s.proxies = vec!["http://user:secret@10.0.0.1:8000".into(), "socks5://10.0.0.2:1080".into()];
+        assert_eq!(rules_json(&s)["pool"], "6a2799f19196b2c4");
+        s.proxies[0] = "http://user:changed@10.0.0.1:8000".into();
+        assert_eq!(rules_json(&s)["pool"], "6a2799f19196b2c4");
+        s.proxies.swap(0, 1);
+        assert_ne!(rules_json(&s)["pool"], "6a2799f19196b2c4");
     }
 }
 

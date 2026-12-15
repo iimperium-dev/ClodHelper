@@ -247,7 +247,8 @@ fn add_store_blocking(name: String, aumid: String) -> Result<Vec<AppProfileStatu
     let mut s = settings::load_with_presets();
     apps::add_store(&mut s.app_profiles, &name, &aumid, item.as_ref())?;
     let saved = settings::set_profiles(s.app_profiles)?;
-    // Домены программы и её прокси - в правила моста одним перезапуском.
+    // Домены программы и её прокси - в правила моста (мост перечитывает их
+    // сам, открытые соединения не рвутся).
     if row.as_ref().and_then(|p| crate::store_apps::group_for(p.app_id.as_deref()?)).is_some() {
         std::thread::spawn(crate::store_apps::refresh_rules);
     }
