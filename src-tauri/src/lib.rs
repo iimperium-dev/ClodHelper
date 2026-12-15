@@ -58,6 +58,9 @@ mod update_splash;
 mod updater;
 mod vscode_config;
 mod webview_vis;
+// Окна сами поднимаются после сбоя WebView2: на Windows, тесты - на любой ОС.
+#[cfg(any(target_os = "windows", test))]
+mod webview_guard;
 mod webview2_route;
 mod vpn;
 mod usage;
@@ -160,6 +163,10 @@ pub fn run() {
             show_main_window(app);
         }
     }));
+    // Упал движок окон (WebView2) - окна поднимаются сами. После
+    // single-instance: при перезапуске тот должен первым отпустить мьютекс.
+    #[cfg(target_os = "windows")]
+    let builder = builder.plugin(webview_guard::plugin());
     // Ссылки clodhelper:// со страницы покупки. Вторая копия, открытая
     // ссылкой, передаёт её сюда через single-instance (фича deep-link).
     let builder = builder.plugin(tauri_plugin_deep_link::init());
@@ -671,6 +678,12 @@ fn mac_show_panel(win: &tauri::WebviewWindow) {
 }
 
 fn show_tray_popup(app: &tauri::AppHandle, cx: f64, cy: f64, icon: tauri::Rect) {
+    // Окна умерли вместе с движком и сами не поднялись - поднять сейчас
+    // (главное окно - как было); попап - следующим щелчком.
+    #[cfg(target_os = "windows")]
+    if webview_guard::revive_if_dead(app, false) {
+        return;
+    }
     // Окно объявлено в tauri.conf.json и создаётся при старте; если его нет
     // (создание упало) - создаём на лету, иначе клик по трею «молчит».
     let win = match app.get_webview_window("tray") {
@@ -817,6 +830,12 @@ fn setup_deep_link(app: &tauri::AppHandle) {
 }
 
 pub(crate) fn show_main_window(app: &tauri::AppHandle) {
+    // Окна умерли вместе с движком и сами не поднялись - создать заново,
+    // главное сразу на экране.
+    #[cfg(target_os = "windows")]
+    if webview_guard::revive_if_dead(app, true) {
+        return;
+    }
     if let Some(win) = app.get_webview_window("main") {
         set_dock_visible(app, true);
         webview_vis::show(&win);
