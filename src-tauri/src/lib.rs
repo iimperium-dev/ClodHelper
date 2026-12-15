@@ -163,8 +163,8 @@ pub fn run() {
             show_main_window(app);
         }
     }));
-    // Упал движок окон (WebView2) - окна поднимаются сами. После
-    // single-instance: при перезапуске тот должен первым отпустить мьютекс.
+    // Упал движок окон (WebView2) - окна поднимаются сами, программа не
+    // выходит, даже когда окон на миг не осталось ни одного.
     #[cfg(target_os = "windows")]
     let builder = builder.plugin(webview_guard::plugin());
     // Ссылки clodhelper:// со страницы покупки. Вторая копия, открытая
@@ -679,9 +679,10 @@ fn mac_show_panel(win: &tauri::WebviewWindow) {
 
 fn show_tray_popup(app: &tauri::AppHandle, cx: f64, cy: f64, icon: tauri::Rect) {
     // Окна умерли вместе с движком и сами не поднялись - поднять сейчас
-    // (главное окно - как было); попап - следующим щелчком.
+    // (главное окно - как было); попап - следующим щелчком. Окно на
+    // странице ошибки - перезагрузить.
     #[cfg(target_os = "windows")]
-    if webview_guard::revive_if_dead(app, false) {
+    if webview_guard::revive(app, false) {
         return;
     }
     // Окно объявлено в tauri.conf.json и создаётся при старте; если его нет
@@ -831,15 +832,21 @@ fn setup_deep_link(app: &tauri::AppHandle) {
 
 pub(crate) fn show_main_window(app: &tauri::AppHandle) {
     // Окна умерли вместе с движком и сами не поднялись - создать заново,
-    // главное сразу на экране.
+    // главное сразу на экране. Пересоздаются прямо сейчас - откроется, когда
+    // будет готово.
     #[cfg(target_os = "windows")]
-    if webview_guard::revive_if_dead(app, true) {
+    if webview_guard::revive(app, true) {
         return;
     }
     if let Some(win) = app.get_webview_window("main") {
         set_dock_visible(app, true);
         webview_vis::show(&win);
         let _ = win.unminimize();
+        // Окно после сбоя движка создано в трее, а до сбоя было развёрнутым.
+        #[cfg(target_os = "windows")]
+        if webview_guard::take_maximize_on_show() {
+            let _ = win.maximize();
+        }
         let _ = win.set_focus();
     }
 }
