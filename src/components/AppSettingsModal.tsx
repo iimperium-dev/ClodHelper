@@ -629,7 +629,7 @@ export function AppSettingsModal({
                 )}
                 {app.store?.calls_direct && storeState === "ready" && !app.store.forbidden && (
                   <p className="px-3.5 pb-2.5 pt-1 text-[11px] leading-snug text-vb-silver-faint">
-                    Сообщения через прокси. Звонки могут идти напрямую
+                    Сообщения, фото и голосовые идут через прокси. Звонки могут идти напрямую.
                   </p>
                 )}
                 {storeState === "conflict" && (

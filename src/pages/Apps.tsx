@@ -545,13 +545,16 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
       return { status: { tone: "warn", text: "Открыт до настройки - идёт мимо моста", wrap: true }, action: restart, menu };
     }
     if (t && t.via_bridge > 0) {
+      // direct - окно чата напрямую к сетям Meta, это утечка. known_direct
+      // (сам WhatsApp: звонки, фото профилей) строку не портит.
+      const tt = trafficText(t);
       return {
         status: {
-          tone: "ok",
-          text: trafficText(t).text ?? "Через мост",
+          tone: tt.tone,
+          text: tt.text ?? "Через мост",
           note: s.calls_direct ? "Звонки могут идти напрямую" : undefined,
         },
-        action: null,
+        action: tt.tone === "warn" ? restart : null,
         menu,
       };
     }
