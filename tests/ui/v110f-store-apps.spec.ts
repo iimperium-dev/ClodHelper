@@ -14,7 +14,7 @@ import { expect, test, type Page } from "@playwright/test";
   Стенд: ?platform=win - поиск находит WhatsApp, Калькулятор, Камеру,
   Блокнот и Slack; ?wa=ask|ready|direct|closed|conflict|envconflict|forbidden|known|leak -
   WhatsApp уже в списке (custom-2); known - сам WhatsApp ходит к Meta напрямую
-  (звонки, фото профилей), строка зелёная; leak - окно чата частично напрямую; ?storefail - отказ в окне прав;
+  (фото профилей для панелей Windows), строка зелёная; leak - окно чата частично напрямую; ?storefail - отказ в окне прав;
   ?storeconflict - чужая настройка у WhatsApp из поиска; ?storehold - окно
   прав ждёт window.__storeRelease(); ?storeforbidden - первый прокси не
   пускает WhatsApp, добавленный поиском; ?waorphan[=nobridge] - настройка
@@ -225,13 +225,26 @@ test("прокси не пускает WhatsApp (403): без «Авто», по
   await expect(d.getByText("Весь трафик через прокси")).toHaveCount(0);
   await d.getByRole("radio").filter({ hasText: "Прокси 2" }).click();
   await d.getByRole("button", { name: "Сохранить" }).click();
-  await expect(d.getByText("Сохранено - мост перезапущен")).toBeVisible();
+  // Прокси WhatsApp мост берёт на ходу: ответы Claude и звонки не рвутся.
+  await expect(d.getByText("Сохранено", { exact: true })).toBeVisible();
+  await expect(d.getByText("мост перезапущен")).toHaveCount(0);
   expect(await read<string[]>(page, "__storeProbed")).toEqual(["custom-2"]);
   await expect(d.getByTestId("store-forbidden")).toHaveCount(0);
   await expect(d.getByText(READY_NOTE)).toBeVisible();
   await d.getByRole("button", { name: "Закрыть" }).first().click();
   await expect(row(page)).not.toContainText("не пускает");
   await expect(row(page).getByRole("button", { name: "Выбрать другой" })).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("смена прокси сервиса (Telegram) - «мост перезапущен», только когда мост перезапустился", async ({ page }) => {
+  const errors = await open(page, "platform=win&wa=ready");
+  await page.getByText("Telegram", { exact: true }).first().hover();
+  await page.getByRole("button", { name: "Настройки - Telegram" }).click();
+  const d = page.getByRole("dialog");
+  await d.getByRole("radio").filter({ hasText: "Прокси 2" }).click();
+  await d.getByRole("button", { name: "Сохранить" }).click();
+  await expect(d.getByText("Сохранено - мост перезапущен")).toBeVisible();
   expect(errors).toEqual([]);
 });
 
@@ -263,7 +276,7 @@ test("WhatsApp закрыт: тихо «Настроен · откроется �
   expect(errors).toEqual([]);
 });
 
-test("сам WhatsApp к Meta напрямую (звонки, фото профилей): строка зелёная, без «мимо моста»", async ({ page }) => {
+test("сам WhatsApp к Meta напрямую (фото профилей для панелей Windows): строка зелёная, без «мимо моста»", async ({ page }) => {
   const errors = await open(page, "platform=win&wa=known");
   await expect(row(page)).toContainText("Через мост · 5 соединений");
   await expect(row(page)).not.toContainText("мимо");
@@ -275,9 +288,10 @@ test("сам WhatsApp к Meta напрямую (звонки, фото проф�
   expect(errors).toEqual([]);
 });
 
-test("окно чата WhatsApp частично напрямую: «Частично мимо моста» и перезапуск с вопросом", async ({ page }) => {
+test("окно чата WhatsApp частично напрямую: «Открыт до настройки», как и без единого соединения через мост", async ({ page }) => {
   const errors = await open(page, "platform=win&wa=leak");
-  await expect(row(page)).toContainText("Частично мимо моста · напрямую 1");
+  await expect(row(page)).toContainText("Открыт до настройки - идёт мимо моста");
+  await expect(row(page)).not.toContainText("Частично");
   await expect(row(page).locator(".text-vb-warn").first()).toBeVisible();
   await row(page).getByRole("button", { name: "Перезапустить" }).click();
   await expect(row(page)).toContainText("Перезапустить WhatsApp?");

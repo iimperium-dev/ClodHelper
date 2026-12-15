@@ -30,7 +30,7 @@ import {
   proxyLabelsGet,
 } from "../lib/api";
 import type { AppFolder } from "../lib/appLayout";
-import type { AntigravityStatus } from "../lib/api";
+import type { AntigravityStatus, BridgeApply } from "../lib/api";
 import type { AppProfileStatus, BrowserPolicyStatus, LeakGuardStatus, ProxyCheckResult } from "../lib/types";
 import { cn } from "../lib/cn";
 import { isMac } from "../lib/platform";
@@ -448,13 +448,14 @@ export function AppSettingsModal({
     });
   };
 
-  const run = async (fn: () => Promise<unknown>, done?: string) => {
+  /** `done` - текст после успеха; функцией - если он зависит от того, как прошло. */
+  const run = async (fn: () => Promise<unknown>, done?: string | (() => string)) => {
     setBusy(true);
     setNote(null);
     try {
       const r = await fn();
       onChanged(Array.isArray(r) ? (r as AppProfileStatus[]) : undefined);
-      if (done) setNote(done);
+      if (done) setNote(typeof done === "function" ? done() : done);
     } catch (e) {
       setNote(String(e));
     } finally {
@@ -483,18 +484,23 @@ export function AppSettingsModal({
     const v = draft;
     if (group) {
       // Сервис (Claude, ChatGPT, Telegram): мост перезапускается и сразу ведёт
-      // его через новый прокси - перезапуск приложения не нужен.
+      // его через новый прокси - перезапуск приложения не нужен. Программу из
+      // магазина (WhatsApp) мост переводит на ходу, не обрывая соединений.
       const next = { ...assign };
       if (v < 0) delete next[group];
       else next[group] = v;
-      void run(async () => {
-        await proxyAssignmentsSet(next);
-        setAssign(next);
-        setDraft(null);
-        // Программа из магазина: проверить новый прокси (если ещё не
-        // проверяли) - строка узнаёт, пускает ли он её.
-        return app.store ? await appsStoreProbe(app.id) : null;
-      }, "Сохранено - мост перезапущен");
+      let how: BridgeApply = "nothing";
+      void run(
+        async () => {
+          how = await proxyAssignmentsSet(next);
+          setAssign(next);
+          setDraft(null);
+          // Программа из магазина: проверить новый прокси (если ещё не
+          // проверяли) - строка узнаёт, пускает ли он её.
+          return app.store ? await appsStoreProbe(app.id) : null;
+        },
+        () => (how === "restart" ? "Сохранено - мост перезапущен" : "Сохранено"),
+      );
     } else {
       void run(async () => {
         const r = await saveTraffic(v < 0 ? null : v, app.full_proxy ?? null);

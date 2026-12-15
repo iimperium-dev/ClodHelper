@@ -820,57 +820,146 @@ fn parse_rules(text: &str, pool: usize) -> Result<Rules, String> {
     Ok(rules)
 }
 
+/// Почему мост не применил на ходу новый текст rules-файла. Прежние правила
+/// остаются в обоих случаях.
+#[derive(Debug, PartialEq)]
+enum Reject {
+    /// Ожидаемое состояние: правила применит перезапуск, программа делает
+    /// его следом. В «последние ошибки» не попадает.
+    Later(String),
+    /// Битый файл.
+    Broken(String),
+}
+
+/// Хосты, чей выходной IP не должен двоиться: строгий вход Claude (8890,
+/// STRICT_HOSTS) и SOCKS-вход Telegram (8891) ведут их на один прокси.
+const IDENTITY_HOSTS: [&str; 4] = ["claude.ai", "claude.com", "anthropic.com", "telegram.org"];
+
+/// Правила меняют то, что должно смениться у всех соединений сразу: режим
+/// или прокси Claude и Telegram. На ходу старые соединения остались бы на
+/// прежнем прокси, а новые пошли бы через другой - сервис увидел бы два IP.
+/// Такие правила применяет перезапуск (программа в этих случаях его и делает).
+fn needs_restart(now: &Rules, next: &Rules) -> Option<&'static str> {
+    if now.mode != next.mode {
+        return Some("меняет режим");
+    }
+    if IDENTITY_HOSTS.iter().any(|h| assigned(now, h) != assigned(next, h)) {
+        return Some("меняет прокси Claude или Telegram");
+    }
+    None
+}
+
 /// Применить прочитанный на ходу текст rules-файла. Ok(true) - правила
-/// заменены, Ok(false) - этот текст уже применён. Битый файл или правила
-/// для другого списка прокси - Err, прежние правила остаются.
-fn reload_rules(text: &str, pool: &Pool, live: &LiveRules) -> Result<bool, String> {
-    if live.get().digest.as_deref() == Some(rules_digest(text).as_str()) {
+/// заменены, Ok(false) - этот текст уже применён. Битый файл (Broken), правила
+/// для другого списка прокси или со сменой режима и прокси Claude и Telegram
+/// (Later) - Err, прежние правила остаются.
+fn reload_rules(text: &str, pool: &Pool, live: &LiveRules) -> Result<bool, Reject> {
+    let now = live.get();
+    if now.digest.as_deref() == Some(rules_digest(text).as_str()) {
         return Ok(false);
     }
     let r: RulesFile = serde_json::from_str(text.trim_start_matches('\u{feff}'))
-        .map_err(|e| format!("не парсится: {e}"))?;
+        .map_err(|e| Reject::Broken(format!("не парсится: {e}")))?;
     if r.pool.as_deref().is_some_and(|p| p != pool.digest) {
-        return Err("составлен для другого списка прокси (применит перезапуск)".into());
+        return Err(Reject::Later("составлен для другого списка прокси".into()));
     }
-    live.set(parse_rules(text, pool.len)?);
+    let next = parse_rules(text, pool.len).map_err(Reject::Broken)?;
+    if let Some(why) = needs_restart(&now, &next) {
+        return Err(Reject::Later(why.into()));
+    }
+    live.set(next);
     Ok(true)
 }
 
 /// Как часто смотреть, не поменялся ли rules-файл.
 const RULES_POLL: Duration = Duration::from_secs(1);
 
-/// Перечитывать rules-файл при изменении (раз в секунду по времени записи и
-/// размеру): режим, домены, назначения, резервы и блок-лист меняются без
-/// перезапуска моста - открытые соединения (стримы Claude Code, звонки)
-/// не рвутся. Битый или пропавший файл - оставляем прежние правила: при
-/// старте мост на битом файле не запустился бы, а на ходу падать нельзя.
-/// Первый круг сверяет файл сразу: его могли переписать, пока мост стартовал.
-async fn watch_rules(path: String, rules: Arc<LiveRules>, pool: Pool, log: Arc<State>) {
-    let mut seen = None;
-    loop {
-        let now = file_stamp(&path);
-        if now != seen {
-            seen = now;
-            match std::fs::read_to_string(&path) {
-                Ok(text) => match reload_rules(&text, &pool, &rules) {
-                    Ok(true) => {
-                        let r = rules.get();
-                        log.log(&format!(
-                            "правила перечитаны: mode={}, доменов {}, назначений {}, блокировка {}",
-                            r.mode.as_str(),
-                            r.proxy_domains.len(),
-                            r.assignments.len(),
-                            r.blocked.len(),
-                        ));
-                    }
-                    Ok(false) => {}
-                    Err(e) => log.log_err(&format!("файл правил {path} {e} - оставляю прежние правила")),
-                },
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    log.log_err(&format!("файл правил {path} пропал - оставляю прежние правила"));
-                }
-                Err(e) => log.log_err(&format!("файл правил {path} не читается: {e} - оставляю прежние правила")),
+/// Что показал один взгляд на rules-файл.
+#[derive(Debug, PartialEq)]
+enum RulesCheck {
+    /// Текст уже применён, или о нём уже сказано в журнале.
+    Same,
+    /// Правила заменены.
+    Applied,
+    /// Отказ на ходу: применит перезапуск.
+    Later(String),
+    /// Битый, пропавший или нечитаемый файл.
+    Broken(String),
+}
+
+/// Один взгляд на rules-файл: прочитать целиком (несколько КБ) и сравнить
+/// отпечаток с применённым. По времени записи и размеру смотреть нельзя: две
+/// записи одного размера в один тик часов файла (на NTFS 1-15 мс, на HFS+ 1 с)
+/// выглядят одинаково. `noted` - о чём уже сказано в журнале (отпечаток
+/// отвергнутого текста или текст ошибки чтения): одно и то же не повторяем
+/// каждую секунду, но файл всё равно читаем снова - временная ошибка чтения
+/// (антивирус, блокировка) не оставляет старые правила до следующей записи.
+fn check_rules(path: &str, pool: &Pool, live: &LiveRules, noted: &mut Option<String>) -> RulesCheck {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            let msg = if e.kind() == std::io::ErrorKind::NotFound {
+                "пропал".to_string()
+            } else {
+                format!("не читается: {e}")
+            };
+            if noted.as_deref() == Some(msg.as_str()) {
+                return RulesCheck::Same;
             }
+            *noted = Some(msg.clone());
+            return RulesCheck::Broken(msg);
+        }
+    };
+    let digest = rules_digest(&text);
+    if noted.as_deref() == Some(digest.as_str()) {
+        return RulesCheck::Same;
+    }
+    match reload_rules(&text, pool, live) {
+        Ok(applied) => {
+            *noted = None;
+            if applied {
+                RulesCheck::Applied
+            } else {
+                RulesCheck::Same
+            }
+        }
+        Err(r) => {
+            *noted = Some(digest);
+            match r {
+                Reject::Later(why) => RulesCheck::Later(why),
+                Reject::Broken(why) => RulesCheck::Broken(why),
+            }
+        }
+    }
+}
+
+/// Перечитывать rules-файл (раз в секунду): режим, домены, назначения,
+/// резервы и блок-лист меняются без перезапуска моста - открытые соединения
+/// (стримы Claude Code, звонки) не рвутся. Битый или пропавший файл -
+/// оставляем прежние правила: при старте мост на битом файле не запустился
+/// бы, а на ходу падать нельзя. Первый круг сверяет файл сразу: его могли
+/// переписать, пока мост стартовал.
+async fn watch_rules(path: String, rules: Arc<LiveRules>, pool: Pool, log: Arc<State>) {
+    let mut noted = None;
+    loop {
+        match check_rules(&path, &pool, &rules, &mut noted) {
+            RulesCheck::Same => {}
+            RulesCheck::Applied => {
+                let r = rules.get();
+                log.log(&format!(
+                    "правила перечитаны: mode={}, доменов {}, назначений {}, блокировка {}",
+                    r.mode.as_str(),
+                    r.proxy_domains.len(),
+                    r.assignments.len(),
+                    r.blocked.len(),
+                ));
+            }
+            // Ожидаемое: программа пишет файл и следом перезапускает мост.
+            // Не ошибка - в «Обзор» и диагностику не идёт.
+            RulesCheck::Later(why) => {
+                log.log(&format!("файл правил {path} {why} - применит перезапуск, пока прежние правила"));
+            }
+            RulesCheck::Broken(why) => log.log_err(&format!("файл правил {path} {why} - оставляю прежние правила")),
         }
         tokio::time::sleep(RULES_POLL).await;
     }
@@ -968,11 +1057,41 @@ struct State {
 const LAST_ERRORS_CAP: usize = 20;
 
 impl State {
+    /// Ещё один вход моста (строгий, SOCKS, закреплённый, сайтов): счётчики
+    /// и ошибки свои, а правила, сайты и прокси - те же объекты, что у этого
+    /// входа. Так перечитанные правила (watch_rules) действуют на всех входах
+    /// сразу. «Подсмотреть» помнит хосты только вход сайтов.
+    fn sibling(&self, listen: String, policy: RoutingPolicy) -> State {
+        State {
+            started: self.started,
+            listen,
+            quiet: self.quiet,
+            routing_policy: policy,
+            rules: self.rules.clone(),
+            sites: self.sites.clone(),
+            seen: (policy == RoutingPolicy::Sites).then(|| Mutex::new(std::collections::HashMap::new())),
+            upstreams: self.upstreams.clone(),
+            total: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            active: AtomicU64::new(0),
+            via_upstream: AtomicU64::new(0),
+            via_direct: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+            last_errors: Mutex::new(std::collections::VecDeque::new()),
+            last_logged: Mutex::new((String::new(), 0)),
+        }
+    }
+
     fn strict_ready(&self) -> bool {
+        self.strict_ready_in(&self.rules.get())
+    }
+
+    /// То же по снимку правил, который соединение уже взяло.
+    fn strict_ready_in(&self, rules: &Rules) -> bool {
         self.routing_policy == RoutingPolicy::UpstreamOnly
             // В мосте пока нет TLS до самого прокси. Не посылаем учётные
             // данные открытым текстом на якобы HTTPS endpoint.
-            && matches!(strict_upstream(self, &self.rules.get()), Pin::Pinned(_))
+            && matches!(strict_upstream(self, rules), Pin::Pinned(_))
     }
 
     /// Режим этого входа: вход сайтов всегда smart - через прокси только
@@ -1453,26 +1572,35 @@ enum Pin {
     Broken,
 }
 
-/// Назначенный прокси для хоста: самый длинный суффикс-матч из assignments.
-fn preferred_upstream(state: &State, rules: &Rules, host: &str) -> Pin {
+/// Индекс прокси, назначенного хосту: самый длинный суффикс-матч из
+/// assignments (индекс как в файле, без сверки с пулом).
+fn assigned(rules: &Rules, host: &str) -> Option<usize> {
     let mut best: Option<(usize, usize)> = None; // (длина домена, индекс)
     for (domain, idx) in &rules.assignments {
         if host_matches(host, domain) && best.map(|(l, _)| domain.len() > l).unwrap_or(true) {
             best = Some((domain.len(), *idx));
         }
     }
-    match best {
+    best.map(|(_, i)| i)
+}
+
+/// Назначенный прокси для хоста: самый длинный суффикс-матч из assignments.
+fn preferred_upstream(state: &State, rules: &Rules, host: &str) -> Pin {
+    match assigned(rules, host) {
         None => Pin::None,
-        Some((_, i)) if i < state.upstreams.len() => Pin::Pinned(i),
+        Some(i) if i < state.upstreams.len() => Pin::Pinned(i),
         Some(_) => Pin::Broken,
     }
 }
+
+/// Хосты строгого входа Claude: у всех один прокси.
+const STRICT_HOSTS: [&str; 3] = ["claude.ai", "claude.com", "anthropic.com"];
 
 /// The dedicated Claude listener uses one identity for every destination.
 /// Missing assignments pin the primary proxy; conflicting assignments fail closed.
 fn strict_upstream(state: &State, rules: &Rules) -> Pin {
     let mut selected = None;
-    for host in ["claude.ai", "claude.com", "anthropic.com"] {
+    for host in STRICT_HOSTS {
         match preferred_upstream(state, rules, host) {
             Pin::Broken => return Pin::Broken,
             Pin::Pinned(i) => {
@@ -1515,11 +1643,10 @@ fn site_for(state: &State, host: &str) -> Option<(String, Option<usize>)> {
 /// главнее всего; затем сайты пользователя (через прокси, даже если домен в
 /// direct_domains); затем обычные правила режима. Сайт с выбранным прокси -
 /// строгое закрепление, как у сервисов: прокси вне пула = отказ, не failover.
-/// Правила - одним снимком: перечитывание файла посреди решения не смешает
-/// старые и новые.
-fn route_plan(state: &State, host: &str) -> (Pin, Route, Option<String>) {
-    let rules = state.rules.get();
-    let pin = request_upstream(state, &rules, host);
+/// `rules` - снимок, который соединение взяло один раз: перечитывание файла
+/// посреди решения не смешает старые и новые правила.
+fn route_plan(state: &State, rules: &Rules, host: &str) -> (Pin, Route, Option<String>) {
+    let pin = request_upstream(state, rules, host);
     if pin != Pin::None {
         return (pin, Route::Upstream, None);
     }
@@ -1533,7 +1660,7 @@ fn route_plan(state: &State, host: &str) -> (Pin, Route, Option<String>) {
             return (pin, Route::Upstream, Some(site));
         }
     }
-    (Pin::None, decide(state, &rules, host), None)
+    (Pin::None, decide(state, rules, host), None)
 }
 
 /// Разобрать bridge-sites.json в таблицу. Пустой/отсутствующий файл - пусто.
@@ -1572,12 +1699,6 @@ fn load_bypass(path: &str) -> Vec<String> {
 
 fn file_mtime(path: &str) -> Option<std::time::SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
-}
-
-/// Время записи и размер: по ним видно, что файл переписали.
-fn file_stamp(path: &str) -> Option<(std::time::SystemTime, u64)> {
-    let m = std::fs::metadata(path).ok()?;
-    Some((m.modified().ok()?, m.len()))
 }
 
 /// Перечитывать сайты при изменении файла (раз в 2с по mtime). Битый файл -
@@ -1932,15 +2053,15 @@ async fn try_upstream(
 /// Без назначения - passive failover: первый проход пропускает остывающих,
 /// второй шанс даётся ТОЛЬКО пропущенным (повторять только что упавших -
 /// удвоение таймаута для клиента без шанса на успех).
+/// `rules` - снимок соединения: резервы из тех же правил, что и закрепление.
 async fn connect_upstream(
     state: &State,
+    rules: &Rules,
     pinned: Option<usize>,
     head: &[u8],
     is_connect: bool,
 ) -> Option<(UpstreamConn, usize)> {
     let n = state.upstreams.len();
-    // Резервы - из текущих правил (перечитываются на лету).
-    let rules = state.rules.get();
     let fallbacks = &rules.fallbacks;
     let (order, is_pin): (Vec<usize>, bool) = match pinned {
         // Закреплённый с резервами - цепочка: сам, затем резервы по порядку.
@@ -2100,7 +2221,7 @@ fn healthz_json(state: &State) -> String {
         })
         .unwrap_or_default();
     serde_json::json!({
-        "status": if state.routing_policy == RoutingPolicy::UpstreamOnly && !state.strict_ready() { "error" } else { "ok" },
+        "status": if state.routing_policy == RoutingPolicy::UpstreamOnly && !state.strict_ready_in(&rules) { "error" } else { "ok" },
         "service": "clod-bridge",
         "version": env!("CARGO_PKG_VERSION"),
         "uptime_sec": state.started.elapsed().as_secs(),
@@ -2110,7 +2231,7 @@ fn healthz_json(state: &State) -> String {
         "routing_policy": state.routing_policy.as_str(),
         "direct_allowed": state.routing_policy.uses_rules(),
         "sites": state.sites.get().len(),
-        "strict_ready": state.strict_ready(),
+        "strict_ready": state.strict_ready_in(&rules),
         "strict_upstream_index": if state.routing_policy == RoutingPolicy::UpstreamOnly {
             match strict_upstream(state, &rules) { Pin::Pinned(i) => Some(i), _ => None }
         } else { None },
@@ -2480,9 +2601,12 @@ async fn handle(mut client: TcpStream, state: Arc<State>, sem: Arc<Semaphore>) {
         }
     };
     req.host = normalize_host(&req.host);
+    // Один снимок правил на всё соединение: блокировка, закрепление и
+    // резервы - из одних правил, даже если файл перечитают посреди решения.
+    let rules = state.rules.get();
 
     // Заблокированное (телеметрия) не уходит никуда - ни через прокси, ни напрямую.
-    if state.rules.get().blocks(&req.host) {
+    if rules.blocks(&req.host) {
         let _ = client
             .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             .await;
@@ -2493,7 +2617,7 @@ async fn handle(mut client: TcpStream, state: Arc<State>, sem: Arc<Semaphore>) {
     state.active.fetch_add(1, Ordering::Relaxed);
     let _guard = ActiveGuard(&state);
 
-    if state.routing_policy == RoutingPolicy::UpstreamOnly && !state.strict_ready() {
+    if state.routing_policy == RoutingPolicy::UpstreamOnly && !state.strict_ready_in(&rules) {
         state.errors.fetch_add(1, Ordering::Relaxed);
         state.log_err("строгий вход: назначенный прокси вне пула");
         let _ = client
@@ -2511,7 +2635,7 @@ async fn handle(mut client: TcpStream, state: Arc<State>, sem: Arc<Semaphore>) {
     let (pin, route, site) = if client_bypassed(&state, &client).await {
         (Pin::None, Route::Direct, None)
     } else {
-        let plan = route_plan(&state, &req.host);
+        let plan = route_plan(&state, &rules, &req.host);
         if plan.0 != Pin::Broken {
             note_host(&state, &req.host, plan.1 == Route::Upstream, plan.2.clone());
         }
@@ -2568,7 +2692,7 @@ async fn handle(mut client: TcpStream, state: Arc<State>, sem: Arc<Semaphore>) {
                 Pin::Pinned(i) => Some(i),
                 _ => None,
             };
-            match connect_upstream(&state, pinned, &head, req.is_connect).await {
+            match connect_upstream(&state, &rules, pinned, &head, req.is_connect).await {
                 Some((c, _)) => {
                     state.via_upstream.fetch_add(1, Ordering::Relaxed);
                     (c.stream, c.reply)
@@ -2721,11 +2845,13 @@ async fn handle_socks(mut client: TcpStream, state: Arc<State>, sem: Arc<Semapho
     let _guard = ActiveGuard(&state);
 
     let host = normalize_host(&host);
-    if state.rules.get().blocks(&host) {
+    // Один снимок правил на всё соединение (как в handle).
+    let rules = state.rules.get();
+    if rules.blocks(&host) {
         let _ = socks_reply(&mut client, SOCKS_CONNECTION_REFUSED).await;
         return;
     }
-    let Pin::Pinned(i) = request_upstream(&state, &state.rules.get(), &host) else {
+    let Pin::Pinned(i) = request_upstream(&state, &rules, &host) else {
         state.errors.fetch_add(1, Ordering::Relaxed);
         state.log_err("SOCKS: назначенный Telegram прокси вне пула - отказываю (IP менять нельзя)");
         let _ = socks_reply(&mut client, SOCKS_GENERAL_FAILURE).await;
@@ -2737,7 +2863,7 @@ async fn handle_socks(mut client: TcpStream, state: Arc<State>, sem: Arc<Semapho
         format!("{host}:{port}")
     };
     let head = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
-    let Some((conn, _)) = connect_upstream(&state, Some(i), head.as_bytes(), true).await else {
+    let Some((conn, _)) = connect_upstream(&state, &rules, Some(i), head.as_bytes(), true).await else {
         state.errors.fetch_add(1, Ordering::Relaxed);
         let _ = socks_reply(&mut client, SOCKS_HOST_UNREACHABLE).await;
         return;
@@ -3105,43 +3231,9 @@ async fn main() {
         last_logged: Mutex::new((String::new(), 0)),
     });
 
-    let strict_state = Arc::new(State {
-        started: state.started,
-        listen: args.strict_listen.clone(),
-        quiet: args.quiet,
-        routing_policy: RoutingPolicy::UpstreamOnly,
-        rules: rules.clone(),
-        sites: state.sites.clone(),
-        seen: None,
-        upstreams: state.upstreams.clone(),
-        total: AtomicU64::new(0),
-        bytes: AtomicU64::new(0),
-        active: AtomicU64::new(0),
-        via_upstream: AtomicU64::new(0),
-        via_direct: AtomicU64::new(0),
-        errors: AtomicU64::new(0),
-        last_errors: Mutex::new(std::collections::VecDeque::new()),
-        last_logged: Mutex::new((String::new(), 0)),
-    });
-
-    let socks_state = Arc::new(State {
-        started: state.started,
-        listen: args.socks_listen.clone().unwrap_or_default(),
-        quiet: args.quiet,
-        routing_policy: RoutingPolicy::Socks,
-        rules: rules.clone(),
-        sites: state.sites.clone(),
-        seen: None,
-        upstreams: state.upstreams.clone(),
-        total: AtomicU64::new(0),
-        bytes: AtomicU64::new(0),
-        active: AtomicU64::new(0),
-        via_upstream: AtomicU64::new(0),
-        via_direct: AtomicU64::new(0),
-        errors: AtomicU64::new(0),
-        last_errors: Mutex::new(std::collections::VecDeque::new()),
-        last_logged: Mutex::new((String::new(), 0)),
-    });
+    // Остальные входы - от общего: правила, сайты и прокси у всех одни.
+    let strict_state = Arc::new(state.sibling(args.strict_listen.clone(), RoutingPolicy::UpstreamOnly));
+    let socks_state = Arc::new(state.sibling(args.socks_listen.clone().unwrap_or_default(), RoutingPolicy::Socks));
 
     // Коллизия строгого порта запрещает запуск Claude, но не должна
     // останавливать сеть остальных приложений на обычном входе.
@@ -3176,24 +3268,7 @@ async fn main() {
     let strict_sem = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     // Закреплённые входы: у каждого свой upstream и свой пул соединений.
     for (addr, idx) in &args.pin_listen {
-        let pin_state = Arc::new(State {
-            started: state.started,
-            listen: addr.clone(),
-            quiet: args.quiet,
-            routing_policy: RoutingPolicy::Fixed(*idx),
-            rules: rules.clone(),
-            sites: state.sites.clone(),
-            seen: None,
-            upstreams: state.upstreams.clone(),
-            total: AtomicU64::new(0),
-            bytes: AtomicU64::new(0),
-            active: AtomicU64::new(0),
-            via_upstream: AtomicU64::new(0),
-            via_direct: AtomicU64::new(0),
-            errors: AtomicU64::new(0),
-            last_errors: Mutex::new(std::collections::VecDeque::new()),
-            last_logged: Mutex::new((String::new(), 0)),
-        });
+        let pin_state = Arc::new(state.sibling(addr.clone(), RoutingPolicy::Fixed(*idx)));
         match TcpListener::bind(addr).await {
             Ok(l) => {
                 pin_state.log(&format!("pinned listener on {addr} → upstream #{idx}"));
@@ -3214,24 +3289,7 @@ async fn main() {
     }
     // Вход сайтов (браузер «только сайты»): всегда smart, помнит хосты.
     if let Some(addr) = args.sites_listen.as_deref() {
-        let sites_state = Arc::new(State {
-            started: state.started,
-            listen: addr.to_string(),
-            quiet: args.quiet,
-            routing_policy: RoutingPolicy::Sites,
-            rules: rules.clone(),
-            sites: sites.clone(),
-            seen: Some(Mutex::new(std::collections::HashMap::new())),
-            upstreams: state.upstreams.clone(),
-            total: AtomicU64::new(0),
-            bytes: AtomicU64::new(0),
-            active: AtomicU64::new(0),
-            via_upstream: AtomicU64::new(0),
-            via_direct: AtomicU64::new(0),
-            errors: AtomicU64::new(0),
-            last_errors: Mutex::new(std::collections::VecDeque::new()),
-            last_logged: Mutex::new((String::new(), 0)),
-        });
+        let sites_state = Arc::new(state.sibling(addr.to_string(), RoutingPolicy::Sites));
         match TcpListener::bind(addr).await {
             Ok(l) => {
                 sites_state.log(&format!("sites listener on {addr} | сайтов: {}", sites.get().len()));
@@ -4326,14 +4384,14 @@ mod tests {
     fn site_goes_upstream_even_in_smart_and_over_direct_domains() {
         let st = sites_state(RoutingPolicy::Rules, r#"{"sites":[{"domains":["example.invalid","yt.invalid"]}]}"#);
         // example.invalid в direct_domains, но сайт пользователя главнее.
-        let (pin, route, site) = route_plan(&st, "www.example.invalid");
+        let (pin, route, site) = route_plan(&st, &st.rules.get(), "www.example.invalid");
         assert!(pin == Pin::None && route == Route::Upstream);
         assert_eq!(site.as_deref(), Some("example.invalid"));
-        let (_, route, site) = route_plan(&st, "other.invalid");
+        let (_, route, site) = route_plan(&st, &st.rules.get(), "other.invalid");
         assert!(route == Route::Direct && site.is_none());
         // Строгий и закреплённые входы сайтами не управляются.
         let strict = sites_state(RoutingPolicy::Fixed(1), r#"{"sites":[{"domains":["yt.invalid"],"proxy":0}]}"#);
-        assert!(route_plan(&strict, "yt.invalid").0 == Pin::Pinned(1));
+        assert!(route_plan(&strict, &strict.rules.get(), "yt.invalid").0 == Pin::Pinned(1));
     }
 
     #[test]
@@ -4342,15 +4400,15 @@ mod tests {
             RoutingPolicy::Sites,
             r#"{"sites":[{"domains":["yt.invalid"],"proxy":1},{"domains":["gone.invalid"],"proxy":7}]}"#,
         );
-        assert!(route_plan(&st, "a.yt.invalid").0 == Pin::Pinned(1));
-        assert!(route_plan(&st, "gone.invalid").0 == Pin::Broken, "прокси вне пула - отказ, не failover");
+        assert!(route_plan(&st, &st.rules.get(), "a.yt.invalid").0 == Pin::Pinned(1));
+        assert!(route_plan(&st, &st.rules.get(), "gone.invalid").0 == Pin::Broken, "прокси вне пула - отказ, не failover");
     }
 
     #[test]
     fn service_assignment_beats_site() {
         let st = sites_state(RoutingPolicy::Rules, r#"{"sites":[{"domains":["claude.ai"],"proxy":1}]}"#);
         edit_rules(&st, |r| r.assignments = vec![("claude.ai".into(), 0)]);
-        let (pin, route, site) = route_plan(&st, "claude.ai");
+        let (pin, route, site) = route_plan(&st, &st.rules.get(), "claude.ai");
         assert!(pin == Pin::Pinned(0) && route == Route::Upstream && site.is_none());
     }
 
@@ -4358,9 +4416,9 @@ mod tests {
     fn sites_listener_is_smart_regardless_of_mode() {
         let st = sites_state(RoutingPolicy::Sites, r#"{"sites":[{"domains":["yt.invalid"]}]}"#);
         edit_rules(&st, |r| r.mode = Mode::All); // глобальный режим входу сайтов не указ
-        assert!(route_plan(&st, "unlisted.invalid").1 == Route::Direct);
-        assert!(route_plan(&st, "api.anthropic.com").1 == Route::Upstream);
-        assert!(route_plan(&st, "yt.invalid").1 == Route::Upstream);
+        assert!(route_plan(&st, &st.rules.get(), "unlisted.invalid").1 == Route::Direct);
+        assert!(route_plan(&st, &st.rules.get(), "api.anthropic.com").1 == Route::Upstream);
+        assert!(route_plan(&st, &st.rules.get(), "yt.invalid").1 == Route::Upstream);
     }
 
     #[test]
@@ -4636,8 +4694,12 @@ mod tests {
                 "{plain}{PAC_STD}{pac}\nconsole.log(JSON.stringify({}.map(function (h) {{ return FindProxyForURL('http://' + h + '/', h); }})));\n",
                 serde_json::to_string(&hosts).unwrap()
             );
-            let mut child =
-                Command::new("node").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
+            let mut node = Command::new("node");
+            node.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            // Без окна консоли: тесты идут, пока человек работает за компьютером.
+            #[cfg(windows)]
+            std::os::windows::process::CommandExt::creation_flags(&mut node, 0x0800_0000);
+            let mut child = node.spawn().ok()?;
             child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
             let out = child.wait_with_output().unwrap();
             assert!(out.status.success(), "node: {}", String::from_utf8_lossy(&out.stderr));
@@ -4817,47 +4879,190 @@ mod tests {
         assert_eq!(rules_digest("foobar"), "85944171f73967e8");
     }
 
-    /// Добавили программу (WhatsApp): её домены и прокси сразу действуют на
-    /// всех входах, без перезапуска; Claude остаётся на своём прокси. Тот же
-    /// текст ничего не меняет, битый - оставляет прежние правила.
+    /// Входы собираются так же, как в main(): от общего через sibling. У всех
+    /// входов (строгий 8890, SOCKS 8891, закреплённые 8892+, сайтов 8889) -
+    /// тот же объект правил, сайтов и прокси, что у общего.
     #[test]
-    fn rules_reload_applies_to_all_listeners() {
+    fn every_listener_shares_rules_sites_and_proxies() {
+        let main = test_state(RoutingPolicy::Rules, two_upstreams());
+        for policy in [
+            RoutingPolicy::UpstreamOnly,
+            RoutingPolicy::Socks,
+            RoutingPolicy::Fixed(0),
+            RoutingPolicy::Fixed(1),
+            RoutingPolicy::Sites,
+        ] {
+            let st = main.sibling("127.0.0.1:0".into(), policy);
+            assert!(st.routing_policy == policy);
+            assert!(Arc::ptr_eq(&st.rules, &main.rules), "{}", policy.as_str());
+            assert!(Arc::ptr_eq(&st.sites, &main.sites));
+            assert!(Arc::ptr_eq(&st.upstreams, &main.upstreams));
+            assert_eq!(st.seen.is_some(), policy == RoutingPolicy::Sites, "«Подсмотреть» - только у входа сайтов");
+        }
+    }
+
+    /// Добавили программу (WhatsApp): её домены, прокси, резервы и блокировка
+    /// сразу действуют на всех входах, без перезапуска; Claude остаётся на
+    /// своём прокси. Тот же текст ничего не меняет, битый - оставляет прежние
+    /// правила, смену режима мост на ходу не применяет.
+    #[tokio::test]
+    async fn rules_reload_applies_to_all_listeners() {
         let before = r#"{"mode":"smart","assignments":{"claude.ai":1}}"#;
-        let after = r#"{"mode":"smart","proxy_domains":["whatsapp.net"],"assignments":{"claude.ai":1,"whatsapp.net":0},"fallbacks":{"0":[1]}}"#;
-        let shared = Arc::new(LiveRules::new(parse_rules(before, 2).unwrap()));
-        let listener = |policy: RoutingPolicy| {
-            let mut st = test_state(policy, two_upstreams());
-            st.rules = shared.clone();
-            st
-        };
-        let (main, sites, strict) =
-            (listener(RoutingPolicy::Rules), listener(RoutingPolicy::Sites), listener(RoutingPolicy::UpstreamOnly));
+        let after = r#"{"mode":"smart","proxy_domains":["whatsapp.net"],"assignments":{"claude.ai":1,"whatsapp.net":0},"fallbacks":{"0":[1]},"block_domains":["blocked.invalid"]}"#;
+        let main = test_state(RoutingPolicy::Rules, two_upstreams());
+        main.rules.set(parse_rules(before, 2).unwrap());
+        let shared = main.rules.clone();
+        let sites = main.sibling("127.0.0.1:0".into(), RoutingPolicy::Sites);
+        let strict = main.sibling("127.0.0.1:0".into(), RoutingPolicy::UpstreamOnly);
+        let socks = Arc::new(main.sibling("127.0.0.1:0".into(), RoutingPolicy::Socks));
+        let pinned = Arc::new(main.sibling("127.0.0.1:0".into(), RoutingPolicy::Fixed(1)));
         let media = "media-fra3-1.cdn.whatsapp.net";
-        assert!(route_plan(&main, media) == (Pin::None, Route::Direct, None));
+        assert!(route_plan(&main, &main.rules.get(), media) == (Pin::None, Route::Direct, None));
         assert!(strict_upstream(&strict, &strict.rules.get()) == Pin::Pinned(1));
 
-        assert!(reload_rules(after, &pool(2), &shared).unwrap());
-        assert!(route_plan(&main, media) == (Pin::Pinned(0), Route::Upstream, None));
-        assert!(route_plan(&sites, "mmg.whatsapp.net").0 == Pin::Pinned(0));
+        assert_eq!(reload_rules(after, &pool(2), &shared), Ok(true));
+        assert!(route_plan(&main, &main.rules.get(), media) == (Pin::Pinned(0), Route::Upstream, None));
+        assert!(route_plan(&sites, &sites.rules.get(), "mmg.whatsapp.net").0 == Pin::Pinned(0));
         assert!(pac_js(&sites, false).contains("\"whatsapp.net\""));
         assert!(strict_upstream(&strict, &strict.rules.get()) == Pin::Pinned(1), "Claude на своём прокси");
-        assert_eq!(shared.get().fallbacks.backups(0), [1]);
+        // SOCKS (Telegram на основном прокси) берёт резервы основного из новых правил.
+        assert!(socks_upstream(&socks, &socks.rules.get()) == Pin::Pinned(0));
+        assert_eq!(socks.rules.get().fallbacks.backups(0), [1]);
         let digest = rules_digest(after);
         let health: serde_json::Value = serde_json::from_str(&healthz_json(&main)).unwrap();
         assert_eq!(health["rules_digest"], digest.as_str());
         assert_eq!(health["upstreams"][0]["backups"], serde_json::json!([1]));
+        // Новая блокировка - на SOCKS и закреплённом входе тоже.
+        let mut script = vec![5, 1, 0, 5, 1, 0, 3, 15];
+        script.extend(b"blocked.invalid");
+        script.extend(443u16.to_be_bytes());
+        let out = socks_session(socks.clone(), script).await;
+        assert_eq!(&out[2..4], &[5, SOCKS_CONNECTION_REFUSED]);
+        let response = single_request(pinned, "CONNECT blocked.invalid:443 HTTP/1.1\r\n\r\n".into()).await;
+        assert!(response.starts_with(b"HTTP/1.1 403"));
 
-        assert!(!reload_rules(after, &pool(2), &shared).unwrap(), "тот же текст");
-        assert!(reload_rules("{oops", &pool(2), &shared).is_err());
+        assert_eq!(reload_rules(after, &pool(2), &shared), Ok(false), "тот же текст");
+        assert!(matches!(reload_rules("{oops", &pool(2), &shared), Err(Reject::Broken(_))));
         assert_eq!(shared.get().digest.as_deref(), Some(digest.as_str()), "битый файл - прежние правила");
 
-        // Режим меняется на лету; вход сайтов остаётся smart.
-        reload_rules(r#"{"mode":"all","assignments":{"claude.ai":1}}"#, &pool(2), &shared).unwrap();
-        assert!(route_plan(&main, media).1 == Route::Upstream);
-        assert!(route_plan(&sites, media).1 == Route::Direct);
+        // Режим на ходу не меняется: применит перезапуск.
+        let all = r#"{"mode":"all","proxy_domains":["whatsapp.net"],"assignments":{"claude.ai":1,"whatsapp.net":0}}"#;
+        assert!(matches!(reload_rules(all, &pool(2), &shared), Err(Reject::Later(_))));
+        assert!(route_plan(&main, &main.rules.get(), "example.org").1 == Route::Direct);
+        assert_eq!(shared.get().digest.as_deref(), Some(digest.as_str()));
         // Убрали программу - её адреса снова напрямую.
-        reload_rules(before, &pool(2), &shared).unwrap();
-        assert!(route_plan(&main, media) == (Pin::None, Route::Direct, None));
+        assert_eq!(reload_rules(before, &pool(2), &shared), Ok(true));
+        assert!(route_plan(&main, &main.rules.get(), media) == (Pin::None, Route::Direct, None));
+    }
+
+    /// На ходу мост не меняет режим и прокси Claude и Telegram: старые
+    /// соединения на прежнем прокси, новые на другом - два IP у одного
+    /// сервиса. Прокси программы из магазина (WhatsApp) меняется на ходу.
+    #[test]
+    fn reload_leaves_mode_and_claude_telegram_proxy_to_restart() {
+        let base = r#"{"mode":"smart","assignments":{"claude.ai":1,"anthropic.com":1,"whatsapp.net":0}}"#;
+        let fresh = || LiveRules::new(parse_rules(base, 2).unwrap());
+        for (text, what) in [
+            (r#"{"mode":"all","assignments":{"claude.ai":1,"anthropic.com":1,"whatsapp.net":0}}"#, "режим"),
+            (r#"{"mode":"smart","assignments":{"claude.ai":0,"anthropic.com":0,"whatsapp.net":0}}"#, "прокси Claude"),
+            (r#"{"mode":"smart","assignments":{"whatsapp.net":0}}"#, "Claude ушёл на основной"),
+            (r#"{"mode":"smart","assignments":{"claude.ai":1,"anthropic.com":1,"claude.com":0,"whatsapp.net":0}}"#, "claude.com"),
+            (r#"{"mode":"smart","assignments":{"claude.ai":1,"anthropic.com":1,"telegram.org":1,"whatsapp.net":0}}"#, "Telegram"),
+        ] {
+            let live = fresh();
+            assert!(matches!(reload_rules(text, &pool(2), &live), Err(Reject::Later(_))), "{what}");
+            assert_eq!(live.get().digest.as_deref(), Some(rules_digest(base).as_str()), "{what}: прежние правила");
+        }
+        let live = fresh();
+        let moved = r#"{"mode":"smart","assignments":{"claude.ai":1,"anthropic.com":1,"whatsapp.net":1},"block_domains":["x.invalid"]}"#;
+        assert_eq!(reload_rules(moved, &pool(2), &live), Ok(true), "WhatsApp на другом прокси - на ходу");
+        // Поддомен с тем же прокси - эффективный прокси Claude не меняется.
+        let same = r#"{"mode":"smart","assignments":{"claude.ai":1,"anthropic.com":1,"api.anthropic.com":1,"whatsapp.net":1}}"#;
+        assert_eq!(reload_rules(same, &pool(2), &live), Ok(true));
+    }
+
+    /// Файл читается целиком каждый раз: перезапись того же размера в тот же
+    /// тик часов файла не теряется (по времени и размеру она невидима).
+    #[test]
+    fn rules_check_sees_same_size_rewrite() {
+        let dir = std::env::temp_dir().join(format!("clod-rules-size-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("bridge-rules.json");
+        let p = path.to_string_lossy().to_string();
+        let a = r#"{"mode":"smart","proxy_domains":["a.invalid"]}"#;
+        let b = r#"{"mode":"smart","proxy_domains":["b.invalid"]}"#;
+        assert_eq!(a.len(), b.len());
+        std::fs::write(&path, a).unwrap();
+        let live = LiveRules::new(load_rules(Some(p.as_str()), 2));
+        let mut noted = None;
+        assert_eq!(check_rules(&p, &pool(2), &live, &mut noted), RulesCheck::Same);
+        let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&path, b).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(stamp).unwrap();
+        let m = std::fs::metadata(&path).unwrap();
+        assert_eq!((m.modified().unwrap(), m.len()), (stamp, a.len() as u64), "для отметки файл тот же");
+        assert_eq!(check_rules(&p, &pool(2), &live, &mut noted), RulesCheck::Applied);
+        assert!(live.get().proxy_domains.iter().any(|d| d == "b.invalid"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Временная ошибка чтения (антивирус, блокировка) не оставляет старые
+    /// правила до следующей записи: файл без изменений читается снова, как
+    /// только откроется. Одна и та же беда в журнал - один раз.
+    #[test]
+    fn rules_check_retries_after_read_error() {
+        let dir = std::env::temp_dir().join(format!("clod-rules-locked-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("bridge-rules.json");
+        let p = path.to_string_lossy().to_string();
+        std::fs::write(&path, r#"{"mode":"smart"}"#).unwrap();
+        let live = LiveRules::new(load_rules(Some(p.as_str()), 2));
+        let mut noted = None;
+        let next = r#"{"mode":"smart","proxy_domains":["whatsapp.net"]}"#;
+        std::fs::write(&path, next).unwrap();
+        let lock = lock_file(&path);
+        if std::fs::read_to_string(&path).is_ok() {
+            // Root на Unix читает и без прав - проверять нечего.
+            drop(lock);
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        assert!(matches!(check_rules(&p, &pool(2), &live, &mut noted), RulesCheck::Broken(_)));
+        assert_eq!(check_rules(&p, &pool(2), &live, &mut noted), RulesCheck::Same, "та же беда - без повтора");
+        assert_eq!(live.get().digest.as_deref(), Some(rules_digest(r#"{"mode":"smart"}"#).as_str()));
+        drop(lock);
+        assert_eq!(check_rules(&p, &pool(2), &live, &mut noted), RulesCheck::Applied, "файл не менялся, но прочитан снова");
+        assert_eq!(live.get().digest.as_deref(), Some(rules_digest(next).as_str()));
+        // Битый текст - одна запись, затем тишина, пока файл тот же.
+        std::fs::write(&path, "{oops").unwrap();
+        assert!(matches!(check_rules(&p, &pool(2), &live, &mut noted), RulesCheck::Broken(_)));
+        assert_eq!(check_rules(&p, &pool(2), &live, &mut noted), RulesCheck::Same);
+        // Правила для другого списка прокси - ожидаемое, не ошибка.
+        std::fs::write(&path, r#"{"mode":"smart","pool":"0123456789abcdef"}"#).unwrap();
+        assert!(matches!(check_rules(&p, &pool(2), &live, &mut noted), RulesCheck::Later(_)));
+        assert_eq!(check_rules(&p, &pool(2), &live, &mut noted), RulesCheck::Same);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Не дать читать файл, пока жив возвращённый замок.
+    #[cfg(windows)]
+    fn lock_file(path: &std::path::Path) -> impl Sized {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Без общего доступа: чужое открытие файла - ошибка «занят другим процессом».
+        std::fs::File::options().read(true).share_mode(0).open(path).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn lock_file(path: &std::path::Path) -> impl Sized {
+        use std::os::unix::fs::PermissionsExt;
+        struct Unlock(std::path::PathBuf);
+        impl Drop for Unlock {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o644));
+            }
+        }
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        Unlock(path.to_path_buf())
     }
 
     /// Отпечаток списка прокси - без паролей и общий с программой
@@ -4884,7 +5089,7 @@ mod tests {
     fn reload_refuses_rules_for_another_proxy_list() {
         let live = LiveRules::new(parse_rules(r#"{"mode":"smart","assignments":{"claude.ai":1}}"#, 2).unwrap());
         let foreign = r#"{"mode":"smart","assignments":{"claude.ai":0},"pool":"0123456789abcdef"}"#;
-        assert!(reload_rules(foreign, &pool(2), &live).is_err());
+        assert!(matches!(reload_rules(foreign, &pool(2), &live), Err(Reject::Later(_))), "ожидаемое, не ошибка");
         assert_eq!(live.get().assignments, vec![("claude.ai".to_string(), 1)], "прежние правила");
         let own = format!(r#"{{"mode":"smart","assignments":{{"claude.ai":1,"whatsapp.net":0}},"pool":"{}"}}"#, pool(2).digest);
         assert!(reload_rules(&own, &pool(2), &live).unwrap());
@@ -4937,8 +5142,8 @@ mod tests {
         timeout(IO_WAIT, client.read_exact(&mut buf)).await.unwrap().unwrap();
         assert_eq!(&buf, b"one");
 
-        // Новые правила: всё через прокси (а его в пуле нет).
-        reload_rules(r#"{"mode":"all"}"#, &pool(0), &state.rules).unwrap();
+        // Новые правила: этот адрес - через прокси (а его в пуле нет).
+        assert_eq!(reload_rules(r#"{"mode":"smart","proxy_domains":["127.0.0.1"]}"#, &pool(0), &state.rules), Ok(true));
         client.write_all(b"two").await.unwrap();
         timeout(IO_WAIT, client.read_exact(&mut buf)).await.unwrap().unwrap();
         assert_eq!(&buf, b"two", "открытый туннель жив");

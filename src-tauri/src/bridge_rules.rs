@@ -7,15 +7,20 @@
 //! соединений сразу. Перезапуск рвёт все открытые соединения: ответы Claude
 //! Code, звонки и загрузки в WhatsApp.
 
+use std::collections::BTreeSet;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use serde::Serialize;
 use serde_json::Value;
 
-/// Как применить переписанный файл правил к работающему мосту.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Как применить переписанный файл правил к работающему мосту. Уходит и в
+/// окно: «мост перезапущен» пишем только при Restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Apply {
-    /// Файл не менялся или мост не работает: правила возьмёт его запуск
-    /// (на паузе перезапуск снял бы паузу).
+    /// Мост уже держит эти правила или не работает: правила возьмёт его
+    /// запуск (на паузе перезапуск снял бы паузу).
     Nothing,
     /// Мост перечитывает файл сам, открытые соединения не рвутся.
     Reload,
@@ -23,12 +28,40 @@ pub enum Apply {
     Restart,
 }
 
-/// Решение по прежнему и новому тексту правил. `alive` - мост отвечает,
-/// `hot` - он сам перечитывает правила (в /healthz есть rules_digest).
-pub fn plan(old: Option<&str>, new: &str, alive: bool, hot: bool) -> Apply {
-    if old == Some(new) || !alive {
+/// Решение по прежнему и новому тексту правил и /healthz общего входа.
+/// `alive` - порт моста открыт, `health` - его /healthz (None - не ответил).
+pub fn plan(old: Option<&str>, new: &str, alive: bool, health: Option<&Value>) -> Apply {
+    let changed = old != Some(new);
+    if !alive {
+        return Apply::Nothing;
+    }
+    // Режим, список прокси и прокси AI-сервисов меняются у всех соединений
+    // сразу - даже если мост уже перечитал файл сам.
+    if changed && needs_cut(old, new) {
+        return Apply::Restart;
+    }
+    let Some(health) = health else {
+        // Порт открыт, а /healthz молчит (мост занят): из-за этого рабочий
+        // мост не перезапускаем. Ожидание подтверждения решит само: не
+        // подтвердил (Stuck) или мост старый (Unsupported) - перезапуск.
+        return if changed { Apply::Reload } else { Apply::Nothing };
+    };
+    let Some(live) = health.get("rules_digest").and_then(Value::as_str) else {
+        // Мост старше 1.19 (нет поля) или запущен без файла правил (null):
+        // правила он берёт только при запуске.
+        return if changed { Apply::Restart } else { Apply::Nothing };
+    };
+    if live == digest(new) {
         Apply::Nothing
-    } else if !hot || needs_cut(old, new) {
+    } else if !changed {
+        // Файл тот же, а мост держит другое: файл переписали только что (мост
+        // смотрит раз в секунду) или мост отказался от него на ходу. Ждём
+        // подтверждения; не будет - перезапуск.
+        Apply::Reload
+    } else if old.map(digest).as_deref() != Some(live) {
+        // Мост держит не прежний текст файла (пропустил запись или отказался
+        // от неё): разница прежнего и нового текста не говорит, что на деле
+        // сменится у открытых соединений.
         Apply::Restart
     } else {
         Apply::Reload
@@ -37,11 +70,13 @@ pub fn plan(old: Option<&str>, new: &str, alive: bool, hot: bool) -> Apply {
 
 /// Правила меняют то, что должно смениться у всех соединений сразу:
 /// режим (всё через прокси или только нужное), список прокси (индексы
-/// правил значат уже другие прокси) или прокси AI-сервиса и Telegram. Их
-/// выходной IP не должен двоиться: старые соединения на прежнем прокси,
-/// новые на другом - так сервис видит скачки IP. Новые домены и прокси
-/// программ из магазина (WhatsApp) - не повод рвать всё. Прежний текст
-/// неизвестен или не читается - перезапуск, как раньше.
+/// правил значат уже другие прокси), прокси AI-сервиса и Telegram или
+/// список доменов AI-сервисов. Их выходной IP не должен двоиться: старые
+/// соединения на прежнем пути, новые на другом - так сервис видит скачки
+/// IP, а в режиме smart старые прямые соединения с настоящим IP живут рядом
+/// с новыми через прокси. Домены и прокси программ из магазина (WhatsApp) -
+/// не повод рвать всё. Прежний текст неизвестен или не читается -
+/// перезапуск, как раньше.
 fn needs_cut(old: Option<&str>, new: &str) -> bool {
     let parse = |t: &str| serde_json::from_str::<Value>(t).ok();
     let (Some(old), Some(new)) = (old.and_then(parse), parse(new)) else {
@@ -52,6 +87,23 @@ fn needs_cut(old: Option<&str>, new: &str) -> bool {
     }
     let pin = |v: &Value, d: &str| v.get("assignments").and_then(|a| a.get(d)).cloned();
     crate::site_rule::ai_domains().iter().any(|d| pin(&old, d) != pin(&new, d))
+        || service_domains(&old) != service_domains(&new)
+}
+
+/// Домены через прокси, кроме доменов программ из магазина: домены
+/// AI-сервисов той версии программы, что писала файл. Сравниваем весь
+/// список, а не пересечение с ai_domains() этой версии: так видно и домен,
+/// который новая версия убрала.
+fn service_domains(rules: &Value) -> BTreeSet<&str> {
+    let store = |d: &str| crate::store_apps::STORE_SERVICE_GROUPS.iter().any(|(_, list)| list.contains(&d));
+    rules
+        .get("proxy_domains")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|d| !store(d))
+        .collect()
 }
 
 /// Отпечаток текста правил - как считает мост (FNV-1a, 64 бита, hex).
@@ -84,12 +136,6 @@ fn pool_key(raw: &str) -> String {
 /// rules-файла. Без паролей; формула общая с мостом (pool_digest).
 pub fn pool_digest(upstreams: &[String]) -> String {
     digest(&upstreams.iter().map(|u| pool_key(u)).collect::<Vec<_>>().join("\n"))
-}
-
-/// Мост сам перечитывает правила: в /healthz есть rules_digest (строка).
-/// Нет поля - мост старше 1.19; null - мост запущен без файла правил.
-pub fn hot(health: Option<&Value>) -> bool {
-    health.and_then(|h| h.get("rules_digest")).is_some_and(Value::is_string)
 }
 
 /// Чем кончилось ожидание новых правил.
@@ -153,30 +199,46 @@ fn health_now() -> Option<Value> {
     crate::monitor::fetch_healthz_port(crate::shim::LISTEN_PORT, Duration::from_millis(500))
 }
 
+/// Одно изменение правил за раз. Иначе второе, пока мост не взял первое,
+/// видело бы у моста «не прежний текст» и перезапускало бы его без нужды.
+static REFRESH: Mutex<()> = Mutex::new(());
+
 /// Записать правила по настройкам и применить к работающему мосту.
 pub fn refresh() -> Result<Apply, String> {
+    let _one = REFRESH.lock().unwrap_or_else(|p| p.into_inner());
     apply(&crate::tasks::write_rules()?)
 }
 
 /// Применить уже записанные правила: перечитыванием, если мост это умеет,
 /// иначе перезапуском. Мост не работает (пауза, остановлен) - не трогаем.
 pub fn apply(w: &crate::tasks::RulesWrite) -> Result<Apply, String> {
-    if !w.changed() {
-        return Ok(Apply::Nothing);
-    }
-    let alive = crate::shim::port_alive();
-    let health = if alive { health_now() } else { None };
-    match plan(w.old.as_deref(), &w.new, alive, hot(health.as_ref())) {
+    apply_with(w, crate::shim::port_alive, health_now, crate::shim::restart, CONFIRM_WITHIN)
+}
+
+/// apply с подставляемым мостом (тесты): `alive` - порт открыт, `health` -
+/// /healthz, `restart` - перезапуск, `within` - сколько ждать подтверждения.
+fn apply_with(
+    w: &crate::tasks::RulesWrite,
+    alive: impl Fn() -> bool,
+    health: impl Fn() -> Option<Value>,
+    restart: impl FnOnce() -> Result<(), String>,
+    within: Duration,
+) -> Result<Apply, String> {
+    let up = alive();
+    // Занятый мост может не ответить за полсекунды: второй запрос, а не
+    // перезапуск рабочего моста.
+    let now = if up { health().or_else(&health) } else { None };
+    match plan(w.old.as_deref(), &w.new, up, now.as_ref()) {
         Apply::Nothing => Ok(Apply::Nothing),
         Apply::Reload => {
             let want = digest(&w.new);
             let waited = wait_applied(
                 &want,
-                CONFIRM_WITHIN,
+                within,
                 CONFIRM_STEP,
-                health_now,
+                &health,
                 || std::fs::read_to_string(&w.path).ok().map(|t| digest(&t)),
-                crate::shim::port_alive,
+                &alive,
             );
             match waited {
                 Wait::Applied => tracing::info!("правила моста применены без перезапуска"),
@@ -188,9 +250,9 @@ pub fn apply(w: &crate::tasks::RulesWrite) -> Result<Apply, String> {
                 return Ok(Apply::Reload);
             }
             tracing::warn!("мост не подтвердил новые правила ({waited:?}) - перезапуск");
-            crate::shim::restart().map(|_| Apply::Restart)
+            restart().map(|_| Apply::Restart)
         }
-        Apply::Restart => crate::shim::restart().map(|_| Apply::Restart),
+        Apply::Restart => restart().map(|_| Apply::Restart),
     }
 }
 
@@ -198,6 +260,7 @@ pub fn apply(w: &crate::tasks::RulesWrite) -> Result<Apply, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::cell::{Cell, RefCell};
 
     fn rules(mode: &str, assignments: Value, domains: &[&str]) -> String {
         serde_json::to_string_pretty(&json!({
@@ -209,6 +272,11 @@ mod tests {
             "pool": "6e17180042b04364",
         }))
         .unwrap()
+    }
+
+    /// /healthz моста, который держит правила `text`.
+    fn holds(text: &str) -> Value {
+        json!({ "rules_digest": digest(text) })
     }
 
     /// Отпечаток совпадает с мостом (те же контрольные значения FNV-1a).
@@ -229,15 +297,15 @@ mod tests {
             json!({"claude.ai": 1, "anthropic.com": 1, "whatsapp.net": 0, "whatsapp.com": 0}),
             &["claude.ai", "whatsapp.com", "whatsapp.net"],
         );
-        assert_eq!(plan(Some(&before), &added, true, true), Apply::Reload);
-        assert_eq!(plan(Some(&added), &before, true, true), Apply::Reload, "убрали строку");
-        // Прокси группы программы сменился (прежний её не пускал).
+        assert_eq!(plan(Some(&before), &added, true, Some(&holds(&before))), Apply::Reload);
+        assert_eq!(plan(Some(&added), &before, true, Some(&holds(&added))), Apply::Reload, "убрали строку");
+        // Прокси группы программы сменился (в её окне настроек или прежний её не пускал).
         let moved = rules(
             "smart",
             json!({"claude.ai": 1, "anthropic.com": 1, "whatsapp.net": 2, "whatsapp.com": 2}),
             &["claude.ai", "whatsapp.com", "whatsapp.net"],
         );
-        assert_eq!(plan(Some(&added), &moved, true, true), Apply::Reload);
+        assert_eq!(plan(Some(&added), &moved, true, Some(&holds(&added))), Apply::Reload);
     }
 
     /// Старый мост не умеет перечитывать правила - перезапуск, как раньше.
@@ -246,25 +314,69 @@ mod tests {
     fn old_or_stopped_bridge_keeps_previous_behavior() {
         let before = rules("smart", json!({}), &[]);
         let after = rules("smart", json!({"whatsapp.net": 0}), &["whatsapp.net"]);
-        assert_eq!(plan(Some(&before), &after, true, false), Apply::Restart);
-        assert_eq!(plan(Some(&before), &after, false, true), Apply::Nothing);
-        assert_eq!(plan(Some(&before), &after, false, false), Apply::Nothing);
-        assert_eq!(plan(Some(&after), &after, true, true), Apply::Nothing);
-        assert_eq!(plan(None, &after, true, true), Apply::Restart, "прежний текст неизвестен");
-        assert_eq!(plan(Some("{oops"), &after, true, true), Apply::Restart);
+        let old_bridge = json!({"version": "1.18.2"});
+        assert_eq!(plan(Some(&before), &after, true, Some(&old_bridge)), Apply::Restart);
+        assert_eq!(plan(Some(&after), &after, true, Some(&old_bridge)), Apply::Nothing);
+        let no_file = json!({"rules_digest": null});
+        assert_eq!(plan(Some(&before), &after, true, Some(&no_file)), Apply::Restart, "мост без файла правил");
+        assert_eq!(plan(Some(&before), &after, false, None), Apply::Nothing);
+        assert_eq!(plan(Some(&before), &after, false, Some(&holds(&before))), Apply::Nothing);
+        assert_eq!(plan(Some(&after), &after, true, Some(&holds(&after))), Apply::Nothing);
+        assert_eq!(plan(None, &after, true, Some(&holds(&before))), Apply::Restart, "прежний текст неизвестен");
+        assert_eq!(plan(Some("{oops"), &after, true, Some(&holds("{oops"))), Apply::Restart);
     }
 
     /// Режим и прокси AI-сервисов меняются у всех соединений сразу.
     #[test]
     fn mode_and_ai_service_proxy_need_restart() {
         let base = rules("smart", json!({"claude.ai": 1, "anthropic.com": 1}), &[]);
-        assert_eq!(plan(Some(&base), &base.replace("smart", "all"), true, true), Apply::Restart);
+        let at = holds(&base);
+        assert_eq!(plan(Some(&base), &base.replace("smart", "all"), true, Some(&at)), Apply::Restart);
         let moved = rules("smart", json!({"claude.ai": 0, "anthropic.com": 0}), &[]);
-        assert_eq!(plan(Some(&base), &moved, true, true), Apply::Restart);
+        assert_eq!(plan(Some(&base), &moved, true, Some(&at)), Apply::Restart);
         let unpinned = rules("smart", json!({}), &[]);
-        assert_eq!(plan(Some(&base), &unpinned, true, true), Apply::Restart, "Claude ушёл с прокси №1");
+        assert_eq!(plan(Some(&base), &unpinned, true, Some(&at)), Apply::Restart, "Claude ушёл с прокси №1");
         let telegram = rules("smart", json!({"claude.ai": 1, "anthropic.com": 1, "telegram.org": 2}), &[]);
-        assert_eq!(plan(Some(&base), &telegram, true, true), Apply::Restart);
+        assert_eq!(plan(Some(&base), &telegram, true, Some(&at)), Apply::Restart);
+        // Даже если мост уже перечитал файл сам: открытые соединения - на прежнем прокси.
+        assert_eq!(plan(Some(&base), &moved, true, Some(&holds(&moved))), Apply::Restart);
+        assert_eq!(plan(Some(&base), &moved, true, None), Apply::Restart, "мост не ответил");
+    }
+
+    /// Новая версия программы добавила или убрала домен AI-сервиса без
+    /// закрепления: в smart старые прямые соединения жили бы рядом с новыми
+    /// через прокси - перезапуск. Домены WhatsApp - на ходу.
+    #[test]
+    fn ai_domain_list_change_needs_restart() {
+        let base = rules("smart", json!({}), &["claude.ai", "openai.com"]);
+        let at = holds(&base);
+        let added = rules("smart", json!({}), &["claude.ai", "new-ai.example", "openai.com"]);
+        assert_eq!(plan(Some(&base), &added, true, Some(&at)), Apply::Restart);
+        let removed = rules("smart", json!({}), &["claude.ai"]);
+        assert_eq!(plan(Some(&base), &removed, true, Some(&at)), Apply::Restart);
+        let store = rules("smart", json!({}), &["claude.ai", "openai.com", "wa.me", "whatsapp.com"]);
+        assert_eq!(plan(Some(&base), &store, true, Some(&at)), Apply::Reload);
+        assert!(service_domains(&serde_json::from_str(&store).unwrap()).into_iter().eq(["claude.ai", "openai.com"]));
+    }
+
+    /// Что держит мост, решает вместе с текстами: молчащий /healthz - не повод
+    /// перезапускать рабочий мост, а мост с другими правилами - не повод
+    /// верить разнице прежнего и нового текста.
+    #[test]
+    fn bridge_rules_digest_drives_the_decision() {
+        let a = rules("smart", json!({}), &["claude.ai"]);
+        let b = rules("smart", json!({"whatsapp.net": 0}), &["claude.ai", "whatsapp.net"]);
+        let c = rules("smart", json!({"whatsapp.net": 1}), &["claude.ai", "whatsapp.net"]);
+        // /healthz не ответил и со второго раза: ждать подтверждения.
+        assert_eq!(plan(Some(&a), &b, true, None), Apply::Reload);
+        assert_eq!(plan(Some(&b), &b, true, None), Apply::Nothing);
+        // Мост уже взял новый текст.
+        assert_eq!(plan(Some(&a), &b, true, Some(&holds(&b))), Apply::Nothing);
+        // Файл тот же, а мост держит другое (пропустил запись или отказался) - ждать.
+        assert_eq!(plan(Some(&b), &b, true, Some(&holds(&a))), Apply::Reload);
+        // Мост держит не прежний текст файла - перезапуск.
+        assert_eq!(plan(Some(&b), &c, true, Some(&holds(&a))), Apply::Restart);
+        assert_eq!(plan(Some(&b), &c, true, Some(&holds(&b))), Apply::Reload);
     }
 
     /// Отпечаток списка прокси совпадает с мостом и не зависит от паролей.
@@ -284,15 +396,7 @@ mod tests {
     fn proxy_list_change_needs_restart() {
         let base = rules("smart", json!({"claude.ai": 1}), &[]);
         let other = base.replace("6e17180042b04364", "6a2799f19196b2c4");
-        assert_eq!(plan(Some(&base), &other, true, true), Apply::Restart);
-    }
-
-    #[test]
-    fn hot_reload_is_detected_by_healthz_field() {
-        assert!(hot(Some(&json!({"rules_digest": "cbf29ce484222325"}))));
-        assert!(!hot(Some(&json!({"rules_digest": null}))), "мост без файла правил");
-        assert!(!hot(Some(&json!({"version": "1.18.2"}))), "старый мост");
-        assert!(!hot(None));
+        assert_eq!(plan(Some(&base), &other, true, Some(&holds(&base))), Apply::Restart);
     }
 
     fn waited(
@@ -324,5 +428,74 @@ mod tests {
         assert_eq!(waited(vec![None], "new", false, Duration::ZERO), Wait::Gone);
         assert!(!Wait::Applied.needs_restart() && !Wait::Superseded.needs_restart() && !Wait::Gone.needs_restart());
         assert!(Wait::Stuck.needs_restart() && Wait::Unsupported.needs_restart());
+    }
+
+    /// Записанные правила во временном файле (по нему ожидание видит, что
+    /// файл не переписан снова).
+    fn written(name: &str, old: &str, new: &str) -> crate::tasks::RulesWrite {
+        let dir = std::env::temp_dir().join(format!("clod-bridge-rules-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{name}.json"));
+        std::fs::write(&path, new).unwrap();
+        crate::tasks::RulesWrite { path, old: Some(old.to_string()), new: new.to_string() }
+    }
+
+    /// Подставной мост: ответы /healthz по очереди (кончились - молчит).
+    fn answers(list: Vec<Option<Value>>) -> impl Fn() -> Option<Value> {
+        let list = RefCell::new(list.into_iter());
+        move || list.borrow_mut().next().flatten()
+    }
+
+    /// apply целиком: решение, ожидание и перезапуск - на подставном мосте.
+    #[test]
+    fn apply_waits_confirms_or_restarts() {
+        let a = rules("smart", json!({}), &["claude.ai"]);
+        let b = rules("smart", json!({"whatsapp.net": 0}), &["claude.ai", "whatsapp.net"]);
+        let restarts = Cell::new(0);
+        let restart = || {
+            restarts.set(restarts.get() + 1);
+            Ok(())
+        };
+        let long = Duration::from_secs(5);
+
+        // Мост выключен (пауза): ничего, мост не запускаем.
+        let w = written("off", &a, &b);
+        assert_eq!(apply_with(&w, || false, answers(vec![]), restart, long), Ok(Apply::Nothing));
+        assert_eq!(restarts.get(), 0);
+
+        // Мост подтвердил новые правила - без перезапуска.
+        let w = written("ok", &a, &b);
+        let health = answers(vec![Some(holds(&a)), Some(holds(&a)), Some(holds(&b))]);
+        assert_eq!(apply_with(&w, || true, health, restart, long), Ok(Apply::Reload));
+        assert_eq!(restarts.get(), 0);
+
+        // Первый /healthz молчал, второй ответил: рабочий мост не перезапускаем.
+        let w = written("slow", &a, &b);
+        let health = answers(vec![None, Some(holds(&a)), Some(holds(&b))]);
+        assert_eq!(apply_with(&w, || true, health, restart, long), Ok(Apply::Reload));
+        assert_eq!(restarts.get(), 0);
+
+        // Не подтвердил за отведённое время (Stuck) - перезапуск.
+        let w = written("stuck", &a, &b);
+        let health = answers(vec![Some(holds(&a)), Some(holds(&a)), Some(holds(&a))]);
+        assert_eq!(apply_with(&w, || true, health, restart, Duration::ZERO), Ok(Apply::Restart));
+        assert_eq!(restarts.get(), 1);
+
+        // Ответил старый мост посреди ожидания (Unsupported) - перезапуск.
+        let w = written("old", &a, &b);
+        let health = answers(vec![None, None, Some(json!({"version": "1.18.2"}))]);
+        assert_eq!(apply_with(&w, || true, health, restart, long), Ok(Apply::Restart));
+        assert_eq!(restarts.get(), 2);
+
+        // Смена режима - перезапуск сразу, без ожидания.
+        let w = written("mode", &a, &a.replace("smart", "all"));
+        assert_eq!(apply_with(&w, || true, answers(vec![Some(holds(&a))]), restart, long), Ok(Apply::Restart));
+        assert_eq!(restarts.get(), 3);
+
+        // Ошибка перезапуска доходит до вызова.
+        let w = written("fail", &a, &a.replace("smart", "all"));
+        let failed = apply_with(&w, || true, answers(vec![Some(holds(&a))]), || Err("нет".to_string()), long);
+        assert_eq!(failed, Err("нет".to_string()));
+        let _ = std::fs::remove_dir_all(w.path.parent().unwrap());
     }
 }

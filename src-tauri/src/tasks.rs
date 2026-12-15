@@ -303,9 +303,16 @@ impl RulesWrite {
     }
 }
 
+/// Одна запись rules-файла за раз. Пишут его из разных потоков (добавление
+/// программы из магазина - в своём потоке): без замка две записи читали бы
+/// один и тот же прежний текст, и решение «хватит ли мосту перечитать файл»
+/// строилось бы не от того текста.
+static RULES_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// То же, что write_rules_file, но с прежним и новым текстом. Тот же текст
 /// не переписывается.
 pub fn write_rules() -> Result<RulesWrite, String> {
+    let _one = RULES_WRITE.lock().unwrap_or_else(|p| p.into_inner());
     let s = crate::settings::load();
     let json = rules_json(&s);
     let path = shim::install_dir()
@@ -320,13 +327,35 @@ pub fn write_rules() -> Result<RulesWrite, String> {
     if old.as_deref() == Some(text.as_str()) {
         return Ok(RulesWrite { path, old, new: text });
     }
-    // Атомарно (tmp + rename): мост перечитывает этот файл на ходу, а
-    // супервизор может перезапустить его в любой момент - полузаписанный JSON
-    // при старте означает отказ запуска (fail-fast), для старых - потерю правил.
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, &text).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).map_err(|e| format!("replace {}: {e}", path.display()))?;
+    replace_file(&path, &text)?;
     Ok(RulesWrite { path, old, new: text })
+}
+
+/// Атомарно (свой временный файл + rename): мост перечитывает файл на ходу, а
+/// супервизор может перезапустить его в любой момент - полузаписанный JSON
+/// при старте означает отказ запуска (fail-fast), для старых - потерю правил.
+/// Имя временного файла своё у каждой записи; замену повторяем несколько раз:
+/// мост читает файл раз в секунду, антивирус тоже может его держать.
+fn replace_file(path: &std::path::Path, text: &str) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}-{n}.tmp", std::process::id()));
+    std::fs::write(&tmp, text).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    let mut tries = 0;
+    loop {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(_) if tries < 4 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("replace {}: {e}", path.display()));
+            }
+        }
+    }
 }
 
 /// Содержимое rules-файла моста по настройкам.
@@ -1458,6 +1487,31 @@ mod route_mode_tests {
         assert_eq!(rules_json(&s)["pool"], "6a2799f19196b2c4");
         s.proxies.swap(0, 1);
         assert_ne!(rules_json(&s)["pool"], "6a2799f19196b2c4");
+    }
+
+    /// Записи из разных потоков не делят временный файл: каждая заменяет
+    /// файл целиком, без ошибок и без остатков рядом.
+    #[test]
+    fn parallel_rules_writes_do_not_share_temp_file() {
+        let dir = std::env::temp_dir().join(format!("clod-rules-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bridge-rules.json");
+        let texts: Vec<String> = (0..8).map(|i| format!("{{\"mode\":\"smart\",\"n\":{i}}}")).collect();
+        std::thread::scope(|s| {
+            for t in &texts {
+                let path = &path;
+                s.spawn(move || {
+                    for _ in 0..20 {
+                        replace_file(path, t).unwrap();
+                    }
+                });
+            }
+        });
+        assert!(texts.contains(&std::fs::read_to_string(&path).unwrap()));
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("bridge-rules.json")], "временные файлы убраны");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

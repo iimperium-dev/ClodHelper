@@ -20,7 +20,7 @@ export interface TrafficText {
 /**
  * Состояние приложения по живым соединениям. В «Приложениях» - «мост» (так называется
  * вещь, которую они настраивают), на «Обзоре» - «прокси» (так её называет человек).
- * known_direct (звонки и фото профилей WhatsApp) сюда не входит: «мимо» - только direct.
+ * known_direct (фото профилей WhatsApp для панелей Windows) сюда не входит: «мимо» - только direct.
  */
 export function trafficText(t: AppTraffic | undefined, word: "мост" | "прокси" = "мост"): TrafficText {
   if (!t?.running) return { tone: "muted", text: null };
