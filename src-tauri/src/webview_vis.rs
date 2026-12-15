@@ -37,6 +37,13 @@ fn mark(label: &str, parked: bool) -> bool {
     }
 }
 
+/// Окно закрыто насовсем (пересоздаётся после сбоя WebView2): забыть
+/// отметку, иначе новое окно с той же меткой считалось бы уже спрятанным.
+#[cfg(windows)]
+pub fn forget(label: &str) {
+    mark(label, false);
+}
+
 /// Спрятать только страницу (окно уже скрыто или свёрнуто).
 pub fn park(win: &WebviewWindow) {
     #[cfg(windows)]

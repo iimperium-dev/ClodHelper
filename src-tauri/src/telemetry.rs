@@ -945,6 +945,13 @@ pub fn report_app(msg: &str, place: &str) {
     spawn_crash("rust", msg, "", place, place.rsplit("::").next().unwrap_or(""));
 }
 
+/// Движок окон (WebView2) потерял процесс, окна перезагружаются или
+/// пересоздаются (webview_guard.rs). В тексте только вид и причина сбоя.
+#[cfg(target_os = "windows")]
+pub fn report_webview(msg: &str, place: &str) {
+    spawn_crash("ui", msg, "", place, place);
+}
+
 /// Ошибка установки обновления.
 pub fn report_update(msg: &str) {
     spawn_crash("update", msg, "", "updater::install", "install");
