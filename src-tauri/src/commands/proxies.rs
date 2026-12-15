@@ -1344,20 +1344,19 @@ pub fn proxy_alert_mute(url: String, mute: bool) -> Result<Vec<String>, String> 
     Ok(settings::muted_alert_urls(&s))
 }
 
-/// Назначения «сервис → прокси из пула»: сохранить, переписать rules,
-/// перезапустить мост (rules читаются при старте).
+/// Назначения «сервис - прокси из пула»: сохранить и применить правила.
+/// Прокси программы из магазина (WhatsApp) мост берёт на ходу, открытые
+/// соединения не рвутся; прокси Claude, ChatGPT и Telegram - перезапуском
+/// (их IP не должен двоиться). На паузе мост не запускаем. Ответ - как
+/// применили: окно пишет «мост перезапущен» только при перезапуске.
 #[tauri::command]
 pub async fn proxy_assignments_set(
     assignments: std::collections::HashMap<String, usize>,
-) -> Result<(), String> {
+) -> Result<crate::bridge_rules::Apply, String> {
     settings::set_proxy_assignments(assignments)?;
-    tokio::task::spawn_blocking(|| -> Result<(), String> {
-        crate::tasks::write_rules_file()?;
-        shim::restart()
-    })
-    .await
-    .map_err(|e| format!("Внутренняя ошибка: {e}"))??;
-    Ok(())
+    tokio::task::spawn_blocking(crate::bridge_rules::refresh)
+        .await
+        .map_err(|e| format!("Внутренняя ошибка: {e}"))?
 }
 
 /// Проверка всего пула параллельно: TCP-пинг и маленький запрос через

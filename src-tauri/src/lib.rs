@@ -3,6 +3,7 @@ mod apps;
 mod auto_update;
 mod autostart;
 mod bridge_file;
+mod bridge_rules;
 mod bridge_pause;
 mod claude_desktop;
 mod claude_policy;

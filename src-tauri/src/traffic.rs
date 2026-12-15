@@ -23,6 +23,11 @@ pub struct AppTraffic {
     pub via_bridge: u32,
     /// Соединений наружу мимо моста.
     pub direct: u32,
+    /// Известные прямые соединения, которые статус строки не портят:
+    /// WhatsApp сам (не окно чата) раз в час качает с сетей Meta фото
+    /// профилей для панелей Windows («Поделиться», список на панели задач).
+    /// Звонки идут по UDP, таблица TCP их не видит.
+    pub known_direct: u32,
     /// Браузер: включённое расширение, перехватившее прокси (FoxyProxy…).
     pub proxy_extension: Option<crate::browser_ext::ProxyExtension>,
     /// Telegram: адрес чужого локального прокси, через который он ходит
@@ -67,11 +72,33 @@ fn traffic_names(p: &AppProfile) -> Vec<String> {
     }
 }
 
+/// Пометка процесса движка Edge, переименованного в хозяина:
+/// «WhatsApp.Root (WebView2)». Под `matches` такое имя - тот же хозяин
+/// (префикс и пробел), а `is_engine` отличает окно чата от самой программы.
+const ENGINE_SUFFIX: &str = " (WebView2)";
+
+fn is_engine(command: &str) -> bool {
+    command.ends_with(ENGINE_SUFFIX)
+}
+
+/// Имя движка для хозяина: из «WhatsApp.Root.exe» - «WhatsApp.Root (WebView2)».
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn engine_label(host: &str) -> String {
+    if is_engine(host) {
+        return host.to_string();
+    }
+    let stem = match host.len().checked_sub(4) {
+        Some(i) if host.is_char_boundary(i) && host[i..].eq_ignore_ascii_case(".exe") => &host[..i],
+        _ => host,
+    };
+    format!("{stem}{ENGINE_SUFFIX}")
+}
+
 /// Процессы движка Edge (msedgewebview2.exe) общие для всех программ:
 /// соединение принадлежит той, чей процесс - их предок (WhatsApp.Root.exe →
 /// msedgewebview2.exe → сетевой процесс). Таким процессам - имя хозяина из
-/// `hosts`, если он найден не дальше 4 предков. Чужие окна движка остаются
-/// как были.
+/// `hosts` с пометкой движка (`engine_label`), если он найден не дальше 4
+/// предков. Чужие окна движка остаются как были.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn relabel_webview(
     names: &mut std::collections::HashMap<u32, String>,
@@ -95,8 +122,8 @@ fn relabel_webview(
             }
             let Some(name) = names.get(&parent) else { break };
             if matches(name, hosts) {
-                let host = name.clone();
-                names.insert(pid, host);
+                let label = engine_label(name);
+                names.insert(pid, label);
                 break;
             }
             cur = parent;
@@ -181,6 +208,79 @@ fn is_telegram_dc(remote: &str) -> bool {
         || in_net([185, 76, 151, 0], 24)
 }
 
+/// Сети Meta (AS32934): сводные анонсы по RIPEstat на 12.2026 и выданные
+/// Facebook блоки ARIN (129.134.0.0/16, 157.240.0.0/16). 31.13.0.0/16 целиком
+/// не берём: у Meta в нём только 31.13.24.0/21 и 31.13.64.0/18. Анонсы /24 в
+/// 57.141.0.0-57.141.24.255 не взяты: по всей видимости, оттуда ходят роботы
+/// Meta, серверов для программ там нет, на счёт они не влияют. Для WhatsApp
+/// «мимо моста» - только они: напрямую к службам Microsoft (substrate.office.com,
+/// xboxservices, Azure) ходят и сам WhatsApp, и движок Edge, это не переписка.
+const META_NETS: &[(std::net::IpAddr, u8)] = &[
+    v4(31, 13, 24, 0, 21),
+    v4(31, 13, 64, 0, 18),
+    v4(45, 64, 40, 0, 22),
+    v4(57, 144, 0, 0, 14),
+    v4(66, 220, 144, 0, 20),
+    v4(69, 63, 176, 0, 20),
+    v4(69, 171, 224, 0, 19),
+    v4(74, 119, 76, 0, 22),
+    v4(102, 132, 96, 0, 20),
+    v4(103, 4, 96, 0, 22),
+    v4(129, 134, 0, 0, 16),
+    v4(157, 240, 0, 0, 16),
+    v4(163, 70, 128, 0, 17),
+    v4(163, 77, 132, 0, 23),
+    v4(163, 77, 136, 0, 23),
+    v4(163, 77, 160, 0, 20),
+    v4(173, 252, 64, 0, 18),
+    v4(179, 60, 192, 0, 22),
+    v4(185, 60, 216, 0, 22),
+    v4(185, 89, 216, 0, 22),
+    v4(204, 15, 20, 0, 22),
+    v6([0x2a03, 0x2880, 0, 0, 0, 0, 0, 0], 32),
+    v6([0x2620, 0, 0x1c00, 0, 0, 0, 0, 0], 40),
+];
+
+const fn v4(a: u8, b: u8, c: u8, d: u8, bits: u8) -> (std::net::IpAddr, u8) {
+    (std::net::IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d)), bits)
+}
+
+const fn v6(s: [u16; 8], bits: u8) -> (std::net::IpAddr, u8) {
+    let ip = std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]);
+    (std::net::IpAddr::V6(ip), bits)
+}
+
+/// Адрес из «1.2.3.4:443» или «[2a03::1]:443» (зона «%24» отбрасывается).
+fn remote_ip(remote: &str) -> Option<std::net::IpAddr> {
+    let host = match remote.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => remote.rsplit_once(':').map(|(h, _)| h).unwrap_or(remote),
+    };
+    host.split('%').next().unwrap_or(host).parse().ok()
+}
+
+fn in_net(ip: std::net::IpAddr, (net, bits): (std::net::IpAddr, u8)) -> bool {
+    use std::net::IpAddr::{V4, V6};
+    let shift = |width: u32| width.saturating_sub(u32::from(bits));
+    match (ip, net) {
+        (V4(ip), V4(net)) => {
+            let mask = u32::MAX.checked_shl(shift(32)).unwrap_or(0);
+            u32::from(ip) & mask == u32::from(net) & mask
+        }
+        (V6(ip), V6(net)) => {
+            let mask = u128::MAX.checked_shl(shift(128)).unwrap_or(0);
+            u128::from(ip) & mask == u128::from(net) & mask
+        }
+        // «::ffff:157.240.1.1» - тот же IPv4.
+        (V6(ip), V4(_)) => ip.to_ipv4_mapped().is_some_and(|v4| in_net(V4(v4), (net, bits))),
+        (V4(_), V6(_)) => false,
+    }
+}
+
+fn is_meta(remote: &str) -> bool {
+    remote_ip(remote).is_some_and(|ip| META_NETS.iter().any(|&net| in_net(ip, net)))
+}
+
 /// Публичные DNS-резолверы (DNS-over-HTTPS / DNS-over-TLS). Движок Chromium
 /// в Electron-приложениях (ChatGPT, VS Code…) ходит к ним напрямую, мимо
 /// --proxy-server, - это поиск адресов, а не трафик к сервису: ни запросы,
@@ -210,21 +310,16 @@ fn is_loopback(remote: &str) -> bool {
 /// подключается по SSH к соседнему компьютеру. Считать их «мимо моста»
 /// было ложной тревогой.
 fn is_lan(remote: &str) -> bool {
-    let host = match remote.strip_prefix('[') {
-        Some(v6) => v6.split(']').next().unwrap_or(""),
-        None => remote.rsplit_once(':').map(|(h, _)| h).unwrap_or(remote),
-    };
-    let host = host.split('%').next().unwrap_or(host);
-    match host.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(ip)) => ip.is_private() || ip.is_link_local() || ip.is_loopback(),
-        Ok(std::net::IpAddr::V6(ip)) => {
+    match remote_ip(remote) {
+        Some(std::net::IpAddr::V4(ip)) => ip.is_private() || ip.is_link_local() || ip.is_loopback(),
+        Some(std::net::IpAddr::V6(ip)) => {
             let first = ip.segments()[0];
             ip.is_loopback()
                 || (first & 0xffc0) == 0xfe80 // fe80::/10 - адрес в пределах сети
                 || (first & 0xfe00) == 0xfc00 // fc00::/7 - частная сеть
                 || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_private() || v4.is_link_local())
         }
-        Err(_) => false,
+        None => false,
     }
 }
 
@@ -244,6 +339,7 @@ fn summarize(
                 ..Default::default()
             };
             let telegram = p.id == "telegram";
+            let whatsapp = p.app_id.as_deref().and_then(crate::store_apps::group_for) == Some("whatsapp");
             for (cmd, remote) in conns {
                 if !matches(cmd, &names) {
                     continue;
@@ -254,11 +350,33 @@ fn summarize(
                     // К localhost Telegram ходит только к прокси: чужой
                     // локальный прокси - «открыт, без соединений» было неправдой.
                     t.other_proxy.get_or_insert_with(|| remote.clone());
-                } else if !is_loopback(remote)
-                    && !is_lan(remote)
-                    && !is_dns_resolver(remote)
-                    && (!telegram || is_telegram_dc(remote))
-                {
+                } else if is_loopback(remote) || is_lan(remote) || is_dns_resolver(remote) {
+                    // Свой компьютер, домашняя сеть, поиск адресов - не утечка.
+                } else if telegram {
+                    if is_telegram_dc(remote) {
+                        t.direct += 1;
+                    }
+                } else if whatsapp {
+                    // Окно чата (движок Edge) идёт в мост по настройке Windows:
+                    // его прямое соединение к Meta - утечка. Сам WhatsApp к
+                    // Meta напрямую - фото профилей для панелей Windows: их
+                    // качает WinINet, а он не читает HTTPS_PROXY. Это ожидаемо.
+                    //
+                    // Ограничение: если в окружении WhatsApp нет переменных
+                    // прокси (выключены, их стёр VPN, WhatsApp запущен раньше),
+                    // его встроенная загрузка (.NET: превью ссылок, журналы)
+                    // тоже идёт напрямую. Её соединения к Meta попадут сюда,
+                    // к чужим сайтам - не в счёт. Различать по переменным -
+                    // решение владельца: строка тогда предупреждала бы раз в
+                    // час из-за фото профилей, а «Перезапустить» это не лечит.
+                    if is_meta(remote) {
+                        if is_engine(cmd) {
+                            t.direct += 1;
+                        } else {
+                            t.known_direct += 1;
+                        }
+                    }
+                } else {
                     t.direct += 1;
                 }
             }
@@ -588,8 +706,9 @@ mod tests {
         ]);
         let parents: HashMap<u32, u32> = HashMap::from([(11, 10), (12, 11), (21, 20), (10, 1), (30, 30)]);
         relabel_webview(&mut names, &parents, &traffic_names(&wa));
-        assert_eq!(names[&11], "WhatsApp.Root.exe");
-        assert_eq!(names[&12], "WhatsApp.Root.exe");
+        assert_eq!(names[&10], "WhatsApp.Root.exe");
+        assert_eq!(names[&11], "WhatsApp.Root (WebView2)");
+        assert_eq!(names[&12], "WhatsApp.Root (WebView2)");
         assert_eq!(names[&21], "msedgewebview2.exe", "окно чужой программы");
         assert_eq!(names[&30], "msedgewebview2.exe");
 
@@ -606,5 +725,84 @@ mod tests {
         let mut same = HashMap::from([(11, "msedgewebview2.exe".to_string())]);
         relabel_webview(&mut same, &HashMap::from([(11, 10)]), &[]);
         assert_eq!(same[&11], "msedgewebview2.exe");
+    }
+
+    fn whatsapp() -> AppProfile {
+        let mut wa = profile("custom-2", None);
+        wa.kind = LaunchKind::Msix;
+        wa.builtin = false;
+        wa.app_id = Some("5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App".into());
+        wa.process_names = vec!["WhatsApp.Root.exe".into()];
+        wa
+    }
+
+    #[test]
+    fn meta_networks() {
+        // CDN WhatsApp (media-fra3-1), прямые попытки за фото профилей.
+        assert!(is_meta("57.144.249.32:443"));
+        assert!(is_meta("157.240.0.60:443"));
+        assert!(is_meta("31.13.72.52:443"));
+        assert!(is_meta("31.13.24.1:5222"));
+        assert!(is_meta("163.70.128.60:443"));
+        assert!(is_meta("[2a03:2880:f20c:e3:face:b00c:0:167]:443"));
+        assert!(is_meta("[2620:0:1c00::1]:443"));
+        assert!(is_meta("[::ffff:157.240.1.1]:443"));
+        // 31.13.0.0/16 у Meta не весь; службы Microsoft - не Meta.
+        assert!(!is_meta("31.13.1.1:443"));
+        assert!(!is_meta("31.13.128.1:443"));
+        assert!(!is_meta("52.96.88.2:443"), "substrate.office.com");
+        assert!(!is_meta("20.190.160.1:443"), "Azure");
+        assert!(!is_meta("[2603:1026::1]:443"));
+        assert!(!is_meta("[2a03:2881::1]:443"));
+        assert!(!is_meta("not-an-ip:443"));
+        assert_eq!(engine_label("WhatsApp.Root.EXE"), "WhatsApp.Root (WebView2)");
+        assert_eq!(engine_label("WhatsApp.Root (WebView2)"), "WhatsApp.Root (WebView2)");
+        assert_eq!(engine_label("WhatsApp"), "WhatsApp (WebView2)");
+    }
+
+    /// WhatsApp: «мимо моста» - только окно чата (движок Edge) напрямую к
+    /// Meta. Сам WhatsApp к Meta напрямую - звонки и фото профилей, они в
+    /// known_direct. Службы Microsoft - вовсе не в счёт.
+    #[test]
+    fn whatsapp_counts_only_meta_from_the_engine() {
+        use std::collections::HashMap;
+        let wa = whatsapp();
+        let mut names: HashMap<u32, String> = HashMap::from([
+            (10, "WhatsApp.Root.exe".to_string()),
+            (11, "msedgewebview2.exe".to_string()),
+            (12, "msedgewebview2.exe".to_string()),
+        ]);
+        relabel_webview(&mut names, &HashMap::from([(11, 10), (12, 11)]), &traffic_names(&wa));
+        let conn = |pid: u32, remote: &str| (names[&pid].clone(), remote.to_string());
+        let running: Vec<String> = names.values().cloned().collect();
+
+        // Окно чата в мосту, сам WhatsApp за фото профилей - напрямую.
+        let conns = vec![
+            conn(12, "127.0.0.1:8889"),
+            conn(12, "127.0.0.1:8889"),
+            conn(10, "57.144.249.32:443"),
+            conn(10, "157.240.0.60:443"),
+            // Службы Microsoft от обоих - не в счёт.
+            conn(10, "52.96.88.2:443"),
+            conn(11, "20.190.160.1:443"),
+            conn(12, "[2603:1026::1]:443"),
+        ];
+        let t = summarize(std::slice::from_ref(&wa), &running, &conns);
+        assert_eq!((t[0].running, t[0].via_bridge, t[0].direct, t[0].known_direct), (true, 2, 0, 2));
+
+        // Окно чата напрямую к Meta - утечка, и по IPv6 тоже.
+        let conns = vec![
+            conn(12, "127.0.0.1:8889"),
+            conn(12, "157.240.0.60:443"),
+            conn(11, "[2a03:2880:f20c:e3:face:b00c:0:167]:443"),
+            conn(10, "[2a03:2880:f20c:e3:face:b00c:0:167]:443"),
+        ];
+        let t = summarize(std::slice::from_ref(&wa), &running, &conns);
+        assert_eq!((t[0].via_bridge, t[0].direct, t[0].known_direct), (1, 2, 1));
+
+        // Другие программы считают по-прежнему: прямое к Microsoft - мимо моста.
+        let other = profile("custom-1", Some(r"C:\Apps\Other.exe"));
+        let t = summarize(&[other], &["Other.exe".to_string()], &[("Other.exe".into(), "52.96.88.2:443".into())]);
+        assert_eq!((t[0].direct, t[0].known_direct), (1, 0));
     }
 }

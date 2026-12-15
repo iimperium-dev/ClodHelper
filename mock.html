@@ -189,7 +189,9 @@
   (custom-2): ждёт разрешения и открыт напрямую / настроен и идёт через мост / настроен, но открыт до
   настройки («Открыт до настройки - идёт мимо моста» и «Перезапустить» с вопросом) / настроен и закрыт /
   чужая настройка / переменная движка Windows / первый прокси не пускает WhatsApp (403
-  PROXY_TARGET_FORBIDDEN): «Выбрать другой» открывает настройки.
+  PROXY_TARGET_FORBIDDEN): «Выбрать другой» открывает настройки. ?wa=known - через мост, а сам WhatsApp
+  ходит к Meta напрямую (known_direct 2: фото профилей для панелей Windows) - строка всё равно зелёная;
+  ?wa=leak - окно чата частично напрямую (direct 1): «Открыт до настройки - идёт мимо моста» и «Перезапустить».
   ?storeforbidden - так же не пускает первый прокси у WhatsApp, добавленного поиском. ?storefail - отказ в
   окне прав («Разрешение не дано»); ?storeconflict - у WhatsApp, добавляемого поиском, чужая настройка;
   ?storehold - окно прав ждёт window.__storeRelease(). window.__storeApplied - вызовы apps_store_route_apply,
@@ -594,10 +596,13 @@
   // ?pin2 - Claude закреплён за вторым прокси (с ?cause=... - причина на шаге прокси «Проверки по шагам»).
   if (params.has("pin2")) R.proxy_assignments_get = { anthropic: 1 };
   // ?wa=... - соединения WhatsApp: открыт напрямую (до настройки, чужая настройка), через мост, закрыт.
+  // known_direct - сам WhatsApp к сетям Meta (фото профилей для панелей Windows): строку не портит.
   if (waMode) {
-    const t = { id: "custom-2", running: waMode !== "closed", via_bridge: 0, direct: 0, proxy_extension: null };
-    if (waMode === "ask" || waMode === "direct" || waMode === "conflict" || waMode === "envconflict") t.direct = 7;
+    const t = { id: "custom-2", running: waMode !== "closed", via_bridge: 0, direct: 0, known_direct: 0, proxy_extension: null };
+    if (waMode === "ask" || waMode === "direct" || waMode === "conflict" || waMode === "envconflict") Object.assign(t, { direct: 7, known_direct: 1 });
     if (waMode === "ready") t.via_bridge = 5;
+    if (waMode === "known") Object.assign(t, { via_bridge: 5, known_direct: 2 });
+    if (waMode === "leak") Object.assign(t, { via_bridge: 4, direct: 1 });
     R.apps_traffic.push(t);
   }
   // ?auto - Claude ни за чем не закреплён: идёт через основной («Авто»).
@@ -1241,7 +1246,14 @@
         if (a) { a.proxy = args.proxy; if (args.fullProxy !== null) a.full_proxy = args.fullProxy; }
         return structuredClone(shownApps(R.apps_list));
       }
-      if (cmd === "proxy_assignments_set") { await new Promise((r) => setTimeout(r, 500)); R.proxy_assignments_get = args.assignments; return null; }
+      // Как bridge_rules: прокси программы из магазина мост берёт на ходу, сервисов - перезапуском.
+      if (cmd === "proxy_assignments_set") {
+        await new Promise((r) => setTimeout(r, 500));
+        const before = R.proxy_assignments_get, after = args.assignments;
+        const moved = [...new Set([...Object.keys(before), ...Object.keys(after)])].filter((g) => before[g] !== after[g]);
+        R.proxy_assignments_get = after;
+        return moved.every((g) => g === "whatsapp") ? "reload" : "restart";
+      }
       // ?claudedirect - Claude Desktop открыт без прокси: «Открыть» отвечает предложением
       // перезапуска (тот же текст, что claude_desktop::RESTART_OFFER); ?relaunchfail - перезапуск
       // не вышел. window.__launched / __relaunched - что запускалось.

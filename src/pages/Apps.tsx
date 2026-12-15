@@ -540,18 +540,24 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
     const idle = "Настроен · откроется через мост";
     if (!running) return { status: { tone: "muted", text: idle }, action: null, menu };
     const restart: RowAction = { label: "Перезапустить", run: () => askRestart(app.id) };
-    // Открыт до настройки: всё идёт напрямую.
-    if (t && t.via_bridge === 0 && t.direct > 0) {
+    // Окно чата напрямую к сетям Meta - утечка. Движку адрес прокси задан при
+    // запуске, значит окно открыто до настройки. Сам WhatsApp ходит в мост
+    // своими соединениями (переменные прокси), поэтому смотрим только direct:
+    // иначе текст скакал бы между «Открыт до настройки» и «Частично мимо».
+    if (t && t.direct > 0) {
       return { status: { tone: "warn", text: "Открыт до настройки - идёт мимо моста", wrap: true }, action: restart, menu };
     }
     if (t && t.via_bridge > 0) {
+      // known_direct (сам WhatsApp: фото профилей для панелей Windows)
+      // строку не портит.
+      const tt = trafficText(t);
       return {
         status: {
-          tone: "ok",
-          text: trafficText(t).text ?? "Через мост",
+          tone: tt.tone,
+          text: tt.text ?? "Через мост",
           note: s.calls_direct ? "Звонки могут идти напрямую" : undefined,
         },
-        action: null,
+        action: tt.tone === "warn" ? restart : null,
         menu,
       };
     }

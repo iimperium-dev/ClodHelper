@@ -95,9 +95,17 @@ fn backup_into(dir: &std::path::Path, s: &settings::Settings, now: u64) -> Resul
     Ok(path)
 }
 
+/// Новый список прокси моста (пул и резервы) - перерегистрация задачи и
+/// перезапуск. Остальное (закрепления, режим, программы из магазина) - через
+/// решение bridge_rules: прокси WhatsApp мост берёт на ходу, прокси Claude -
+/// перезапуском.
+fn import_needs_new_pool(before: &settings::Settings, after: &settings::Settings) -> bool {
+    settings::bridge_upstreams(before) != settings::bridge_upstreams(after)
+}
+
 /// Загрузить файл: «merge» добавляет новое, «replace» заменяет текущие
-/// (с резервной копией). Мост перечитывает сайты сам, а при новых прокси
-/// или закреплениях перезапускается с новым списком.
+/// (с резервной копией). Мост перечитывает сайты и правила сам, при новом
+/// списке прокси перезапускается с ним.
 #[tauri::command]
 pub async fn settings_import(path: String, mode: Mode) -> Result<ImportResult, String> {
     let (result, pool_changed, primary) = tokio::task::spawn_blocking(move || {
@@ -111,11 +119,11 @@ pub async fn settings_import(path: String, mode: Mode) -> Result<ImportResult, S
             if mode == Mode::Replace {
                 backup = Some(backup_settings(s)?);
             }
-            before = Some((settings::bridge_upstreams(s), s.proxy_assignments.clone()));
+            before = Some(s.clone());
             result = Some(transfer::apply(s, &data, mode, &exists)?);
             Ok(())
         })?;
-        let pool_changed = before != Some((settings::bridge_upstreams(&saved), saved.proxy_assignments.clone()));
+        let pool_changed = before.is_none_or(|b| import_needs_new_pool(&b, &saved));
         let mut result = result.unwrap_or_default();
         result.backup_path = backup.map(|p| p.to_string_lossy().into_owned());
         Ok::<_, String>((result, pool_changed, saved.proxy_url.clone()))
@@ -123,20 +131,32 @@ pub async fn settings_import(path: String, mode: Mode) -> Result<ImportResult, S
     .await
     .map_err(|e| format!("Внутренняя ошибка: {e}"))??;
 
-    // Мост: сайты и «не трогать» - файлом на лету; прокси и закрепления -
-    // перерегистрация задачи и перезапуск, как при правке на странице «Прокси».
-    let files = tokio::task::spawn_blocking(|| crate::tasks::write_sites_file().and(crate::tasks::write_rules_file()))
+    // Мост: сайты и «не трогать» - файлом на лету. Новый список прокси -
+    // правила, перерегистрация задачи и перезапуск, как при правке на
+    // странице «Прокси». Иначе правила - через bridge_rules:
+    // смена прокси WhatsApp не рвёт ответы Claude и звонки.
+    let sites = tokio::task::spawn_blocking(crate::tasks::write_sites_file)
         .await
         .map_err(|e| format!("Внутренняя ошибка: {e}"))?;
-    if let Err(e) = files {
-        tracing::warn!("перенос настроек: файлы моста: {e}");
+    if let Err(e) = sites {
+        tracing::warn!("перенос настроек: файл сайтов: {e}");
     }
-    if pool_changed {
-        if let Some(primary) = primary {
+    match primary.filter(|_| pool_changed) {
+        Some(primary) => {
+            // Правила - до перерегистрации: она не фатальна, а перезапуск
+            // должен взять уже новые правила.
+            match tokio::task::spawn_blocking(crate::tasks::write_rules_file).await {
+                Ok(Ok(_)) => {}
+                other => tracing::warn!("перенос настроек: файл правил: {other:?}"),
+            }
             if let Err(e) = super::restart_with_pool(primary).await {
                 tracing::warn!("перенос настроек: перезапуск моста: {e}");
             }
         }
+        None => match tokio::task::spawn_blocking(crate::bridge_rules::refresh).await {
+            Ok(Ok(how)) => tracing::info!("перенос настроек: правила моста - {how:?}"),
+            other => tracing::warn!("перенос настроек: правила моста: {other:?}"),
+        },
     }
     std::thread::spawn(|| {
         // Мост перечитывает сайты раз в 2 с - системный PAC после этого.
@@ -151,6 +171,30 @@ pub async fn settings_import(path: String, mode: Mode) -> Result<ImportResult, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Перезапуск с новым списком - только если список прокси моста другой.
+    /// Смена прокси WhatsApp или Claude при том же списке идёт через
+    /// bridge_rules::refresh: WhatsApp - на ходу, Claude - перезапуском.
+    #[test]
+    fn import_restarts_with_new_pool_only_for_new_proxy_list() {
+        let base = settings::Settings {
+            proxies: vec!["http://u:p@1.1.1.1:80".into(), "http://u:p@2.2.2.2:80".into()],
+            proxy_assignments: [("anthropic".to_string(), 0)].into(),
+            ..Default::default()
+        };
+        let mut wa = base.clone();
+        wa.proxy_assignments.insert("whatsapp".into(), 1);
+        assert!(!import_needs_new_pool(&base, &wa), "прокси WhatsApp - без нового списка");
+        let mut claude = base.clone();
+        claude.proxy_assignments.insert("anthropic".into(), 1);
+        assert!(!import_needs_new_pool(&base, &claude));
+        let mut more = base.clone();
+        more.proxies.push("http://u:p@3.3.3.3:80".into());
+        assert!(import_needs_new_pool(&base, &more));
+        let mut backup = base.clone();
+        backup.proxy_backups.insert(base.proxies[0].clone(), vec!["http://u:p@4.4.4.4:80".into()]);
+        assert!(import_needs_new_pool(&base, &backup), "новый резерв - тоже новый список");
+    }
 
     #[test]
     fn replace_backup_lands_in_folder_and_path_is_reported() {

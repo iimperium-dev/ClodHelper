@@ -340,10 +340,14 @@ export async function proxyAssignmentsGet(): Promise<Record<string, number>> {
   return invoke<Record<string, number>>("proxy_assignments_get");
 }
 
+/** Как мост взял новые правила: перечитал сам (открытые соединения живы),
+    перезапустился или не работает (правила возьмёт его запуск). */
+export type BridgeApply = "nothing" | "reload" | "restart";
+
 export async function proxyAssignmentsSet(
   assignments: Record<string, number>,
-): Promise<void> {
-  return invoke<void>("proxy_assignments_set", { assignments });
+): Promise<BridgeApply> {
+  return invoke<BridgeApply>("proxy_assignments_set", { assignments });
 }
 
 // ─── Сайты через прокси ──────────────────────────────────────────

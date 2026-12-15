@@ -12,8 +12,9 @@ import { expect, test, type Page } from "@playwright/test";
   спокойная причина. На Mac WhatsApp - честная тихая строка.
 
   Стенд: ?platform=win - поиск находит WhatsApp, Калькулятор, Камеру,
-  Блокнот и Slack; ?wa=ask|ready|direct|closed|conflict|envconflict|forbidden -
-  WhatsApp уже в списке (custom-2); ?storefail - отказ в окне прав;
+  Блокнот и Slack; ?wa=ask|ready|direct|closed|conflict|envconflict|forbidden|known|leak -
+  WhatsApp уже в списке (custom-2); known - сам WhatsApp ходит к Meta напрямую
+  (фото профилей для панелей Windows), строка зелёная; leak - окно чата частично напрямую; ?storefail - отказ в окне прав;
   ?storeconflict - чужая настройка у WhatsApp из поиска; ?storehold - окно
   прав ждёт window.__storeRelease(); ?storeforbidden - первый прокси не
   пускает WhatsApp, добавленный поиском; ?waorphan[=nobridge] - настройка
@@ -29,6 +30,7 @@ type W = Window & {
 };
 
 const WA = "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App";
+const READY_NOTE = "Сообщения, фото и голосовые идут через прокси. Звонки могут идти напрямую.";
 
 async function open(page: Page, query: string, size = { width: 700, height: 580 }) {
   const errors: string[] = [];
@@ -223,13 +225,26 @@ test("прокси не пускает WhatsApp (403): без «Авто», по
   await expect(d.getByText("Весь трафик через прокси")).toHaveCount(0);
   await d.getByRole("radio").filter({ hasText: "Прокси 2" }).click();
   await d.getByRole("button", { name: "Сохранить" }).click();
-  await expect(d.getByText("Сохранено - мост перезапущен")).toBeVisible();
+  // Прокси WhatsApp мост берёт на ходу: ответы Claude и звонки не рвутся.
+  await expect(d.getByText("Сохранено", { exact: true })).toBeVisible();
+  await expect(d.getByText("мост перезапущен")).toHaveCount(0);
   expect(await read<string[]>(page, "__storeProbed")).toEqual(["custom-2"]);
   await expect(d.getByTestId("store-forbidden")).toHaveCount(0);
-  await expect(d.getByText("Сообщения через прокси. Звонки могут идти напрямую")).toBeVisible();
+  await expect(d.getByText(READY_NOTE)).toBeVisible();
   await d.getByRole("button", { name: "Закрыть" }).first().click();
   await expect(row(page)).not.toContainText("не пускает");
   await expect(row(page).getByRole("button", { name: "Выбрать другой" })).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("смена прокси сервиса (Telegram) - «мост перезапущен», только когда мост перезапустился", async ({ page }) => {
+  const errors = await open(page, "platform=win&wa=ready");
+  await page.getByText("Telegram", { exact: true }).first().hover();
+  await page.getByRole("button", { name: "Настройки - Telegram" }).click();
+  const d = page.getByRole("dialog");
+  await d.getByRole("radio").filter({ hasText: "Прокси 2" }).click();
+  await d.getByRole("button", { name: "Сохранить" }).click();
+  await expect(d.getByText("Сохранено - мост перезапущен")).toBeVisible();
   expect(errors).toEqual([]);
 });
 
@@ -259,6 +274,48 @@ test("WhatsApp закрыт: тихо «Настроен · откроется �
   await expect(row(page)).toContainText("Настроен · откроется через мост");
   await expect(row(page).getByTestId("row-note")).toHaveCount(0);
   expect(errors).toEqual([]);
+});
+
+test("сам WhatsApp к Meta напрямую (фото профилей для панелей Windows): строка зелёная, без «мимо моста»", async ({ page }) => {
+  const errors = await open(page, "platform=win&wa=known");
+  await expect(row(page)).toContainText("Через мост · 5 соединений");
+  await expect(row(page)).not.toContainText("мимо");
+  await expect(row(page).locator(".text-vb-warn")).toHaveCount(0);
+  await expect(row(page).getByTestId("row-note")).toHaveText("Звонки могут идти напрямую");
+  await expect(row(page).getByRole("button", { name: "Перезапустить" })).toHaveCount(0);
+  const d = await settings(page);
+  await expect(d.getByText(READY_NOTE)).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test("окно чата WhatsApp частично напрямую: «Открыт до настройки», как и без единого соединения через мост", async ({ page }) => {
+  const errors = await open(page, "platform=win&wa=leak");
+  await expect(row(page)).toContainText("Открыт до настройки - идёт мимо моста");
+  await expect(row(page)).not.toContainText("Частично");
+  await expect(row(page).locator(".text-vb-warn").first()).toBeVisible();
+  await row(page).getByRole("button", { name: "Перезапустить" }).click();
+  await expect(row(page)).toContainText("Перезапустить WhatsApp?");
+  expect(await read<string[]>(page, "__relaunched")).toBeUndefined();
+  expect(errors).toEqual([]);
+});
+
+test("подпись в настройках WhatsApp: не больше двух строк на 600x520 и 700x580, без длинных тире", async ({ page }) => {
+  for (const size of [{ width: 600, height: 520 }, { width: 700, height: 580 }]) {
+    const errors = await open(page, "platform=win&wa=known", size);
+    const d = await settings(page);
+    const note = d.getByText(READY_NOTE);
+    await expect(note).toBeVisible();
+    const m = await note.evaluate((el) => {
+      const cs = getComputedStyle(el);
+      const inner = el.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom);
+      return { lines: Math.round(inner / parseFloat(cs.lineHeight)), clipped: el.scrollWidth > el.clientWidth + 1 };
+    });
+    expect(m.clipped).toBe(false);
+    expect(m.lines).toBeLessThanOrEqual(2);
+    expect(await d.textContent()).not.toMatch(/[—–→]/);
+    expect(await row(page).textContent()).not.toMatch(/[—–→]/);
+    expect(errors).toEqual([]);
+  }
 });
 
 test("пауза: WhatsApp без связи - в строке и в меню паузы", async ({ page }) => {
@@ -319,7 +376,7 @@ test("Mac: WhatsApp находится, но честно - пока нельз�
 });
 
 test("600x520: подписи про звонки и паузу не обрезаются", async ({ page }) => {
-  for (const q of ["wa=ready", "wa=ready&paused=15", "wa=direct"]) {
+  for (const q of ["wa=ready", "wa=ready&paused=15", "wa=direct", "wa=known", "wa=leak"]) {
     await open(page, `platform=win&${q}`, { width: 600, height: 520 });
     const clipped = await row(page).evaluate((el) =>
       [...el.querySelectorAll<HTMLElement>("span, div")]

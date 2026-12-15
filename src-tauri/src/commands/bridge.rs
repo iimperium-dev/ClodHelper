@@ -499,11 +499,11 @@ pub(crate) async fn auto_update_bridge(app: AppHandle) {
         return;
     }
     // Правила новой версии (например, новые домены Claude) - сразу в мост.
-    let rules_changed = tokio::task::spawn_blocking(crate::tasks::write_rules_file_if_changed)
+    let rules = tokio::task::spawn_blocking(crate::tasks::write_rules)
         .await
         .ok()
         .and_then(|r| r.ok())
-        .is_some_and(|(_, changed)| changed);
+        .filter(|w| w.changed());
     let Ok(v) = bridge_versions(app.clone()).await else { return };
     // Мост уже умеет сайты, но задача зарегистрирована со старыми
     // аргументами (мост поставили поверх раньше, чем появились сайты) -
@@ -522,10 +522,20 @@ pub(crate) async fn auto_update_bridge(app: AppHandle) {
         return;
     }
     if !v.outdated {
-        if rules_changed {
-            match tokio::task::spawn_blocking(crate::shim::restart).await {
-                Ok(Ok(())) => tracing::info!("правила моста обновлены"),
-                other => tracing::warn!("перезапуск моста с новыми правилами не удался: {other:?}"),
+        if let Some(w) = rules {
+            // Мост работает - перечитает правила сам (старый - перезапуск).
+            // Не работает - запуск, как раньше.
+            let applied = tokio::task::spawn_blocking(move || {
+                if crate::shim::port_alive() {
+                    crate::bridge_rules::apply(&w)
+                } else {
+                    crate::shim::restart().map(|_| crate::bridge_rules::Apply::Restart)
+                }
+            })
+            .await;
+            match applied {
+                Ok(Ok(how)) => tracing::info!("правила моста обновлены: {how:?}"),
+                other => tracing::warn!("правила моста не применились: {other:?}"),
             }
         }
         return;
