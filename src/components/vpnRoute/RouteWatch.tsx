@@ -61,12 +61,15 @@ export function RouteWatch() {
       .catch(() => {});
   }, [paths, route.enabled, refreshPoolPing]);
 
-  // Прокси снова работает напрямую: скрытая подсказка вернётся при новом обрыве.
+  // Прокси снова работает напрямую (или его убрали из списка): скрытая
+  // подсказка вернётся при новом обрыве. Пока список прокси не пришёл (запуск
+  // программы), судить не по чему - отметку не трогаем.
   const offHost = snap.offerOff;
   const offIdx = offHost ? proxies.findIndex((p) => p.host === offHost) : -1;
   const offP = offIdx >= 0 ? proxies[offIdx] : undefined;
   const healed =
     offHost !== null &&
+    proxies.length > 0 &&
     (offIdx < 0 || (!!offP && (offP.state === "ok" || offP.state === "slow") && !offP.viaVpn && route.ups[offIdx]?.failing === false));
   useEffect(() => {
     if (healed) setOfferOff(null);

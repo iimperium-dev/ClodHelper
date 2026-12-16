@@ -64,7 +64,8 @@
   ?noticebanner - обычная установка, автообновление уже отвечено, переключатели ещё не показывали
   (плашка про отчёты; ?newinstall - без «С этой версии»); window.__noticeSeen() - флаг privacy_notice_seen.
   ?statsoff - ответ уже был; ?privacyfail - privacy_get падает, пока window.__privacyFailOff не true.
-  ?reportlimit (429) и ?reportbusy (503) - ошибка отправки; ?reportslow - отправка 9 секунд; __reportNonces.
+  ?reportlimit (429) и ?reportbusy (503) - ошибка отправки; ?reportslow - отправка 11 секунд (строку про
+  запасной путь видно с 8-й по 11-ю секунду, тест успевает её застать); __reportNonces.
   ?reportfail - отправка отчёта падает; ?previewslow - telemetry_report_preview отвечает за 800 мс (обычно за 20 мс: как настоящий вызов, уже не в том же щелчке); window.__privacy(), __reports, __uiErrors - для тестов.
   ?idle - через мост ничего не включено (строка «Через прокси сейчас ничего не идёт» на Обзоре);
   ?idle&noclaude - то же, и Claude Desktop не установлен; «Включить Claude Desktop» убирает строку.
@@ -201,17 +202,30 @@
   без строки (или без моста): плашка «Снять настройку» (apps_store_orphans_clear, окно прав).
   window.__storeProbed - вызовы apps_store_probe.
   Запасной путь к прокси (1.1.0): без ?fb всё как раньше (vpn_fallback_get не отвечает - функции нет).
-  ?fb=off|on|via|trying|failed|failedvpn|offline|captive|refused|needtun|notun|happex|work|offer|stopped|linux -
-  настройка и то, что видит мост (vpn_route в bridge_health, route у первого прокси, via_vpn в проверке).
-  via - мост идёт к основному через Happ; trying - напрямую основной молчит, мост пробует через Happ;
-  failed - и через Happ не отвечает (правило Happ могло остаться); failedvpn - то же, VPN без имени;
-  offline / captive - и так, и так не отвечает, а интернета нет / сеть просит войти; refused - через VPN
-  прокси не пускает; needtun - Happ работает без режима TUN; notun - VPN в режиме TUN не найден;
-  happex - прокси в исключениях Happ; work - рабочий VPN, пауза; offer - выключено, а основной отвечает
-  только через Happ; stopped - включено, мост стоит; linux - системы нет (раздела нет).
-  ?fbsetfail - vpn_fallback_set падает; ?fbslow - vpn_fallback_get отвечает через 1,5 с.
+  ?fb=off|on|via|via2|trying|failed|failedvpn|offline|captive|refused|needtun|notun|happex|work|offer|stopped|
+  oldbridge|linux - настройка и то, что видит мост (vpn_route в bridge_health, route у каждого прокси моста,
+  via_vpn в проверке). off - выключено, всё работает (экраны как без ?fb, кроме раздела в «Настройках»);
+  on - включено, VPN нет, всё работает; via - мост идёт к основному через Happ; via2 - основной напрямую,
+  а ко второму прокси мост идёт через Happ; trying - напрямую основной молчит, мост пробует через Happ;
+  failed - и через Happ не отвечает (правило Happ могло остаться: happ_rule_maybe); failedvpn - то же, VPN
+  без имени; offline / captive - и так, и так не отвечает, а интернета нет / сеть просит войти; refused -
+  через VPN прокси не пускает; needtun - Happ работает без режима TUN; notun - VPN в режиме TUN не найден;
+  happex - прокси в исключениях Happ (excluded_in_happ); work - рабочий VPN, пауза; offer - выключено, а
+  основной отвечает только через Happ; stopped - включено, мост стоит; oldbridge - мост без запасного пути
+  (в /healthz нет vpn_route): раздела нет; linux - системы нет: раздела нет, даже если настройка включена и мост
+  отдаёт vpn_route (программа решает по platform).
+  Mac - те же сценарии без ?platform=win (в окне «Режим TUN» - пароль администратора).
+  &fbcause=stall|denied|auth|5xx - у основного другая беда (замирает, 403, пароль, ошибка прокси): VPN тут
+  не поможет, подписи нет, совет 1.1.0. У прокси Claude логин без шифрования (plain_auth), как у http-прокси
+  стенда: строки про это нет нигде (решение владельца).
+  ?fbsetfail - vpn_fallback_set падает; ?fbslow[=мс] - vpn_fallback_get отвечает через 1,5 с (или через мс);
+  ?fbforgetfail - vpn_fallback_happ_forget падает.
   window.__fb - состояние настройки; window.__fbSets - вызовы vpn_fallback_set; window.__fbForget -
-  вызовы vpn_fallback_happ_forget; window.__fbVia() - мост перешёл к основному через VPN.
+  вызовы vpn_fallback_happ_forget; window.__fbVia() - мост перешёл к основному через VPN;
+  window.__fbDirect() - мост вернулся к основному напрямую; vpn_happ_added пишет хосты в window.__happAdded
+  и отвечает состоянием (happ_hosts, excluded_in_happ), как программа.
+  Уведомление о переходе (решение владельца: только при переходе на VPN):
+  ?view=toast&n=vpn-route&t=До прокси через Happ&s=Приложения по-прежнему выходят через прокси.
   Используется тестами tests/ui (Playwright).
 -->
 <script>
@@ -672,18 +686,22 @@
   const fbMode = params.get("fb");
   if (fbMode) {
     const SILENT = "Порт открыт, но прокси молчит: сервер завис или ваш провайдер не пропускает к нему данные";
-    const happVpn = ["via", "trying", "failed", "offline", "captive", "refused", "happex", "offer"].includes(fbMode);
+    const happVpn = ["via", "via2", "trying", "failed", "offline", "captive", "refused", "happex", "offer"].includes(fbMode);
     const genericVpn = fbMode === "failedvpn";
     const tunnel = happVpn || genericVpn;
     const vpnName = happVpn ? "Happ" : null;
     const primaryDown = ["trying", "failed", "failedvpn", "offline", "captive", "refused", "needtun", "notun", "happex", "offer"].includes(fbMode);
     const viaFailed = ["failed", "failedvpn", "offline", "captive", "refused"].includes(fbMode);
+    // Мост без vpn_route в /healthz: стоит (stopped) или старый (oldbridge). На Linux мост его
+    // отдаёт (так стенд проверяет, что программа прячет функцию по platform), а supported - нет.
+    const noRoute = ["stopped", "oldbridge"].includes(fbMode);
     const fb = {
-      enabled: !["off", "offer", "linux"].includes(fbMode),
+      // linux и oldbridge: настройка включена (например, перенесена с другого компьютера), а показывать нечего.
+      enabled: !["off", "offer"].includes(fbMode),
       chosen: fbMode !== "off",
-      supported: !["stopped", "linux"].includes(fbMode),
+      supported: !noRoute && fbMode !== "linux",
       platform: fbMode !== "linux",
-      bridge: !["stopped", "linux"].includes(fbMode),
+      bridge: !noRoute,
       active: false,
       upstream: 0,
       tunnel,
@@ -696,7 +714,8 @@
       need_tun_app: fbMode === "needtun" ? "Happ" : null,
       work_vpn: fbMode === "work",
       paused: fbMode === "work" ? "work_vpn" : null,
-      plain_auth: false,
+      // Как в программе: http или socks5 с логином. Строки про это в окне нет (решение владельца).
+      plain_auth: /^(http|socks5h?):\/\/[^/]*@/i.test(R.proxies_ping[0].url),
       internet: fbMode === "offline" ? "offline" : fbMode === "captive" ? "captive" : null,
     };
     fb.active = fb.enabled && fb.supported && !fb.paused;
@@ -717,24 +736,36 @@
       vpn: fbMode === "via" ? step(true, "ok") : viaFailed ? step(false, "silent") : null,
       excluded_in_happ: fbMode === "happex",
     };
-    if (fb.supported) {
+    // via2: мост ходит и ко второму прокси пула (адрес - тот же, что у проверки стенда).
+    if (fbMode === "via2" && health.upstreams.length < 2) {
+      health.upstreams.push({ url: R.proxies_ping[1].url, healthy: true, ok: 300, fail: 2, fail_streak: 0, latency_ms: 131 });
+    }
+    if (fb.bridge) {
       health.vpn_route = { enabled: fb.enabled, tunnel: tunnel ? vpnName || "VPN" : null, tunnels: tunnel ? 1 : 0, events: [], stats: {} };
-      health.upstreams = health.upstreams.map((u, i) => ({ ...u, route: i === 0 ? route : { ...route, path: "direct", switched: false, via_failed: false, via_refused: false, direct: null, vpn: null, excluded_in_happ: false } }));
+      const directRoute = { ...route, path: "direct", switched: false, switch_id: 0, since_sec: null, via_failed: false, via_refused: false, direct: null, vpn: null, excluded_in_happ: false };
+      const viaRoute = { ...directRoute, path: "vpn", switched: true, switch_id: 1, since_sec: 240, direct: step(false, "silent"), vpn: step(true, "ok") };
+      health.upstreams = health.upstreams.map((u, i) => ({ ...u, route: i === 0 ? route : fbMode === "via2" && i === 1 ? viaRoute : directRoute }));
     }
     if (primaryDown) Object.assign(health.upstreams[0], { healthy: false, fail_streak: 9, fail: 60 });
     // Выключено, а прокси отвечает только через Happ: Claude через мост не открывается.
     if (fbMode === "offer") R.claude_reach = { ok: false, ms: null, error: "Мост не смог подключиться к прокси: соединение не прошло." };
     if (fbMode === "stopped") R.shim_status = { ...R.shim_status, running: false };
+    // &fbcause - у основного другая беда, VPN ей не поможет (тексты - как у ?cause).
+    const fbCause = primaryDown ? CAUSES[params.get("fbcause")] : undefined;
     R.proxies_ping = R.proxies_ping.map((x, i) =>
-      i !== 0
+      i === 1 && fbMode === "via2"
+        ? { ...x, alive: true, via_vpn: true }
+        : i !== 0
         ? x
         : fbMode === "via"
           ? { ...x, alive: true, via_vpn: true }
           : fbMode === "offer"
             ? { ...x, alive: true, via_vpn: true }
-            : primaryDown
-              ? { ...x, alive: false, error: ["needtun", "notun"].includes(fbMode) ? "Прокси не отвечает - порт закрыт, сервер выключен или провайдер не пускает к нему" : SILENT }
-              : x,
+            : fbCause
+              ? { ...x, ...fbCause }
+              : primaryDown
+                ? { ...x, alive: false, error: ["needtun", "notun"].includes(fbMode) ? "Прокси не отвечает - порт закрыт, сервер выключен или провайдер не пускает к нему" : SILENT }
+                : x,
     );
     if (!params.has("vpn")) {
       R.vpn_status = fbMode === "needtun"
@@ -750,6 +781,20 @@
       Object.assign(health.upstreams[0], { healthy: true, fail_streak: 0 });
       if (health.upstreams[0].route) Object.assign(health.upstreams[0].route, { path: "vpn", switched: true, switch_id: 1, via_failed: false, vpn: step(true, "ok") });
       R.proxies_ping = R.proxies_ping.map((x, i) => (i === 0 ? { url: x.url, host: x.host, port: x.port, ms: 74, alive: true, via_vpn: true } : x));
+    };
+    // Мост вернулся к основному напрямую (прокси снова отвечает так).
+    window.__fbDirect = () => {
+      Object.assign(health.upstreams[0], { healthy: true, fail_streak: 0 });
+      const r = health.upstreams[0].route;
+      if (r) Object.assign(r, { path: "direct", switched: false, switch_id: r.switch_id + 1, via_failed: false, via_refused: false, direct: step(true, "ok"), vpn: null });
+      R.proxies_ping = R.proxies_ping.map((x, i) => (i === 0 ? { url: x.url, host: x.host, port: x.port, ms: 74 } : x));
+    };
+    // В Happ включили режим TUN: VPN забирает весь трафик, его видят и программа, и мост.
+    window.__fbTunOn = () => {
+      R.vpn_status = { active: true, name: "Happ", sota: false };
+      Object.assign(fb, { tunnel: true, vpn_name: "Happ", happ: true, need_tun: false, need_tun_app: null });
+      if (health.vpn_route) Object.assign(health.vpn_route, { tunnel: "Happ", tunnels: 1 });
+      window.__emit("vpn-fallback", structuredClone(fb));
     };
   }
   // Тесты подменяют ответы: page.addInitScript(() => { window.__mockOverrides = {...} }).
@@ -1466,7 +1511,7 @@
       }
       // Запасной путь к прокси (?fb): настройка и забытое правило Happ.
       if (cmd === "vpn_fallback_get" && window.__fb) {
-        if (params.has("fbslow")) await wait(1500);
+        if (params.has("fbslow")) await wait(Number(params.get("fbslow")) || 1500);
         return structuredClone(window.__fb);
       }
       if (cmd === "vpn_fallback_set" && window.__fb) {
@@ -1485,14 +1530,22 @@
       if (cmd === "vpn_fallback_happ_forget" && window.__fb) {
         window.__fbForget++;
         await wait(200);
+        if (params.has("fbforgetfail")) throw "Не получилось записать правила моста";
         Object.assign(window.__fb, { excluded_in_happ: false, happ_rule_maybe: false, happ_hosts: 0 });
         for (const u of health.upstreams) if (u.route) u.route.excluded_in_happ = false;
         window.__emit("vpn-fallback", structuredClone(window.__fb));
         return structuredClone(window.__fb);
       }
+      // Человек подтвердил правило в Happ: список хостов заменяется целиком (как в программе).
       if (cmd === "vpn_happ_added") {
         window.__happAdded = args.hosts;
-        return window.__fb ? structuredClone(window.__fb) : null;
+        const fb = window.__fb;
+        if (!fb) return null;
+        const hosts = (args.hosts || []).map((h) => String(h).toLowerCase());
+        fb.happ_hosts = hosts.length;
+        fb.excluded_in_happ = fb.happ && hosts.includes(String(R.proxies_ping[0].host).toLowerCase());
+        window.__emit("vpn-fallback", structuredClone(fb));
+        return structuredClone(fb);
       }
       // «Добавить исключения в Happ»: запоминаем адреса вместо открытия Happ.
       if (cmd === "vpn_happ_add") {
@@ -1661,7 +1714,7 @@
       }
       if (cmd === "telemetry_report") {
         (window.__reportNonces ||= []).push(args.nonce);
-        await wait(params.has("reportslow") ? 9000 : 600);
+        await wait(params.has("reportslow") ? 11000 : 600);
         if (params.has("reportlimit")) throw "Лимит отчётов на сегодня исчерпан. Попробуйте завтра";
         if (params.has("reportbusy")) throw "Сервер сейчас не принимает отчёты. Попробуйте позже";
         if (params.has("reportfail")) throw "Не получилось отправить. Проверьте интернет и попробуйте ещё раз";
