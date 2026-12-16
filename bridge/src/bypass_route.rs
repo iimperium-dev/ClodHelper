@@ -22,6 +22,9 @@ pub struct Bypass {
     pub iface: String,
     /// Имя туннеля VPN («utun4», «happ-tun»).
     pub tunnel: String,
+    /// Номер интерфейса туннеля (if_index). Вместе с именем - какой именно
+    /// это туннель: другой VPN с тем же именем utun получает другой номер.
+    pub tunnel_index: u32,
     /// Шлюз физического выхода: другая сеть (другой Wi-Fi) - другой шлюз.
     /// Только для сравнения «сеть та же», наружу не показывается.
     pub gateway: String,
@@ -81,6 +84,7 @@ pub fn pick(routes: &[DefaultRoute]) -> Option<Bypass> {
         index: phys.index,
         iface: phys.iface.clone(),
         tunnel: tunnel.iface.clone(),
+        tunnel_index: tunnel.index,
         gateway: phys.next_hop.clone(),
         gateway_id: phys.hop_id.clone(),
         tunnels: names.len(),
@@ -425,6 +429,7 @@ mod tests {
             index: 6,
             iface: "en0".into(),
             tunnel: "utun4".into(),
+            tunnel_index: 20,
             gateway: "192.168.1.1".into(),
             gateway_id: String::new(),
             tunnels: 1,
@@ -466,6 +471,7 @@ mod tests {
             index: 12,
             iface: "Ethernet".into(),
             tunnel: "happ-tun".into(),
+            tunnel_index: 40,
             gateway: "gw-Ethernet".into(),
             gateway_id: "mac-Ethernet".into(),
             tunnels: 1,
@@ -496,6 +502,7 @@ mod tests {
         let routes = windows_routes(&rows, &ads, |i, ip| format!("{i}-{ip}"));
         let b = pick(&routes).unwrap();
         assert_eq!((b.tunnel.as_str(), b.tunnels, b.iface.as_str()), ("happ-tun", 2, "Wi-Fi"));
+        assert_eq!(b.tunnel_index, 40, "номер того туннеля, что выбран");
         assert_eq!((b.gateway.as_str(), b.gateway_id.as_str()), ("192.168.1.1", "9-192.168.1.1"));
         // Порядок строк таблицы на выбор не влияет.
         let rows = [row(40, 0, None, 0), row(30, 0, None, 0), row(9, 0, Some("192.168.1.1"), 0)];

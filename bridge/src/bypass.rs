@@ -135,11 +135,26 @@ pub fn status_json() -> serde_json::Value {
     })
 }
 
-/// Туннель по последней проверке (без новой): имя и сколько их. Для /healthz.
-pub fn tunnel() -> Option<(String, usize)> {
+/// Туннель по последней проверке (без новой): какой и сколько их. Для /healthz.
+pub fn tunnel() -> Option<(TunnelId, usize)> {
     #[cfg(test)]
     fake::get()?;
-    with(|m| m.route.as_ref().map(|b| (b.tunnel.clone(), b.tunnels)))
+    with(|m| m.route.as_ref().map(|b| (TunnelId::of(b), b.tunnels)))
+}
+
+/// Какой именно туннель: имя и номер интерфейса. Запасной путь идёт только
+/// через туннель, который одобрила программа (правила, `vpn_tunnel`): другой
+/// VPN, даже с тем же именем, для него как «туннеля нет».
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TunnelId {
+    pub name: String,
+    pub index: u32,
+}
+
+impl TunnelId {
+    fn of(b: &Bypass) -> Self {
+        TunnelId { name: b.tunnel.clone(), index: b.tunnel_index }
+    }
 }
 
 /// TCP к прокси: мимо VPN, если он есть, с подстраховкой обычным путём.
@@ -250,15 +265,16 @@ fn note(ok: bool, plain_ok: bool) {
 /// прошлый опыт не в счёт. Номер в имени туннеля (utun4 - utun5 после
 /// переподключения на Mac) в метку не входит, шлюз выхода входит, и его
 /// аппаратный адрес тоже: другой Wi-Fi с тем же адресом шлюза (192.168.1.1
-/// почти у всех) - другой роутер, другая сеть.
-pub async fn key() -> Option<String> {
+/// почти у всех) - другой роутер, другая сеть. Вместе с меткой - сам туннель:
+/// одобрен ли он, решает вызывающий.
+pub async fn key() -> Option<(String, TunnelId)> {
     #[cfg(test)]
     let route = current().await;
     // Фоновый круг: на Mac каждая проверка таблицы - запуск netstat, круг
     // сам по себе смотрит её реже. Соединения смотрят её по-прежнему.
     #[cfg(not(test))]
     let route = current_within(KEY_TTL).await;
-    route.map(|b| route_key(&b))
+    route.map(|b| (route_key(&b), TunnelId::of(&b)))
 }
 
 /// Как давно смотренная таблица годится фоновому кругу (ROUTE_TICK 10 с).
@@ -277,6 +293,8 @@ pub struct Paths {
     /// Интерфейс для прямого пути; None - без привязки (только в тестах).
     index: Option<u32>,
     pub key: String,
+    /// Через какой туннель идёт путь «через VPN».
+    pub tunnel_id: TunnelId,
     /// Прямой путь невозможен по адресу (fake_ip, cgnat): идём только через VPN.
     pub direct_unknown: Option<&'static str>,
     #[cfg(test)]
@@ -286,11 +304,18 @@ pub struct Paths {
 /// Что нашлось для прокси.
 pub enum Found {
     /// Выбирать не из чего: VPN нет, адрес свой (домашняя сеть) или только
-    /// IPv6. Идём как без запасного пути. Внутри - почему, если это стоит
-    /// сказать (ipv6).
+    /// IPv6. Идём как без запасного пути. Внутри - почему, если VPN есть, а
+    /// второго пути у прокси нет (NOTE_IPV6, NOTE_LOCAL).
     None(Option<&'static str>),
     Paths(Paths),
 }
+
+/// Почему у прокси нет второго пути (route.direct_unknown в /healthz): только IPv6.
+pub const NOTE_IPV6: &str = "ipv6";
+/// Адрес прокси - свой компьютер или домашняя сеть: VPN тут ни при чём.
+pub const NOTE_LOCAL: &str = "local";
+/// Адрес прокси не определился.
+pub const NOTE_DNS: &str = "dns";
 
 /// Пути до прокси сейчас.
 pub async fn paths(host: &str, port: u16) -> std::io::Result<Found> {
@@ -300,13 +325,15 @@ pub async fn paths(host: &str, port: u16) -> std::io::Result<Found> {
         if let Some(n) = fake::get() {
             remember(Some(n.bypass()));
             return Ok(match n.class {
-                Some("local") => Found::None(None),
-                Some("ipv6") => Found::None(Some("ipv6")),
+                Some("local") => Found::None(Some(NOTE_LOCAL)),
+                Some("ipv6") => Found::None(Some(NOTE_IPV6)),
+                Some("dns") => return Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
                 class => Found::Paths(Paths {
                     direct: n.direct,
                     tunnel: n.tunnel,
                     index: None,
                     key: route_key(&n.bypass()),
+                    tunnel_id: TunnelId::of(&n.bypass()),
                     direct_unknown: class,
                     fail: n.fail,
                 }),
@@ -316,10 +343,10 @@ pub async fn paths(host: &str, port: u16) -> std::io::Result<Found> {
     let Some(b) = current().await else { return Ok(Found::None(None)) };
     let all: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
     let Some(addr) = all.iter().copied().find(SocketAddr::is_ipv4) else {
-        return Ok(Found::None(all.first().map(|_| "ipv6")));
+        return Ok(Found::None(all.first().map(|_| NOTE_IPV6)));
     };
     let class = match addr_class(addr.ip()) {
-        AddrClass::Local => return Ok(Found::None(None)),
+        AddrClass::Local => return Ok(Found::None(Some(NOTE_LOCAL))),
         AddrClass::Public => None,
         AddrClass::FakeIp => Some("fake_ip"),
         AddrClass::Cgnat => Some("cgnat"),
@@ -330,6 +357,7 @@ pub async fn paths(host: &str, port: u16) -> std::io::Result<Found> {
         tunnel: addr,
         index: Some(b.index),
         key,
+        tunnel_id: TunnelId::of(&b),
         direct_unknown: class,
         #[cfg(test)]
         fail: None,
@@ -528,19 +556,21 @@ pub mod fake {
         pub tunnel: SocketAddr,
         /// Имя туннеля.
         pub name: &'static str,
+        /// Номер интерфейса туннеля.
+        pub index: u32,
         /// Шлюз физического выхода (метка сети).
         pub gateway: &'static str,
         /// Его аппаратный адрес (метка сети).
         pub gateway_id: &'static str,
         /// Что за адрес у прокси: None - обычный, «fake_ip», «cgnat»,
-        /// «local», «ipv6».
+        /// «local», «ipv6», «dns» (адрес не определился).
         pub class: Option<&'static str>,
         pub fail: Option<Fail>,
     }
 
     impl Net {
         pub fn new(direct: SocketAddr, tunnel: SocketAddr, name: &'static str) -> Net {
-            Net { direct, tunnel, name, gateway: "gw-home", gateway_id: "mac-home", class: None, fail: None }
+            Net { direct, tunnel, name, index: 20, gateway: "gw-home", gateway_id: "mac-home", class: None, fail: None }
         }
 
         pub fn bypass(&self) -> crate::bypass_route::Bypass {
@@ -548,6 +578,7 @@ pub mod fake {
                 index: 7,
                 iface: "Wi-Fi".into(),
                 tunnel: self.name.into(),
+                tunnel_index: self.index,
                 gateway: self.gateway.into(),
                 gateway_id: self.gateway_id.into(),
                 tunnels: 1,
@@ -611,6 +642,7 @@ mod tests {
             index: 6,
             iface: "en0".into(),
             tunnel: tunnel.into(),
+            tunnel_index: 20,
             gateway: gw.into(),
             gateway_id: "a0:b1:c2:d3:e4:f5".into(),
             tunnels: 1,
@@ -630,6 +662,7 @@ mod tests {
             index: 6,
             iface: "en0".into(),
             tunnel: "utun4".into(),
+            tunnel_index: 20,
             gateway: "192.168.1.1".into(),
             gateway_id: "a0:b1:c2:d3:e4:f5".into(),
             tunnels: 1,

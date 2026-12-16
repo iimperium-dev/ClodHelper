@@ -119,8 +119,18 @@ fn net(direct: &Proxy, vpn: &Proxy, name: &'static str) -> Net {
     n
 }
 
+/// Туннель подставной сети - одобренный (как его пишет программа).
+fn approved() -> Option<TunnelRule> {
+    fake::get().map(|n| TunnelRule { name: n.name.into(), index: Some(n.index) })
+}
+
+/// Включить запасной путь и одобрить туннель подставной сети, как программа.
 fn vpn_on(state: &State) {
-    edit_rules(state, |r| r.vpn.on = true);
+    let tunnel = approved();
+    edit_rules(state, |r| {
+        r.vpn.on = true;
+        r.vpn.tunnel = tunnel;
+    });
 }
 
 /// Мост с одним прокси `scheme`, двумя путями до него и включённым запасным путём.
@@ -410,6 +420,11 @@ async fn disabled_setting_behaves_as_before() {
     assert!(r["direct"].is_null() && r["vpn"].is_null());
     assert!(!st.upstreams[0].route.active());
     assert_eq!(health(&st)["vpn_route"]["enabled"], false);
+    assert_eq!(health(&st)["vpn_route"]["usable"], false);
+    // Решений прошлого запуска при выключенной настройке не восстанавливаем.
+    restore_routes(&st).await;
+    assert!(!st.upstreams[0].route.active());
+    assert_eq!(fake::PATHS_CALLS.with(|c| c.get()), calls);
 }
 
 /// Выключено: гонка 1.0 на уровне TCP остаётся как была - мимо VPN не
@@ -427,7 +442,9 @@ async fn disabled_setting_keeps_the_old_tcp_race() {
 }
 
 /// M5: VPN пропал на пару секунд (переподключение) - решение остаётся;
-/// пропал надолго - забыто.
+/// пропал надолго - забыто. /healthz всё это время показывает само решение,
+/// а что туннеля нет - отдельно (vpn_route.tunnel, usable): короткое
+/// переподключение для программы не переход (D1).
 #[tokio::test]
 async fn short_vpn_reconnect_keeps_the_switch() {
     let (st, d, v) = bridge("http", Act::Silent, Act::Say(OK)).await;
@@ -435,21 +452,32 @@ async fn short_vpn_reconnect_keeps_the_switch() {
     let n = fake::get().unwrap();
     let (t, w) = (Instant::now(), SystemTime::now());
     fake::set(None);
-    assert_eq!(route(&st)["path"], "direct", "VPN нет - и пути через него нет");
+    let h = health(&st);
+    assert_eq!(h["upstreams"][0]["route"]["path"], "vpn", "решение то же, VPN нет на миг");
+    assert_eq!(h["upstreams"][0]["route"]["switch_id"], 1);
+    assert!(h["vpn_route"]["tunnel"].is_null());
+    assert_eq!(h["vpn_route"]["usable"], false);
     tick(&st, t, w).await;
+    assert_eq!(route(&st)["path"], "vpn");
     fake::set(Some(n));
     tick(&st, t + Duration::from_secs(10), w).await;
     let before = d.hits();
     assert!(ask(&st, REQ).await.starts_with("HTTP/1.1 200"));
     assert_eq!(d.hits(), before, "сразу через VPN, без волн");
-    assert_eq!(route(&st)["switch_id"], 1, "смены не было");
+    let h = health(&st);
+    assert_eq!(h["upstreams"][0]["route"]["switch_id"], 1, "смены не было");
+    assert_eq!(h["vpn_route"]["events"].as_array().unwrap().len(), 1, "событий нет, кроме перехода");
+    assert_eq!(h["vpn_route"]["usable"], true);
 
     fake::set(None);
     tick(&st, t + Duration::from_secs(20), w).await;
+    assert_eq!(route(&st)["path"], "vpn", "ещё ждём");
     tick(&st, t + Duration::from_secs(60), w).await;
     let h = health(&st);
     let events = h["vpn_route"]["events"].as_array().unwrap();
     assert_eq!(events.last().unwrap()["stage"], "vpn_gone");
+    assert_eq!(h["upstreams"][0]["route"]["path"], "direct", "забыли - решение прямое");
+    assert_eq!(h["upstreams"][0]["route"]["switch_id"], 2);
     // Включили другой: опыт прежнего не в счёт, снова сначала прямо.
     let d2 = Proxy::start(Act::Say(OK)).await;
     let via = v.hits();
@@ -566,7 +594,8 @@ async fn proxy_excluded_in_happ_is_not_tried_through_it() {
     net(&d, &v, "happ-tun");
     let up = parse_upstream("http://Excluded.Test:8080").unwrap();
     let st = Arc::new(test_state(RoutingPolicy::Fixed(0), vec![up]));
-    edit_rules(&st, |r| r.vpn = VpnRules::of(Some(true), Some(vec![" excluded.test. ".into()])));
+    let tunnel = approved();
+    edit_rules(&st, |r| r.vpn = VpnRules { tunnel, ..VpnRules::of(Some(true), Some(vec![" excluded.test. ".into()])) });
     assert!(ask(&st, REQ).await.starts_with("HTTP/1.1 502"));
     assert_eq!((d.hits(), v.hits()), (2, 0), "как без запасного пути");
     assert_eq!(route(&st)["excluded_in_happ"], true);
@@ -667,18 +696,265 @@ async fn route_decision_survives_bridge_restart() {
     let text = std::fs::read_to_string(&file).unwrap();
     assert!(!text.contains("proxy.test") && !text.contains("127.0.0.1"), "{text}");
 
-    // Перезапуск: тот же прокси, та же сеть.
+    // Перезапуск: тот же прокси, та же сеть. Решение применяется при старте,
+    // до первого соединения: первый же взгляд программы видит restored, а не
+    // «напрямую», и переходом это не считает (D1).
     let st2 = make();
     for u in st2.upstreams.iter() {
-        u.route.seed(&u.masked, st2.vpn.load());
+        u.route.seed(&u.ident, st2.vpn.load());
     }
-    let before = d.hits();
-    assert!(ask(&st2, REQ).await.starts_with("HTTP/1.1 200"));
-    assert_eq!(d.hits(), before, "сразу через VPN");
+    restore_routes(&st2).await;
     let r = route(&st2);
     assert_eq!((r["path"].as_str(), r["restored"].as_bool(), r["switch_id"].as_u64()), (Some("vpn"), Some(true), Some(0)));
     assert!(r["since_sec"].as_u64().is_some_and(|s| s < 60), "программа видит, что переход был недавно");
+    assert_eq!(health(&st2)["vpn_route"]["events"].as_array().unwrap().len(), 0, "восстановление - не переход");
+    let before = d.hits();
+    assert!(ask(&st2, REQ).await.starts_with("HTTP/1.1 200"));
+    assert_eq!(d.hits(), before, "сразу через VPN");
+    assert_eq!(route(&st2)["switch_id"], 0);
+
+    // VPN при старте ещё нет: решение ждёт и применяется фоновым кругом, как
+    // только VPN появился, - тоже без соединения.
+    let st3 = make();
+    for u in st3.upstreams.iter() {
+        u.route.seed(&u.ident, st3.vpn.load());
+    }
+    let n = fake::get().unwrap();
+    fake::set(None);
+    restore_routes(&st3).await;
+    assert_eq!(route(&st3)["path"], "direct");
+    fake::set(Some(n));
+    tick(&st3, Instant::now(), SystemTime::now()).await;
+    let r = route(&st3);
+    assert_eq!((r["path"].as_str(), r["restored"].as_bool()), (Some("vpn"), Some(true)));
+
+    // Туннель не тот, что одобрила программа, - решение не восстанавливается.
+    let st4 = make();
+    for u in st4.upstreams.iter() {
+        u.route.seed(&u.ident, st4.vpn.load());
+    }
+    fake::set(Some(Net { index: 21, ..n }));
+    restore_routes(&st4).await;
+    tick(&st4, Instant::now(), SystemTime::now()).await;
+    assert_eq!((route(&st4)["path"].as_str(), route(&st4)["restored"].as_bool()), (Some("direct"), Some(false)));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Один адрес с разными логинами - разные прокси (D3): решение одного не
+/// достаётся другому ни сейчас, ни после перезапуска моста, и порядок в
+/// списке ему не мешает. В файле решений нет ни адреса, ни логина.
+#[tokio::test]
+async fn same_address_with_another_login_is_another_proxy() {
+    let dir = std::env::temp_dir().join(format!("clod-vpn-ident-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let file = dir.join(ROUTE_STORE);
+    let (d, v) = (Proxy::start(Act::Silent).await, Proxy::start(Act::Say(OK)).await);
+    net(&d, &v, "wg0");
+    let (a, b) = ("http://alice:pa@proxy.test:8080", "http://bob:pb@proxy.test:8080");
+    let make = |list: [&str; 2]| {
+        let ups = list.iter().map(|u| parse_upstream(u).unwrap()).collect();
+        let mut s = test_state(RoutingPolicy::Fixed(0), ups);
+        s.vpn = Arc::new(vpn_route::Shared::new(Some(file.clone())));
+        let s = Arc::new(s);
+        vpn_on(&s);
+        s
+    };
+    let st = make([a, b]);
+    assert_ne!(st.upstreams[0].ident, st.upstreams[1].ident);
+    assert_eq!(st.upstreams[0].masked, st.upstreams[1].masked, "в /healthz адрес один");
+    switched(&st).await;
+    let h = health(&st);
+    assert_eq!((h["upstreams"][0]["route"]["path"].as_str(), h["upstreams"][1]["route"]["path"].as_str()), (Some("vpn"), Some("direct")));
+    tick(&st, Instant::now(), SystemTime::now()).await;
+    let text = std::fs::read_to_string(&file).unwrap();
+    for bad in ["proxy.test", "alice", "bob", "127.0.0.1"] {
+        assert!(!text.contains(bad), "{bad}: {text}");
+    }
+    for (list, vpn_at) in [([a, b], 0), ([b, a], 1)] {
+        let st2 = make(list);
+        for u in st2.upstreams.iter() {
+            u.route.seed(&u.ident, st2.vpn.load());
+        }
+        restore_routes(&st2).await;
+        let h = health(&st2);
+        for i in 0..2 {
+            let want = if i == vpn_at { "vpn" } else { "direct" };
+            assert_eq!(h["upstreams"][i]["route"]["path"], want, "{list:?}: прокси №{i}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Рабочий VPN (D5): запасной путь идёт только через туннель, который
+/// одобрила программа. Happ сменился рабочим VPN с тем же именем utun, пока
+/// решение «через VPN» ещё живо (GONE_GRACE), - через VPN не идём: как в 1.0.
+#[tokio::test]
+async fn only_the_approved_tunnel_carries_the_spare_path() {
+    let (st, d, v) = bridge("http", Act::Silent, Act::Say(OK)).await;
+    switched(&st).await;
+    let happ = fake::get().unwrap();
+    // Рабочий VPN с тем же именем, другой интерфейс.
+    fake::set(Some(Net { index: 21, ..happ }));
+    let before = (d.hits(), v.hits());
+    assert!(ask(&st, REQ).await.starts_with("HTTP/1.1 502"));
+    assert_eq!((d.hits() - before.0, v.hits() - before.1), (2, 0), "через рабочий VPN - ни разу, мимо него - как в 1.0");
+    let h = health(&st);
+    assert_eq!((h["vpn_route"]["tunnel"].as_str(), h["vpn_route"]["usable"].as_bool()), (Some("wg0"), Some(false)));
+    assert_eq!(h["vpn_route"]["tunnel_index"], 21);
+    assert_eq!(h["upstreams"][0]["route"]["switch_id"], 1, "решение ждёт, как при пропаже VPN");
+    let (t, w) = (Instant::now(), SystemTime::now());
+    tick(&st, t, w).await;
+    tick(&st, t + Duration::from_secs(60), w).await;
+    let h = health(&st);
+    assert_eq!(h["vpn_route"]["events"].as_array().unwrap().last().unwrap()["stage"], "vpn_gone");
+    assert_eq!(h["upstreams"][0]["route"]["path"], "direct");
+
+    // Одобренный туннель вернулся: всё как раньше.
+    fake::set(Some(happ));
+    switched(&st).await;
+    assert_eq!(health(&st)["vpn_route"]["usable"], true);
+    // Программа увидела рабочий VPN и сняла одобрение - через VPN не идём сразу.
+    edit_rules(&st, |r| r.vpn.tunnel = None);
+    let before = (d.hits(), v.hits());
+    assert!(ask(&st, REQ).await.starts_with("HTTP/1.1 502"));
+    assert_eq!((d.hits() - before.0, v.hits() - before.1), (2, 0));
+    assert_eq!(health(&st)["vpn_route"]["usable"], false);
+    // Одобрение только по имени (без номера) тоже годится.
+    edit_rules(&st, |r| r.vpn.tunnel = Some(TunnelRule { name: "wg0".into(), index: None }));
+    assert!(ask(&st, REQ).await.starts_with("HTTP/1.1 200"));
+}
+
+/// «Убрал» в окне про исключения Happ (D4): новый vpn_reset в правилах -
+/// мост забывает неудачи через VPN и паузу и сразу пробует через VPN снова.
+/// Без перезапуска: открытое соединение живо.
+#[tokio::test]
+async fn vpn_reset_forgets_failures_through_the_vpn() {
+    let (st, d, v) = bridge("http", Act::Echo, Act::Drop).await;
+    let text = |reset: u64| format!(r#"{{"mode":"smart","vpn_fallback":true,"vpn_tunnel":{{"name":"wg0","index":20}},"vpn_reset":{reset}}}"#);
+    st.rules.set(parse_rules(&text(0), 1).unwrap());
+    // Открытое соединение (прямо): сброс его не трогает.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let s2 = st.clone();
+    tokio::spawn(async move {
+        let (c, _) = listener.accept().await.unwrap();
+        handle(c, s2, Arc::new(Semaphore::new(MAX_CONNECTIONS))).await;
+    });
+    let mut live = TcpStream::connect(addr).await.unwrap();
+    live.write_all(REQ.as_bytes()).await.unwrap();
+    read_head_within(&mut live, IO_WAIT).await.unwrap();
+
+    d.set(Act::Silent);
+    assert!(ask(&st, REQ).await.starts_with("HTTP/1.1 502"));
+    let r = route(&st);
+    assert_eq!((r["via_failed"].as_bool(), r["vpn"]["ok"].as_bool()), (Some(true), Some(false)));
+    // Правило Happ убрали: через VPN прокси теперь отвечает, но мост на паузе.
+    v.set(Act::Echo);
+    assert!(ask(&st, REQ).await.starts_with("HTTP/1.1 502"));
+    assert_eq!(v.hits(), 1, "пауза запасного пути");
+
+    let before = st.rules.get();
+    assert_eq!(reload_rules(&text(1), &pool(1), &st.rules), Ok(true), "на ходу, без перезапуска");
+    assert_eq!(st.rules.get().vpn.gen, before.vpn.gen, "поколение то же: это не выключение");
+    vpn_setting_changed(&st, &before, &st.rules.get());
+    let r = route(&st);
+    assert_eq!(r["via_failed"], false);
+    assert!(r["vpn"].is_null(), "прошлой неудачи через VPN нет");
+    assert!(ask(&st, REQ).await.starts_with("HTTP/1.1 200"), "сразу пробует через VPN");
+    assert_eq!(v.hits(), 2);
+    live.write_all(b"ping").await.unwrap();
+    let mut b = [0u8; 4];
+    timeout(IO_WAIT, live.read_exact(&mut b)).await.unwrap().unwrap();
+    assert_eq!(&b, b"ping", "открытое соединение живо");
+    // Тот же счётчик ещё раз - ничего не меняет.
+    let same = st.rules.get();
+    assert_eq!(reload_rules(&text(1), &pool(1), &st.rules), Ok(false));
+    vpn_setting_changed(&st, &same, &st.rules.get());
+}
+
+/// SOCKS5-прокси, который пускает (вход проходит) и молчит на CONNECT.
+async fn socks_silent_after_login() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut b = [0u8; 512];
+                let _ = s.read(&mut b).await;
+                let _ = s.write_all(&[5, 2]).await;
+                let _ = s.read(&mut b).await;
+                let _ = s.write_all(&[1, 0]).await;
+                let _ = timeout(IO_WAIT, s.read(&mut b)).await;
+            });
+        }
+    });
+    addr
+}
+
+/// F7 (D12): прокси доказал путь через VPN (вход SOCKS прошёл), а сайты молчат.
+/// Прямо путь не проходит - это переход: подпись «до прокси через VPN»,
+/// а не бесконечное «пробую». Неудачи запасного пути нет (M3).
+#[tokio::test]
+async fn proven_vpn_path_with_silent_sites_switches() {
+    let (st, d, _) = bridge("socks5", Act::Drop, Act::Drop).await;
+    let via = socks_silent_after_login().await;
+    fake::set(Some(Net::new(d.addr, via, "wg0")));
+    for _ in 0..2 {
+        assert!(ask(&st, REQ).await.starts_with("HTTP/1.1 502"));
+    }
+    let r = route(&st);
+    assert_eq!((r["path"].as_str(), r["via_failed"].as_bool()), (Some("vpn"), Some(false)));
+    assert_eq!((r["vpn"]["ok"].as_bool(), r["vpn"]["stage"].as_str()), (Some(true), Some("site")));
+    assert_eq!((r["direct"]["ok"].as_bool(), r["direct"]["stage"].as_str()), (Some(false), Some("socks")));
+    assert_eq!(health(&st)["vpn_route"]["events"][0]["stage"], "socks");
+}
+
+/// F7 (D12): оба пути доказаны, а сайты молчат - беда не пути: прямой путь
+/// виден как рабочий (стадия site), «пробую через VPN» программа не скажет.
+#[tokio::test]
+async fn proven_paths_with_silent_sites_are_not_a_path_problem() {
+    let (st, _, _) = bridge("socks5", Act::Drop, Act::Drop).await;
+    let (a, b) = (socks_silent_after_login().await, socks_silent_after_login().await);
+    fake::set(Some(Net::new(a, b, "wg0")));
+    for _ in 0..3 {
+        assert!(ask(&st, REQ).await.starts_with("HTTP/1.1 502"));
+    }
+    let r = route(&st);
+    assert_eq!((r["path"].as_str(), r["via_failed"].as_bool()), (Some("direct"), Some(false)));
+    assert_eq!((r["direct"]["ok"].as_bool(), r["direct"]["stage"].as_str()), (Some(true), Some("site")));
+    assert_eq!((r["vpn"]["ok"].as_bool(), r["vpn"]["stage"].as_str()), (Some(true), Some("site")));
+}
+
+/// F8 (D13): адрес fake-ip - путь через VPN единственный. Один молчащий сайт
+/// его неудачей не делает (M3), а когда молчат разные сайты - это неудача
+/// «ни так, ни так» (via_failed), и прямой путь честно неизвестен.
+#[tokio::test]
+async fn only_path_through_vpn_fails_like_both() {
+    let (st, d, v) = bridge("http", Act::Silent, Act::SilentFor("dead.site")).await;
+    fake::set(Some(Net { class: Some("fake_ip"), ..fake::get().unwrap() }));
+    let dead = "CONNECT dead.site:443 HTTP/1.1\r\nHost: dead.site:443\r\n\r\n";
+    assert!(ask(&st, dead).await.starts_with("HTTP/1.1 502"));
+    assert_eq!(route(&st)["via_failed"], false, "один сайт - не путь");
+    v.set(Act::Silent);
+    assert!(ask(&st, REQ).await.starts_with("HTTP/1.1 502"));
+    let r = route(&st);
+    assert_eq!((r["via_failed"].as_bool(), r["direct_unknown"].as_str()), (Some(true), Some("fake_ip")));
+    assert!(r["direct"].is_null(), "напрямую не пробовали");
+    assert_eq!(d.hits(), 0);
+}
+
+/// У прокси без второго пути (адрес в своей сети, не определился) мост
+/// говорит почему: программа не обещает «пробую через VPN» (D11).
+#[tokio::test]
+async fn proxy_without_a_second_path_says_why() {
+    for (class, why) in [("local", "local"), ("dns", "dns")] {
+        let (st, _, v) = bridge("http", Act::Say(OK), Act::Say(OK)).await;
+        fake::set(Some(Net { class: Some(class), ..fake::get().unwrap() }));
+        let _ = ask(&st, REQ).await;
+        assert_eq!(v.hits(), 0, "{class}");
+        let r = route(&st);
+        assert_eq!((r["path"].as_str(), r["direct_unknown"].as_str()), (Some("direct"), Some(why)), "{class}");
+    }
 }
 
 /// M1: настройка - часть снимка правил и меняется на лету без перезапуска.
@@ -703,6 +979,21 @@ fn rules_carry_the_setting() {
     assert_eq!(live.get().digest.as_deref(), Some(rules_digest(base).as_str()));
     assert!(matches!(reload_rules("{битый", &pool(1), &live), Err(Reject::Broken(_))), "битый файл не меняет настройку");
     assert!(!live.get().vpn.on);
+
+    // Одобренный туннель и счётчик сброса (D4, D5).
+    let r = parse_rules(r#"{"vpn_fallback":true,"vpn_tunnel":{"name":"happ-tun","index":12},"vpn_reset":3}"#, 1).unwrap();
+    assert_eq!(r.vpn.tunnel, Some(TunnelRule { name: "happ-tun".into(), index: Some(12) }));
+    assert_eq!(r.vpn.reset, 3);
+    let id = |name: &str, index| bypass::TunnelId { name: name.into(), index };
+    assert!(r.vpn.approves(&id("happ-tun", 12)));
+    assert!(!r.vpn.approves(&id("happ-tun", 13)), "другой интерфейс с тем же именем");
+    assert!(!r.vpn.approves(&id("utun4", 12)));
+    let by_name = parse_rules(r#"{"vpn_fallback":true,"vpn_tunnel":{"name":"utun4"}}"#, 1).unwrap();
+    assert!(by_name.vpn.approves(&id("utun4", 99)), "номера нет - сверяем имя");
+    let none = parse_rules(r#"{"vpn_fallback":true}"#, 1).unwrap();
+    assert!(!none.vpn.approves(&id("utun4", 1)), "ничего не одобрено - через VPN не ходим");
+    assert!(!parse_rules(r#"{"vpn_fallback":true,"vpn_tunnel":{"name":" "}}"#, 1).unwrap().vpn.approves(&id(" ", 1)));
+    assert_eq!(parse_rules(r#"{"vpn_tunnel":{"name":"utun4"},"vpn_reset":1}"#, 1).unwrap().vpn.on, false);
 }
 
 /// M1: туннель, открытый через VPN, переживает выключение запасного пути;
@@ -713,7 +1004,7 @@ async fn open_vpn_tunnel_survives_reload_that_turns_fallback_off() {
     net(&d, &v, "wg0");
     let up = parse_upstream("http://user:secret@proxy.test:8080").unwrap();
     let st = Arc::new(test_state(RoutingPolicy::Fixed(0), vec![up]));
-    let on = r#"{"mode":"smart","vpn_fallback":true}"#;
+    let on = r#"{"mode":"smart","vpn_fallback":true,"vpn_tunnel":{"name":"wg0","index":20}}"#;
     let off = r#"{"mode":"smart","vpn_fallback":false}"#;
     st.rules.set(parse_rules(on, 1).unwrap());
     switched(&st).await;
@@ -871,7 +1162,7 @@ async fn auto_order_puts_proxies_on_the_vpn_path_last() {
     let rules = st.rules.get();
     assert_eq!(connect_upstream(&st, &rules, None, REQ.as_bytes(), true).await.map(|c| c.1), Some(0));
     // Прокси №1 переходит на VPN (метка - как у моста).
-    let key = format!("{}|{}", rules.vpn.gen, bypass::key().await.unwrap());
+    let key = usable_key(&rules).await.unwrap();
     let r = &st.upstreams[0].route;
     let t = Instant::now();
     for n in 0..2u64 {

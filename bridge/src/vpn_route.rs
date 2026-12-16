@@ -15,7 +15,7 @@
 //! - отказ прокси (407, 403, отказ входа SOCKS) - не удача пути: через VPN
 //!   он ничего не доказывает и переход не вызывает;
 //! - молчание, когда прокси уже доказал путь (TLS, вход SOCKS), - беда сайта,
-//!   а не пути: в счёт не идёт;
+//!   а не пути: в неудачи не идёт, а путь считается рабочим (стадия site);
 //! - пока идём через VPN, в фоне проверяем прямой путь; RETURN_AFTER удач
 //!   подряд - возвращаемся;
 //! - вернулись и скоро опять упало - следующие проверки реже;
@@ -23,6 +23,10 @@
 //!   настройку выключили - всё с начала, сначала прямо;
 //! - прямой путь невозможен (адрес fake-ip, VPN режет всё мимо себя) - идём
 //!   через VPN сразу и говорим почему.
+//!
+//! В /healthz путь - само решение: пока VPN ненадолго пропал (GONE_GRACE),
+//! решение «через VPN» остаётся и показывается, а есть ли туннель сейчас,
+//! видно отдельно (vpn_route.tunnel, vpn_route.usable).
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -83,6 +87,10 @@ pub mod stage {
     pub const CLOSED: &str = "closed";
     /// Прокси ответил отказом (407, 403, отказ SOCKS).
     pub const REFUSED: &str = "refused";
+    /// Путь до прокси доказан (TLS, вход SOCKS), а прокси молчит на CONNECT
+    /// или закрыл его: беда сайта или выхода прокси, не пути. В итоге пути
+    /// (direct, vpn) идёт с ok: true.
+    pub const SITE: &str = "site";
     /// На CONNECT пришёл редирект: так подменяет ответ провайдер или
     /// страница входа в сеть, настоящий прокси так не отвечает.
     pub const INTERCEPTED: &str = "intercepted";
@@ -146,9 +154,16 @@ impl Outcome {
         match self {
             Outcome::Ok => stage::OK,
             Outcome::Refused => stage::REFUSED,
-            Outcome::Blocked(s) | Outcome::Site(s) => s,
+            Outcome::Blocked(s) => s,
+            Outcome::Site(_) => stage::SITE,
             Outcome::Local => stage::VPN_BLOCKS_DIRECT,
         }
+    }
+
+    /// Путь до прокси прошёл: прокси ответил, или доказал путь и молчит
+    /// уже из-за сайта (M3: в неудачи пути это не идёт).
+    pub fn path_ok(self) -> bool {
+        matches!(self, Outcome::Ok | Outcome::Site(_))
     }
 }
 
@@ -215,7 +230,7 @@ struct Inner {
     class: Option<&'static str>,
     /// VPN режет прямой путь (kill switch).
     blocks_direct: bool,
-    /// Почему запасной путь к этому прокси не применим (ipv6).
+    /// Почему запасной путь к этому прокси не применим (ipv6, local, dns).
     note: Option<&'static str>,
     /// VPN пропал в этот момент (ждём GONE_GRACE).
     gone_since: Option<Instant>,
@@ -312,19 +327,46 @@ impl Inner {
         }
         self.last_fail = Some(now);
     }
+
+    /// Неудача запасного пути засчитывается. Молчание на CONNECT у
+    /// HTTP-прокси бывает и из-за сайта (M3): в счёт идёт, только когда
+    /// подряд молчат SILENT_SITES разных сайтов.
+    fn spare_fail_counts(&mut self, outcome: Outcome, host: &str) -> bool {
+        let counts = if outcome == Outcome::Blocked(stage::SILENT) {
+            if !self.silent_sites.iter().any(|h| h == host) {
+                self.silent_sites.push(host.to_string());
+            }
+            self.silent_sites.len() >= SILENT_SITES
+        } else {
+            true
+        };
+        if counts {
+            self.silent_sites.clear();
+        }
+        counts
+    }
 }
 
 /// Решение прошлого запуска моста (см. Shared::load).
 #[derive(Clone)]
 struct Seed {
-    /// URL прокси без пароля: вместе с меткой сети даёт id записи.
+    /// Отпечаток прокси (схема, логин, адрес и порт - без пароля, см.
+    /// Upstream::ident): вместе с меткой сети даёт id записи.
     owner: String,
     entries: Vec<Stored>,
+    /// После этого запись уже не применяем: решение устарело.
+    until: Instant,
+}
+
+impl Seed {
+    fn matches(&self, key: &str, now: Instant) -> bool {
+        now < self.until && self.entries.iter().any(|e| e.id == stored_id(&self.owner, key))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Stored {
-    /// Отпечаток «прокси | сеть»: без адресов.
+    /// Отпечаток «прокси | сеть»: без адресов, логинов и паролей.
     pub id: String,
     /// Когда перешли на VPN (unix, с).
     pub at: u64,
@@ -345,7 +387,9 @@ impl Default for Inner {
     }
 }
 
-/// Отпечаток записи: прокси и сеть (метка без поколения настройки).
+/// Отпечаток записи: прокси и сеть (метка без поколения настройки). `owner`
+/// - отпечаток прокси, а не его адрес: один адрес с разными логинами - разные
+/// прокси, и решение одного другому не достаётся.
 fn stored_id(owner: &str, key: &str) -> String {
     let net = key.split_once('|').map_or(key, |(_, net)| net);
     crate::rules_digest(&format!("{owner}|{net}"))
@@ -403,8 +447,10 @@ impl Route {
         }
     }
 
-    /// Сбросить решение (компьютер проснулся, настройку выключили).
+    /// Сбросить решение (компьютер проснулся, настройку выключили). Решение
+    /// прошлого запуска моста тоже забыто: начинаем с начала.
     pub fn reset(&self, stage: &'static str) -> Option<Switch> {
+        self.seed.lock().unwrap_or_else(|e| e.into_inner()).take();
         let mut s = self.lock();
         if s.key.is_empty() && s.path == Path::Direct {
             return None;
@@ -413,7 +459,25 @@ impl Route {
         s.restart(String::new(), stage, SystemTime::now())
     }
 
-    /// Почему запасной путь не применим к этому прокси (ipv6) - для /healthz.
+    /// «Убрал» в окне про исключения Happ (rules vpn_reset): забыть неудачи
+    /// через VPN и паузу запасного пути - следующее соединение (или фоновая
+    /// проверка упавшего прокси) снова попробует через VPN. Путь, счёт неудач
+    /// прямого пути и открытые соединения не трогаем; итоги попыток, начатых
+    /// до сброса, уже не в счёт.
+    pub fn forget_failures(&self) {
+        let mut s = self.lock();
+        s.epoch += 1;
+        s.via_failed = false;
+        s.via_refused = false;
+        s.retry_at = None;
+        s.silent_sites.clear();
+        if s.tunnel.is_some_and(|l| !l.ok) {
+            s.tunnel = None;
+        }
+    }
+
+    /// Почему запасной путь не применим к этому прокси (ipv6, local, dns) -
+    /// для /healthz.
     pub fn note(&self, why: Option<&'static str>) {
         let mut s = self.lock();
         if s.note != why {
@@ -421,16 +485,41 @@ impl Route {
         }
     }
 
-    /// Решение прошлого запуска: применится, когда мост увидит ту же сеть.
+    /// Решение прошлого запуска: применится, когда мост увидит ту же сеть
+    /// (restore на старте или в фоновом круге, иначе первое соединение), но
+    /// не позже STORE_FRESH.
     pub fn seed(&self, owner: &str, entries: Vec<Stored>) {
         if entries.is_empty() {
             return;
         }
-        *self.seed.lock().unwrap_or_else(|e| e.into_inner()) = Some(Seed { owner: owner.to_string(), entries });
+        let until = Instant::now() + STORE_FRESH;
+        *self.seed.lock().unwrap_or_else(|e| e.into_inner()) = Some(Seed { owner: owner.to_string(), entries, until });
+    }
+
+    /// Решение прошлого запуска ещё ждёт своей сети.
+    pub fn seed_pending(&self, now: Instant) -> bool {
+        self.seed.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| now < s.until)
+    }
+
+    /// Применить решение прошлого запуска сразу, без соединения: мост видит
+    /// ту же сеть и тот же VPN (`key` - метка как у plan). /healthz с самого
+    /// начала показывает восстановленный путь (restored), и программа не
+    /// примет его за новый переход. true - восстановили.
+    pub fn restore(&self, key: &str, now: Instant) -> bool {
+        let fits = self.seed.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.matches(key, now));
+        if !fits || !self.lock().key.is_empty() {
+            return false;
+        }
+        // С пустой метки путь прямой: смены нет, запись применит apply_seed.
+        self.sync(Some(key), now);
+        self.lock().restored
     }
 
     fn apply_seed(&self, s: &mut Inner, now: Instant) {
         let Some(seed) = self.seed.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        if now >= seed.until {
+            return;
+        }
         let id = stored_id(&seed.owner, &s.key);
         let Some(e) = seed.entries.iter().find(|e| e.id == id) else { return };
         s.path = Path::Tunnel;
@@ -488,15 +577,15 @@ impl Route {
         if s.epoch != epoch {
             return r;
         }
-        if !matches!(outcome, Outcome::Site(_)) {
-            let last = Some(Last { ok: outcome == Outcome::Ok, at: now, stage: outcome.stage() });
-            match path {
-                Path::Direct => s.direct = last,
-                Path::Tunnel => s.tunnel = last,
-            }
+        // Беда сайта тоже записывается (стадия site, ok): программа видит, что
+        // путь доказан, и не обещает «пробую» без конца (F7).
+        let last = Some(Last { ok: outcome.path_ok(), at: now, stage: outcome.stage() });
+        match path {
+            Path::Direct => s.direct = last,
+            Path::Tunnel => s.tunnel = last,
         }
         match (path, outcome) {
-            (_, Outcome::Ok) => {
+            (_, o) if o.path_ok() => {
                 s.via_failed = false;
                 if path == Path::Tunnel {
                     s.via_refused = false;
@@ -510,11 +599,15 @@ impl Route {
             _ => {}
         }
         // Адрес fake-ip: прямого пути нет, первая удача через VPN - переход.
+        // Путь через VPN - единственный: его неудача и есть «ни так, ни так».
         if s.class.is_some() {
-            if path == Path::Tunnel && outcome == Outcome::Ok && s.path == Path::Direct {
+            if path == Path::Tunnel && outcome.path_ok() && s.path == Path::Direct {
                 let why = s.why_tunnel();
                 r.switch = Some(s.switch(Path::Tunnel, now, why));
-            } else if path == Path::Tunnel && matches!(outcome, Outcome::Blocked(_) | Outcome::Refused) {
+            } else if path == Path::Tunnel
+                && matches!(outcome, Outcome::Blocked(_) | Outcome::Refused)
+                && s.spare_fail_counts(outcome, host)
+            {
                 r.via_failed = !s.via_failed;
                 s.via_failed = true;
                 if outcome == Outcome::Refused {
@@ -525,20 +618,28 @@ impl Route {
             return r;
         }
         match (s.path == path, outcome) {
-            (true, Outcome::Ok) => {
+            // Путь прошёл (и когда прокси молчит из-за сайта): неудачи
+            // подряд кончились.
+            (true, Outcome::Ok | Outcome::Site(_)) => {
                 s.fails = 0;
                 s.last_fail = None;
             }
-            // Отказ и беда сайта путь не меняют ни в какую сторону.
-            (true, Outcome::Refused | Outcome::Site(_)) => {}
+            // Отказ путь не меняет ни в какую сторону.
+            (true, Outcome::Refused) => {}
             (true, Outcome::Blocked(_)) => s.count_fail(started, now),
             (true, Outcome::Local) => {
                 // Прямого пути нет вовсе: ждать второй неудачи незачем.
                 s.fails = s.fails.max(SWITCH_AFTER);
                 s.last_fail = Some(now);
             }
-            (false, Outcome::Ok) if s.fails >= SWITCH_AFTER => {
-                let why = if path == Path::Tunnel { s.why_tunnel() } else { s.tunnel.map_or(stage::CLOSED, |l| l.stage) };
+            // Другой путь доказан (прокси ответил или прошёл TLS и вход SOCKS,
+            // а молчит уже сайт) - переход.
+            (false, Outcome::Ok | Outcome::Site(_)) if s.fails >= SWITCH_AFTER => {
+                let why = if path == Path::Tunnel {
+                    s.why_tunnel()
+                } else {
+                    s.tunnel.filter(|l| !l.ok).map_or(stage::CLOSED, |l| l.stage)
+                };
                 r.switch = Some(s.switch(path, now, why));
             }
             (false, Outcome::Ok | Outcome::Site(_)) => {}
@@ -552,18 +653,7 @@ impl Route {
                 }
             }
             (false, Outcome::Blocked(_) | Outcome::Local) => {
-                // Молчание на CONNECT у HTTP-прокси - может быть и сайт: ждём
-                // второго молчащего сайта подряд.
-                let counts = if outcome == Outcome::Blocked(stage::SILENT) {
-                    if !s.silent_sites.iter().any(|h| h == host) {
-                        s.silent_sites.push(host.to_string());
-                    }
-                    s.silent_sites.len() >= SILENT_SITES
-                } else {
-                    true
-                };
-                if counts {
-                    s.silent_sites.clear();
+                if s.spare_fail_counts(outcome, host) {
                     s.retry_at = Some(now + RETRY_COOLDOWN);
                     r.via_failed = !s.via_failed;
                     s.via_failed = true;
@@ -584,29 +674,32 @@ impl Route {
         Some(s.epoch)
     }
 
-    /// Итог фоновой проверки прямого пути. Отказ прокси - не удача.
+    /// Итог фоновой проверки прямого пути. Отказ прокси - не удача; прокси
+    /// доказал путь и молчит из-за сайта - путь прошёл.
     pub fn probe_report(&self, epoch: u64, outcome: Outcome, now: Instant) -> Option<Switch> {
         let mut s = self.lock();
         if s.epoch != epoch || s.path != Path::Tunnel {
             return None;
         }
-        s.direct = Some(Last { ok: outcome == Outcome::Ok, at: now, stage: outcome.stage() });
+        s.direct = Some(Last { ok: outcome.path_ok(), at: now, stage: outcome.stage() });
         if outcome == Outcome::Local {
             s.blocks_direct = true;
         }
-        s.probe_ok = if outcome == Outcome::Ok { s.probe_ok + 1 } else { 0 };
+        s.probe_ok = if outcome.path_ok() { s.probe_ok + 1 } else { 0 };
         if s.probe_ok < RETURN_AFTER {
             return None;
         }
         Some(s.switch(Path::Direct, now, stage::PROBE))
     }
 
-    /// Для /healthz. `on` - настройка включена и VPN есть; `excluded` - прокси
-    /// в исключениях Happ.
+    /// Для /healthz. `on` - настройка включена; `excluded` - прокси в
+    /// исключениях Happ. Путь - само решение моста: пока VPN ненадолго
+    /// пропал (GONE_GRACE), оно остаётся «через VPN». Есть ли туннель сейчас,
+    /// говорит vpn_route.tunnel и vpn_route.usable. С пустой меткой (мост ещё
+    /// не ходил к прокси) решение всегда прямое, итогов путей нет.
     pub fn json(&self, on: bool, excluded: bool) -> serde_json::Value {
         let s = self.lock();
         let note = if on { s.note } else { None };
-        let on = on && !s.key.is_empty();
         let show = |l: &Option<Last>| match l {
             Some(l) if on => serde_json::json!({
                 "ok": l.ok, "age_sec": l.at.elapsed().as_secs(), "stage": l.stage,
@@ -1065,6 +1158,127 @@ mod tests {
         let other = Route::default();
         other.seed("http://proxy.test:8080", vec![stored]);
         assert_eq!(other.plan("1|another-net", None, t).0.first, Path::Direct);
+    }
+
+    /// D1: решение прошлого запуска - сразу, без соединения, и только пока
+    /// оно свежее и сеть та же. Сброс (сон, выключение) его забывает.
+    #[test]
+    fn restore_applies_the_seed_at_once_and_only_while_fresh() {
+        let t = Instant::now();
+        let stored = switched(t).stored("id-a").unwrap();
+        let r = Route::default();
+        r.seed("id-a", vec![stored.clone()]);
+        assert!(r.seed_pending(t));
+        assert!(!r.restore("1|another-net", t), "другая сеть - ждём");
+        assert!(r.seed_pending(t));
+        assert!(r.restore("1|vpn", t));
+        let j = r.json(true, false);
+        assert_eq!((j["path"].as_str(), j["restored"].as_bool(), j["switch_id"].as_u64()), (Some("vpn"), Some(true), Some(0)));
+        assert!(!r.seed_pending(t), "применено");
+        assert_eq!(r.plan("1|vpn", None, t + S), (Plan { epoch: r.lock().epoch, first: Path::Tunnel, second: Some(Path::Direct) }, None));
+
+        let other = Route::default();
+        other.seed("id-b", vec![stored.clone()]);
+        assert!(!other.restore("1|vpn", t), "другой прокси - не его решение");
+
+        let stale = Route::default();
+        stale.seed("id-a", vec![stored.clone()]);
+        assert!(!stale.seed_pending(t + STORE_FRESH + S));
+        assert!(!stale.restore("1|vpn", t + STORE_FRESH + S), "устарело");
+        assert_eq!(stale.plan("1|vpn", None, t + STORE_FRESH + S).0.first, Path::Direct);
+
+        let slept = Route::default();
+        slept.seed("id-a", vec![stored]);
+        slept.reset(stage::RESUME);
+        assert!(!slept.seed_pending(t));
+        assert_eq!(slept.plan("1|vpn", None, t).0.first, Path::Direct);
+    }
+
+    /// D1: пока VPN ненадолго пропал, /healthz показывает само решение.
+    #[test]
+    fn json_shows_the_decision_while_the_vpn_is_briefly_gone() {
+        let t = Instant::now();
+        let r = switched(t);
+        assert_eq!(r.sync(None, t + 5 * S), None);
+        let j = r.json(true, false);
+        assert_eq!((j["path"].as_str(), j["switch_id"].as_u64()), (Some("vpn"), Some(1)));
+        assert_eq!(j["vpn"]["ok"], true);
+        // Выключено - как 1.0: ни пути, ни итогов.
+        let off = r.json(false, false);
+        assert_eq!(off["path"], "direct");
+        assert!(off["vpn"].is_null() && off["direct"].is_null());
+    }
+
+    /// D4: забыть неудачи через VPN - пауза снята, путь и счёт прямых неудач те же,
+    /// итоги начатых до сброса попыток не в счёт.
+    #[test]
+    fn forgetting_failures_reopens_the_spare_path() {
+        let (r, t) = (Route::default(), Instant::now());
+        attempt(&r, t, SILENT, Outcome::Refused, "a");
+        let (late, _) = r.plan("1|vpn", None, t + S);
+        {
+            let s = r.lock();
+            assert!(s.via_failed && s.via_refused && s.retry_at.is_some());
+        }
+        r.forget_failures();
+        {
+            let s = r.lock();
+            assert!(!s.via_failed && !s.via_refused && s.retry_at.is_none());
+            assert!(s.tunnel.is_none(), "прошлой неудачи через VPN нет");
+            assert_eq!((s.path, s.fails), (Path::Direct, 1));
+        }
+        assert_eq!(r.report(late.epoch, Path::Tunnel, t + S, Outcome::Refused, "a", t + 2 * S), Reported::default());
+        assert!(!r.lock().via_failed, "поздний итог не в счёт");
+        let (p, _) = r.plan("1|vpn", None, t + 2 * S);
+        assert_eq!(p.second, Some(Path::Tunnel), "сразу пробует через VPN");
+        r.report(p.epoch, Path::Direct, t + 2 * S, SILENT, "a", t + 3 * S);
+        let ch = r.report(p.epoch, Path::Tunnel, t + 3 * S, Outcome::Ok, "a", t + 3 * S).switch;
+        assert_eq!(ch.map(|c| c.to), Some(Path::Tunnel));
+    }
+
+    /// F7 (D12): прокси доказал путь (TLS, вход SOCKS), а молчит сайт. Это не
+    /// неудача пути (M3), но и не «не пробовали»: итог пути - ok со стадией
+    /// site. Путь через VPN доказан, прямо не проходит - переход.
+    #[test]
+    fn proven_path_with_a_silent_site() {
+        let (r, t) = (Route::default(), Instant::now());
+        let site = Outcome::Site(stage::SILENT);
+        attempt(&r, t, Outcome::Blocked(stage::TLS), site, "a");
+        let j = r.json(true, false);
+        assert_eq!((j["vpn"]["ok"].as_bool(), j["vpn"]["stage"].as_str()), (Some(true), Some(stage::SITE)));
+        assert_eq!(j["via_failed"], false);
+        let ch = attempt(&r, t + 2 * S, Outcome::Blocked(stage::TLS), site, "b").expect("переход");
+        assert_eq!((ch.to, ch.stage), (Path::Tunnel, stage::TLS));
+        // Прямо прокси снова доказал путь - проверки засчитывают и это.
+        for n in 1..=RETURN_AFTER {
+            let ch = probe(&r, t + 70 * n * S, site);
+            assert_eq!(ch.map(|c| c.stage), (n == RETURN_AFTER).then_some(stage::PROBE));
+        }
+        // Оба пути доказаны: прямой путь рабочий, перехода нет.
+        let both = Route::default();
+        for n in 0..3 {
+            attempt(&both, t + 2 * n * S, site, site, "a");
+        }
+        let j = both.json(true, false);
+        assert_eq!((j["path"].as_str(), j["direct"]["ok"].as_bool(), j["direct"]["stage"].as_str()), (Some("direct"), Some(true), Some(stage::SITE)));
+    }
+
+    /// F8 (D13): путь через VPN единственный (fake-ip). Молчание одного
+    /// сайта - не неудача (M3), разных сайтов подряд - «ни так, ни так».
+    #[test]
+    fn only_path_silence_needs_two_sites() {
+        let (r, t) = (Route::default(), Instant::now());
+        let report = |at: Instant, host: &str| {
+            let (p, _) = r.plan("1|vpn", Some(stage::FAKE_IP), at);
+            assert_eq!((p.first, p.second), (Path::Tunnel, None));
+            r.report(p.epoch, Path::Tunnel, at, SILENT, host, at)
+        };
+        assert!(!report(t, "a").via_failed);
+        assert!(!report(t + S, "a").via_failed, "тот же сайт");
+        assert!(report(t + 2 * S, "b").via_failed);
+        assert_eq!(r.json(true, false)["direct_unknown"], stage::FAKE_IP);
+        let (p, _) = r.plan("1|vpn", Some(stage::FAKE_IP), t + 3 * S);
+        assert_eq!(p.first, Path::Tunnel, "пауза единственному пути не нужна");
     }
 
     #[test]

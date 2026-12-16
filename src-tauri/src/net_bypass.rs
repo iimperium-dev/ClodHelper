@@ -415,6 +415,7 @@ mod tests {
             index: 7,
             iface: "Wi-Fi".into(),
             tunnel: "wg0".into(),
+            tunnel_index: 20,
             gateway: "192.168.1.1".into(),
             gateway_id: String::new(),
             tunnels: 1,

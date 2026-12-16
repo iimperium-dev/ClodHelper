@@ -612,6 +612,24 @@ struct RulesFile {
     /// Прокси, которые в Happ прописаны «напрямую»: через Happ к ним не
     /// пройти. Программа пишет список, только пока включён Happ.
     vpn_direct_hosts: Option<Vec<String>>,
+    /// Туннель, через который программа разрешила запасной путь (это не
+    /// рабочий VPN): `{"name": "happ-tun", "index": 12}`. Другой туннель, даже
+    /// с тем же именем, для запасного пути - как «туннеля нет». Нет поля -
+    /// через VPN мост не ходит.
+    vpn_tunnel: Option<TunnelRule>,
+    /// Счётчик «забыть неудачи через VPN» («Убрал» в окне про исключения
+    /// Happ): сменился - мост забывает прошлые неудачи и паузы запасного пути
+    /// и снова пробует через VPN. Без перезапуска, открытые соединения живут.
+    vpn_reset: Option<u64>,
+}
+
+/// Одобренный туннель в rules-файле. `index` - номер интерфейса; нет его -
+/// сверяем только имя.
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+struct TunnelRule {
+    name: String,
+    #[serde(default)]
+    index: Option<u32>,
 }
 
 /// Запасной путь к прокси в снимке правил: меняется на лету, без перезапуска.
@@ -620,6 +638,10 @@ struct VpnRules {
     on: bool,
     /// Без пробелов, в нижнем регистре, по порядку, без повторов.
     direct_hosts: Vec<String>,
+    /// Туннель, который одобрила программа (см. RulesFile::vpn_tunnel).
+    tunnel: Option<TunnelRule>,
+    /// См. RulesFile::vpn_reset.
+    reset: u64,
     /// Поколение: растёт при каждом включении и выключении. Опыт прошлого
     /// включения новому не мешает.
     gen: u64,
@@ -635,12 +657,18 @@ impl VpnRules {
             .collect();
         direct_hosts.sort();
         direct_hosts.dedup();
-        VpnRules { on: on.unwrap_or(false), direct_hosts, gen: 0 }
+        VpnRules { on: on.unwrap_or(false), direct_hosts, ..Default::default() }
     }
 
     /// Прокси в исключениях Happ: через Happ к нему не пройти.
     fn excludes(&self, host: &str) -> bool {
         !self.direct_hosts.is_empty() && self.direct_hosts.iter().any(|h| h.eq_ignore_ascii_case(host))
+    }
+
+    /// Через этот туннель можно идти запасным путём: программа одобрила
+    /// именно его (имя и номер интерфейса).
+    fn approves(&self, t: &bypass::TunnelId) -> bool {
+        self.tunnel.as_ref().is_some_and(|a| a.name == t.name && a.index.is_none_or(|i| i == t.index))
     }
 }
 
@@ -855,7 +883,11 @@ fn parse_rules(text: &str, pool: usize) -> Result<Rules, String> {
     rules.fallbacks = Fallbacks::new(pool, &fb);
     rules.blocked = r.block_domains.unwrap_or_default().iter().map(|d| normalize_host(d)).collect();
     rules.blocked.retain(|d| !d.is_empty());
-    rules.vpn = VpnRules::of(r.vpn_fallback, r.vpn_direct_hosts);
+    rules.vpn = VpnRules {
+        tunnel: r.vpn_tunnel.filter(|t| !t.name.trim().is_empty()),
+        reset: r.vpn_reset.unwrap_or(0),
+        ..VpnRules::of(r.vpn_fallback, r.vpn_direct_hosts)
+    };
     rules.digest = Some(rules_digest(text));
     Ok(rules)
 }
@@ -1021,9 +1053,19 @@ const ROUTE_TICK: Duration = Duration::from_secs(10);
 /// переживает перезапуск моста (без адресов, только отпечатки).
 const ROUTE_STORE: &str = "bridge-route.json";
 
-/// Настройку запасного пути включили или выключили (перечитаны правила).
+/// Настройку запасного пути включили или выключили, или программа попросила
+/// забыть неудачи через VPN (перечитаны правила).
 fn vpn_setting_changed(state: &Arc<State>, before: &Rules, after: &Rules) {
-    if before.vpn.on == after.vpn.on || !vpn_route::supported() {
+    if !vpn_route::supported() {
+        return;
+    }
+    if before.vpn.on && after.vpn.on && before.vpn.reset != after.vpn.reset {
+        for u in state.upstreams.iter() {
+            u.route.forget_failures();
+        }
+        state.log_event("запасной путь к прокси: прошлые неудачи через VPN забыты, пробую через VPN снова");
+    }
+    if before.vpn.on == after.vpn.on {
         return;
     }
     let word = if after.vpn.on { "включён" } else { "выключен" };
@@ -1088,12 +1130,17 @@ async fn route_tick_paths(state: &Arc<State>, rules: &Rules, now: Instant, wall:
             }
         }
     }
-    // Помнить нечего - таблицу маршрутов не трогаем (на Mac это запуск netstat).
-    if !state.upstreams.iter().any(|u| u.route.active()) {
+    // Помнить нечего и решение прошлого запуска не ждёт своей сети - таблицу
+    // маршрутов не трогаем (на Mac это запуск netstat).
+    let restoring = state.upstreams.iter().any(|u| u.route.seed_pending(now));
+    if !restoring && !state.upstreams.iter().any(|u| u.route.active()) {
         return;
     }
-    let key = bypass::key().await.map(|k| format!("{}|{k}", rules.vpn.gen));
+    let key = usable_key(rules).await;
     for (i, u) in state.upstreams.iter().enumerate() {
+        if let Some(k) = key.as_deref() {
+            u.route.restore(k, now);
+        }
         if !u.route.active() {
             continue;
         }
@@ -1104,6 +1151,33 @@ async fn route_tick_paths(state: &Arc<State>, rules: &Rules, now: Instant, wall:
             let st = state.clone();
             tokio::spawn(async move { probe_direct(&st, i, epoch).await });
         }
+    }
+}
+
+/// Метка сети для запасного пути (как у plan): VPN есть, и программа одобрила
+/// именно этот туннель. Другой туннель (рабочий VPN, даже с тем же именем) -
+/// как «VPN нет»: решение ждёт GONE_GRACE, соединения идут как в 1.0.
+async fn usable_key(rules: &Rules) -> Option<String> {
+    let (key, tunnel) = bypass::key().await?;
+    rules.vpn.approves(&tunnel).then(|| format!("{}|{key}", rules.vpn.gen))
+}
+
+/// Решения прошлого запуска - при старте, не дожидаясь первого соединения:
+/// /healthz сразу показывает восстановленный путь (restored), а не «напрямую».
+/// Сеть ещё не та или VPN ещё нет - попробует фоновый круг (seed_pending).
+async fn restore_routes(state: &Arc<State>) {
+    let rules = state.rules.get();
+    if !rules.vpn.on || !vpn_route::supported() {
+        return;
+    }
+    let Some(key) = usable_key(&rules).await else { return };
+    // Пока смотрели таблицу, настройку могли выключить или включить заново.
+    if !vpn_live(state, &rules) {
+        return;
+    }
+    let now = Instant::now();
+    for u in state.upstreams.iter() {
+        u.route.restore(&key, now);
     }
 }
 
@@ -1150,13 +1224,13 @@ fn note_switch(state: &State, i: usize, ch: vpn_route::Switch) {
 
 /// Записать решения «через VPN» на диск (если файл решений задан).
 fn save_routes(state: &State) {
-    let routes = state.upstreams.iter().filter_map(|u| u.route.stored(&u.masked)).collect();
+    let routes = state.upstreams.iter().filter_map(|u| u.route.stored(&u.ident)).collect();
     state.vpn.save(routes);
 }
 
 /// vpn_route в /healthz. Нет поддержки на этой системе - null: программа по
 /// этому полю решает, показывать ли настройку.
-fn vpn_route_json(state: &State, rules: &Rules, tunnel: Option<&(String, usize)>, supported: bool) -> serde_json::Value {
+fn vpn_route_json(state: &State, rules: &Rules, tunnel: Option<&(bypass::TunnelId, usize)>, supported: bool) -> serde_json::Value {
     if !supported {
         return serde_json::Value::Null;
     }
@@ -1164,11 +1238,22 @@ fn vpn_route_json(state: &State, rules: &Rules, tunnel: Option<&(String, usize)>
     serde_json::json!({
         "enabled": rules.vpn.on,
         // Имя VPN, который забирает весь трафик; null - такого нет.
-        "tunnel": tunnel.map(|t| t.0.as_str()),
+        "tunnel": tunnel.map(|t| t.0.name.as_str()),
+        // Номер его интерфейса: вместе с именем программа одобряет туннель
+        // (rules vpn_tunnel).
+        "tunnel_index": tunnel.map(|t| t.0.index),
         "tunnels": tunnel.map_or(0, |t| t.1),
+        // Запасной путь сейчас может идти через VPN: настройка включена, туннель
+        // есть, и программа одобрила именно его.
+        "usable": vpn_usable(rules, tunnel),
         "events": events,
         "stats": stats,
     })
+}
+
+/// Настройка включена, туннель есть, и это одобренный программой туннель.
+fn vpn_usable(rules: &Rules, tunnel: Option<&(bypass::TunnelId, usize)>) -> bool {
+    rules.vpn.on && tunnel.is_some_and(|t| rules.vpn.approves(&t.0))
 }
 
 struct Upstream {
@@ -1184,6 +1269,10 @@ struct Upstream {
     ewma_ms: AtomicU64,
     /// URL с замаскированным паролем - для логов и /healthz.
     masked: String,
+    /// Отпечаток прокси: схема, логин, адрес и порт (pool_key, без пароля),
+    /// только хэш. Один адрес с разными логинами - разные прокси: по нему, а не
+    /// по masked, записываются решения запасного пути (bridge-route.json).
+    ident: String,
     ok: AtomicU64,
     fail: AtomicU64,
     /// Отказов подряд (сбрасывается первым успехом).
@@ -1491,6 +1580,7 @@ fn parse_upstream(raw: &str) -> Result<Upstream, String> {
         user,
         ewma_ms: AtomicU64::new(0),
         masked,
+        ident: rules_digest(&pool_key(raw)),
         ok: AtomicU64::new(0),
         fail: AtomicU64::new(0),
         streak: AtomicU64::new(0),
@@ -2147,15 +2237,20 @@ async fn attempt_upstream(
     if rules.vpn.on && vpn_route::supported() && vpn_live(state, rules) {
         match timeout(UPSTREAM_CONNECT_TIMEOUT, bypass::paths(&u.host, u.port)).await {
             Err(_) => return Err(AttemptErr::path(vpn_route::stage::TCP, "нет ответа на TCP-коннект")),
-            // Адрес не определился: дальше как без запасного пути, с той же ошибкой.
-            Ok(Err(_)) => {}
+            // Адрес не определился: дальше как без запасного пути, с той же
+            // ошибкой. Второго пути у такого прокси нет - программа не скажет
+            // «пробую через VPN».
+            Ok(Err(_)) => u.route.note(Some(bypass::NOTE_DNS)),
             // Пока искали адрес, запасной путь выключили: решение не трогаем.
             Ok(Ok(_)) if !vpn_live(state, rules) => {}
             Ok(Ok(bypass::Found::Paths(p))) => {
                 u.route.note(None);
                 // Прокси в исключениях Happ: Happ сам ведёт его напрямую,
                 // «через VPN» был бы тот же прямой путь. Выбирать не из чего.
-                if !rules.vpn.excludes(&u.host) {
+                // Туннель не тот, что одобрила программа (рабочий VPN, даже с
+                // тем же именем), - для запасного пути VPN нет: как в 1.0.
+                // Одобрение - по живым правилам: снимок соединения мог устареть.
+                if !rules.vpn.excludes(&u.host) && state.rules.get().vpn.approves(&p.tunnel_id) {
                     return attempt_routed(state, rules, i, &p, head, is_connect).await;
                 }
                 if let Some(ch) = u.route.sync(None, Instant::now()) {
@@ -2260,8 +2355,8 @@ async fn routed_try(
     // Обычный HTTP через HTTP-прокси: запрос ушёл, ответа прокси ещё не
     // видели - путь не доказан. Ошибка наша - тоже ничего не значит.
     let Some(outcome) = outcome_of(u, &res) else { return res };
-    if path == Path::Direct || outcome == Outcome::Ok {
-        bypass::note_routed((path == Path::Direct && outcome == Outcome::Ok).then_some(true));
+    if path == Path::Direct || outcome.path_ok() {
+        bypass::note_routed((path == Path::Direct && outcome.path_ok()).then_some(true));
     }
     let r = u.route.report(plan.epoch, path, t0, outcome, host, Instant::now());
     state.vpn.count(path, outcome, &r);
@@ -2787,14 +2882,17 @@ fn healthz_json(state: &State) -> String {
     let supported = vpn_route::supported();
     // Туннель - по последней проверке, без новой (healthz не трогает сеть).
     let tunnel = if supported { bypass::tunnel() } else { None };
-    let vpn_on = supported && rules.vpn.on && tunnel.is_some();
+    // Путь каждого прокси - решение моста (оно живёт и без туннеля, пока
+    // VPN ненадолго пропал); исключения Happ - только пока через VPN можно идти.
+    let enabled = supported && rules.vpn.on;
+    let usable = supported && vpn_usable(&rules, tunnel.as_ref());
     let ups: Vec<serde_json::Value> = state
         .upstreams
         .iter()
         .enumerate()
         .map(|(i, u)| {
             let route = if supported {
-                u.route.json(vpn_on, vpn_on && rules.vpn.excludes(&u.host))
+                u.route.json(enabled, usable && rules.vpn.excludes(&u.host))
             } else {
                 serde_json::Value::Null
             };
@@ -3844,10 +3942,13 @@ async fn main() {
     if rules.get().vpn.on && vpn_route::supported() {
         let stored = vpn.load();
         for u in state.upstreams.iter() {
-            u.route.seed(&u.masked, stored.clone());
+            u.route.seed(&u.ident, stored.clone());
         }
         state.log_event("запасной путь к прокси: включён");
         ensure_route_loop(&state);
+        // Восстановить решения сразу (таблица маршрутов - в фоне, старт не ждёт).
+        let st = state.clone();
+        tokio::spawn(async move { restore_routes(&st).await });
     }
 
     // Остальные входы - от общего: правила, сайты и прокси у всех одни.
