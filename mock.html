@@ -492,15 +492,17 @@
     invoke: async (cmd, args) => {
       // «Проверка по шагам»: команд нет в программе - ?netcmdfail (internet_check), ?reachcmdfail (claude_reach),
       // ?pingfail (proxies_ping) отвечают ошибкой; ?startfail - «Запустить мост» падает.
-      // «Обновить Claude» (macOS): ?claudeupdated - уже последняя, ?claudeupdatefail - подпись не прошла.
-      // window.__claudeUpdates - сколько раз ставили.
+      // «Обновить Claude» (macOS). Claude после загрузки: по умолчанию открыт и тихо (отсчёт),
+      // ?claudebusy - идёт работа (вопрос), ?claudeclosed - закрыт (ставим сразу).
+      // ?claudeupdated - уже последняя, ?claudeupdatefail - подпись не прошла,
+      // ?claudebecamebusy - к концу отсчёта началась работа. window.__claudeApplied - режимы установки.
       if (cmd === "claude_update_check") {
         await wait(50);
         return params.has("claudeupdated")
           ? { installed: "19.28495.1", latest: "19.28495.1", available: false }
           : { installed: "4.16336.0", latest: "19.28495.1", available: true };
       }
-      if (cmd === "claude_update_install") {
+      if (cmd === "claude_update_prepare") {
         const total = 447272792;
         for (const done of [0, total / 2, total]) {
           window.__emit("claude-update:progress", { stage: "download", done, total });
@@ -509,13 +511,35 @@
         window.__emit("claude-update:progress", { stage: "verify", done: 0, total: 0 });
         await wait(150);
         if (params.has("claudeupdatefail")) throw "Claude из загрузки не прошёл проверку (подписан не Anthropic) - не ставлю";
-        for (const stage of ["close", "install", "launch"]) {
+        const busy = params.has("claudebusy");
+        const running = !params.has("claudeclosed");
+        const activity = { running, sessions: running ? 2 : 0, working: busy ? 1 : 0, chat: busy, busy, window_s: 30 };
+        return { version: "19.28495.1", activity, next: !running ? "install" : busy ? "ask" : "countdown" };
+      }
+      if (cmd === "claude_update_apply") {
+        (window.__claudeApplied ||= []).push(args.mode);
+        if (args.mode === "if_quiet" && params.has("claudebecamebusy"))
+          throw "В Claude началась работа - обновление не ставлю, чтобы её не прервать";
+        const closing = args.mode !== "closed";
+        for (const stage of closing ? ["close", "install", "launch"] : ["install"]) {
           window.__emit("claude-update:progress", { stage, done: 0, total: 0 });
           await wait(100);
         }
-        window.__claudeUpdates = (window.__claudeUpdates || 0) + 1;
+        return { version: "19.28495.1", relaunched: closing, launch_error: null };
+      }
+      if (cmd === "claude_update_wait") {
+        window.__claudeWaitCancelled = false;
+        for (const done of [0, 5, 10]) {
+          if (window.__claudeWaitCancelled) throw "Ожидание отменено";
+          window.__emit("claude-update:progress", { stage: "wait", done, total: 120 });
+          await wait(400);
+        }
+        if (window.__claudeWaitCancelled) throw "Ожидание отменено";
+        if (window.__claudeWaitHold) { while (!window.__claudeWaitCancelled) await wait(100); throw "Ожидание отменено"; }
+        (window.__claudeApplied ||= []).push("wait");
         return { version: "19.28495.1", relaunched: true, launch_error: null };
       }
+      if (cmd === "claude_update_cancel_wait") { window.__claudeWaitCancelled = true; return null; }
       if (cmd === "internet_check" && params.has("netcmdfail")) throw "unknown command: internet_check";
       if (cmd === "claude_reach" && params.has("reachcmdfail")) throw "unknown command: claude_reach";
       if (cmd === "proxies_ping" && params.has("pingfail")) throw "unknown command: proxies_ping";

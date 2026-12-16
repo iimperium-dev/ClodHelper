@@ -60,6 +60,80 @@ pub struct InstallResult {
     pub launch_error: Option<String>,
 }
 
+/// Что делать после загрузки.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Next {
+    /// Claude закрыт - ставим сразу.
+    Install,
+    /// Открыт, но тихо - отсчёт с «Отменой», потом закрыть и поставить.
+    Countdown,
+    /// Идёт работа - спросить человека.
+    Ask,
+}
+
+pub fn decide(a: &crate::claude_activity::Activity) -> Next {
+    if !a.running {
+        Next::Install
+    } else if a.busy {
+        Next::Ask
+    } else {
+        Next::Countdown
+    }
+}
+
+/// Итог загрузки для UI.
+#[derive(Debug, Clone, Serialize)]
+pub struct PrepareResult {
+    pub version: String,
+    pub activity: crate::claude_activity::Activity,
+    pub next: Next,
+}
+
+/// Можно ли закрыть открытый Claude ради установки.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApplyMode {
+    /// Только если Claude уже закрыт.
+    Closed,
+    /// Закрыть, если в нём по-прежнему тихо (после отсчёта).
+    IfQuiet,
+    /// Закрыть в любом случае - человек подтвердил.
+    Now,
+}
+
+pub const NEEDS_CLOSE: &str = "Claude открыт - закройте его или нажмите «Обновить сейчас»";
+pub const BECAME_BUSY: &str = "В Claude началась работа - обновление не ставлю, чтобы её не прервать";
+pub const WAIT_CANCELLED: &str = "Ожидание отменено";
+
+/// Сколько секунд подряд должно быть тихо в режиме «Подождать».
+pub const QUIET_FOR_S: f64 = 120.0;
+
+/// Счётчик тишины для «Подождать».
+#[derive(Debug, Default)]
+pub struct QuietClock {
+    since: Option<f64>,
+}
+
+impl QuietClock {
+    /// true - пора ставить: Claude закрыт или тихо QUIET_FOR_S подряд.
+    pub fn tick(&mut self, a: &crate::claude_activity::Activity, now: f64) -> bool {
+        if !a.running {
+            return true;
+        }
+        if a.busy {
+            self.since = None;
+            return false;
+        }
+        let since = *self.since.get_or_insert(now);
+        now - since >= QUIET_FOR_S
+    }
+
+    pub fn quiet_for(&self, now: f64) -> f64 {
+        self.since.map_or(0.0, |s| now - s)
+    }
+}
+
 /// Версия вида 1.2.3: только цифры и точки, без пустых частей.
 fn valid_version(v: &str) -> bool {
     !v.is_empty() && v.len() <= 32 && v.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
@@ -119,6 +193,8 @@ mod mac {
     use super::*;
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -391,56 +467,111 @@ mod mac {
         Ok(())
     }
 
-    pub async fn install(progress: ProgressFn) -> Result<InstallResult, String> {
+    /// Скачанное и проверенное обновление и замер активности Claude, который
+    /// шёл всё время загрузки (к её концу ответ «тихо или работа» уже готов).
+    struct Prepared {
+        version: String,
+        dmg: PathBuf,
+        work: PathBuf,
+        target: PathBuf,
+        sampler: Arc<crate::claude_activity::mac::Sampler>,
+    }
+    static PREPARED: Mutex<Option<Prepared>> = Mutex::new(None);
+    /// Номер ожидания: «Отменить» и новое ожидание гасят прежнее.
+    static WAIT_GEN: AtomicU64 = AtomicU64::new(0);
+
+    fn work_dir() -> Result<PathBuf, String> {
+        Ok(dirs::cache_dir().ok_or("Нет папки кэша")?.join("ru.iimperium.clodhelper").join("claude-update"))
+    }
+
+    pub async fn prepare(progress: ProgressFn) -> Result<PrepareResult, String> {
         let target = tokio::task::spawn_blocking(app_path).await.map_err(|e| e.to_string())??;
         let installed = plist_version(&target);
         let (version, url) = latest().await?;
         if installed.as_deref().is_some_and(|i| !is_newer(&version, i)) {
             return Err(format!("Уже стоит последняя версия Claude ({version})"));
         }
-        let work = dirs::cache_dir()
-            .ok_or("Нет папки кэша")?
-            .join("ru.iimperium.clodhelper")
-            .join("claude-update");
+        // Замер активности - параллельно загрузке, в её последние 30 секунд.
+        let app = target.to_string_lossy().to_string();
+        let sampler = Arc::new(crate::claude_activity::mac::Sampler::start(&app));
+        let work = work_dir()?;
         std::fs::create_dir_all(&work).map_err(|e| format!("Не удалось подготовить папку: {e}"))?;
-        // Своя папка на версию: прерванная загрузка докачивается, старые - прочь.
+        // Прерванная загрузка этой версии докачивается, остальное - прочь.
+        let keep = format!("Claude-{version}.dmg");
         if let Ok(rd) = std::fs::read_dir(&work) {
             for e in rd.flatten() {
-                if e.file_name().to_string_lossy() != format!("Claude-{version}.dmg") {
+                if e.file_name().to_string_lossy() != keep {
                     let _ = std::fs::remove_file(e.path()).or_else(|_| std::fs::remove_dir_all(e.path()));
                 }
             }
         }
-        let dmg = work.join(format!("Claude-{version}.dmg"));
+        let dmg = work.join(&keep);
         download(&url, &dmg, &*progress).await?;
 
         (*progress)(Progress { stage: "verify", done: 0, total: 0 });
-        let was_running = tokio::task::spawn_blocking(crate::claude_desktop::running).await.unwrap_or(false);
-        let mnt = work.join("mnt");
-        let (dmg2, version2) = (dmg.clone(), version.clone());
-        let p2 = progress.clone();
+        let (dmg2, version2, mnt) = (dmg.clone(), version.clone(), work.join("mnt"));
         tokio::task::spawn_blocking(move || -> Result<(), String> {
             let mounted = mount(&dmg2, &mnt)?;
-            let new_app = mounted.0.join("Claude.app");
-            if let Err(e) = verify(&new_app, &version2) {
-                drop(mounted);
+            let r = verify(&mounted.0.join("Claude.app"), &version2);
+            drop(mounted);
+            if r.is_err() {
                 // Негодный файл не оставляем: следующая попытка скачает заново.
                 let _ = std::fs::remove_file(&dmg2);
-                return Err(e);
             }
-            if was_running {
-                (*p2)(Progress { stage: "close", done: 0, total: 0 });
-                close_claude()?;
-            }
-            (*p2)(Progress { stage: "install", done: 0, total: 0 });
-            replace(&new_app, &target)
+            r
         })
         .await
         .map_err(|e| e.to_string())??;
+
+        let s2 = sampler.clone();
+        let activity = tokio::task::spawn_blocking(move || s2.activity()).await.map_err(|e| e.to_string())?;
+        let next = decide(&activity);
+        if let Ok(mut g) = PREPARED.lock() {
+            *g = Some(Prepared { version: version.clone(), dmg, work, target, sampler });
+        }
+        Ok(PrepareResult { version, activity, next })
+    }
+
+    /// Поставить подготовленное. `mode` решает, можно ли закрыть открытый Claude.
+    pub async fn apply(mode: ApplyMode, progress: ProgressFn) -> Result<InstallResult, String> {
+        let (version, dmg, work, target, sampler) = {
+            let g = PREPARED.lock().map_err(|e| e.to_string())?;
+            let p = g.as_ref().ok_or("Обновление ещё не скачано - нажмите «Обновить»")?;
+            (p.version.clone(), p.dmg.clone(), p.work.clone(), p.target.clone(), p.sampler.clone())
+        };
+        let p2 = progress.clone();
+        let (version2, mnt) = (version.clone(), work.join("mnt"));
+        let closed_by_us = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+            let mounted = mount(&dmg, &mnt)?;
+            let new_app = mounted.0.join("Claude.app");
+            // Файл лежал на диске - проверяем ещё раз перед установкой.
+            verify(&new_app, &version2)?;
+            let mut closed = false;
+            if crate::claude_desktop::running() {
+                match mode {
+                    ApplyMode::Closed => return Err(NEEDS_CLOSE.into()),
+                    ApplyMode::IfQuiet if sampler.activity().busy => return Err(BECAME_BUSY.into()),
+                    _ => {}
+                }
+                (*p2)(Progress { stage: "close", done: 0, total: 0 });
+                close_claude()?;
+                closed = true;
+            }
+            (*p2)(Progress { stage: "install", done: 0, total: 0 });
+            replace(&new_app, &target)?;
+            Ok(closed)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        if let Ok(mut g) = PREPARED.lock() {
+            *g = None;
+        }
+        WAIT_GEN.fetch_add(1, Ordering::SeqCst);
         let _ = std::fs::remove_dir_all(&work);
 
         let mut res = InstallResult { version, relaunched: false, launch_error: None };
-        if was_running {
+        // Снова открываем только то, что закрыли сами.
+        if closed_by_us {
             (*progress)(Progress { stage: "launch", done: 0, total: 0 });
             let _ = crate::claude_proxy::wait_for_bridge().await;
             match tokio::task::spawn_blocking(crate::claude_desktop::launch).await.map_err(|e| e.to_string())? {
@@ -449,6 +580,48 @@ mod mac {
             }
         }
         Ok(res)
+    }
+
+    /// Ждать тишины: Claude закрыли - ставим; тихо QUIET_FOR_S подряд -
+    /// закрываем и ставим. Ход - стадия "wait" (done - секунд тишины).
+    pub async fn wait(progress: ProgressFn) -> Result<InstallResult, String> {
+        let generation = WAIT_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        let sampler = {
+            let g = PREPARED.lock().map_err(|e| e.to_string())?;
+            g.as_ref().ok_or("Обновление ещё не скачано - нажмите «Обновить»")?.sampler.clone()
+        };
+        let start = std::time::Instant::now();
+        let mut clock = QuietClock::default();
+        loop {
+            if WAIT_GEN.load(Ordering::SeqCst) != generation {
+                return Err(WAIT_CANCELLED.into());
+            }
+            let s2 = sampler.clone();
+            let act = tokio::task::spawn_blocking(move || s2.activity()).await.map_err(|e| e.to_string())?;
+            let now = start.elapsed().as_secs_f64();
+            if clock.tick(&act, now) {
+                if WAIT_GEN.load(Ordering::SeqCst) != generation {
+                    return Err(WAIT_CANCELLED.into());
+                }
+                let mode = if act.running { ApplyMode::IfQuiet } else { ApplyMode::Closed };
+                // Человек мог как раз нажать «Обновить сейчас» - не ставим дважды.
+                let Ok(_busy) = super::take_busy() else {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    continue;
+                };
+                match apply(mode, progress.clone()).await {
+                    // Работа началась в последний миг или Claude успели открыть - ждём дальше.
+                    Err(e) if e == BECAME_BUSY || e == NEEDS_CLOSE => clock = QuietClock::default(),
+                    r => return r,
+                }
+            }
+            (*progress)(Progress { stage: "wait", done: clock.quiet_for(now) as u64, total: QUIET_FOR_S as u64 });
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    }
+
+    pub fn cancel_wait() {
+        WAIT_GEN.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Живая проверка без установки (Claude не закрывается и не меняется):
@@ -487,7 +660,8 @@ pub async fn check() -> Result<ClaudeUpdateInfo, String> {
     }
 }
 
-pub async fn install(progress: ProgressFn) -> Result<InstallResult, String> {
+/// Занято (загрузка или установка): второе нажатие не запускает вторую.
+fn take_busy() -> Result<impl Drop, String> {
     use std::sync::atomic::Ordering;
     if BUSY.swap(true, Ordering::SeqCst) {
         return Err("Claude уже обновляется".into());
@@ -495,19 +669,59 @@ pub async fn install(progress: ProgressFn) -> Result<InstallResult, String> {
     struct Release;
     impl Drop for Release {
         fn drop(&mut self) {
-            BUSY.store(false, Ordering::SeqCst);
+            BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
         }
     }
-    let _release = Release;
+    Ok(Release)
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+const ONLY_MAC: &str = "Обновление Claude из Clod Helper - только на macOS";
+
+/// Скачать и проверить обновление; заодно понять, идёт ли в Claude работа.
+pub async fn prepare(progress: ProgressFn) -> Result<PrepareResult, String> {
+    let _busy = take_busy()?;
     #[cfg(target_os = "macos")]
     {
-        mac::install(progress).await
+        mac::prepare(progress).await
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = progress;
-        Err("Обновление Claude из Clod Helper - только на macOS".into())
+        Err(ONLY_MAC.into())
     }
+}
+
+/// Поставить скачанное.
+pub async fn apply(mode: ApplyMode, progress: ProgressFn) -> Result<InstallResult, String> {
+    let _busy = take_busy()?;
+    #[cfg(target_os = "macos")]
+    {
+        mac::apply(mode, progress).await
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (mode, progress);
+        Err(ONLY_MAC.into())
+    }
+}
+
+/// Поставить, когда в Claude станет тихо или его закроют.
+pub async fn wait(progress: ProgressFn) -> Result<InstallResult, String> {
+    #[cfg(target_os = "macos")]
+    {
+        mac::wait(progress).await
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = progress;
+        Err(ONLY_MAC.into())
+    }
+}
+
+pub fn cancel_wait() {
+    #[cfg(target_os = "macos")]
+    mac::cancel_wait();
 }
 
 #[cfg(test)]
@@ -542,6 +756,36 @@ mod tests {
         assert!(!is_newer("1.0", "1.0.0"));
         assert!(!is_newer("1.2.3", "1.2.3"));
         assert!(!is_newer("1.2.3", "1.3.0"));
+    }
+
+    fn act(running: bool, busy: bool) -> crate::claude_activity::Activity {
+        crate::claude_activity::Activity { running, busy, ..Default::default() }
+    }
+
+    #[test]
+    fn closes_claude_only_when_quiet_or_asked() {
+        assert_eq!(decide(&act(false, false)), Next::Install);
+        assert_eq!(decide(&act(true, false)), Next::Countdown);
+        assert_eq!(decide(&act(true, true)), Next::Ask);
+        // Режимы из UI.
+        let m: ApplyMode = serde_json::from_str("\"if_quiet\"").unwrap();
+        assert_eq!(m, ApplyMode::IfQuiet);
+        assert!(serde_json::from_str::<ApplyMode>("\"force\"").is_err());
+    }
+
+    #[test]
+    fn waiting_needs_two_quiet_minutes_in_a_row() {
+        let mut c = QuietClock::default();
+        assert!(!c.tick(&act(true, false), 0.0));
+        assert!(!c.tick(&act(true, false), 60.0));
+        // Работа сбрасывает счёт.
+        assert!(!c.tick(&act(true, true), 90.0));
+        assert!(!c.tick(&act(true, false), 100.0));
+        assert!(!c.tick(&act(true, false), 210.0));
+        assert_eq!(c.quiet_for(210.0), 110.0);
+        assert!(c.tick(&act(true, false), 220.0));
+        // Claude закрыли - ставим сразу.
+        assert!(QuietClock::default().tick(&act(false, false), 0.0));
     }
 
     #[test]

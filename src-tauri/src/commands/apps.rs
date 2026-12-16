@@ -429,17 +429,44 @@ pub async fn claude_update_check() -> Result<crate::claude_update::ClaudeUpdateI
     crate::claude_update::check().await
 }
 
-/// macOS: скачать, проверить и поставить новую версию Claude Desktop.
-/// Ход - событие `claude-update:progress`.
-#[tauri::command]
-pub async fn claude_update_install(app: tauri::AppHandle) -> Result<crate::claude_update::InstallResult, String> {
+fn claude_update_progress(app: tauri::AppHandle) -> crate::claude_update::ProgressFn {
     use tauri::Emitter;
-    let r = crate::claude_update::install(std::sync::Arc::new(move |p| {
+    std::sync::Arc::new(move |p| {
         let _ = app.emit("claude-update:progress", p);
-    }))
-    .await;
+    })
+}
+
+fn log_claude_update<T>(r: Result<T, String>) -> Result<T, String> {
     if let Err(e) = &r {
         tracing::warn!("обновление Claude: {e}");
     }
     r
+}
+
+/// macOS: скачать и проверить новую версию Claude Desktop; заодно понять,
+/// идёт ли в Claude работа (next: install | countdown | ask). Claude не трогает.
+/// Ход - событие `claude-update:progress`.
+#[tauri::command]
+pub async fn claude_update_prepare(app: tauri::AppHandle) -> Result<crate::claude_update::PrepareResult, String> {
+    log_claude_update(crate::claude_update::prepare(claude_update_progress(app)).await)
+}
+
+/// macOS: поставить скачанное. mode: closed | if_quiet | now (человек подтвердил).
+#[tauri::command]
+pub async fn claude_update_apply(
+    app: tauri::AppHandle,
+    mode: crate::claude_update::ApplyMode,
+) -> Result<crate::claude_update::InstallResult, String> {
+    log_claude_update(crate::claude_update::apply(mode, claude_update_progress(app)).await)
+}
+
+/// macOS: поставить, когда в Claude 2 минуты тихо или его закроют.
+#[tauri::command]
+pub async fn claude_update_wait(app: tauri::AppHandle) -> Result<crate::claude_update::InstallResult, String> {
+    crate::claude_update::wait(claude_update_progress(app)).await
+}
+
+#[tauri::command]
+pub fn claude_update_cancel_wait() {
+    crate::claude_update::cancel_wait();
 }
