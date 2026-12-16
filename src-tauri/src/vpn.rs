@@ -9,6 +9,11 @@
 //! мешает и не считается. Виртуальные карты Hyper-V, WSL, VirtualBox, VMware,
 //! Docker и системные туннели Windows (Teredo, IP-HTTPS) - не VPN.
 //!
+//! Имя VPN - программа, которую человек знает (Happ, v2rayN), а не её ядро
+//! (sing-box, Xray) и не служба, которая запущена всегда (WireGuard,
+//! OpenVPN). Запасной путь к прокси (vpn_fallback.rs) по этим данным узнаёт
+//! Happ и рабочие VPN, через которые к своему прокси ходить нельзя.
+//!
 //! Отдельно - SOTA VPN: его служба временами стирает чужие HTTP(S)_PROXY,
 //! и терминал с Claude Code молча идут мимо моста.
 
@@ -18,52 +23,132 @@ use serde::Serialize;
 pub struct VpnStatus {
     /// Включён туннель с маршрутом по умолчанию.
     pub active: bool,
-    /// Как называется VPN («WireGuard»); None - не узнали.
+    /// Как называется VPN («WireGuard»); None - не узнали. Только у
+    /// включённого туннеля.
     pub name: Option<String>,
     /// Запущен SOTA VPN (служба sota-daemon).
     pub sota: bool,
+    /// Туннель - рабочий VPN (Cisco, FortiClient, GlobalProtect, встроенный
+    /// VPN Windows и подобные): запасной путь к своему прокси через него не идёт.
+    pub work: bool,
+    /// Туннеля нет, а VPN-программа с режимом TUN работает как системный
+    /// прокси (системный прокси ведёт в её порт на этом компьютере).
+    pub need_tun: bool,
+    /// Какая программа (при need_tun).
+    pub need_tun_app: Option<String>,
 }
 
-/// Известные VPN-программы: подстрока (в нижнем регистре) в имени адаптера,
-/// его описании или имени процесса - и как её назвать человеку.
-const BRANDS: &[(&str, &str)] = &[
-    ("wireguard", "WireGuard"),
-    ("amnezia", "AmneziaVPN"),
-    ("outline", "Outline"),
-    ("openvpn", "OpenVPN"),
-    ("sing-box", "sing-box"),
-    ("singbox", "sing-box"),
-    ("hiddify", "Hiddify"),
-    ("nekobox", "NekoBox"),
-    ("nekoray", "NekoBox"),
-    ("v2rayn", "v2rayN"),
-    ("v2ray", "v2rayN"),
-    ("xray", "Xray"),
-    ("clash", "Clash"),
-    ("mihomo", "Clash"),
-    ("happ", "Happ"),
-    ("nordlynx", "NordVPN"),
-    ("nordvpn", "NordVPN"),
-    ("protonvpn", "Proton VPN"),
-    ("proton vpn", "Proton VPN"),
-    ("expressvpn", "ExpressVPN"),
-    ("surfshark", "Surfshark"),
-    ("windscribe", "Windscribe"),
-    ("mullvad", "Mullvad"),
-    ("anyconnect", "Cisco AnyConnect"),
-    ("forticlient", "FortiClient"),
-    ("fortinet", "FortiClient"),
-    ("kaspersky", "Kaspersky VPN"),
-    ("psiphon", "Psiphon"),
-    ("tunnelbear", "TunnelBear"),
-    ("hotspot shield", "Hotspot Shield"),
-    ("cloudflare warp", "Cloudflare WARP"),
-    ("cloudflarewarp", "Cloudflare WARP"),
-    ("warp-svc", "Cloudflare WARP"),
-    ("sota", "SOTA VPN"),
+/// Чем программа приходится человеку: по этому выбирается имя.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tier {
+    /// Программа, которую человек запускает и знает по имени.
+    App,
+    /// Рабочий VPN: через него к своему прокси не ходим.
+    Work,
+    /// Ядро внутри программы (sing-box, Xray): имя человеку ничего не говорит.
+    Engine,
+    /// Служба, которая запущена всегда, даже если VPN выключен.
+    Service,
+}
+
+struct Brand {
+    /// Подстрока в имени адаптера или его описании (нижний регистр); у
+    /// процесса - начало имени файла без .exe.
+    key: &'static str,
+    name: &'static str,
+    tier: Tier,
+}
+
+const fn b(key: &'static str, name: &'static str, tier: Tier) -> Brand {
+    Brand { key, name, tier }
+}
+
+/// Известные VPN-программы. Порядок важен: точные ключи раньше общих
+/// («v2raytun» раньше «v2ray», «flclash» раньше «clash», «foxray» раньше
+/// «xray»), программы раньше ядер и служб.
+const BRANDS: &[Brand] = &[
+    b("happ", "Happ", Tier::App),
+    b("hiddify", "Hiddify", Tier::App),
+    b("throne", "Throne", Tier::App),
+    b("nekoray", "NekoRay", Tier::App),
+    b("nekobox", "NekoBox", Tier::App),
+    b("v2raytun", "v2RayTun", Tier::App),
+    b("v2rayu", "V2rayU", Tier::App),
+    b("v2rayx", "V2RayX", Tier::App),
+    b("v2raya", "v2rayA", Tier::App),
+    b("v2rayn", "v2rayN", Tier::App),
+    b("clash-verge", "Clash Verge", Tier::App),
+    b("clash verge", "Clash Verge", Tier::App),
+    b("verge-mihomo", "Clash Verge", Tier::App),
+    b("flclash", "FlClash", Tier::App),
+    b("karing", "Karing", Tier::App),
+    b("amnezia", "AmneziaVPN", Tier::App),
+    b("outline", "Outline", Tier::App),
+    b("foxray", "FoXray", Tier::App),
+    b("v2box", "V2Box", Tier::App),
+    b("streisand", "Streisand", Tier::App),
+    b("shadowrocket", "Shadowrocket", Tier::App),
+    b("nordlynx", "NordVPN", Tier::App),
+    b("nordvpn", "NordVPN", Tier::App),
+    b("protonvpn", "Proton VPN", Tier::App),
+    b("proton vpn", "Proton VPN", Tier::App),
+    b("expressvpn", "ExpressVPN", Tier::App),
+    b("surfshark", "Surfshark", Tier::App),
+    b("windscribe", "Windscribe", Tier::App),
+    b("mullvad", "Mullvad", Tier::App),
+    b("kaspersky", "Kaspersky VPN", Tier::App),
+    b("psiphon", "Psiphon", Tier::App),
+    b("tunnelbear", "TunnelBear", Tier::App),
+    b("hotspot shield", "Hotspot Shield", Tier::App),
+    b("cloudflare warp", "Cloudflare WARP", Tier::App),
+    b("cloudflarewarp", "Cloudflare WARP", Tier::App),
+    // Рабочие VPN.
+    b("anyconnect", "Cisco AnyConnect", Tier::Work),
+    b("cisco secure client", "Cisco Secure Client", Tier::Work),
+    b("csc_ui", "Cisco Secure Client", Tier::Work),
+    b("forticlient", "FortiClient", Tier::Work),
+    b("fortinet", "FortiClient", Tier::Work),
+    b("fortitray", "FortiClient", Tier::Work),
+    b("globalprotect", "GlobalProtect", Tier::Work),
+    b("pangp", "GlobalProtect", Tier::Work),
+    b("zscaler", "Zscaler", Tier::Work),
+    b("zsatray", "Zscaler", Tier::Work),
+    b("pulse secure", "Pulse Secure", Tier::Work),
+    b("pulsesecure", "Pulse Secure", Tier::Work),
+    b("ivanti", "Ivanti Secure Access", Tier::Work),
+    b("juniper networks virtual", "Pulse Secure", Tier::Work),
+    b("check point", "Check Point", Tier::Work),
+    b("checkpoint", "Check Point", Tier::Work),
+    b("vipnet", "ViPNet", Tier::Work),
+    b("континент", "Континент", Tier::Work),
+    b("continent", "Континент", Tier::Work),
+    // Ядра.
+    b("sing-box", "sing-box", Tier::Engine),
+    b("singbox", "sing-box", Tier::Engine),
+    b("xray", "Xray", Tier::Engine),
+    b("mihomo", "Clash", Tier::Engine),
+    b("clash", "Clash", Tier::Engine),
+    b("tun2proxy", "tun2proxy", Tier::Engine),
+    b("tun2socks", "tun2socks", Tier::Engine),
+    b("v2ray", "V2Ray", Tier::Engine),
+    // Службы, запущенные всегда.
+    b("wireguard", "WireGuard", Tier::Service),
+    b("openvpn", "OpenVPN", Tier::Service),
+    b("warp-svc", "Cloudflare WARP", Tier::Service),
+    b("sota", "SOTA VPN", Tier::Service),
     // Драйвер TAP ставят и другие программы (Outline) - их имя выше.
-    ("tap-windows", "OpenVPN"),
+    b("tap-windows", "OpenVPN", Tier::Service),
 ];
+
+/// Программы, у которых есть и режим TUN, и режим системного прокси. В
+/// режиме прокси туннеля нет, и программа к прокси через них не пройдёт.
+const TUN_SWITCH: &[&str] =
+    &["Happ", "v2rayN", "Throne", "NekoRay", "NekoBox", "Hiddify", "Clash Verge", "FlClash", "Karing"];
+
+/// Встроенный VPN Windows (IKEv2, L2TP, PPTP, SSTP) - почти всегда рабочий
+/// (Always On VPN компании). PPPoE домашнего провайдера сюда не входит.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+const WORK_ADAPTERS: &[&str] = &["wan miniport (ikev2)", "wan miniport (l2tp)", "wan miniport (pptp)", "wan miniport (sstp)"];
 
 /// Подстроки адаптеров, которые точно не VPN: виртуальные машины, WSL,
 /// системные туннели Windows и наш собственный мост.
@@ -101,9 +186,36 @@ const IF_TYPE_PROP_VIRTUAL: u32 = 53;
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 const IF_TYPE_TUNNEL: u32 = 131;
 
+/// Марка по тексту (имя адаптера, описание, id приложения, имя службы):
+/// подстрока. Нужна и отчёту поддержки: на сервер уходит только марка.
 pub(crate) fn brand_of(text: &str) -> Option<&'static str> {
+    brand_in(text).map(|b| b.name)
+}
+
+fn brand_in(text: &str) -> Option<&'static Brand> {
     let t = text.to_lowercase();
-    BRANDS.iter().find(|(k, _)| t.contains(k)).map(|(_, v)| *v)
+    BRANDS.iter().find(|b| t.contains(b.key))
+}
+
+fn tier_of(name: &str) -> Option<Tier> {
+    BRANDS.iter().find(|b| b.name == name).map(|b| b.tier)
+}
+
+/// Имя процесса - этой марки: начало имени файла (без .exe), а не любая
+/// подстрока («outline» не должен узнаваться в «nooutline»).
+fn process_is(stem: &str, key: &str) -> bool {
+    !key.contains(' ') && stem.starts_with(key)
+}
+
+fn stems(names: &[String]) -> Vec<String> {
+    names.iter().map(|n| n.trim().to_lowercase().trim_end_matches(".exe").to_string()).collect()
+}
+
+/// Первая марка (по порядку BRANDS), у которой есть запущенный процесс:
+/// результат не зависит от порядка процессов в снимке.
+fn brand_running(names: &[String], keep: impl Fn(&Brand) -> bool) -> Option<&'static Brand> {
+    let stems = stems(names);
+    BRANDS.iter().filter(|b| keep(b)).find(|b| stems.iter().any(|s| process_is(s, b.key)))
 }
 
 /// Сетевой адаптер - то, что нужно для решения «VPN или нет».
@@ -118,30 +230,71 @@ pub struct Adapter {
     pub default_route: bool,
 }
 
+/// Найденный туннель: марка (по адаптеру или службе) и рабочий ли он.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Tunnel {
+    pub brand: Option<String>,
+    pub work: bool,
+}
+
 /// Найти включённый VPN среди адаптеров. Some(имя или пусто) - есть.
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[cfg(test)]
 pub fn classify(adapters: &[Adapter]) -> Option<Option<String>> {
-    adapters.iter().find_map(|a| {
-        if !a.up || !a.default_route {
-            return None;
-        }
-        let text = format!("{} {}", a.name, a.description).to_lowercase();
-        if NOT_VPN.iter().any(|k| text.contains(k)) {
-            return None;
-        }
-        let brand = brand_of(&text);
-        let tunnel_type = matches!(a.if_type, IF_TYPE_PROP_VIRTUAL | IF_TYPE_TUNNEL);
-        let looks_tunnel = TUNNEL_HINTS.iter().any(|k| text.contains(k));
-        (brand.is_some() || tunnel_type || looks_tunnel).then(|| brand.map(str::to_string))
-    })
+    classify_tunnel(adapters, None).map(|t| t.brand)
+}
+
+/// То же, с рабочим VPN. Туннелей несколько (два VPN сразу) - берём тот, что
+/// мост выбрал по таблице маршрутов (`prefer` - имя адаптера), иначе первый.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn classify_tunnel(adapters: &[Adapter], prefer: Option<&str>) -> Option<Tunnel> {
+    let found: Vec<(&Adapter, Tunnel)> = adapters
+        .iter()
+        .filter_map(|a| {
+            if !a.up || !a.default_route {
+                return None;
+            }
+            let text = format!("{} {}", a.name, a.description).to_lowercase();
+            if NOT_VPN.iter().any(|k| text.contains(k)) {
+                return None;
+            }
+            let brand = brand_in(&text);
+            let tunnel_type = matches!(a.if_type, IF_TYPE_PROP_VIRTUAL | IF_TYPE_TUNNEL);
+            let looks_tunnel = TUNNEL_HINTS.iter().any(|k| text.contains(k));
+            let work = brand.is_some_and(|b| b.tier == Tier::Work) || WORK_ADAPTERS.iter().any(|k| text.contains(k));
+            // Драйвер TAP ставят разные программы (Outline, OpenVPN): по нему
+            // имя не решаем, его скажет запущенная программа.
+            let named = brand.filter(|b| b.key != "tap-windows").map(|b| b.name.to_string());
+            (brand.is_some() || tunnel_type || looks_tunnel).then(|| (a, Tunnel { brand: named, work }))
+        })
+        .collect();
+    let preferred = prefer.and_then(|p| found.iter().position(|(a, _)| a.name == p));
+    found.into_iter().nth(preferred.unwrap_or(0)).map(|(_, t)| t)
 }
 
 /// Имя VPN по запущенным процессам (когда адаптер безымянный, например
 /// Wintun) и запущен ли SOTA VPN.
 fn from_processes(names: &[String]) -> (Option<String>, bool) {
-    let sota = names.iter().any(|n| n.to_lowercase().starts_with("sota"));
-    let brand = names.iter().find_map(|n| brand_of(n)).map(str::to_string);
+    let sota = stems(names).iter().any(|n| n.starts_with("sota"));
+    let brand = brand_running(names, |_| true).map(|b| b.name.to_string());
     (brand, sota)
+}
+
+/// Как назвать включённый VPN: марка адаптера честнее процесса (процесс может
+/// быть запущен, но не подключён). Но адаптер без имени или с именем ядра
+/// (у v2rayN адаптер «singbox_tun») уступает программе, которую человек знает.
+/// `process` - первая запущенная марка по порядку BRANDS (программы раньше
+/// ядер и служб).
+fn pick_name(adapter: Option<String>, process: Option<String>) -> Option<String> {
+    match adapter {
+        None => process,
+        Some(a) if tier_of(&a) == Some(Tier::Engine) => process.filter(|p| tier_of(p) == Some(Tier::App)).or(Some(a)),
+        Some(a) => Some(a),
+    }
+}
+
+/// Запущенная программа, у которой есть режим TUN.
+fn tun_app(names: &[String]) -> Option<&'static str> {
+    brand_running(names, |b| b.tier == Tier::App && TUN_SWITCH.contains(&b.name)).map(|b| b.name)
 }
 
 /// Имена запущенных процессов - из общего снимка (его же берут трафик
@@ -178,24 +331,52 @@ pub fn happ_routing_link(hosts: &[String]) -> String {
 
 /// Проверить сейчас (блокирующий вызов: на Mac запускает netstat).
 pub fn status() -> VpnStatus {
-    let tunnel = backend::tunnel();
     let procs = process_names();
     let (proc_brand, sota) = from_processes(&procs);
-    match tunnel {
-        Some(name) => VpnStatus {
-            active: true,
-            // Адаптер честнее процесса: процесс может быть запущен, но не
-            // подключён. Имя по процессу - только если адаптер безымянный.
-            name: name.or(proc_brand),
-            sota,
-        },
-        None => VpnStatus { active: false, name: None, sota },
+    match backend::tunnel() {
+        Some(t) => {
+            let name = pick_name(t.brand, proc_brand);
+            let work = t.work || name.as_deref().and_then(tier_of) == Some(Tier::Work);
+            VpnStatus { active: true, name, sota, work, need_tun: false, need_tun_app: None }
+        }
+        None => {
+            let app = need_tun(&procs);
+            VpnStatus { active: false, name: None, sota, work: false, need_tun: app.is_some(), need_tun_app: app }
+        }
     }
+}
+
+/// Нужен ли режим TUN: туннеля нет, работает программа с режимом TUN, и
+/// системный прокси ведёт в программу на этом компьютере (VPN включён как
+/// системный прокси). Просто запущенная, но не подключённая программа - не
+/// повод. Linux - никогда: там запасного пути нет.
+fn need_tun(procs: &[String]) -> Option<String> {
+    if cfg!(not(any(target_os = "windows", target_os = "macos"))) {
+        return None;
+    }
+    let app = tun_app(procs)?;
+    // Программа из App Store на Mac работает только туннелем (Network
+    // Extension), переключателя TUN у неё нет.
+    if backend::ne_apps().iter().any(|a| a == app) {
+        return None;
+    }
+    system_proxy_is_local().then(|| app.to_string())
+}
+
+/// Системный прокси сейчас ведёт в программу на этом компьютере. Стоит наш
+/// PAC - смотрим, что стояло до него (system_pac_saved): VPN, включённый
+/// позже, наш PAC заменил бы.
+fn system_proxy_is_local() -> bool {
+    let Ok(now) = crate::system_pac::read() else { return false };
+    if now.is_ours() {
+        return crate::settings::load().system_pac_saved.as_ref().is_some_and(crate::system_pac::points_to_local_app);
+    }
+    crate::system_pac::points_to_local_app(&now)
 }
 
 #[cfg(target_os = "windows")]
 mod backend {
-    use super::{classify, Adapter};
+    use super::{classify_tunnel, Adapter, Tunnel};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         FreeMibTable, GetAdaptersAddresses, GetIpForwardTable2, GAA_FLAG_SKIP_ANYCAST,
         GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
@@ -275,27 +456,47 @@ mod backend {
         Vec::new()
     }
 
-    pub fn tunnel() -> Option<Option<String>> {
-        classify(&adapters())
+    pub fn tunnel() -> Option<Tunnel> {
+        // Два VPN сразу: туннель тот, через который система ведёт трафик (его
+        // же выбирает мост по таблице маршрутов), а не первый в списке.
+        let prefer = crate::net_bypass::route().map(|b| b.tunnel);
+        classify_tunnel(&adapters(), prefer.as_deref())
+    }
+
+    /// Программы VPN, которые бывают только туннелем: на Windows таких не различаем.
+    pub fn ne_apps() -> Vec<String> {
+        Vec::new()
     }
 }
 
 #[cfg(target_os = "macos")]
 mod backend {
+    use super::Tunnel;
+
+    fn scutil_nc() -> String {
+        std::process::Command::new("/usr/sbin/scutil")
+            .args(["--nc", "list"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default()
+    }
+
     /// Туннель из таблицы маршрутов: интерфейс utun/ipsec/tun/tap, через
     /// который идёт default или 0/1, 128.0/1.
     /// Имя - у подключённой службы VPN из `scutil --nc list`: запущенный
     /// процесс ещё не значит, что его VPN включён (Happ открыт, а подключён
     /// Outline).
-    pub fn tunnel() -> Option<Option<String>> {
+    pub fn tunnel() -> Option<Tunnel> {
         let out = std::process::Command::new("/usr/sbin/netstat").args(["-rn", "-f", "inet"]).output().ok()?;
         super::mac_tunnel(&String::from_utf8_lossy(&out.stdout))?;
-        let name = std::process::Command::new("/usr/sbin/scutil")
-            .args(["--nc", "list"])
-            .output()
-            .ok()
-            .and_then(|o| super::mac_connected_vpn(&String::from_utf8_lossy(&o.stdout)));
-        Some(name)
+        let nc = scutil_nc();
+        Some(Tunnel { brand: super::mac_connected_vpn(&nc), work: super::mac_connected_work(&nc) })
+    }
+
+    /// Программы VPN из App Store (Network Extension): у них есть служба в
+    /// `scutil --nc list`, и работают они только туннелем.
+    pub fn ne_apps() -> Vec<String> {
+        super::mac_services(&scutil_nc())
     }
 }
 
@@ -305,13 +506,7 @@ mod backend {
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 fn mac_connected_vpn(scutil: &str) -> Option<String> {
     scutil.lines().filter(|l| l.contains("(Connected)")).find_map(|line| {
-        let bundle = line
-            .split_once("[VPN:")
-            .and_then(|(_, r)| r.split_once(']'))
-            .map(|(b, _)| b)
-            .or_else(|| line.split_once("VPN (").and_then(|(_, r)| r.split_once(')')).map(|(b, _)| b))
-            .unwrap_or("");
-        let service = line.split('"').nth(1).unwrap_or("").trim();
+        let (bundle, service) = mac_service_parts(line);
         brand_of(bundle)
             .or_else(|| brand_of(service))
             .map(str::to_string)
@@ -319,10 +514,49 @@ fn mac_connected_vpn(scutil: &str) -> Option<String> {
     })
 }
 
+/// id приложения и имя службы из строки `scutil --nc list`.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn mac_service_parts(line: &str) -> (&str, &str) {
+    let bundle = line
+        .split_once("[VPN:")
+        .and_then(|(_, r)| r.split_once(']'))
+        .map(|(b, _)| b)
+        .or_else(|| line.split_once("VPN (").and_then(|(_, r)| r.split_once(')')).map(|(b, _)| b))
+        .unwrap_or("");
+    let service = line.split('"').nth(1).unwrap_or("").trim();
+    (bundle, service)
+}
+
+/// Подключённая служба - рабочий VPN: встроенный VPN macOS (IKEv2, IPSec,
+/// L2TP, PPTP) или рабочая программа (Cisco, FortiClient, GlobalProtect).
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn mac_connected_work(scutil: &str) -> bool {
+    scutil.lines().filter(|l| l.contains("(Connected)")).any(|line| {
+        let builtin = ["[IPSec", "[IKEv2", "[L2TP", "[PPTP"].iter().any(|k| line.contains(k));
+        let (bundle, service) = mac_service_parts(line);
+        let work = |t: &str| brand_in(t).is_some_and(|b| b.tier == Tier::Work);
+        builtin || work(bundle) || work(service)
+    })
+}
+
+/// Марки всех служб VPN из `scutil --nc list` (подключённых и нет).
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn mac_services(scutil: &str) -> Vec<String> {
+    scutil
+        .lines()
+        .filter(|l| l.contains("[VPN:"))
+        .filter_map(|line| brand_of(mac_service_parts(line).0).map(str::to_string))
+        .collect()
+}
+
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod backend {
-    pub fn tunnel() -> Option<Option<String>> {
+    pub fn tunnel() -> Option<super::Tunnel> {
         None
+    }
+
+    pub fn ne_apps() -> Vec<String> {
+        Vec::new()
     }
 }
 
@@ -469,5 +703,113 @@ mod tests {
         // Ничего не подключено.
         let none = "* (Disconnected)   X VPN (su.ffg.happ) \"Happ\"  [VPN:su.ffg.happ]\n";
         assert_eq!(mac_connected_vpn(none), None);
+    }
+
+    /// Имя - программа, которую человек знает, а не ядро и не служба.
+    #[test]
+    fn name_is_the_app_people_know() {
+        let names = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // v2rayN: адаптер «singbox_tun» называется по ядру.
+        let adapter = classify(&[ad("singbox_tun", "sing-box Tunnel", 53, true)]).flatten();
+        assert_eq!(adapter.as_deref(), Some("sing-box"));
+        let procs = names(&["sing-box.exe", "explorer", "v2rayN.exe"]);
+        assert_eq!(pick_name(adapter, from_processes(&procs).0).as_deref(), Some("v2rayN"));
+        // Happ на Windows: рядом ядро xray и служба WireGuard, адаптер безымянный.
+        let procs = names(&["wireguard", "xray", "Happ"]);
+        assert_eq!(pick_name(None, from_processes(&procs).0).as_deref(), Some("Happ"));
+        // Порядок процессов в снимке ничего не меняет.
+        let procs = names(&["Happ", "xray", "wireguard"]);
+        assert_eq!(pick_name(None, from_processes(&procs).0).as_deref(), Some("Happ"));
+        // Адаптер с именем программы честнее процесса.
+        assert_eq!(pick_name(Some("Outline".into()), Some("Happ".into())).as_deref(), Some("Outline"));
+        // Драйвер TAP - не имя: скажет программа.
+        let tap = classify(&[ad("Ethernet 2", "TAP-Windows Adapter V9", 6, true)]).unwrap();
+        assert_eq!(tap, None);
+        assert_eq!(pick_name(tap, from_processes(&names(&["Outline", "openvpn"])).0).as_deref(), Some("Outline"));
+        // Ядро без программы - всё же лучше, чем ничего.
+        assert_eq!(pick_name(Some("Xray".into()), Some("WireGuard".into())).as_deref(), Some("Xray"));
+    }
+
+    #[test]
+    fn specific_v2ray_clients_are_not_v2rayn() {
+        assert_eq!(brand_of("v2RayTun"), Some("v2RayTun"));
+        assert_eq!(brand_of("V2rayU"), Some("V2rayU"));
+        assert_eq!(brand_of("v2rayN"), Some("v2rayN"));
+        assert_eq!(brand_of("v2ray-core"), Some("V2Ray"));
+        assert_eq!(brand_of("FoXray"), Some("FoXray"));
+        assert_eq!(brand_of("FlClash"), Some("FlClash"));
+        assert_eq!(brand_of("clash-verge"), Some("Clash Verge"));
+        let line = "* (Connected)      X VPN (com.v2raytun.mac) \"v2RayTun\"  [VPN:com.v2raytun.mac]\n";
+        assert_eq!(mac_connected_vpn(line).as_deref(), Some("v2RayTun"));
+        let names = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(from_processes(&names(&["v2RayTun"])).0.as_deref(), Some("v2RayTun"));
+        assert_eq!(from_processes(&names(&["clash-verge", "verge-mihomo"])).0.as_deref(), Some("Clash Verge"));
+    }
+
+    /// Процесс узнаётся по началу имени, а не по любой подстроке.
+    #[test]
+    fn process_names_match_by_start_only() {
+        let names = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(from_processes(&names(&["nooutline", "myhappapp"])).0, None);
+        assert_eq!(from_processes(&names(&["HiddifyCli.exe"])).0.as_deref(), Some("Hiddify"));
+        assert_eq!(from_processes(&names(&["Throne"])).0.as_deref(), Some("Throne"));
+    }
+
+    #[test]
+    fn tun_capable_apps() {
+        let names = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(tun_app(&names(&["explorer", "Happ", "xray"])), Some("Happ"));
+        assert_eq!(tun_app(&names(&["v2rayN"])), Some("v2rayN"));
+        assert_eq!(tun_app(&names(&["clash-verge"])), Some("Clash Verge"));
+        // Служба WireGuard запущена всегда, и туннель у неё уже такой.
+        assert_eq!(tun_app(&names(&["wireguard", "chrome"])), None);
+        // Программа только с туннелем.
+        assert_eq!(tun_app(&names(&["AmneziaVPN"])), None);
+    }
+
+    #[test]
+    fn work_vpns_are_recognized() {
+        let cisco = ad(
+            "Cisco AnyConnect",
+            "Cisco AnyConnect Secure Mobility Client Virtual Miniport Adapter for Windows x64",
+            6,
+            true,
+        );
+        let t = classify_tunnel(&[cisco], None).unwrap();
+        assert!(t.work);
+        assert_eq!(t.brand.as_deref(), Some("Cisco AnyConnect"));
+        let gp = classify_tunnel(&[ad("Ethernet 3", "PANGP Virtual Ethernet Adapter Secure", 6, true)], None).unwrap();
+        assert!(gp.work && gp.brand.as_deref() == Some("GlobalProtect"));
+        // Встроенный VPN Windows - рабочий, имя человек задал сам.
+        let ras = classify_tunnel(&[ad("Работа", "WAN Miniport (IKEv2)", 23, true)], None).unwrap();
+        assert_eq!(ras, Tunnel { brand: None, work: true });
+        // Свой VPN - не рабочий.
+        let wg = classify_tunnel(&[ad("wg0", "WireGuard Tunnel", 53, true)], None).unwrap();
+        assert!(!wg.work);
+        // PPPoE провайдера - не VPN вовсе.
+        assert_eq!(classify_tunnel(&[ad("Ростелеком", "WAN Miniport (PPPOE)", 23, true)], None), None);
+    }
+
+    /// Два VPN сразу: туннель - тот, что выбрал мост по таблице маршрутов.
+    #[test]
+    fn two_tunnels_take_the_one_with_the_route() {
+        let list = [ad("Работа", "WAN Miniport (IKEv2)", 23, true), ad("happ-tun", "Wintun Userspace Tunnel", 53, true)];
+        assert!(classify_tunnel(&list, None).unwrap().work, "без подсказки - первый");
+        let t = classify_tunnel(&list, Some("happ-tun")).unwrap();
+        assert!(!t.work);
+        assert_eq!(t.brand.as_deref(), Some("Happ"));
+        assert!(classify_tunnel(&list, Some("нет-такого")).unwrap().work);
+    }
+
+    #[test]
+    fn mac_work_and_app_store_services() {
+        let list = "* (Connected)      A1 IPSec \"Офис\"  [IPSec]\n\
+* (Disconnected)   A2 VPN (su.ffg.happ) \"Happ\"  [VPN:su.ffg.happ]\n";
+        assert!(mac_connected_work(list));
+        assert_eq!(mac_services(list), vec!["Happ".to_string()]);
+        let outline = "* (Connected)      A3 VPN (org.outline.macos.client) \"a942\"  [VPN:org.outline.macos.client]\n";
+        assert!(!mac_connected_work(outline));
+        let cisco = "* (Connected)      A4 VPN (com.cisco.anyconnect.macos) \"Cisco\"  [VPN:com.cisco.anyconnect.macos]\n";
+        assert!(mac_connected_work(cisco));
     }
 }

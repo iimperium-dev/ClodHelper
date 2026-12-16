@@ -135,6 +135,29 @@ fn is_own_bridge(host: &str, port: u16) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]") && (8880..=8899).contains(&port)
 }
 
+/// Системный прокси ведёт в программу на этом компьютере (так VPN работает
+/// в режиме системного прокси), а не в наш мост и не в наш PAC. Только
+/// чтение: по этому признаку программа говорит «нужен режим TUN».
+pub fn points_to_local_app(conf: &ProxyConf) -> bool {
+    let local = |h: &str| matches!(h.trim_matches(['[', ']']).to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost" | "::1");
+    if conf.flags & MANUAL != 0 {
+        if let Some(s) = conf.server.as_deref() {
+            if manual_entries(s).iter().any(|(_, h, p)| local(h) && !is_own_bridge(h, *p)) {
+                return true;
+            }
+        }
+    }
+    if conf.flags & AUTO_URL != 0 && !conf.is_ours() {
+        if let Some(u) = conf.pac_url.as_deref().and_then(|u| url::Url::parse(u).ok()) {
+            let own = u.port().is_some_and(|p| (8880..=8899).contains(&p));
+            if u.host_str().is_some_and(local) && !own {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Запасной путь для PAC: прокси, который стоял в системе до нас (например,
 /// локальный прокси Zapret). Без него сайты не из списка шли бы напрямую,
 /// мимо этой программы. Формат для моста: `http:h:p,socks:h:p` (HTTPS-прокси
