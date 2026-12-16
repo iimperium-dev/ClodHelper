@@ -37,6 +37,7 @@
 
 mod bypass;
 mod bypass_route;
+mod vpn_route;
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -606,6 +607,41 @@ struct RulesFile {
     /// прокси, и закреплённый сервис ушёл бы на чужой IP. Их применит
     /// перезапуск с новым списком.
     pool: Option<String>,
+    /// Запасной путь к прокси через VPN (см. vpn_route). Нет поля - выключен.
+    vpn_fallback: Option<bool>,
+    /// Прокси, которые в Happ прописаны «напрямую»: через Happ к ним не
+    /// пройти. Программа пишет список, только пока включён Happ.
+    vpn_direct_hosts: Option<Vec<String>>,
+}
+
+/// Запасной путь к прокси в снимке правил: меняется на лету, без перезапуска.
+#[derive(Clone, Default, Debug, PartialEq)]
+struct VpnRules {
+    on: bool,
+    /// Без пробелов, в нижнем регистре, по порядку, без повторов.
+    direct_hosts: Vec<String>,
+    /// Поколение: растёт при каждом включении и выключении. Опыт прошлого
+    /// включения новому не мешает.
+    gen: u64,
+}
+
+impl VpnRules {
+    fn of(on: Option<bool>, hosts: Option<Vec<String>>) -> Self {
+        let mut direct_hosts: Vec<String> = hosts
+            .unwrap_or_default()
+            .iter()
+            .map(|h| h.trim().trim_end_matches('.').to_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        direct_hosts.sort();
+        direct_hosts.dedup();
+        VpnRules { on: on.unwrap_or(false), direct_hosts, gen: 0 }
+    }
+
+    /// Прокси в исключениях Happ: через Happ к нему не пройти.
+    fn excludes(&self, host: &str) -> bool {
+        !self.direct_hosts.is_empty() && self.direct_hosts.iter().any(|h| h.eq_ignore_ascii_case(host))
+    }
 }
 
 // ─── Правила (rules-файл) ────────────────────────────────────────
@@ -676,6 +712,8 @@ struct Rules {
     /// Домены, которые мост не выпускает никуда, ни через прокси, ни
     /// напрямую (телеметрия Claude, реклама Google - по тумблерам).
     blocked: Vec<String>,
+    /// Запасной путь к прокси через VPN.
+    vpn: VpnRules,
     /// Отпечаток применённого файла (rules_digest в /healthz); None - мост
     /// без rules-файла.
     digest: Option<String>,
@@ -692,6 +730,7 @@ impl Rules {
             assignments: Vec::new(),
             fallbacks: Fallbacks::default(),
             blocked: Vec::new(),
+            vpn: VpnRules::default(),
             digest: None,
         }
     }
@@ -816,6 +855,7 @@ fn parse_rules(text: &str, pool: usize) -> Result<Rules, String> {
     rules.fallbacks = Fallbacks::new(pool, &fb);
     rules.blocked = r.block_domains.unwrap_or_default().iter().map(|d| normalize_host(d)).collect();
     rules.blocked.retain(|d| !d.is_empty());
+    rules.vpn = VpnRules::of(r.vpn_fallback, r.vpn_direct_hosts);
     rules.digest = Some(rules_digest(text));
     Ok(rules)
 }
@@ -839,6 +879,8 @@ const IDENTITY_HOSTS: [&str; 4] = ["claude.ai", "claude.com", "anthropic.com", "
 /// или прокси Claude и Telegram. На ходу старые соединения остались бы на
 /// прежнем прокси, а новые пошли бы через другой - сервис увидел бы два IP.
 /// Такие правила применяет перезапуск (программа в этих случаях его и делает).
+/// Запасной путь к прокси (vpn) - не из них: старые соединения живут на
+/// своём пути, новые выбирают по новой настройке, прокси и IP те же.
 fn needs_restart(now: &Rules, next: &Rules) -> Option<&'static str> {
     if now.mode != next.mode {
         return Some("меняет режим");
@@ -863,10 +905,13 @@ fn reload_rules(text: &str, pool: &Pool, live: &LiveRules) -> Result<bool, Rejec
     if r.pool.as_deref().is_some_and(|p| p != pool.digest) {
         return Err(Reject::Later("составлен для другого списка прокси".into()));
     }
-    let next = parse_rules(text, pool.len).map_err(Reject::Broken)?;
+    let mut next = parse_rules(text, pool.len).map_err(Reject::Broken)?;
     if let Some(why) = needs_restart(&now, &next) {
         return Err(Reject::Later(why.into()));
     }
+    // Поколение запасного пути - до замены снимка: подтверждённый отпечаток
+    // (rules_digest) значит, что новая настройка уже действует.
+    next.vpn.gen = now.vpn.gen + u64::from(now.vpn.on != next.vpn.on);
     live.set(next);
     Ok(true)
 }
@@ -942,6 +987,7 @@ fn check_rules(path: &str, pool: &Pool, live: &LiveRules, noted: &mut Option<Str
 async fn watch_rules(path: String, rules: Arc<LiveRules>, pool: Pool, log: Arc<State>) {
     let mut noted = None;
     loop {
+        let before = rules.get();
         match check_rules(&path, &pool, &rules, &mut noted) {
             RulesCheck::Same => {}
             RulesCheck::Applied => {
@@ -953,6 +999,7 @@ async fn watch_rules(path: String, rules: Arc<LiveRules>, pool: Pool, log: Arc<S
                     r.assignments.len(),
                     r.blocked.len(),
                 ));
+                vpn_setting_changed(&log, &before, &r);
             }
             // Ожидаемое: программа пишет файл и следом перезапускает мост.
             // Не ошибка - в «Обзор» и диагностику не идёт.
@@ -963,6 +1010,158 @@ async fn watch_rules(path: String, rules: Arc<LiveRules>, pool: Pool, log: Arc<S
         }
         tokio::time::sleep(RULES_POLL).await;
     }
+}
+
+// ─── Запасной путь к прокси: фоновый круг ────────────────────────
+
+/// Как часто смотрим, не выключили ли VPN, не сменилась ли сеть и не пора
+/// ли проверить прямой путь.
+const ROUTE_TICK: Duration = Duration::from_secs(10);
+/// Файл решений запасного пути рядом с файлом правил: решение «через VPN»
+/// переживает перезапуск моста (без адресов, только отпечатки).
+const ROUTE_STORE: &str = "bridge-route.json";
+
+/// Настройку запасного пути включили или выключили (перечитаны правила).
+fn vpn_setting_changed(state: &Arc<State>, before: &Rules, after: &Rules) {
+    if before.vpn.on == after.vpn.on || !vpn_route::supported() {
+        return;
+    }
+    let word = if after.vpn.on { "включён" } else { "выключен" };
+    state.log_event(&format!("запасной путь к прокси: {word}"));
+    if after.vpn.on {
+        ensure_route_loop(state);
+        return;
+    }
+    // Выключили: новые соединения идут как раньше, открытые живут на своём пути.
+    for (i, u) in state.upstreams.iter().enumerate() {
+        if let Some(ch) = u.route.reset(vpn_route::stage::OFF) {
+            note_switch(state, i, ch);
+        }
+    }
+    save_routes(state);
+}
+
+/// Фоновый круг живёт, только пока настройка включена: с выключенной у
+/// моста нет ни таймеров, ни проверок сверх 1.19.
+fn ensure_route_loop(state: &Arc<State>) {
+    if !state.vpn.looping.swap(true, Ordering::SeqCst) {
+        state.vpn.forget_tick();
+        tokio::spawn(route_loop(state.clone()));
+    }
+}
+
+async fn route_loop(state: Arc<State>) {
+    loop {
+        tokio::time::sleep(ROUTE_TICK).await;
+        let rules = state.rules.get();
+        if !rules.vpn.on {
+            state.vpn.looping.store(false, Ordering::SeqCst);
+            // Включили снова, пока круг решал выйти, - остаёмся.
+            if state.rules.get().vpn.on && !state.vpn.looping.swap(true, Ordering::SeqCst) {
+                continue;
+            }
+            return;
+        }
+        route_tick(&state, &rules, Instant::now(), std::time::SystemTime::now()).await;
+    }
+}
+
+/// Один круг: компьютер проснулся - всё с начала; VPN пропал или сменилась
+/// сеть - учесть; пора - проверить прямой путь.
+async fn route_tick(state: &Arc<State>, rules: &Rules, now: Instant, wall: std::time::SystemTime) {
+    if !rules.vpn.on || !vpn_route::supported() {
+        return;
+    }
+    if state.vpn.note_tick(now, wall, ROUTE_TICK) {
+        for (i, u) in state.upstreams.iter().enumerate() {
+            if let Some(ch) = u.route.reset(vpn_route::stage::RESUME) {
+                note_switch(state, i, ch);
+            }
+        }
+    }
+    // Помнить нечего - таблицу маршрутов не трогаем (на Mac это запуск netstat).
+    if !state.upstreams.iter().any(|u| u.route.active()) {
+        return;
+    }
+    let key = bypass::key().await.map(|k| format!("{}|{k}", rules.vpn.gen));
+    for (i, u) in state.upstreams.iter().enumerate() {
+        if !u.route.active() {
+            continue;
+        }
+        if let Some(ch) = u.route.sync(key.as_deref(), now) {
+            note_switch(state, i, ch);
+        }
+        if let Some(epoch) = u.route.probe_due(now) {
+            let st = state.clone();
+            tokio::spawn(async move { probe_direct(&st, i, epoch).await });
+        }
+    }
+    if state.upstreams.iter().any(|u| u.route.on_tunnel()) && state.vpn.store_due(now) {
+        save_routes(state);
+    }
+}
+
+/// Полная проверка прямого пути (TCP, рукопожатие, ответ). Отказ прокси -
+/// не удача: вернёмся, только когда прямой путь правда работает.
+async fn probe_direct(state: &Arc<State>, i: usize, epoch: u64) {
+    let u = &state.upstreams[i];
+    let Ok(Ok(bypass::Found::Paths(p))) = timeout(UPSTREAM_CONNECT_TIMEOUT, bypass::paths(&u.host, u.port)).await
+    else {
+        return;
+    };
+    let res = attempt_path(u, &p, vpn_route::Path::Direct, PROBE_HEAD, true).await;
+    let Some(outcome) = outcome_of(u, &res) else { return };
+    if let Some(ch) = u.route.probe_report(epoch, outcome, Instant::now()) {
+        note_switch(state, i, ch);
+    }
+}
+
+/// Смена пути прокси №i: в журнал событий, в лог (виден и с --quiet) и в
+/// файл решений.
+fn note_switch(state: &State, i: usize, ch: vpn_route::Switch) {
+    use vpn_route::{stage, Path};
+    state.vpn.record(i, ch);
+    let m = &state.upstreams[i].masked;
+    let msg = match (ch.to, ch.stage) {
+        (Path::Tunnel, stage::FAKE_IP | stage::CGNAT) => {
+            format!("прокси {m}: его адрес достижим только через VPN, иду к нему через VPN")
+        }
+        (Path::Tunnel, stage::VPN_BLOCKS_DIRECT) => {
+            format!("прокси {m}: VPN не пускает к нему напрямую, иду к нему через VPN")
+        }
+        (Path::Tunnel, why) => format!("прокси {m} не отвечает напрямую ({why}), иду к нему через VPN"),
+        (Path::Direct, stage::PROBE) => format!("прокси {m} снова отвечает напрямую, иду к нему напрямую"),
+        (Path::Direct, stage::VPN_GONE) => format!("прокси {m}: VPN выключен, иду к нему напрямую"),
+        (Path::Direct, stage::NETWORK) => format!("прокси {m}: сменились VPN или сеть, снова пробую напрямую"),
+        (Path::Direct, stage::RESUME) => format!("прокси {m}: компьютер проснулся, снова пробую напрямую"),
+        (Path::Direct, stage::OFF) => format!("прокси {m}: запасной путь выключен, иду к нему напрямую"),
+        (Path::Direct, why) => format!("прокси {m} не отвечает через VPN ({why}), иду к нему напрямую"),
+    };
+    state.log_event(&msg);
+    save_routes(state);
+}
+
+/// Записать решения «через VPN» на диск (если файл решений задан).
+fn save_routes(state: &State) {
+    let routes = state.upstreams.iter().filter_map(|u| u.route.stored(&u.masked)).collect();
+    state.vpn.save(routes);
+}
+
+/// vpn_route в /healthz. Нет поддержки на этой системе - null: программа по
+/// этому полю решает, показывать ли настройку.
+fn vpn_route_json(state: &State, rules: &Rules, tunnel: Option<&(String, usize)>, supported: bool) -> serde_json::Value {
+    if !supported {
+        return serde_json::Value::Null;
+    }
+    let (events, stats) = state.vpn.events_json();
+    serde_json::json!({
+        "enabled": rules.vpn.on,
+        // Имя VPN, который забирает весь трафик; null - такого нет.
+        "tunnel": tunnel.map(|t| t.0.as_str()),
+        "tunnels": tunnel.map_or(0, |t| t.1),
+        "events": events,
+        "stats": stats,
+    })
 }
 
 struct Upstream {
@@ -985,6 +1184,9 @@ struct Upstream {
     /// Отлёжка после фейла коннекта: до этого момента upstream пропускается
     /// (passive failover). None - здоров.
     bad_until: Mutex<Option<Instant>>,
+    /// Каким путём идём к этому прокси с запасным путём: мимо VPN или
+    /// через него. Общий для всех входов.
+    route: vpn_route::Route,
 }
 
 impl Upstream {
@@ -1051,6 +1253,9 @@ struct State {
     /// Последняя напечатанная ошибка и сколько раз она повторилась с тех пор:
     /// мёртвый прокси иначе пишет одну и ту же строку на каждый запрос.
     last_logged: Mutex<(String, u64)>,
+    /// Запасной путь к прокси: журнал смен путей, фоновый круг, файл
+    /// решений. Общий для всех входов.
+    vpn: Arc<vpn_route::Shared>,
 }
 
 /// Сколько последних ошибок держим для /healthz.
@@ -1079,6 +1284,7 @@ impl State {
             errors: AtomicU64::new(0),
             last_errors: Mutex::new(std::collections::VecDeque::new()),
             last_logged: Mutex::new((String::new(), 0)),
+            vpn: self.vpn.clone(),
         }
     }
 
@@ -1109,6 +1315,13 @@ impl State {
             logfile::maybe_rotate();
             eprintln!("[{}] {msg}", wall_clock());
         }
+    }
+    /// Смена пути к прокси и настройки запасного пути: видны и в quiet-режиме
+    /// (программа запускает мост с --quiet), но это не ошибки - в
+    /// last_errors не идут.
+    fn log_event(&self, msg: &str) {
+        logfile::maybe_rotate();
+        eprintln!("[{}] {msg}", wall_clock());
     }
     /// Ошибки видны и в quiet-режиме + попадают в кольцевой буфер /healthz.
     /// Подряд идущие одинаковые строки схлопываются в «повторилось N раз».
@@ -1275,6 +1488,7 @@ fn parse_upstream(raw: &str) -> Result<Upstream, String> {
         fail: AtomicU64::new(0),
         streak: AtomicU64::new(0),
         bad_until: Mutex::new(None),
+        route: vpn_route::Route::default(),
     })
 }
 
@@ -1291,11 +1505,13 @@ const PROBE_INTERVAL: Duration = Duration::from_secs(15);
 async fn probe_loop(state: Arc<State>) {
     loop {
         tokio::time::sleep(PROBE_INTERVAL).await;
-        for u in state.upstreams.iter() {
+        // Снимок правил на круг: запасной путь включают и выключают на лету.
+        let rules = state.rules.get();
+        for (i, u) in state.upstreams.iter().enumerate() {
             if u.streak.load(Ordering::Relaxed) == 0 {
                 continue;
             }
-            let alive = match attempt_upstream(u, PROBE_HEAD, true).await {
+            let alive = match attempt_upstream(&state, &rules, i, PROBE_HEAD, true).await {
                 Ok(conn) => matches!(conn.reply.as_deref().map(status_code), None | Some(Some(200..=299))),
                 Err(_) => false,
             };
@@ -1457,6 +1673,16 @@ async fn read_head_within<S: AsyncRead + Unpin>(
     stream: &mut S,
     deadline: Duration,
 ) -> Result<Vec<u8>, String> {
+    read_head_tracked(stream, deadline).await.map_err(|(e, _)| e)
+}
+
+/// То же, но ошибка говорит, пришло ли до неё хоть что-то: байты без
+/// конца заголовков - это ответ (не тот), а не молчание.
+async fn read_head_tracked<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    deadline: Duration,
+) -> Result<Vec<u8>, (String, bool)> {
+    let got = std::sync::atomic::AtomicBool::new(false);
     let read_all = async {
         let mut buf = Vec::with_capacity(2048);
         let mut chunk = [0u8; 8192];
@@ -1468,6 +1694,7 @@ async fn read_head_within<S: AsyncRead + Unpin>(
             if n == 0 {
                 return Err("peer closed before full head".to_string());
             }
+            got.store(true, Ordering::Relaxed);
             // Ищем конец только в новом хвосте (+3 байта стыка), а не
             // пересканируем весь буфер на каждом read.
             let from = buf.len().saturating_sub(3);
@@ -1480,9 +1707,11 @@ async fn read_head_within<S: AsyncRead + Unpin>(
             }
         }
     };
-    timeout(deadline, read_all)
-        .await
-        .map_err(|_| "head read timeout".to_string())?
+    match timeout(deadline, read_all).await {
+        Ok(Ok(buf)) => Ok(buf),
+        Ok(Err(e)) => Err((e, got.load(Ordering::Relaxed))),
+        Err(_) => Err(("head read timeout".to_string(), got.load(Ordering::Relaxed))),
+    }
 }
 
 /// Код статуса из первой строки ответа ("HTTP/1.1 200 Connection established").
@@ -1791,10 +2020,151 @@ struct UpstreamConn {
     reply: Option<Vec<u8>>,
 }
 
+/// Почему попытка не удалась - для решения о пути (vpn_route).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Fail {
+    /// Путь до прокси не прошёл: стадия (vpn_route::stage).
+    Path(&'static str),
+    /// Прокси уже доказал путь (TLS, вход SOCKS) и потом замолчал или
+    /// закрыл соединение: похоже, беда сайта, а не пути.
+    Site(&'static str),
+    /// Прямой путь закрыла сама система: VPN не пускает мимо себя.
+    Local,
+    /// Прокси отказал сам: другой путь не поможет.
+    Refused,
+    /// Ошибка наша (настройка, запрос): другой путь не поможет.
+    Own,
+}
+
+/// Почему попытка не удалась. Без запасного пути важен только текст.
+struct AttemptErr {
+    msg: String,
+    fail: Fail,
+    /// Запрос мог уйти к сайту. Обычный HTTP после этого другим путём не
+    /// повторяем: он мог дойти, а повтор сделал бы действие дважды.
+    sent: bool,
+    /// Попытка шла запасным путём (attempt_routed).
+    routed: bool,
+    /// Пробовали оба пути, не вышло ни так, ни так: вторая попытка того же
+    /// прокси была бы третьим таймаутом.
+    tried_both: bool,
+}
+
+impl AttemptErr {
+    fn new(fail: Fail, msg: impl Into<String>) -> Self {
+        AttemptErr { msg: msg.into(), fail, sent: false, routed: false, tried_both: false }
+    }
+
+    fn path(stage: &'static str, msg: impl Into<String>) -> Self {
+        Self::new(Fail::Path(stage), msg)
+    }
+
+    fn own(msg: impl Into<String>) -> Self {
+        Self::new(Fail::Own, msg)
+    }
+
+    fn refused(msg: impl Into<String>) -> Self {
+        Self::new(Fail::Refused, msg)
+    }
+
+    fn sent(mut self) -> Self {
+        self.sent = true;
+        self
+    }
+
+    /// Можно ли повторить другим путём: путь не прошёл, и запрос ещё не
+    /// мог дойти до сайта (CONNECT повторять можно всегда).
+    fn other_path_ok(&self, is_connect: bool) -> bool {
+        matches!(self.fail, Fail::Path(_) | Fail::Site(_) | Fail::Local) && (is_connect || !self.sent)
+    }
+
+    fn outcome(&self) -> Option<vpn_route::Outcome> {
+        use vpn_route::Outcome;
+        Some(match self.fail {
+            Fail::Path(s) => Outcome::Blocked(s),
+            Fail::Site(s) => Outcome::Site(s),
+            Fail::Local => Outcome::Local,
+            Fail::Refused => Outcome::Refused,
+            Fail::Own => return None,
+        })
+    }
+
+    /// Не открылось само соединение.
+    fn tcp(&self) -> bool {
+        matches!(self.fail, Fail::Path(vpn_route::stage::TCP) | Fail::Local)
+    }
+}
+
+/// Сколько ждать прокси после TCP.
+#[derive(Clone, Copy)]
+enum Budget {
+    /// Каждый шаг (TLS, ответ на CONNECT) - своё время: как без запасного пути.
+    Each(Duration),
+    /// Все шаги вместе - до срока: так ограничен каждый путь запасного пути.
+    Until(Instant),
+}
+
+impl Budget {
+    fn left(self) -> Duration {
+        match self {
+            Budget::Each(d) => d,
+            Budget::Until(t) => t.saturating_duration_since(Instant::now()),
+        }
+    }
+}
+
+/// TCP мимо VPN с запасным путём - как обычный коннект к прокси: медленный,
+/// но рабочий прямой путь не должен уходить в VPN.
+const DIRECT_CONNECT_TIMEOUT: Duration = UPSTREAM_CONNECT_TIMEOUT;
+/// Весь один путь запасного пути: TCP, TLS, вход, ответ на CONNECT. Ответ
+/// прокси при этом ждём столько же, сколько без запасного пути (медленный
+/// сайт не должен выглядеть молчанием прокси), но не дольше этого срока.
+/// Худший случай двух путей - 2 x 12 с: проверка моста в программе с
+/// включённым запасным путём должна ждать дольше (30 с).
+const PATH_TOTAL: Duration = Duration::from_secs(12);
+
 /// Одна попытка: TCP-коннект, отправка первого запроса с auth и - для
 /// CONNECT - ожидание ответа прокси. Ошибка = клиенту ещё ничего не ушло,
-/// попытку можно безопасно повторить.
-async fn attempt_upstream(u: &Upstream, head: &[u8], is_connect: bool) -> Result<UpstreamConn, String> {
+/// попытку можно безопасно повторить. С включённым запасным путём внутри
+/// может быть второй заход к тому же прокси другим путём.
+async fn attempt_upstream(
+    state: &State,
+    rules: &Rules,
+    i: usize,
+    head: &[u8],
+    is_connect: bool,
+) -> Result<UpstreamConn, AttemptErr> {
+    let u = &state.upstreams[i];
+    if rules.vpn.on && vpn_route::supported() {
+        match timeout(UPSTREAM_CONNECT_TIMEOUT, bypass::paths(&u.host, u.port)).await {
+            Err(_) => return Err(AttemptErr::path(vpn_route::stage::TCP, "нет ответа на TCP-коннект")),
+            // Адрес не определился: дальше как без запасного пути, с той же ошибкой.
+            Ok(Err(_)) => {}
+            Ok(Ok(bypass::Found::Paths(p))) => {
+                u.route.note(None);
+                // Прокси в исключениях Happ: Happ сам ведёт его напрямую,
+                // «через VPN» был бы тот же прямой путь. Выбирать не из чего.
+                if !rules.vpn.excludes(&u.host) {
+                    return attempt_routed(state, rules, i, &p, head, is_connect).await;
+                }
+                if let Some(ch) = u.route.sync(None, Instant::now()) {
+                    note_switch(state, i, ch);
+                }
+            }
+            Ok(Ok(bypass::Found::None(why))) => {
+                u.route.note(why);
+                if let Some(ch) = u.route.sync(None, Instant::now()) {
+                    note_switch(state, i, ch);
+                }
+            }
+        }
+    }
+    attempt_plain(u, head, is_connect).await
+}
+
+/// Попытка как без запасного пути (как в 1.19): TCP через bypass::connect -
+/// мимо VPN с подстраховкой обычным путём.
+async fn attempt_plain(u: &Upstream, head: &[u8], is_connect: bool) -> Result<UpstreamConn, AttemptErr> {
     let t0 = Instant::now();
     let tcp = timeout(
         UPSTREAM_CONNECT_TIMEOUT,
@@ -1802,47 +2172,212 @@ async fn attempt_upstream(u: &Upstream, head: &[u8], is_connect: bool) -> Result
         bypass::connect(u.host.as_str(), u.port),
     )
     .await
-    .map_err(|_| "нет ответа на TCP-коннект".to_string())?
-    .map_err(|e| format!("коннект: {e}"))?;
+    .map_err(|_| AttemptErr::path(vpn_route::stage::TCP, "нет ответа на TCP-коннект"))?
+    .map_err(|e| AttemptErr::path(vpn_route::stage::TCP, format!("коннект: {e}")))?;
     enable_keepalive(&tcp);
     u.note_latency(t0.elapsed().as_millis() as u64);
-    match u.scheme.as_str() {
-        "socks5" => socks5_upstream(u, tcp, head, is_connect).await,
-        "https" => {
-            let tls = timeout(UPSTREAM_REPLY_TIMEOUT, tls_connect(&u.host, tcp))
-                .await
-                .map_err(|_| "TLS к прокси: нет ответа".to_string())??;
-            http_upstream(u, Box::new(tls), head, is_connect).await
+    handshake(u, tcp, head, is_connect, Budget::Each(UPSTREAM_REPLY_TIMEOUT)).await
+}
+
+/// Попытка с двумя путями: сначала выбранный, и если он не прошёл - один
+/// повтор другим. Прокси и его адрес те же самые: мимо прокси не ходим.
+async fn attempt_routed(
+    state: &State,
+    rules: &Rules,
+    i: usize,
+    p: &bypass::Paths,
+    head: &[u8],
+    is_connect: bool,
+) -> Result<UpstreamConn, AttemptErr> {
+    let u = &state.upstreams[i];
+    let key = format!("{}|{}", rules.vpn.gen, p.key);
+    let (plan, ch) = u.route.plan(&key, p.direct_unknown, Instant::now());
+    if let Some(ch) = ch {
+        note_switch(state, i, ch);
+    }
+    let host = parse_request(head).map(|r| r.host).unwrap_or_default();
+    let first = match routed_try(state, i, p, plan, plan.first, &host, head, is_connect).await {
+        Err(e) if e.other_path_ok(is_connect) => e,
+        Err(e) => return Err(AttemptErr { routed: true, ..e }),
+        Ok(c) => return Ok(c),
+    };
+    let Some(second) = plan.second else {
+        return Err(AttemptErr { routed: true, ..first });
+    };
+    match routed_try(state, i, p, plan, second, &host, head, is_connect).await {
+        Ok(c) => Ok(c),
+        Err(e) => {
+            if first.tcp() && e.tcp() {
+                bypass::note_routed(Some(false));
+            }
+            // Причина - прямого пути, она понятнее. Прямой путь закрыл сам
+            // VPN - тогда пути через VPN.
+            let (direct, tunnel) = if plan.first == vpn_route::Path::Direct { (first, e) } else { (e, first) };
+            let sent = direct.sent || tunnel.sent;
+            let main = if direct.fail == Fail::Local { tunnel } else { direct };
+            Err(AttemptErr { sent, routed: true, tried_both: true, ..main })
         }
-        _ => http_upstream(u, Box::new(tcp), head, is_connect).await,
+    }
+}
+
+/// Один путь запасного пути с отчётом о нём (vpn_route).
+#[allow(clippy::too_many_arguments)]
+async fn routed_try(
+    state: &State,
+    i: usize,
+    p: &bypass::Paths,
+    plan: vpn_route::Plan,
+    path: vpn_route::Path,
+    host: &str,
+    head: &[u8],
+    is_connect: bool,
+) -> Result<UpstreamConn, AttemptErr> {
+    use vpn_route::{Outcome, Path};
+    let u = &state.upstreams[i];
+    let t0 = Instant::now();
+    let res = attempt_path(u, p, path, head, is_connect).await;
+    // Обычный HTTP через HTTP-прокси: запрос ушёл, ответа прокси ещё не
+    // видели - путь не доказан. Ошибка наша - тоже ничего не значит.
+    let Some(outcome) = outcome_of(u, &res) else { return res };
+    if path == Path::Direct || outcome == Outcome::Ok {
+        bypass::note_routed((path == Path::Direct && outcome == Outcome::Ok).then_some(true));
+    }
+    let r = u.route.report(plan.epoch, path, t0, outcome, host, Instant::now());
+    state.vpn.count(path, outcome, &r);
+    if let Some(ch) = r.switch {
+        note_switch(state, i, ch);
+    }
+    if r.refused {
+        state.log_event(&format!(
+            "прокси {} через VPN отказал: похоже, он пускает только с вашего адреса",
+            u.masked
+        ));
+    }
+    match (res, outcome) {
+        // Отказ через VPN ничего не доказывает: клиенту - ошибка первого пути.
+        (Ok(c), Outcome::Refused) if path != plan.first => Err(AttemptErr::refused(reply_msg(&c)).sent()),
+        // Редирект вместо ответа прокси - подмена по дороге: путь не прошёл.
+        (Ok(c), Outcome::Blocked(st)) => Err(AttemptErr::path(st, reply_msg(&c)).sent()),
+        (res, _) => res,
+    }
+}
+
+/// Итог попытки для решения о пути. None - ничего не доказывает.
+fn outcome_of(u: &Upstream, res: &Result<UpstreamConn, AttemptErr>) -> Option<vpn_route::Outcome> {
+    use vpn_route::Outcome;
+    match res {
+        Ok(c) => match c.reply.as_deref() {
+            // Обычный HTTP: у SOCKS вход прошёл, у HTTPS-прокси прошёл TLS -
+            // путь доказан. У HTTP-прокси ответа ещё не было.
+            None if u.scheme == "http" => None,
+            None => Some(Outcome::Ok),
+            Some(r) => Some(match status_code(r) {
+                // 5xx - прокси жив, не дошёл до сайта.
+                Some(200..=299 | 500..=599) => Outcome::Ok,
+                // Настоящий прокси на CONNECT редиректом не отвечает: так
+                // подменяет ответ провайдер или страница входа в сеть.
+                Some(300..=399) => Outcome::Blocked(vpn_route::stage::INTERCEPTED),
+                _ => Outcome::Refused,
+            }),
+        },
+        Err(e) => e.outcome(),
+    }
+}
+
+fn reply_msg(c: &UpstreamConn) -> String {
+    let code = c.reply.as_deref().and_then(status_code).map(|c| c.to_string()).unwrap_or_else(|| "?".into());
+    format!("ответил {code} на CONNECT")
+}
+
+/// Попытка строго одним путём.
+async fn attempt_path(
+    u: &Upstream,
+    p: &bypass::Paths,
+    path: vpn_route::Path,
+    head: &[u8],
+    is_connect: bool,
+) -> Result<UpstreamConn, AttemptErr> {
+    use vpn_route::{stage, Path};
+    let t0 = Instant::now();
+    let tcp = match path {
+        Path::Direct => match timeout(DIRECT_CONNECT_TIMEOUT, p.dial_direct()).await {
+            Err(_) => return Err(AttemptErr::path(stage::TCP, "нет ответа на TCP-коннект")),
+            Ok(Err(bypass::DirectErr::Vpn(e))) => return Err(AttemptErr::new(Fail::Local, format!("коннект: {e}"))),
+            Ok(Err(bypass::DirectErr::Net(e))) => return Err(AttemptErr::path(stage::TCP, format!("коннект: {e}"))),
+            Ok(Ok(s)) => s,
+        },
+        Path::Tunnel => timeout(UPSTREAM_CONNECT_TIMEOUT, p.dial_tunnel())
+            .await
+            .map_err(|_| AttemptErr::path(stage::TCP, "нет ответа на TCP-коннект"))?
+            .map_err(|e| AttemptErr::path(stage::TCP, format!("коннект: {e}")))?,
+    };
+    enable_keepalive(&tcp);
+    // «Авто» сортирует прокси по скорости прямого пути: время через VPN её не мерит.
+    if path == Path::Direct {
+        u.note_latency(t0.elapsed().as_millis() as u64);
+    }
+    let until = (Instant::now() + UPSTREAM_REPLY_TIMEOUT).min(t0 + PATH_TOTAL);
+    handshake(u, tcp, head, is_connect, Budget::Until(until)).await
+}
+
+/// Рукопожатие с прокси поверх готового TCP.
+async fn handshake(
+    u: &Upstream,
+    tcp: TcpStream,
+    head: &[u8],
+    is_connect: bool,
+    budget: Budget,
+) -> Result<UpstreamConn, AttemptErr> {
+    match u.scheme.as_str() {
+        "socks5" => socks5_upstream(u, tcp, head, is_connect, budget).await,
+        "https" => {
+            let tls = timeout(budget.left(), tls_connect(&u.host, tcp))
+                .await
+                .map_err(|_| AttemptErr::path(vpn_route::stage::TLS, "TLS к прокси: нет ответа"))??;
+            http_upstream(u, Box::new(tls), head, is_connect, budget, true).await
+        }
+        _ => http_upstream(u, Box::new(tcp), head, is_connect, budget, false).await,
     }
 }
 
 /// HTTP(S)-прокси: первый запрос с Proxy-Authorization; для CONNECT - ждём ответ.
+/// `proven` - путь до прокси уже доказан (TLS прошёл).
 async fn http_upstream(
     u: &Upstream,
     mut stream: BoxStream,
     head: &[u8],
     is_connect: bool,
-) -> Result<UpstreamConn, String> {
+    budget: Budget,
+    proven: bool,
+) -> Result<UpstreamConn, AttemptErr> {
+    use vpn_route::stage;
     let rewritten = rewrite_head(head, u.auth.as_deref(), false, !is_connect);
     stream
         .write_all(&rewritten)
         .await
-        .map_err(|e| format!("запись запроса: {e}"))?;
+        .map_err(|e| AttemptErr::path(stage::CLOSED, format!("запись запроса: {e}")).sent())?;
     if !is_connect {
         // Ответ на обычный HTTP - это ответ origin'а, он может думать долго
         // (стрим LLM): таймаут на него вешать нельзя.
         return Ok(UpstreamConn { stream, reply: None });
     }
-    let reply = read_head_within(&mut stream, UPSTREAM_REPLY_TIMEOUT)
+    let reply = read_head_tracked(&mut stream, budget.left())
         .await
-        .map_err(|e| {
-            if e.contains("timeout") {
+        .map_err(|(e, got)| {
+            let silent = e.contains("timeout");
+            let msg = if silent {
                 "принял соединение, но молчит на CONNECT".to_string()
             } else {
                 format!("ответ на CONNECT: {e}")
-            }
+            };
+            let st = if silent { stage::SILENT } else { stage::CLOSED };
+            let fail = match (got, proven) {
+                // Байты без конца заголовков - прокси ответил, но не то.
+                (true, _) => Fail::Refused,
+                (false, true) => Fail::Site(st),
+                (false, false) => Fail::Path(st),
+            };
+            AttemptErr::new(fail, msg).sent()
         })?;
     Ok(UpstreamConn { stream, reply: Some(reply) })
 }
@@ -1851,7 +2386,7 @@ async fn http_upstream(
 async fn tls_connect(
     host: &str,
     tcp: TcpStream,
-) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>, AttemptErr> {
     use std::sync::OnceLock;
     static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     let config = CONFIG
@@ -1867,12 +2402,13 @@ async fn tls_connect(
             )
         })
         .clone();
+    // Неверное имя - наша настройка, другой путь не поможет.
     let name = rustls::pki_types::ServerName::try_from(host.to_string())
-        .map_err(|_| format!("TLS: неверное имя прокси {host}"))?;
+        .map_err(|_| AttemptErr::own(format!("TLS: неверное имя прокси {host}")))?;
     tokio_rustls::TlsConnector::from(config)
         .connect(name, tcp)
         .await
-        .map_err(|e| format!("TLS к прокси: {e}"))
+        .map_err(|e| AttemptErr::path(vpn_route::stage::TLS, format!("TLS к прокси: {e}")))
 }
 
 /// SOCKS5-прокси (RFC 1928/1929): CONNECT к цели по имени (резолвит прокси -
@@ -1883,9 +2419,16 @@ async fn socks5_upstream(
     mut tcp: TcpStream,
     head: &[u8],
     is_connect: bool,
-) -> Result<UpstreamConn, String> {
-    let req = parse_request(head)?;
-    let io = |e: std::io::Error| format!("SOCKS5: {e}");
+    budget: Budget,
+) -> Result<UpstreamConn, AttemptErr> {
+    use vpn_route::stage;
+    let req = parse_request(head).map_err(AttemptErr::own)?;
+    // Вход прошёл: дальше путь доказан, молчание и обрыв - беда сайта.
+    let passed = std::sync::atomic::AtomicBool::new(false);
+    let io = |e: std::io::Error| {
+        let fail = if passed.load(Ordering::Relaxed) { Fail::Site(stage::CLOSED) } else { Fail::Path(stage::SOCKS) };
+        AttemptErr::new(fail, format!("SOCKS5: {e}"))
+    };
     let hs = async {
         let methods: &[u8] = if u.user.is_some() { &[5, 2, 0, 2] } else { &[5, 1, 0] };
         tcp.write_all(methods).await.map_err(io)?;
@@ -1894,9 +2437,9 @@ async fn socks5_upstream(
         match sel {
             [5, 0] => {}
             [5, 2] => {
-                let (user, pass) = u.user.as_ref().ok_or("SOCKS5: прокси требует логин")?;
+                let (user, pass) = u.user.as_ref().ok_or_else(|| AttemptErr::refused("SOCKS5: прокси требует логин"))?;
                 if user.len() > 255 || pass.len() > 255 {
-                    return Err("SOCKS5: слишком длинный логин или пароль".into());
+                    return Err(AttemptErr::own("SOCKS5: слишком длинный логин или пароль"));
                 }
                 let mut auth = vec![1, user.len() as u8];
                 auth.extend(user.as_bytes());
@@ -1906,14 +2449,15 @@ async fn socks5_upstream(
                 let mut st = [0u8; 2];
                 tcp.read_exact(&mut st).await.map_err(io)?;
                 if st[1] != 0 {
-                    return Err("SOCKS5: прокси отклонил логин/пароль".into());
+                    return Err(AttemptErr::refused("SOCKS5: прокси отклонил логин/пароль"));
                 }
             }
-            _ => return Err("SOCKS5: прокси не принял способ входа".into()),
+            _ => return Err(AttemptErr::refused("SOCKS5: прокси не принял способ входа")),
         }
+        passed.store(true, Ordering::Relaxed);
         let host = req.host.as_bytes();
         if host.len() > 255 {
-            return Err("SOCKS5: слишком длинное имя".into());
+            return Err(AttemptErr::own("SOCKS5: слишком длинное имя"));
         }
         let mut c = vec![5, 1, 0, 3, host.len() as u8];
         c.extend(host);
@@ -1922,7 +2466,7 @@ async fn socks5_upstream(
         let mut rep = [0u8; 4];
         tcp.read_exact(&mut rep).await.map_err(io)?;
         if rep[1] != 0 {
-            return Err(format!("SOCKS5: прокси не открыл соединение (код {})", rep[1]));
+            return Err(AttemptErr::refused(format!("SOCKS5: прокси не открыл соединение (код {})", rep[1])));
         }
         let skip = match rep[3] {
             1 => 4 + 2,
@@ -1932,15 +2476,16 @@ async fn socks5_upstream(
                 tcp.read_exact(&mut l).await.map_err(io)?;
                 l[0] as usize + 2
             }
-            _ => return Err("SOCKS5: неизвестный ответ".into()),
+            _ => return Err(AttemptErr::refused("SOCKS5: неизвестный ответ")),
         };
         let mut rest = vec![0u8; skip];
         tcp.read_exact(&mut rest).await.map_err(io)?;
-        Ok::<(), String>(())
+        Ok::<(), AttemptErr>(())
     };
-    timeout(UPSTREAM_REPLY_TIMEOUT, hs)
-        .await
-        .map_err(|_| "SOCKS5: прокси молчит".to_string())??;
+    timeout(budget.left(), hs).await.map_err(|_| {
+        let fail = if passed.load(Ordering::Relaxed) { Fail::Site(stage::SILENT) } else { Fail::Path(stage::SOCKS) };
+        AttemptErr::new(fail, "SOCKS5: прокси молчит")
+    })??;
 
     let end = find_head_end(head).map(|e| e + 4).unwrap_or(head.len());
     if is_connect {
@@ -1951,7 +2496,7 @@ async fn socks5_upstream(
         let reply = b"HTTP/1.1 200 Connection Established\r\n\r\n".to_vec();
         return Ok(UpstreamConn { stream: Box::new(tcp), reply: Some(reply) });
     }
-    tcp.write_all(&origin_form(head)).await.map_err(io)?;
+    tcp.write_all(&origin_form(head)).await.map_err(|e| io(e).sent())?;
     Ok(UpstreamConn { stream: Box::new(tcp), reply: None })
 }
 
@@ -1982,6 +2527,7 @@ fn origin_form(head: &[u8]) -> Vec<u8> {
 /// тот же прокси (IP не меняется), прежде чем сдаться.
 async fn try_upstream(
     state: &State,
+    rules: &Rules,
     i: usize,
     pinned: bool,
     retry: bool,
@@ -1992,7 +2538,7 @@ async fn try_upstream(
     let attempts = if retry { UPSTREAM_ATTEMPTS } else { 1 };
     let mut last_err = String::new();
     for attempt in 0..attempts {
-        match attempt_upstream(u, head, is_connect).await {
+        match attempt_upstream(state, rules, i, head, is_connect).await {
             Ok(conn) => {
                 match conn.reply.as_deref().map(status_code) {
                     // 2xx (или plain HTTP) - прокси жив и пустил нас.
@@ -2030,7 +2576,15 @@ async fn try_upstream(
                 }
                 return Some(conn);
             }
-            Err(e) => last_err = e,
+            Err(e) => {
+                // Запасной путь: оба пути уже пробовали - третьего таймаута не
+                // будет; обычный HTTP, который мог уйти, другим заходом не повторяем.
+                let stop = e.routed && (e.tried_both || (e.sent && !is_connect));
+                last_err = e.msg;
+                if stop {
+                    break;
+                }
+            }
         }
     }
     u.mark_fail();
@@ -2053,7 +2607,8 @@ async fn try_upstream(
 /// Без назначения - passive failover: первый проход пропускает остывающих,
 /// второй шанс даётся ТОЛЬКО пропущенным (повторять только что упавших -
 /// удвоение таймаута для клиента без шанса на успех).
-/// `rules` - снимок соединения: резервы из тех же правил, что и закрепление.
+/// `rules` - снимок соединения: резервы и запасной путь из тех же правил,
+/// что и закрепление.
 async fn connect_upstream(
     state: &State,
     rules: &Rules,
@@ -2067,7 +2622,7 @@ async fn connect_upstream(
         // Закреплённый с резервами - цепочка: сам, затем резервы по порядку.
         Some(p) if p < n && !fallbacks.backups(p).is_empty() => {
             let chain: Vec<usize> = std::iter::once(p).chain(fallbacks.backups(p).iter().copied()).collect();
-            return connect_chain(state, &chain, head, is_connect).await;
+            return connect_chain(state, rules, &chain, head, is_connect).await;
         }
         Some(p) if p < n => (vec![p], true),
         Some(_) => return None, // битый индекс - сюда не должен дойти (Pin::Broken отсекается раньше)
@@ -2087,7 +2642,7 @@ async fn connect_upstream(
     let retry = is_pin || n == 1;
     if is_pin {
         // Остывание для закреплённого бессмысленно: альтернативы нет.
-        return try_upstream(state, order[0], true, retry, head, is_connect)
+        return try_upstream(state, rules, order[0], true, retry, head, is_connect)
             .await
             .map(|c| (c, order[0]));
     }
@@ -2097,12 +2652,12 @@ async fn connect_upstream(
             skipped.push(i);
             continue;
         }
-        if let Some(c) = try_upstream(state, i, false, retry, head, is_connect).await {
+        if let Some(c) = try_upstream(state, rules, i, false, retry, head, is_connect).await {
             return Some((c, i));
         }
     }
     for &i in &skipped {
-        if let Some(c) = try_upstream(state, i, false, retry, head, is_connect).await {
+        if let Some(c) = try_upstream(state, rules, i, false, retry, head, is_connect).await {
             return Some((c, i));
         }
     }
@@ -2117,6 +2672,7 @@ async fn connect_upstream(
 /// должно уводить сервис на другой IP.
 async fn connect_chain(
     state: &State,
+    rules: &Rules,
     chain: &[usize],
     head: &[u8],
     is_connect: bool,
@@ -2128,12 +2684,12 @@ async fn connect_chain(
             skipped.push(i);
             continue;
         }
-        if let Some(c) = try_upstream(state, i, false, i == p, head, is_connect).await {
+        if let Some(c) = try_upstream(state, rules, i, false, i == p, head, is_connect).await {
             return Some((c, i));
         }
     }
     for &i in &skipped {
-        if let Some(c) = try_upstream(state, i, false, false, head, is_connect).await {
+        if let Some(c) = try_upstream(state, rules, i, false, false, head, is_connect).await {
             return Some((c, i));
         }
     }
@@ -2194,11 +2750,20 @@ fn healthz_json(state: &State) -> String {
     // serde_json вместо ручной сборки: в last_errors живой текст (имена хостов,
     // ошибки ОС) - экранирование должно быть железным.
     let rules = state.rules.get();
+    let supported = vpn_route::supported();
+    // Туннель - по последней проверке, без новой (healthz не трогает сеть).
+    let tunnel = if supported { bypass::tunnel() } else { None };
+    let vpn_on = supported && rules.vpn.on && tunnel.is_some();
     let ups: Vec<serde_json::Value> = state
         .upstreams
         .iter()
         .enumerate()
         .map(|(i, u)| {
+            let route = if supported {
+                u.route.json(vpn_on, vpn_on && rules.vpn.excludes(&u.host))
+            } else {
+                serde_json::Value::Null
+            };
             serde_json::json!({
                 "url": u.masked,
                 "healthy": u.healthy(),
@@ -2208,6 +2773,9 @@ fn healthz_json(state: &State) -> String {
                 "fail_streak": u.streak.load(Ordering::Relaxed),
                 "latency_ms": u.ewma_ms.load(Ordering::Relaxed),
                 "backups": rules.fallbacks.backups(i),
+                // Запасной путь: путь к прокси сейчас и итоги путей - коды, без
+                // адресов и текста ошибок.
+                "route": route,
             })
         })
         .collect();
@@ -2247,6 +2815,8 @@ fn healthz_json(state: &State) -> String {
         "errors": state.errors.load(Ordering::Relaxed),
         "upstreams": ups,
         "vpn_bypass": bypass::status_json(),
+        // Есть поле - мост умеет запасной путь (≥1.20); null - не на этой системе.
+        "vpn_route": vpn_route_json(state, &rules, tunnel.as_ref(), supported),
         "last_errors": errors,
     })
     .to_string()
@@ -3200,6 +3770,9 @@ async fn main() {
     // пишутся вместе. Сверка списка прокси - только на ходу (watch_rules).
     let pool = Pool::of(&args.upstreams);
     let rules = Arc::new(LiveRules::new(load_rules(args.rules.as_deref(), pool.len)));
+    // Решения запасного пути - в файле рядом с правилами: переживают перезапуск.
+    let store = args.rules.as_deref().and_then(|p| std::path::Path::new(p).parent().map(|d| d.join(ROUTE_STORE)));
+    let vpn = Arc::new(vpn_route::Shared::new(store));
     let sites = Arc::new(Sites::default());
     // Битый файл сайтов при старте - не повод не стартовать (см. watch_sites).
     let sites_err = match args.sites.as_deref().map(load_sites) {
@@ -3229,7 +3802,19 @@ async fn main() {
         errors: AtomicU64::new(0),
         last_errors: Mutex::new(std::collections::VecDeque::new()),
         last_logged: Mutex::new((String::new(), 0)),
+        vpn: vpn.clone(),
     });
+
+    // Запасной путь включён: решения прошлого запуска (не старше 10 минут) и
+    // фоновый круг. Выключен - ни круга, ни чтения файла.
+    if rules.get().vpn.on && vpn_route::supported() {
+        let stored = vpn.load();
+        for u in state.upstreams.iter() {
+            u.route.seed(&u.masked, stored.clone());
+        }
+        state.log_event("запасной путь к прокси: включён");
+        ensure_route_loop(&state);
+    }
 
     // Остальные входы - от общего: правила, сайты и прокси у всех одни.
     let strict_state = Arc::new(state.sibling(args.strict_listen.clone(), RoutingPolicy::UpstreamOnly));
@@ -3411,6 +3996,7 @@ mod tests {
                 assignments: Vec::new(),
                 fallbacks: Fallbacks::default(),
                 blocked: Vec::new(),
+                vpn: VpnRules::default(),
                 digest: None,
             })),
             sites: Arc::default(),
@@ -3424,6 +4010,7 @@ mod tests {
             errors: AtomicU64::new(0),
             last_errors: Mutex::new(std::collections::VecDeque::new()),
             last_logged: Mutex::new((String::new(), 0)),
+            vpn: Arc::default(),
         }
     }
 
