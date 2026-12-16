@@ -34,6 +34,7 @@ import type {
   ProxyPing,
   ReachResult,
   VpnStatus,
+  VpnFallback,
   ProxyUsage,
   ProxySpeed,
   ShimStatus,
@@ -457,9 +458,30 @@ export async function vpnStatus(): Promise<VpnStatus> {
   return invoke<VpnStatus>("vpn_status");
 }
 
-/** Открыть Happ ссылкой с правилом «к этим прокси - напрямую». */
+/** Открыть Happ ссылкой с правилом «к этим прокси - напрямую». Хосты не
+    запоминаются: после подтверждения человека - vpnHappAdded. */
 export async function vpnHappAdd(hosts: string[]): Promise<void> {
   return invoke("vpn_happ_add", { hosts });
+}
+
+/** Человек подтвердил, что правило в Happ добавлено: запомнить хосты. */
+export function vpnHappAdded(hosts: string[]): Promise<VpnFallback> {
+  return invoke<VpnFallback>("vpn_happ_added", { hosts });
+}
+
+/** Запасной путь к прокси через VPN: состояние. */
+export function vpnFallbackGet(): Promise<VpnFallback> {
+  return invoke<VpnFallback>("vpn_fallback_get");
+}
+
+/** Включить или выключить запасной путь (мост берёт без перезапуска). */
+export function vpnFallbackSet(enabled: boolean): Promise<VpnFallback> {
+  return invoke<VpnFallback>("vpn_fallback_set", { enabled });
+}
+
+/** Забыть правило Happ «напрямую»: мост снова пробует прокси через Happ. */
+export function vpnFallbackHappForget(): Promise<VpnFallback> {
+  return invoke<VpnFallback>("vpn_fallback_happ_forget");
 }
 
 /** «Проверка по шагам»: есть ли выход в интернет напрямую, мимо моста и прокси. */

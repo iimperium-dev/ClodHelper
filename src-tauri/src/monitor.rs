@@ -267,6 +267,8 @@ fn run(app: AppHandle, h: TrayHandles) {
     // Имена (как в журнале) прокси, о сбое которых уже записали.
     let mut proxy_logged_down: std::collections::HashSet<String> = open.proxies_down;
     let mut bridge_restarted = false;
+    // Запасной путь к прокси: переходы путей и за каким туннелем следим.
+    let mut route = RouteWatch::default();
 
     loop {
         let listening = port_listening();
@@ -290,7 +292,11 @@ fn run(app: AppHandle, h: TrayHandles) {
                         vpn_present = bypass.is_some();
                         conn_log::record(if vpn_present { Kind::VpnOn } else { Kind::VpnOff }, None, None);
                     }
-                    if let Some(ok) = vpn_toast_due(&mut vpn_told, bypass) {
+                    // Запасной путь включён: «не пускает мимо себя» - не беда,
+                    // мост сам пойдёт к прокси через VPN. Совет «выключите VPN»
+                    // тут лишний.
+                    let fallback_on = crate::vpn_fallback::bridge_enabled(&raw);
+                    if let Some(ok) = vpn_toast_due(&mut vpn_told, bypass).filter(|ok| *ok || !fallback_on) {
                         // Чаще раза в 10 минут не говорим: VPN, который то
                         // пускает, то нет, иначе сыпал бы уведомлениями.
                         if nf_vpn.ready() {
@@ -300,6 +306,7 @@ fn run(app: AppHandle, h: TrayHandles) {
                             crate::update_notify::show_toast_text(&app, id, &title, sub);
                         }
                     }
+                    route.tick(&app, &raw, &mut tick_settings, tick);
                     let uptime = raw.get("uptime_sec").and_then(|v| v.as_u64());
                     let restarted = matches!((last_uptime, uptime), (Some(a), Some(b)) if b < a);
                     last_uptime = uptime;
@@ -543,6 +550,78 @@ fn run(app: AppHandle, h: TrayHandles) {
 
 /// Имя прокси из ответа моста для журнала и уведомлений: метка человека или
 /// host:port. None - адреса нет.
+/// Запасной путь к прокси на тиках монитора: переходы путей (журнал,
+/// уведомление, статистика) и смена VPN (правила моста зависят от него).
+/// Запасной путь выключен - ничего сверх прежнего: ни vpn::status, ни записей.
+#[derive(Default)]
+struct RouteWatch {
+    tracker: crate::vpn_fallback::Tracker,
+    /// Туннель из /healthz на прошлом тике (Some - следили).
+    tunnel: Option<Option<String>>,
+}
+
+/// Идёт проверка «VPN сменился»: вторая разом не начинается.
+static VPN_RECHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl RouteWatch {
+    fn tick(&mut self, app: &AppHandle, raw: &serde_json::Value, settings: &mut TickSettings, tick: u32) {
+        use crate::vpn_fallback as vf;
+        let enabled = vf::bridge_enabled(raw);
+        if enabled || vf::watching() {
+            let tunnel = vf::bridge_tunnel(raw);
+            let changed = self.tunnel.as_ref() != Some(&tunnel);
+            self.tunnel = Some(tunnel);
+            // VPN включили, выключили или сменили - сразу; Happ поверх того же
+            // туннеля и рабочий VPN без туннеля видны только по программе - раз в минуту.
+            if (changed || tick % 12 == 0) && !VPN_RECHECK.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                std::thread::spawn(|| {
+                    vf::refresh_if_vpn_changed();
+                    VPN_RECHECK.store(false, std::sync::atomic::Ordering::Release);
+                });
+            }
+        } else {
+            self.tunnel = None;
+        }
+        if !enabled {
+            self.tracker = vf::Tracker::default();
+            return;
+        }
+        let notes = self.tracker.observe(raw, Instant::now());
+        let via = vf::any_via_vpn(raw);
+        let switches = notes.iter().filter(|n| matches!(n, vf::RouteNote::ToVpn { .. })).count() as u32;
+        vf::note_usage(via, switches);
+        if notes.is_empty() {
+            return;
+        }
+        let vpn = crate::vpn::status().name;
+        for note in notes {
+            let mut name = |url: &str| conn_log::display_name(&settings.get().proxy_labels, url);
+            match note {
+                vf::RouteNote::ToVpn { url, stage } => {
+                    let n = name(&url);
+                    conn_log::record_route(Kind::RouteVpn, Some(&n), vpn.as_deref(), stage.as_deref());
+                    if self.tracker.toast_due(&url, Instant::now()) {
+                        let (title, sub) = vf::toast_text(vpn.as_deref());
+                        crate::update_notify::show_toast_text(app, vf::TOAST_ID, &title, &sub);
+                    }
+                }
+                vf::RouteNote::ToDirect { url, stage } => {
+                    let n = name(&url);
+                    conn_log::record_route(Kind::RouteDirect, Some(&n), vpn.as_deref(), stage.as_deref());
+                }
+                vf::RouteNote::Refused { url } => {
+                    let n = name(&url);
+                    conn_log::record_route(Kind::RouteRefused, Some(&n), vpn.as_deref(), None);
+                }
+                vf::RouteNote::VpnGoneDown { url } => {
+                    let n = name(&url);
+                    conn_log::record_route(Kind::VpnGoneProxyDown, Some(&n), None, None);
+                }
+            }
+        }
+    }
+}
+
 fn health_proxy_name(s: &crate::settings::Settings, url: Option<&str>) -> Option<String> {
     let url = url?;
     Some(conn_log::display_name(&s.proxy_labels, url)).filter(|n| !n.is_empty())

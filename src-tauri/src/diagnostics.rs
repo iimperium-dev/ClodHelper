@@ -94,6 +94,8 @@ pub enum CheckPath {
     BypassRefused,
     /// Не прошло ни мимо VPN, ни обычным путём.
     BothFailed,
+    /// Мост идёт к прокси через VPN (запасной путь) - проверка шла так же.
+    BridgeVpn,
 }
 
 #[derive(Debug, Clone)]
@@ -117,6 +119,7 @@ fn path_text(path: CheckPath, tunnel: bool) -> &'static str {
         (CheckPath::Bypass, _) => "мимо VPN",
         (CheckPath::BypassRefused, _) => "мимо VPN не пустил, повтор обычным путём",
         (CheckPath::BothFailed, _) => "не прошло ни мимо VPN, ни обычным путём",
+        (CheckPath::BridgeVpn, _) => "через VPN, как мост (запасной путь)",
         (CheckPath::Plain, true) => "через VPN",
         (CheckPath::Plain, false) => "обычным путём, VPN не было",
     }
@@ -176,7 +179,8 @@ pub fn note_pool_ping(items: &[PingItem], tunnel: bool) {
             CheckPath::Plain => 0,
             CheckPath::Bypass => 1,
             CheckPath::BothFailed => 2,
-            CheckPath::BypassRefused => 3,
+            CheckPath::BridgeVpn => 3,
+            CheckPath::BypassRefused => 4,
         })
         .unwrap_or(CheckPath::Plain);
     let rec = CheckRecord {
@@ -357,11 +361,13 @@ fn build(redact: bool) -> String {
     ];
     let mut errors_shown = false;
     let mut bypass: Option<serde_json::Value> = None;
+    let mut general: Option<serde_json::Value> = None;
     for (port, name) in ports {
         match crate::monitor::fetch_healthz_port(port, Duration::from_millis(500)) {
             Some(h) => {
                 if port == crate::shim::LISTEN_PORT {
                     bypass = h.get("vpn_bypass").cloned();
+                    general = Some(h.clone());
                 }
                 let _ = writeln!(
                     r,
@@ -408,7 +414,19 @@ fn build(redact: bool) -> String {
         let _ = writeln!(r, "Ошибок в журнале моста нет");
     }
 
-    vpn_section(&mut r, &crate::vpn::status(), bypass.as_ref(), redact);
+    let vpn_now = crate::vpn::status();
+    vpn_section(&mut r, &vpn_now, bypass.as_ref(), redact);
+    r.push_str(&crate::vpn_fallback::report_block(&s, general.as_ref(), &vpn_now, redact, |_, u| host_port(u)));
+    if crate::vpn_fallback::supported() {
+        let _ = writeln!(
+            r,
+            "Проверки программы: {}",
+            match crate::net_bypass::prefer_plain_left() {
+                Some(left) => format!("мимо VPN не пустил, ещё {left} с идут обычным путём"),
+                None => "идут как мост".to_string(),
+            }
+        );
+    }
 
     // ── Прокси и маршрутизация ──
     let _ = writeln!(r, "\n--- Прокси ---");
@@ -656,7 +674,7 @@ mod tests {
     #[test]
     fn vpn_section_format() {
         let mut r = String::new();
-        let vpn = crate::vpn::VpnStatus { active: true, name: Some("WireGuard".into()), sota: false };
+        let vpn = crate::vpn::VpnStatus { active: true, name: Some("WireGuard".into()), ..Default::default() };
         let b = serde_json::json!({"tunnel": "wg0", "via": "Ethernet", "ok": true, "ok_age_sec": 42});
         vpn_section(&mut r, &vpn, Some(&b), false);
         assert_eq!(
@@ -666,7 +684,7 @@ mod tests {
 
         let mut r = String::new();
         let b = serde_json::json!({"tunnel": "utun4", "via": "en0", "ok": false, "ok_age_sec": null});
-        vpn_section(&mut r, &crate::vpn::VpnStatus { active: true, name: None, sota: true }, Some(&b), false);
+        vpn_section(&mut r, &crate::vpn::VpnStatus { active: true, name: None, sota: true, ..Default::default() }, Some(&b), false);
         assert!(r.contains("VPN: включён (имя не узнали)\nSOTA VPN: запущен\n"), "{r}");
         assert!(r.contains("удаётся: нет, VPN не пускает мимо себя\n"), "{r}");
 
@@ -678,7 +696,7 @@ mod tests {
     #[test]
     fn vpn_names_given_by_person_stay_home() {
         // Имя службы и адаптера человек задаёт сам - на сервер только марка.
-        let vpn = |n: &str| crate::vpn::VpnStatus { active: true, name: Some(n.into()), sota: false };
+        let vpn = |n: &str| crate::vpn::VpnStatus { active: true, name: Some(n.into()), ..Default::default() };
         let b = serde_json::json!({"tunnel": "Офис Иванова", "via": "Wi-Fi", "ok": true, "ok_age_sec": 5});
         let mut r = String::new();
         vpn_section(&mut r, &vpn("WireGuard: Офис Иванова"), Some(&b), true);

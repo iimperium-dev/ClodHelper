@@ -37,6 +37,17 @@ export interface WizardBrowser {
 /** Результат wizard_install: честная проверка через мост. */
 export interface WizardInstallResult {
   test: ShimTestResult;
+  /** Проверка не прошла, а прокси отвечает только через VPN: можно предложить
+      запасной путь к прокси (vpnFallbackSet(true)). null - не нужно. */
+  fallback_offer?: VpnFallbackOffer | null;
+}
+
+/** Мастеру: предложить запасной путь к прокси. */
+export interface VpnFallbackOffer {
+  /** Имя VPN для текста («через Happ»); null - не узнали. */
+  vpn_name: string | null;
+  /** Прокси без шифрования (http, socks5): логин увидит и владелец VPN. */
+  plain_auth: boolean;
 }
 
 // ─── Dashboard / Shim ────────────────────────────────────────────
@@ -295,6 +306,66 @@ export interface BridgeUpstreamHealth {
   fail_streak?: number;
   /** Резервы этого прокси - индексы в списке моста (мост 1.12.0+). */
   backups?: number[];
+  /** Путь к прокси при запасном пути (мост 1.20+); null - система без него. */
+  route?: BridgeUpstreamRoute | null;
+}
+
+/** Шаг пути к прокси: удалось ли и на чём споткнулось. */
+export interface BridgeRouteStep {
+  ok: boolean;
+  age_sec: number;
+  /** ok, tcp, tls, socks, silent, closed, refused, intercepted, vpn_blocks_direct. */
+  stage: string;
+}
+
+/** Как мост идёт к прокси (мост 1.20+, upstreams[i].route). */
+export interface BridgeUpstreamRoute {
+  path: "direct" | "vpn";
+  /** Сейчас через VPN из-за сбоя напрямую. */
+  switched: boolean;
+  /** Сколько раз переходил (растёт с каждым переходом). */
+  switch_id: number;
+  since_sec: number;
+  /** Путь восстановлен после перезапуска моста. */
+  restored: boolean;
+  /** Через VPN тоже не вышло. */
+  via_failed: boolean;
+  /** Через VPN прокси отказал сам (пускает только с домашнего адреса). */
+  via_refused: boolean;
+  /** Почему напрямую не проверить: fake_ip, cgnat, vpn_blocks_direct, ipv6. */
+  direct_unknown: "fake_ip" | "cgnat" | "vpn_blocks_direct" | "ipv6" | null;
+  direct: BridgeRouteStep | null;
+  vpn: BridgeRouteStep | null;
+  /** Прокси в правиле Happ «напрямую»: через Happ к нему не пройти. */
+  excluded_in_happ: boolean;
+}
+
+/** Переход пути (последние 16, vpn_route.events). */
+export interface BridgeRouteEvent {
+  age_sec: number;
+  upstream: number;
+  from: "direct" | "vpn";
+  to: "direct" | "vpn";
+  /** Код причины: на VPN - tcp, tls, socks, silent, closed, intercepted,
+      vpn_blocks_direct, fake_ip, cgnat; обратно - probe, vpn_gone, network,
+      resume, off или сбой через VPN. */
+  stage: string;
+}
+
+/** Запасной путь в /healthz (мост 1.20+); null - система без него. */
+export interface BridgeVpnRoute {
+  enabled: boolean;
+  tunnel: string | null;
+  tunnels: number;
+  events: BridgeRouteEvent[];
+  stats: {
+    switches: number;
+    to_vpn: number;
+    to_direct: number;
+    via_failed: number;
+    tunnel_ok: number;
+    tunnel_fail: number;
+  };
 }
 
 /** Автозапуск приложения при входе в систему. */
@@ -382,6 +453,9 @@ export interface BridgeHealth {
   last_errors?: BridgeErrorEntry[];
   /** Обход VPN (мост 1.17+): null - VPN не забирает трафик. */
   vpn_bypass?: BridgeVpnBypass | null;
+  /** Запасной путь к прокси (мост 1.20+). Поля нет - мост старый;
+      null - система без запасного пути. */
+  vpn_route?: BridgeVpnRoute | null;
 }
 
 /** Мост ходит к прокси мимо VPN-туннеля. */
@@ -418,6 +492,43 @@ export interface VpnStatus {
   name: string | null;
   /** Запущен SOTA VPN: он временами стирает настройки прокси. */
   sota: boolean;
+  /** Туннель - рабочий VPN: запасной путь через него не идёт. */
+  work?: boolean;
+  /** Туннеля нет, а VPN-программа работает как системный прокси: нужен режим TUN. */
+  need_tun?: boolean;
+  need_tun_app?: string | null;
+}
+
+/** Запасной путь к прокси через VPN (vpn_fallback_get/set, событие "vpn-fallback"). */
+export interface VpnFallback {
+  enabled: boolean;
+  /** Человек выбирал сам. */
+  chosen: boolean;
+  /** Показывать настройку: система поддерживается и мост умеет. */
+  supported: boolean;
+  platform: boolean;
+  bridge: boolean;
+  /** Мост применяет запасной путь сейчас. */
+  active: boolean;
+  /** Номер прокси Claude в списке моста. */
+  upstream: number;
+  /** Весь трафик забирает VPN. */
+  tunnel: boolean;
+  vpn_name: string | null;
+  happ: boolean;
+  excluded_in_happ: boolean;
+  happ_hosts: number;
+  /** Через Happ тоже не отвечает, а правило «напрямую» могло остаться с 0.9.5-1.0.0. */
+  happ_rule_maybe: boolean;
+  need_tun: boolean;
+  need_tun_app: string | null;
+  work_vpn: boolean;
+  /** Включено, но на паузе: "work_vpn". */
+  paused: "work_vpn" | null;
+  /** У прокси Claude нет шифрования. */
+  plain_auth: boolean;
+  /** Прокси не отвечает ни напрямую, ни через VPN: есть ли интернет. */
+  internet: "ok" | "captive" | "offline" | null;
 }
 
 /** Проверка одного прокси из пула: TCP-пинг и настоящий запрос через него. */
@@ -436,6 +547,8 @@ export interface ProxyPing {
   /** Соединение через прокси замирает на первых килобайтах (полная проверка).
       Мост такой прокси считает живым - верим проверке. */
   stalled?: boolean;
+  /** Прокси отвечает только через VPN: предложить запасной путь, а не «выключите VPN». */
+  via_vpn?: boolean;
 }
 
 /** Замер скорости скачивания через прокси. */
@@ -592,7 +705,11 @@ export type ConnectionEventKind =
   | "bridge_up"
   | "bridge_restart"
   | "vpn_on"
-  | "vpn_off";
+  | "vpn_off"
+  | "route_vpn"
+  | "route_direct"
+  | "route_refused"
+  | "vpn_gone_proxy_down";
 
 export interface ConnectionEvent {
   /** Unix-секунды. */
@@ -602,6 +719,10 @@ export interface ConnectionEvent {
   proxy?: string;
   /** Ответ прокси в мс (у proxy_slow). */
   ms?: number;
+  /** Имя VPN (у route_*). */
+  vpn?: string;
+  /** Код причины от моста (у route_*). */
+  stage?: string;
 }
 
 /** Ход установки обновления (событие "update:progress"). */

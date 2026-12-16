@@ -33,6 +33,10 @@ const TONE: Record<ConnectionEventKind, Tone> = {
   bridge_restart: "neutral",
   vpn_on: "neutral",
   vpn_off: "neutral",
+  route_vpn: "neutral",
+  route_direct: "ok",
+  route_refused: "warn",
+  vpn_gone_proxy_down: "warn",
 };
 
 /** «Прокси Финляндия перестал отвечать»: имя - из данных события, если оно есть. */
@@ -61,6 +65,14 @@ export function eventText(e: ConnectionEvent): string {
       return "VPN включён";
     case "vpn_off":
       return "VPN выключен";
+    case "route_vpn":
+      return `До прокси${name} через ${e.vpn ?? "VPN"}`;
+    case "route_direct":
+      return `До прокси${name} снова напрямую`;
+    case "route_refused":
+      return `Прокси${name} не пускает через ${e.vpn ?? "VPN"}`;
+    case "vpn_gone_proxy_down":
+      return `VPN выключен, а прокси${name} напрямую не отвечает`;
     default:
       return "Событие связи";
   }

@@ -438,6 +438,16 @@ pub struct PingCfg {
     /// Включён VPN, через который идёт весь трафик (туннель с маршрутом по
     /// умолчанию, vpn::status). Только да/нет, без названия.
     pub vpn: bool,
+    /// Запасной путь к прокси через VPN включён (и есть на этой системе).
+    pub vf: bool,
+    /// С прошлой отметки мост хоть раз шёл к прокси через VPN.
+    pub vu: bool,
+    /// Сколько раз с прошлой отметки мост уходил к прокси на VPN: 0, 1, 2
+    /// или 3 - «три и больше».
+    pub vs: u8,
+    /// Точное число для отметки после отправки (не уходит).
+    #[serde(skip)]
+    pub vs_sent: u32,
 }
 
 /// То, чего нет в файле настроек: читается из системы перед пингом.
@@ -489,6 +499,10 @@ pub fn ping_cfg(s: &settings::Settings, sys: SysFlags, now: &Stamp) -> PingCfg {
         out: outage_due(&s.telemetry, now),
         np: proxy_bucket(settings::bridge_upstreams(s).len()),
         vpn: sys.vpn,
+        vf: crate::vpn_fallback::supported() && settings::vpn_fallback_on(s),
+        vu: s.telemetry.vpn_used,
+        vs: s.telemetry.vpn_switches.min(3) as u8,
+        vs_sent: s.telemetry.vpn_switches,
     }
 }
 
@@ -572,6 +586,13 @@ pub fn commit_ping_planned(
     planned_how: &Option<String>,
     planned_outage: &Option<String>,
 ) {
+    // Запасной путь: ушедшее не считаем снова, новое за время отправки остаётся.
+    if let Some(c) = p.cfg {
+        st.vpn_switches = st.vpn_switches.saturating_sub(c.vs_sent);
+        if c.vu && st.vpn_switches == 0 {
+            st.vpn_used = false;
+        }
+    }
     // Долгий сбой ушёл с этим пингом (или устарел и не ушёл вовсе).
     if st.outage_day == *planned_outage {
         st.outage_day = None;
@@ -1930,7 +1951,21 @@ mod tests {
 
     /// cfg с выключенными флагами - основа для тестов.
     fn cfg_off(au: AutoUpdateChoice) -> PingCfg {
-        PingCfg { au, cr: false, ab: false, pac: false, cd: false, cdp: false, out: false, np: 0, vpn: false }
+        PingCfg {
+            au,
+            cr: false,
+            ab: false,
+            pac: false,
+            cd: false,
+            cdp: false,
+            out: false,
+            np: 0,
+            vpn: false,
+            vf: false,
+            vu: false,
+            vs: 0,
+            vs_sent: 0,
+        }
     }
 
     #[test]
@@ -1984,6 +2019,33 @@ mod tests {
         assert_eq!((proxy_bucket(0), proxy_bucket(2), proxy_bucket(usize::MAX)), (0, 2, 3));
     }
 
+    /// Запасной путь в статистике: включён ли, был ли путь через VPN и сколько
+    /// раз уходил (корзина 0-3). После отправки ушедшее не считается снова.
+    #[test]
+    fn vpn_fallback_flags() {
+        let now = at(2026, 11, 20);
+        let mut s = settings::Settings { vpn_fallback: Some(true), ..Default::default() };
+        s.telemetry.vpn_used = true;
+        s.telemetry.vpn_switches = 5;
+        let c = ping_cfg(&s, SysFlags::default(), &now);
+        assert_eq!(c.vf, crate::vpn_fallback::supported());
+        assert!(c.vu);
+        assert_eq!((c.vs, c.vs_sent), (3, 5));
+        let v = serde_json::to_value(c).unwrap();
+        assert!(v.get("vs_sent").is_none(), "точное число не уходит");
+        let mut p = plan_ping(&s.telemetry, &now, "1.1.0", false);
+        p.cfg = Some(c);
+        let mut t = s.telemetry.clone();
+        t.vpn_switches = 6; // ещё один переход, пока шла отправка
+        commit_ping_planned(&mut t, &p, &now, &None, &None);
+        assert_eq!(t.vpn_switches, 1);
+        assert!(t.vpn_used, "новый переход - ещё не отправлен");
+        let mut t = s.telemetry.clone();
+        commit_ping_planned(&mut t, &p, &now, &None, &None);
+        assert_eq!((t.vpn_switches, t.vpn_used), (0, false));
+        assert!(!ping_cfg(&settings::Settings::default(), SysFlags::default(), &now).vf, "по умолчанию выключен");
+    }
+
     #[test]
     fn ping_cfg_on_the_wire() {
         let mut p = plan_ping(&st(), &at(2026, 11, 20), "0.9.2", false);
@@ -1995,14 +2057,15 @@ mod tests {
         assert_eq!(v["au"], json!(false));
         assert_eq!(
             v["cfg"],
-            json!({ "au": "unset", "cr": true, "ab": true, "pac": false, "cd": true, "cdp": true, "out": true, "np": 2, "vpn": false })
+            json!({ "au": "unset", "cr": true, "ab": true, "pac": false, "cd": true, "cdp": true, "out": true, "np": 2, "vpn": false,
+                    "vf": false, "vu": false, "vs": 0 })
         );
         // В cfg только да/нет, одно из трёх слов у au и корзина 0-3 у np:
         // ни строк с данными, ни других чисел.
         for (k, x) in v["cfg"].as_object().unwrap() {
             let ok = match k.as_str() {
                 "au" => ["on", "off", "unset"].contains(&x.as_str().unwrap()),
-                "np" => x.as_u64().is_some_and(|n| n <= 3),
+                "np" | "vs" => x.as_u64().is_some_and(|n| n <= 3),
                 _ => x.is_boolean(),
             };
             assert!(ok, "{k}: {x}");
