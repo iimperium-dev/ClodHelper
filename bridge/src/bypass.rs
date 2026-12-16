@@ -22,7 +22,6 @@ use crate::bypass_route::Bypass;
 /// обычный путь. Физический путь обычно быстрее туннеля.
 const BYPASS_HEAD_START: Duration = Duration::from_millis(1500);
 /// Как часто заново смотрим таблицу маршрутов.
-#[cfg_attr(test, allow(dead_code))]
 const ROUTE_TTL: Duration = Duration::from_secs(5);
 /// Мимо VPN не пускает, а через VPN прокси отвечает - столько идём сразу
 /// через VPN, потом пробуем обход снова (VPN могли переключить).
@@ -31,7 +30,6 @@ const PREFER_PLAIN_FOR: Duration = Duration::from_secs(10 * 60);
 /// сеть: так режет VPN с kill switch («весь трафик только через меня»).
 const LOCAL_REFUSAL: Duration = Duration::from_millis(300);
 
-#[derive(Default)]
 struct Memo {
     route: Option<Bypass>,
     checked: Option<Instant>,
@@ -40,6 +38,27 @@ struct Memo {
     /// Когда обход последний раз удался.
     ok_at: Option<Instant>,
     prefer_plain_until: Option<Instant>,
+    /// Поколение туннеля: растёт всякий раз, когда мост видит, что туннель
+    /// пропал или сменился (имя, номер интерфейса). Одобрение программы
+    /// (vpn_tunnel) - на одно поколение: на Mac следующий VPN часто получает
+    /// тот же utunN с тем же номером, и только перерыв выдаёт, что это уже
+    /// другой VPN. Начало - случайное: одобрение прошлого запуска моста к
+    /// новому не подходит.
+    gen: u64,
+}
+
+impl Default for Memo {
+    fn default() -> Self {
+        Memo { route: None, checked: None, ok: None, ok_at: None, prefer_plain_until: None, gen: first_gen() }
+    }
+}
+
+/// Случайное начало поколений (меньше 2^52: число точно доходит до окна).
+fn first_gen() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u32(std::process::id());
+    (h.finish() >> 12) | 1
 }
 
 #[cfg(not(test))]
@@ -64,16 +83,16 @@ fn with<R>(f: impl FnOnce(&mut Memo) -> R) -> R {
 /// Выход мимо VPN сейчас (с кэшем). Туннель сменился - прежний итог забыт.
 #[cfg(not(test))]
 async fn current() -> Option<Bypass> {
-    current_within(ROUTE_TTL).await
+    current_seen(ROUTE_TTL).await.map(|(b, _)| b)
 }
 
-/// То же с кэшем на `ttl`. Таблицу смотрит один вызов за раз: пачка
-/// соединений после конца кэша не запускает пачку проверок (на Mac каждая -
-/// запуск netstat).
+/// То же с кэшем на `ttl` и с поколением туннеля (снятым с той же проверки
+/// таблицы). Таблицу смотрит один вызов за раз: пачка соединений после конца
+/// кэша не запускает пачку проверок (на Mac каждая - запуск netstat).
 #[cfg(not(test))]
-async fn current_within(ttl: Duration) -> Option<Bypass> {
+async fn current_seen(ttl: Duration) -> Option<(Bypass, u64)> {
     static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let fresh = || with(|m| m.checked.is_some_and(|t| t.elapsed() < ttl).then(|| m.route.clone()));
+    let fresh = || with(|m| m.checked.is_some_and(|t| t.elapsed() < ttl).then(|| m.route.clone().map(|b| (b, m.gen))));
     if let Some(r) = fresh() {
         return r;
     }
@@ -83,21 +102,47 @@ async fn current_within(ttl: Duration) -> Option<Bypass> {
         return r;
     }
     let route = tokio::task::spawn_blocking(crate::bypass_route::detect).await.ok().flatten();
-    remember(route.clone());
-    route
+    let gen = remember(route.clone());
+    route.map(|b| (b, gen))
 }
 
 /// В тестах настоящую таблицу маршрутов не смотрим никогда: на машине
 /// разработчика может быть включён свой VPN. Сеть задаёт fake.
 #[cfg(test)]
 async fn current() -> Option<Bypass> {
-    let route = fake::get().map(|n| n.bypass());
-    remember(route.clone());
-    route
+    current_seen(ROUTE_TTL).await.map(|(b, _)| b)
 }
 
-fn remember(mut route: Option<Bypass>) {
+#[cfg(test)]
+async fn current_seen(_ttl: Duration) -> Option<(Bypass, u64)> {
+    let route = fake::get().map(|n| n.bypass());
+    let gen = remember(route.clone());
+    route.map(|b| (b, gen))
+}
+
+/// Тесты: мост посмотрел подставную сеть сейчас. Поколение её туннеля - его
+/// программа пишет в одобрение (vpn_tunnel.gen).
+#[cfg(test)]
+pub fn observe() -> u64 {
+    remember(fake::get().map(|n| n.bypass()))
+}
+
+/// Тесты: мост перезапустился - память обхода с нуля, поколения с нового
+/// случайного начала.
+#[cfg(test)]
+pub fn restart() {
+    with(|m| *m = Memo::default());
+}
+
+/// Запомнить свежий взгляд на таблицу. Вернёт поколение туннеля.
+fn remember(mut route: Option<Bypass>) -> u64 {
     with(|m| {
+        // Туннель пропал, появился или стал другим - новое поколение: прежнее
+        // одобрение программы к нему не подходит, пока она не одобрит заново.
+        let id = |r: Option<&Bypass>| r.map(|b| (b.tunnel.clone(), b.tunnel_index));
+        if id(m.route.as_ref()) != id(route.as_ref()) {
+            m.gen += 1;
+        }
         if m.route.as_ref().map(|b| &b.tunnel) != route.as_ref().map(|b| &b.tunnel) {
             m.ok = None;
             m.ok_at = None;
@@ -112,7 +157,8 @@ fn remember(mut route: Option<Bypass>) {
         }
         m.route = route;
         m.checked = Some(Instant::now());
-    });
+        m.gen
+    })
 }
 
 /// Посмотреть таблицу маршрутов заново при следующем соединении (номер
@@ -139,21 +185,23 @@ pub fn status_json() -> serde_json::Value {
 pub fn tunnel() -> Option<(TunnelId, usize)> {
     #[cfg(test)]
     fake::get()?;
-    with(|m| m.route.as_ref().map(|b| (TunnelId::of(b), b.tunnels)))
+    with(|m| m.route.as_ref().map(|b| (TunnelId::of(b, m.gen), b.tunnels)))
 }
 
-/// Какой именно туннель: имя и номер интерфейса. Запасной путь идёт только
-/// через туннель, который одобрила программа (правила, `vpn_tunnel`): другой
-/// VPN, даже с тем же именем, для него как «туннеля нет».
+/// Какой именно туннель: имя, номер интерфейса и поколение (см. Memo::gen).
+/// Запасной путь идёт только через туннель, который одобрила программа
+/// (правила, `vpn_tunnel`): другой VPN, даже с тем же именем и номером, для
+/// него как «туннеля нет».
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunnelId {
     pub name: String,
     pub index: u32,
+    pub gen: u64,
 }
 
 impl TunnelId {
-    fn of(b: &Bypass) -> Self {
-        TunnelId { name: b.tunnel.clone(), index: b.tunnel_index }
+    fn of(b: &Bypass, gen: u64) -> Self {
+        TunnelId { name: b.tunnel.clone(), index: b.tunnel_index, gen }
     }
 }
 
@@ -267,18 +315,19 @@ fn note(ok: bool, plain_ok: bool) {
 /// аппаратный адрес тоже: другой Wi-Fi с тем же адресом шлюза (192.168.1.1
 /// почти у всех) - другой роутер, другая сеть. Вместе с меткой - сам туннель:
 /// одобрен ли он, решает вызывающий.
-pub async fn key() -> Option<(String, TunnelId)> {
-    #[cfg(test)]
-    let route = current().await;
+///
+/// `on_vpn` - какой-то прокси сейчас идёт через VPN: тогда таблицу смотрим
+/// так же часто, как соединения. Перерыв между двумя VPN (Happ выключили,
+/// рабочий VPN взял тот же utun) должен попасть между двумя взглядами, чтобы
+/// поколение туннеля выросло.
+pub async fn key(on_vpn: bool) -> Option<(String, TunnelId)> {
     // Фоновый круг: на Mac каждая проверка таблицы - запуск netstat, круг
     // сам по себе смотрит её реже. Соединения смотрят её по-прежнему.
-    #[cfg(not(test))]
-    let route = current_within(KEY_TTL).await;
-    route.map(|b| (route_key(&b), TunnelId::of(&b)))
+    let ttl = if on_vpn { ROUTE_TTL } else { KEY_TTL };
+    current_seen(ttl).await.map(|(b, gen)| (route_key(&b), TunnelId::of(&b, gen)))
 }
 
 /// Как давно смотренная таблица годится фоновому кругу (ROUTE_TICK 10 с).
-#[cfg(not(test))]
 const KEY_TTL: Duration = if cfg!(target_os = "macos") { Duration::from_secs(20) } else { ROUTE_TTL };
 
 fn route_key(b: &Bypass) -> String {
@@ -323,7 +372,7 @@ pub async fn paths(host: &str, port: u16) -> std::io::Result<Found> {
     {
         fake::PATHS_CALLS.with(|c| c.set(c.get() + 1));
         if let Some(n) = fake::get() {
-            remember(Some(n.bypass()));
+            let gen = remember(Some(n.bypass()));
             return Ok(match n.class {
                 Some("local") => Found::None(Some(NOTE_LOCAL)),
                 Some("ipv6") => Found::None(Some(NOTE_IPV6)),
@@ -333,14 +382,14 @@ pub async fn paths(host: &str, port: u16) -> std::io::Result<Found> {
                     tunnel: n.tunnel,
                     index: None,
                     key: route_key(&n.bypass()),
-                    tunnel_id: TunnelId::of(&n.bypass()),
+                    tunnel_id: TunnelId::of(&n.bypass(), gen),
                     direct_unknown: class,
                     fail: n.fail,
                 }),
             });
         }
     }
-    let Some(b) = current().await else { return Ok(Found::None(None)) };
+    let Some((b, gen)) = current_seen(ROUTE_TTL).await else { return Ok(Found::None(None)) };
     let all: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
     let Some(addr) = all.iter().copied().find(SocketAddr::is_ipv4) else {
         return Ok(Found::None(all.first().map(|_| NOTE_IPV6)));
@@ -357,7 +406,7 @@ pub async fn paths(host: &str, port: u16) -> std::io::Result<Found> {
         tunnel: addr,
         index: Some(b.index),
         key,
-        tunnel_id: TunnelId::of(&b),
+        tunnel_id: TunnelId::of(&b, gen),
         direct_unknown: class,
         #[cfg(test)]
         fail: None,

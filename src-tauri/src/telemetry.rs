@@ -616,6 +616,16 @@ pub fn commit_ping_planned(
     }
 }
 
+/// Записать принятую отметку (`write` - commit_ping_planned в настройки).
+/// Записали - vpn_used снят: путь через VPN, если держится, монитор отметит
+/// снова (vpn_fallback::usage_sent), и следующая отметка уйдёт с vu - в тот
+/// же день, после полуночи по UTC и после перезапуска.
+fn commit_and_rearm<E>(write: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+    write()?;
+    crate::vpn_fallback::usage_sent();
+    Ok(())
+}
+
 /// Будит задачу пинга, когда монитор впервые за день отметил трафик.
 static USED_NOTIFY: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
@@ -801,12 +811,13 @@ async fn ping_if_due() {
             mark_sent_today(&now.day);
             let day = now.day.clone();
             let res = tokio::task::spawn_blocking(move || {
-                settings::update_telemetry(|t| commit_ping_planned(t, &p, &now, &planned_how, &planned_outage))
+                commit_and_rearm(|| {
+                    settings::update_telemetry(|t| commit_ping_planned(t, &p, &now, &planned_how, &planned_outage)).map(|_| ())
+                })
             })
             .await;
             match res {
-                // vpn_used снят: путь через VPN, если держится, монитор отметит снова.
-                Ok(Ok(_)) => crate::vpn_fallback::usage_sent(),
+                Ok(Ok(())) => {}
                 Ok(Err(e)) => tracing::warn!("статистика: пинг за {day} принят, но запись не удалась: {e}"),
                 Err(e) => tracing::warn!("статистика: запись отметки пинга оборвалась: {e}"),
             }
@@ -2044,15 +2055,21 @@ mod tests {
         let mut t = s.telemetry.clone();
         commit_ping_planned(&mut t, &p, &now, &None, &None);
         assert_eq!((t.vpn_switches, t.vpn_used), (0, false));
-        // Мост всё ещё через VPN: монитор отмечает снова (vpn_fallback::UsageMark),
-        // и следующая отметка - хоть в тот же день, хоть после полуночи по UTC
-        // или перезапуска программы - уходит с vu.
-        t.vpn_used = true;
-        let s2 = settings::Settings { vpn_fallback: Some(true), telemetry: t, ..Default::default() };
-        for day in [now.clone(), at(2026, 11, 21)] {
-            assert!(ping_cfg(&s2, SysFlags::default(), &day).vu);
-        }
         assert!(!ping_cfg(&settings::Settings::default(), SysFlags::default(), &now).vf, "по умолчанию выключен");
+    }
+
+    /// vu (D9): принятая и записанная отметка снимает vpn_used - и снимает
+    /// память монитора «уже отмечено»: мост всё ещё через VPN, и монитор
+    /// отметит снова (а с ней и следующий пинг). Не записали - не снимаем.
+    #[test]
+    fn accepted_ping_rearms_vpn_usage() {
+        crate::vpn_fallback::usage_marked_for_test(true);
+        assert!(!crate::vpn_fallback::usage_due_for_test(true), "отмечено - второй раз не пишем");
+        assert_eq!(commit_and_rearm(|| Err("диск занят")), Err("диск занят"));
+        assert!(!crate::vpn_fallback::usage_due_for_test(true), "отметка не записана - vpn_used стоит");
+        assert_eq!(commit_and_rearm(|| Ok::<(), &str>(())), Ok(()));
+        assert!(crate::vpn_fallback::usage_due_for_test(true), "записали - путь через VPN отметится снова");
+        assert!(!crate::vpn_fallback::usage_due_for_test(false));
     }
 
     #[test]

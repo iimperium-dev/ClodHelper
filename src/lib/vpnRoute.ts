@@ -29,14 +29,12 @@ export interface RouteSnap {
   seen: boolean;
   /** Нажали «Убрал» (правило Happ): мост забывает прошлые неудачи через VPN.
       Пока он не попробовал заново, «тоже не отвечает» и догадку про Happ не
-      показываем. at - когда нажали; fails - счётчик неудач через туннель,
-      каким его увидели после нажатия (null - ещё не видели). */
+      показываем. at - когда нажали. */
   happHold: HappHold | null;
 }
 
 export interface HappHold {
   at: number;
-  fails: number | null;
 }
 
 const GET_MS = 12_000;
@@ -170,7 +168,7 @@ export const clearRouteError = () => void (snap.error !== null && publish({ erro
 export async function happForget(): Promise<void> {
   const r = await within(vpnFallbackHappForget(), SET_MS);
   gen++;
-  setHappHold({ at: Date.now(), fails: null });
+  setHappHold({ at: Date.now() });
   if (isFallback(r)) confirm(r);
 }
 
@@ -189,12 +187,6 @@ function setHappHold(h: HappHold | null) {
 /** После «Убрал» мост попробовал заново (через VPN не вышло снова или
     вышло) или прошло HAPP_HOLD_MS: показываем как есть. */
 export const releaseHappHold = () => setHappHold(null);
-
-/** Первый взгляд на счётчик неудач через туннель после «Убрал». */
-export function happHoldSeen(fails: number) {
-  const h = snap.happHold;
-  if (h && h.fails === null) setHappHold({ ...h, fails });
-}
 
 if (typeof window !== "undefined") {
   window.addEventListener("storage", (e) => {

@@ -1499,7 +1499,7 @@ mod route_mode_tests {
         s.vpn_fallback = Some(false);
         s.happ_direct_hosts = vec!["5.6.7.8".into()];
         s.vpn_reset = 4;
-        let tunnel = Some(ApprovedTunnel { name: "utun4".into(), index: 20 });
+        let tunnel = Some(ApprovedTunnel { name: "utun4".into(), index: 20, gen: 7 });
         let happ = RulesCtx { happ: true, work: false, tunnel: tunnel.clone() };
         assert_eq!(rules_json_with(&s, Some(&happ)), plain, "выключен - ни списка Happ, ни туннеля, ни vpn_reset");
         assert_eq!(serde_json::to_string(&rules_json_with(&s, Some(&happ))).unwrap(), plain_text, "байт в байт");
@@ -1508,7 +1508,7 @@ mod route_mode_tests {
         if crate::vpn_fallback::supported() {
             assert_eq!(on["vpn_fallback"], true);
             assert_eq!(on["vpn_direct_hosts"], serde_json::json!(["5.6.7.8"]));
-            assert_eq!(on["vpn_tunnel"], serde_json::json!({ "name": "utun4", "index": 20 }));
+            assert_eq!(on["vpn_tunnel"], serde_json::json!({ "name": "utun4", "index": 20, "gen": 7 }));
             assert_eq!(on["vpn_reset"], 4);
             let bare = rules_json_with(&s, Some(&RulesCtx::default()));
             assert!(bare.get("vpn_direct_hosts").is_none() && bare.get("vpn_tunnel").is_none());

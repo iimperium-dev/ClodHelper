@@ -373,7 +373,12 @@ fn run(app: AppHandle, h: TrayHandles) {
                             corner_toast(&app, "proxy-slow", "Прокси отвечает медленно", &format!("{ms} мс уже пару минут - соединения могут тормозить"));
                         }
                     }
-                    spawn_latency_probe(addr);
+                    // Запасной путь: путь у моста - у прокси №1 по его отпечатку
+                    // (на одном адресе бывают прокси с разными логинами и путями).
+                    let ident = crate::vpn_fallback::enabled()
+                        .then(|| crate::settings::bridge_upstreams(tick_settings.get()).first().map(|u| crate::bridge_rules::proxy_ident(u)))
+                        .flatten();
+                    spawn_latency_probe(addr, ident);
                 }
             }
         }
@@ -965,8 +970,8 @@ fn upstream_addr(url_masked: &str) -> Option<String> {
 /// Медиана трёх TCP-коннектов до upstream, мс. Один замер врёт: потерянный
 /// SYN даёт «2-3 секунды» при живом прокси. Неудачные попытки не считаются;
 /// None - не подключились ни разу.
-fn measure_latency_median(addr: &str) -> Option<u128> {
-    let mut v: Vec<u128> = (0..3).filter_map(|_| measure_connect_ms(addr)).collect();
+fn measure_latency_median(addr: &str, ident: Option<&str>) -> Option<u128> {
+    let mut v: Vec<u128> = (0..3).filter_map(|_| measure_connect_ms(addr, ident)).collect();
     if v.is_empty() {
         return None;
     }
@@ -995,13 +1000,14 @@ fn end_latency_probe() {
 }
 
 /// Запустить замер пинга в фоне (если прошлый уже закончился). Результат
-/// попадёт в LATENCY_MS к следующему тику латентности.
-fn spawn_latency_probe(addr: String) {
+/// попадёт в LATENCY_MS к следующему тику латентности. `ident` - отпечаток
+/// прокси (bridge_rules::proxy_ident), если путь к нему решает мост.
+fn spawn_latency_probe(addr: String, ident: Option<String>) {
     if !begin_latency_probe() {
         return;
     }
     std::thread::spawn(move || {
-        let ms = measure_latency_median(&addr);
+        let ms = measure_latency_median(&addr, ident.as_deref());
         if let Ok(mut g) = LATENCY_MS.lock() {
             *g = Some((addr, ms));
         }
@@ -1028,11 +1034,12 @@ fn internet_ok() -> bool {
 
 /// Время TCP-коннекта до upstream, мс. None - не подключились (это отдельно
 /// подсветит healthz как unhealthy при реальном использовании).
-fn measure_connect_ms(addr: &str) -> Option<u128> {
+fn measure_connect_ms(addr: &str, ident: Option<&str>) -> Option<u128> {
     let sock = addr.to_socket_addrs().ok()?.next()?;
     let start = Instant::now();
     // Мимо VPN, как ходит мост: иначе замер мерил бы путь через сервер VPN.
-    crate::net_bypass::connect_timeout(&sock, Duration::from_secs(4)).ok()?;
+    // С запасным путём - тем путём, что мост выбрал для этого прокси.
+    crate::net_bypass::connect_timeout_for(&sock, ident, Duration::from_secs(4)).ok()?;
     Some(start.elapsed().as_millis())
 }
 

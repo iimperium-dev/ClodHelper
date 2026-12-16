@@ -215,9 +215,14 @@ export function routeMode(w: RouteWorld): RouteMode {
   if (!fb.enabled) return "off";
   if (w.running === false) return "waiting";
   if (fb.paused) return "paused";
-  if (w.route.enabled && w.route.ups.some((u) => u.path === "vpn")) return "via";
+  if (w.route.enabled && w.route.ups.some((u) => onVpn(w, u))) return "via";
   return "on";
 }
+
+/** Мост сейчас правда идёт к прокси через VPN: его решение «через VPN» и
+    туннель, через который можно идти. VPN пропал (решение ещё ждёт 30 с) или
+    туннель не одобрен - мост ходит как в 1.0, «через VPN» было бы неправдой. */
+const onVpn = (w: RouteWorld, u: RouteUp) => u.path === "vpn" && w.route.usable;
 
 /** Мост применяет запасной путь прямо сейчас. */
 const applied = (w: RouteWorld) => {
@@ -317,8 +322,8 @@ function eligible(p: ProxyState, u: RouteUp): boolean {
 const bridgeTries = (u: RouteUp) => u.failing || u.directDown;
 
 /** Путь через VPN работает: прокси отвечает (или сбоит от прежних обрывов). */
-const viaWorks = (p: ProxyState, u: RouteUp) =>
-  u.path === "vpn" && (p.state === "ok" || p.state === "slow" || (p.state === "unstable" && !u.failing));
+const viaWorks = (w: RouteWorld, p: ProxyState, u: RouteUp) =>
+  onVpn(w, u) && (p.state === "ok" || p.state === "slow" || (p.state === "unstable" && !u.failing));
 
 /** Нет интернета или страница входа: про «сервер не работает» молчим. */
 const netDown = (fb: VpnFallback) => fb.internet === "offline" || fb.internet === "captive";
@@ -345,7 +350,7 @@ function upAt(w: RouteWorld, i: number): RouteUp | undefined {
 
 /** Мост выбрал путь через VPN и он не провален: если прокси не отвечает,
     молчит не путь, а сайт или выход прокси (stage site) - «Пробую…» неправда. */
-const viaChosen = (u: RouteUp) => u.path === "vpn" && !u.viaFailed && !u.viaRefused;
+const viaChosen = (w: RouteWorld, u: RouteUp) => onVpn(w, u) && !u.viaFailed && !u.viaRefused;
 
 /** VPN, который забирает весь трафик, видят и мост, и программа, и через
     него можно идти (программа одобрила туннель). Видит только один - это на
@@ -362,11 +367,11 @@ export function routeLabelAt(w: RouteWorld, i: number): RouteLabel | null {
   if (!p || !u) return null;
   const primary = i === fb.upstream;
   const vpn = vpnName(fb);
-  if (viaWorks(p, u)) return { kind: "via", text: ROUTE_TEXT.via(vpn), tone: "muted", tip: primary };
+  if (viaWorks(w, p, u)) return { kind: "via", text: ROUTE_TEXT.via(vpn), tone: "muted", tip: primary };
   // Второго пути нет вовсе (IPv6, свой адрес, имя не нашлось): совет 1.1.0.
   if (u.noSecondPath) return null;
   // Путь через VPN доказан, а прокси молчит: подпись пути, причина - из 1.1.0.
-  if (viaChosen(u)) return { kind: "via", text: ROUTE_TEXT.via(vpn), tone: "muted", tip: primary };
+  if (viaChosen(w, u)) return { kind: "via", text: ROUTE_TEXT.via(vpn), tone: "muted", tip: primary };
   if (!eligible(p, u)) return null;
   // Прямой путь работает (stage site тоже): беда не в пути, VPN не поможет.
   if (u.directOk) return null;
@@ -414,10 +419,10 @@ export function routeCauseAt(w: RouteWorld, i: number): RouteCause | null {
   const primary = i === fb.upstream;
   const vpn = vpnName(fb);
   // Только что перешли на VPN: прокси ещё «сбоит» по старым обрывам.
-  if (viaWorks(p, u) && p.state === "unstable") return { text: ROUTE_TEXT.causeVia(vpn), action: "recheck" };
+  if (viaWorks(w, p, u) && p.state === "unstable") return { text: ROUTE_TEXT.causeVia(vpn), action: "recheck" };
   // Второго пути нет, путь через VPN уже выбран или прямой путь работает:
   // причина не в пути - совет 1.1.0.
-  if (u.noSecondPath || viaChosen(u)) return null;
+  if (u.noSecondPath || viaChosen(w, u)) return null;
   if (!eligible(p, u)) return null;
   if (u.directOk) return null;
   const happLink = { text: ROUTE_TEXT.howRemove, does: "happ" as const };

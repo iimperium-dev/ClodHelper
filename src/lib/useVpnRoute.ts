@@ -4,7 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { easeExit, easeQuint } from "./motion";
 import { useStatus } from "./status";
-import { HAPP_HOLD_MS, happHoldSeen, loadRoute, releaseHappHold, routeChanged, useRouteSnap } from "./vpnRoute";
+import { HAPP_HOLD_MS, loadRoute, releaseHappHold, routeChanged, useRouteSnap } from "./vpnRoute";
 import type { VpnFallback } from "./types";
 import type { RouteWorld } from "./vpnRouteUi";
 
@@ -25,16 +25,23 @@ export function useRouteWorld(): RouteWorld {
   );
 }
 
+/** Неудача через VPN моложе «Убрал» хотя бы на столько: секунды в /healthz
+    целые, а ответ моста шёл не мгновенно. */
+const HOLD_SLACK_MS = 2000;
+
 /** После «Убрал» (правило Happ): когда снова показывать неудачи через VPN.
-    Мост забыл прошлые неудачи (у прокси Claude их больше нет), через туннель
-    снова не вышло (счётчик неудач вырос) или прошло HAPP_HOLD_MS - как есть. */
+    Мост забыл прошлые неудачи (у прокси Claude их больше нет), у самого
+    прокси Claude через VPN снова не вышло (итог пути моложе нажатия) или
+    прошло HAPP_HOLD_MS - как есть. Неудача другого прокси не в счёт. */
 export function useHappHold() {
-  const { route } = useStatus();
+  const { route, health } = useStatus();
   const snap = useRouteSnap();
   const hold = snap.happHold;
-  const u = route.ups[snap.fb?.upstream ?? 0];
+  const i = snap.fb?.upstream ?? 0;
+  const u = route.ups[i];
   const failed = !!u && (u.viaFailed || u.viaRefused);
-  const fails = route.tunnelFail;
+  const step = health?.upstreams[i]?.route?.vpn;
+  const freshFail = !!hold && step?.ok === false && Date.now() - step.age_sec * 1000 > hold.at + HOLD_SLACK_MS;
   const answered = route.bridge === true;
   useEffect(() => {
     if (!hold) return;
@@ -45,10 +52,8 @@ export function useHappHold() {
   }, [hold]);
   useEffect(() => {
     if (!hold || !answered) return;
-    if (!failed) releaseHappHold();
-    else if (hold.fails === null) happHoldSeen(fails);
-    else if (fails !== hold.fails) releaseHappHold();
-  }, [hold, answered, failed, fails]);
+    if (!failed || freshFail) releaseHappHold();
+  }, [hold, answered, failed, freshFail]);
 }
 
 /** Окно без RouteWatch (трей): настройку читаем при показе окна и когда

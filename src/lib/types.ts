@@ -361,6 +361,9 @@ export interface BridgeVpnRoute {
   tunnel: string | null;
   /** Номер интерфейса туннеля. */
   tunnel_index?: number | null;
+  /** Поколение туннеля у моста: растёт, когда туннель пропадал, и с каждым
+      запуском моста. Программа одобряет туннель вместе с ним. */
+  tunnel_gen?: number | null;
   tunnels: number;
   /** Через туннель сейчас можно идти: он есть и программа его одобрила (не рабочий VPN). */
   usable?: boolean;

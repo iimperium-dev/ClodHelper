@@ -23,7 +23,7 @@ type W = Window & {
   __fbDirect: () => void;
   __fbTunOn: () => void;
   __fbReset: () => void;
-  __fbViaFail: () => void;
+  __fbViaFail: (i?: number) => void;
   __fbGets?: number;
   __emit: (e: string, p?: unknown) => void;
 };
@@ -445,7 +445,7 @@ for (const [fb, text] of [
   ["needtun", "Включён, но в Happ нужен режим TUN"],
   ["happex", "Включён, но прокси в исключениях Happ"],
 ] as const) {
-  test(`свёрнутая строка: ${fb} - «${text}»`, async ({ page }) => {
+  test(`свёрнутая строка: ${named(fb)} - «${text}»`, async ({ page }) => {
     const errors = await open(page, `fb=${fb}`);
     await tab(page, "Настройки");
     await expect(summary(page)).toHaveText(text, { timeout: 10_000 });
@@ -823,6 +823,26 @@ test("«Убрал» при догадке про Happ: «возможно» и 
   await page.evaluate(() => (window as unknown as W).__fbViaFail());
   await expect(label(page)).toHaveAttribute("data-kind", "happ", { timeout: 20_000 });
   await expect(labelText(page)).toHaveText("Возможно, в Happ прокси в исключениях");
+  expect(errors).toEqual([]);
+});
+
+test("«Убрал» при догадке про Happ: неудача через VPN у другого прокси догадку у основного не возвращает", async ({ page }) => {
+  const errors = await open(page, "fb=maybe&fbreset=never&fbspare");
+  await tab(page, "Прокси");
+  const primary = poolRow(page, 0).getByTestId("route-label");
+  await expect(primary).toHaveAttribute("data-kind", "happ", { timeout: 10_000 });
+  await poolRow(page, 0).getByTestId("route-label-action").click();
+  await happHelp(page).getByRole("button", { name: "Убрал" }).click();
+  await expect(happHelp(page)).toHaveCount(0);
+  await expect(primary).toHaveAttribute("data-kind", "trying");
+  // Мост ещё не взял правила, а через VPN не вышло у запасного прокси (счётчик
+  // неудач у моста общий): у основного по-прежнему «пробую».
+  await page.evaluate(() => (window as unknown as W).__fbViaFail(1));
+  await page.waitForTimeout(6000);
+  await expect(primary).toHaveAttribute("data-kind", "trying");
+  // Свежая неудача у самого основного после «Убрал» - догадка снова на виду.
+  await page.evaluate(() => (window as unknown as W).__fbViaFail());
+  await expect(primary).toHaveAttribute("data-kind", "happ", { timeout: 20_000 });
   expect(errors).toEqual([]);
 });
 

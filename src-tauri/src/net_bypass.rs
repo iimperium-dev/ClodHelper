@@ -312,13 +312,8 @@ pub fn note_blocked() {
 }
 
 /// TCP-коннект с таймаутом: мимо VPN, если он есть, иначе (или если мимо
-/// не пускают) - обычным путём.
-pub fn connect_timeout(addr: &SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
-    connect_timeout_for(addr, None, timeout)
-}
-
-/// То же для прокси из списка: `ident` - его отпечаток (bridge_rules::proxy_ident),
-/// чтобы путь взять у того самого прокси моста.
+/// не пускают) - обычным путём. `ident` - отпечаток прокси из списка
+/// (bridge_rules::proxy_ident), чтобы путь взять у того самого прокси моста.
 pub fn connect_timeout_for(addr: &SocketAddr, ident: Option<&str>, timeout: Duration) -> io::Result<TcpStream> {
     if let Some(r) = bypass_for(addr.ip(), &addr.ip().to_string(), Some(addr.port()), ident) {
         if let Ok(s) = bound_connect(addr, r.index, timeout.min(BYPASS_TRY)) {

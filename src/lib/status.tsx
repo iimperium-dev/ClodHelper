@@ -225,14 +225,11 @@ export interface RouteLive {
   tunnel: boolean;
   /** Через него можно идти: программа одобрила туннель (не рабочий VPN). */
   usable: boolean;
-  /** Сколько раз через туннель не вышло (vpn_route.stats.tunnel_fail):
-      выросло - свежая неудача через VPN. */
-  tunnelFail: number;
   /** По индексу прокси в мосте (как health.upstreams). */
   ups: RouteUp[];
 }
 
-const NO_ROUTE: RouteLive = { bridge: null, enabled: false, tunnel: false, usable: false, tunnelFail: 0, ups: [] };
+const NO_ROUTE: RouteLive = { bridge: null, enabled: false, tunnel: false, usable: false, ups: [] };
 
 /** Прямой путь невозможен, но этого второго пути у моста нет вовсе. */
 const NO_SECOND_PATH = new Set(["ipv6", "local", "dns"]);
@@ -248,7 +245,6 @@ export function routeLiveOf(h: BridgeHealth | null): RouteLive {
     enabled: vr?.enabled === true,
     tunnel: !!vr?.tunnel,
     usable: !!vr?.tunnel && vr?.usable === true,
-    tunnelFail: vr?.stats?.tunnel_fail ?? 0,
     ups: h.upstreams.map((u) => ({
       path: u.route?.path === "vpn" ? "vpn" : "direct",
       viaFailed: u.route?.via_failed === true,

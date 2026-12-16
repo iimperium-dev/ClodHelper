@@ -204,7 +204,7 @@
   Запасной путь к прокси (1.1.0): без ?fb всё как раньше (vpn_fallback_get не отвечает - функции нет).
   ?fb=off|on|via|via2|trying|failed|maybe|failedvpn|offline|captive|refused|needtun|notun|happex|work|offer|stopped|
   stoppedold|oldbridge|linux|site|directok|ipv6|fakeip - настройка и то, что видит мост (vpn_route в bridge_health,
-  route у каждого прокси моста, via_vpn в проверке). Ответ моста - как у моста 1.20: tunnel_index, usable
+  route у каждого прокси моста, via_vpn в проверке). Ответ моста - как у моста 1.20: tunnel_index, tunnel_gen, usable
   (туннель есть и программа его одобрила: включено и не рабочий VPN), switch_id растёт только с событием в
   vpn_route.events, stats. off - выключено, всё работает (экраны как без ?fb, кроме раздела в «Настройках»);
   on - включено, VPN нет, всё работает; via - мост идёт к основному через Happ; via2 - основной напрямую,
@@ -231,7 +231,8 @@
   ?fbsetfail - vpn_fallback_set падает; ?fbslow[=мс] - vpn_fallback_get отвечает через 1,5 с (или через мс);
   ?fbforgetfail - vpn_fallback_happ_forget падает. После «Убрал» мост через fbreset мс (по умолчанию 1500,
   never - не сам, только window.__fbReset()) забывает прошлые неудачи через VPN; window.__fbViaFail() - через
-  VPN снова не вышло (via_failed, tunnel_fail растёт, программа опять подозревает правило Happ).
+  VPN снова не вышло (via_failed, свежий vpn.ok=false, программа опять подозревает правило Happ);
+  window.__fbViaFail(1) - то же у второго прокси пула (с &fbspare), догадку у основного это не возвращает.
   window.__fb - состояние настройки; window.__fbSets - вызовы vpn_fallback_set; window.__fbForget -
   вызовы vpn_fallback_happ_forget; window.__fbVia() - мост перешёл к основному через VPN;
   window.__fbDirect() - мост вернулся к основному напрямую; vpn_happ_added пишет хосты в window.__happAdded
@@ -741,7 +742,11 @@
     window.__fb = fb;
     window.__fbSets = [];
     window.__fbForget = 0;
-    const step = (ok, stage) => ({ ok, age_sec: 4, stage });
+    // Итог пути стареет, как у моста: age_sec - сколько секунд назад.
+    const step = (ok, stage, age = 4) => {
+      const at = Date.now() - age * 1000;
+      return { ok, get age_sec() { return Math.floor((Date.now() - at) / 1000); }, stage };
+    };
     const unknown = fbMode === "ipv6" ? "ipv6" : fbMode === "fakeip" ? "fake_ip" : null;
     const route = {
       path: viaPath ? "vpn" : "direct",
@@ -771,6 +776,7 @@
         enabled: fb.enabled,
         tunnel: tunnel ? vpnName || "VPN" : null,
         tunnel_index: tunnel ? 20 : null,
+        tunnel_gen: tunnel ? 5 : null,
         tunnels: tunnel ? 1 : 0,
         // Программа одобрила туннель: включено и не рабочий VPN.
         usable: tunnel && fb.enabled && !fb.paused,
@@ -841,7 +847,7 @@
     window.__fbTunOn = () => {
       R.vpn_status = { active: true, name: "Happ", sota: false };
       Object.assign(fb, { tunnel: true, vpn_name: "Happ", happ: true, need_tun: false, need_tun_app: null });
-      if (health.vpn_route) Object.assign(health.vpn_route, { tunnel: "Happ", tunnel_index: 20, tunnels: 1, usable: fb.enabled && !fb.paused });
+      if (health.vpn_route) Object.assign(health.vpn_route, { tunnel: "Happ", tunnel_index: 20, tunnel_gen: 6, tunnels: 1, usable: fb.enabled && !fb.paused });
       window.__emit("vpn-fallback", structuredClone(fb));
     };
     // «Убрал»: мост взял правила с новым vpn_reset и забыл прошлые неудачи через VPN.
@@ -850,11 +856,13 @@
       Object.assign(fb, { happ_rule_maybe: false, internet: null });
       window.__emit("vpn-fallback", structuredClone(fb));
     };
-    // Через VPN снова не вышло: свежая неудача; программа опять подозревает правило Happ.
-    window.__fbViaFail = () => {
-      const r = health.upstreams[0].route;
-      if (r) Object.assign(r, { via_failed: true, vpn: step(false, "silent") });
+    // Через VPN снова не вышло у прокси №i: свежая неудача; у основного программа
+    // опять подозревает правило Happ.
+    window.__fbViaFail = (i = 0) => {
+      const r = health.upstreams[i]?.route;
+      if (r) Object.assign(r, { via_failed: true, vpn: step(false, "silent", 0) });
       if (health.vpn_route) health.vpn_route.stats = { ...health.vpn_route.stats, via_failed: (health.vpn_route.stats.via_failed ?? 0) + 1, tunnel_fail: (health.vpn_route.stats.tunnel_fail ?? 0) + 1 };
+      if (i !== 0) return;
       Object.assign(fb, { happ_rule_maybe: fb.happ && fb.happ_hosts === 0, internet: "ok" });
       window.__emit("vpn-fallback", structuredClone(fb));
     };

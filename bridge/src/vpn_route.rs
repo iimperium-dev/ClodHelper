@@ -364,6 +364,22 @@ impl Seed {
     }
 }
 
+/// Решения прошлого запуска из файла и сколько им ещё верить (STORE_FRESH
+/// минус их возраст).
+#[derive(Clone, Debug, Default)]
+pub struct Loaded {
+    pub routes: Vec<Stored>,
+    pub left: Duration,
+}
+
+#[cfg(test)]
+impl Loaded {
+    /// Только что записанные.
+    pub fn new(routes: Vec<Stored>) -> Self {
+        Loaded { routes, left: STORE_FRESH }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Stored {
     /// Отпечаток «прокси | сеть»: без адресов, логинов и паролей.
@@ -487,12 +503,14 @@ impl Route {
 
     /// Решение прошлого запуска: применится, когда мост увидит ту же сеть
     /// (restore на старте или в фоновом круге, иначе первое соединение), но
-    /// не позже STORE_FRESH.
-    pub fn seed(&self, owner: &str, entries: Vec<Stored>) {
-        if entries.is_empty() {
+    /// не позже, чем ему исполнится STORE_FRESH (считая от записи файла, а не
+    /// от запуска моста).
+    pub fn seed(&self, owner: &str, loaded: &Loaded) {
+        if loaded.routes.is_empty() || loaded.left.is_zero() {
             return;
         }
-        let until = Instant::now() + STORE_FRESH;
+        let until = Instant::now() + loaded.left;
+        let entries = loaded.routes.clone();
         *self.seed.lock().unwrap_or_else(|e| e.into_inner()) = Some(Seed { owner: owner.to_string(), entries, until });
     }
 
@@ -877,22 +895,23 @@ impl Shared {
         }
     }
 
-    /// Решения прошлого запуска, если записаны недавно (STORE_FRESH).
-    pub fn load(&self) -> Vec<Stored> {
-        let Some(path) = self.store.as_ref() else { return Vec::new() };
-        let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
+    /// Решения прошлого запуска, если записаны недавно (STORE_FRESH), и
+    /// сколько им ещё верить.
+    pub fn load(&self) -> Loaded {
+        let Some(path) = self.store.as_ref() else { return Loaded::default() };
+        let Ok(text) = std::fs::read_to_string(path) else { return Loaded::default() };
         #[derive(serde::Deserialize)]
         struct File {
             saved: u64,
             #[serde(default)]
             routes: Vec<Stored>,
         }
-        let Ok(f) = serde_json::from_str::<File>(&text) else { return Vec::new() };
+        let Ok(f) = serde_json::from_str::<File>(&text) else { return Loaded::default() };
         let age = unix(SystemTime::now()).saturating_sub(f.saved);
-        if age > STORE_FRESH.as_secs() {
-            return Vec::new();
+        match STORE_FRESH.as_secs().checked_sub(age) {
+            Some(left) if left > 0 => Loaded { routes: f.routes, left: Duration::from_secs(left) },
+            _ => Loaded::default(),
         }
-        f.routes
     }
 }
 
@@ -1151,12 +1170,12 @@ mod tests {
         let stored = r.stored("http://proxy.test:8080").unwrap();
         assert!(!format!("{stored:?}").contains("proxy.test"), "без адресов");
         let fresh = Route::default();
-        fresh.seed("http://proxy.test:8080", vec![stored.clone()]);
+        fresh.seed("http://proxy.test:8080", &Loaded::new(vec![stored.clone()]));
         let (p, ch) = fresh.plan("7|vpn", None, t);
         assert_eq!((p.first, ch), (Path::Tunnel, None), "поколение настройки не в счёт, смены нет");
         assert!(fresh.json(true, false)["restored"].as_bool().unwrap());
         let other = Route::default();
-        other.seed("http://proxy.test:8080", vec![stored]);
+        other.seed("http://proxy.test:8080", &Loaded::new(vec![stored]));
         assert_eq!(other.plan("1|another-net", None, t).0.first, Path::Direct);
     }
 
@@ -1167,7 +1186,7 @@ mod tests {
         let t = Instant::now();
         let stored = switched(t).stored("id-a").unwrap();
         let r = Route::default();
-        r.seed("id-a", vec![stored.clone()]);
+        r.seed("id-a", &Loaded::new(vec![stored.clone()]));
         assert!(r.seed_pending(t));
         assert!(!r.restore("1|another-net", t), "другая сеть - ждём");
         assert!(r.seed_pending(t));
@@ -1178,20 +1197,44 @@ mod tests {
         assert_eq!(r.plan("1|vpn", None, t + S), (Plan { epoch: r.lock().epoch, first: Path::Tunnel, second: Some(Path::Direct) }, None));
 
         let other = Route::default();
-        other.seed("id-b", vec![stored.clone()]);
+        other.seed("id-b", &Loaded::new(vec![stored.clone()]));
         assert!(!other.restore("1|vpn", t), "другой прокси - не его решение");
 
         let stale = Route::default();
-        stale.seed("id-a", vec![stored.clone()]);
+        stale.seed("id-a", &Loaded::new(vec![stored.clone()]));
         assert!(!stale.seed_pending(t + STORE_FRESH + S));
         assert!(!stale.restore("1|vpn", t + STORE_FRESH + S), "устарело");
         assert_eq!(stale.plan("1|vpn", None, t + STORE_FRESH + S).0.first, Path::Direct);
 
         let slept = Route::default();
-        slept.seed("id-a", vec![stored]);
+        slept.seed("id-a", &Loaded::new(vec![stored.clone()]));
         slept.reset(stage::RESUME);
         assert!(!slept.seed_pending(t));
         assert_eq!(slept.plan("1|vpn", None, t).0.first, Path::Direct);
+
+        // Файл записан 9 минут назад: решению верим ещё минуту, а не 10 -
+        // срок считается от записи, а не от запуска моста.
+        let dir = std::env::temp_dir().join(format!("clod-vpn-age-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("bridge-route.json");
+        let write = |ago: u64| {
+            let saved = unix(SystemTime::now()) - ago;
+            std::fs::write(&file, serde_json::json!({ "v": 1, "saved": saved, "routes": [stored] }).to_string()).unwrap();
+        };
+        write(9 * 60);
+        let loaded = Shared::new(Some(file.clone())).load();
+        assert_eq!(loaded.routes.len(), 1);
+        assert!((Duration::from_secs(55)..=Duration::from_secs(60)).contains(&loaded.left), "{:?}", loaded.left);
+        let old = Route::default();
+        old.seed("id-a", &loaded);
+        let t2 = Instant::now();
+        assert!(old.seed_pending(t2));
+        let later = t2 + Duration::from_secs(61);
+        assert!(!old.seed_pending(later), "через минуту решению больше 10 минут");
+        assert!(!old.restore("1|vpn", later));
+        write(11 * 60);
+        assert!(Shared::new(Some(file.clone())).load().routes.is_empty(), "старше 10 минут - не читаем");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// D1: пока VPN ненадолго пропал, /healthz показывает само решение.

@@ -613,9 +613,11 @@ struct RulesFile {
     /// пройти. Программа пишет список, только пока включён Happ.
     vpn_direct_hosts: Option<Vec<String>>,
     /// Туннель, через который программа разрешила запасной путь (это не
-    /// рабочий VPN): `{"name": "happ-tun", "index": 12}`. Другой туннель, даже
-    /// с тем же именем, для запасного пути - как «туннеля нет». Нет поля -
-    /// через VPN мост не ходит.
+    /// рабочий VPN): `{"name": "happ-tun", "index": 12, "gen": 7}`, как его
+    /// показывает /healthz (vpn_route.tunnel, tunnel_index, tunnel_gen).
+    /// Другой туннель, даже с тем же именем и номером, и тот же после
+    /// перерыва (новое поколение) - для запасного пути «туннеля нет». Нет
+    /// поля - через VPN мост не ходит.
     vpn_tunnel: Option<TunnelRule>,
     /// Счётчик «забыть неудачи через VPN» («Убрал» в окне про исключения
     /// Happ): сменился - мост забывает прошлые неудачи и паузы запасного пути
@@ -624,12 +626,17 @@ struct RulesFile {
 }
 
 /// Одобренный туннель в rules-файле. `index` - номер интерфейса; нет его -
-/// сверяем только имя.
+/// сверяем только имя. `gen` - поколение туннеля у этого запуска моста
+/// (bypass::TunnelId::gen): без него одобрения нет. Туннель пропадал (или мост
+/// перезапустился) - поколение новое, нужно новое одобрение: на Mac другой VPN
+/// получает тот же utunN с тем же номером.
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 struct TunnelRule {
     name: String,
     #[serde(default)]
     index: Option<u32>,
+    #[serde(default)]
+    gen: Option<u64>,
 }
 
 /// Запасной путь к прокси в снимке правил: меняется на лету, без перезапуска.
@@ -666,9 +673,12 @@ impl VpnRules {
     }
 
     /// Через этот туннель можно идти запасным путём: программа одобрила
-    /// именно его (имя и номер интерфейса).
+    /// именно его (имя, номер интерфейса и поколение - без перерыва с тех
+    /// пор, как она его проверила).
     fn approves(&self, t: &bypass::TunnelId) -> bool {
-        self.tunnel.as_ref().is_some_and(|a| a.name == t.name && a.index.is_none_or(|i| i == t.index))
+        self.tunnel
+            .as_ref()
+            .is_some_and(|a| a.name == t.name && a.index.is_none_or(|i| i == t.index) && a.gen == Some(t.gen))
     }
 }
 
@@ -1065,6 +1075,13 @@ fn vpn_setting_changed(state: &Arc<State>, before: &Rules, after: &Rules) {
         }
         state.log_event("запасной путь к прокси: прошлые неудачи через VPN забыты, пробую через VPN снова");
     }
+    let waiting = || state.upstreams.iter().any(|u| u.route.seed_pending(Instant::now()));
+    if before.vpn.on && after.vpn.on && before.vpn.tunnel != after.vpn.tunnel && after.vpn.tunnel.is_some() && waiting() {
+        // Программа одобрила туннель (после запуска моста или перерыва VPN):
+        // решение прошлого запуска, если оно ждёт, - сразу, без соединения.
+        let st = state.clone();
+        tokio::spawn(async move { restore_routes(&st).await });
+    }
     if before.vpn.on == after.vpn.on {
         return;
     }
@@ -1136,7 +1153,8 @@ async fn route_tick_paths(state: &Arc<State>, rules: &Rules, now: Instant, wall:
     if !restoring && !state.upstreams.iter().any(|u| u.route.active()) {
         return;
     }
-    let key = usable_key(rules).await;
+    let on_vpn = state.upstreams.iter().any(|u| u.route.on_tunnel());
+    let key = usable_key(rules, on_vpn).await;
     for (i, u) in state.upstreams.iter().enumerate() {
         if let Some(k) = key.as_deref() {
             u.route.restore(k, now);
@@ -1157,8 +1175,9 @@ async fn route_tick_paths(state: &Arc<State>, rules: &Rules, now: Instant, wall:
 /// Метка сети для запасного пути (как у plan): VPN есть, и программа одобрила
 /// именно этот туннель. Другой туннель (рабочий VPN, даже с тем же именем) -
 /// как «VPN нет»: решение ждёт GONE_GRACE, соединения идут как в 1.0.
-async fn usable_key(rules: &Rules) -> Option<String> {
-    let (key, tunnel) = bypass::key().await?;
+/// `on_vpn` - кто-то идёт через VPN: таблицу смотреть без поблажек (bypass::key).
+async fn usable_key(rules: &Rules, on_vpn: bool) -> Option<String> {
+    let (key, tunnel) = bypass::key(on_vpn).await?;
     rules.vpn.approves(&tunnel).then(|| format!("{}|{key}", rules.vpn.gen))
 }
 
@@ -1170,7 +1189,7 @@ async fn restore_routes(state: &Arc<State>) {
     if !rules.vpn.on || !vpn_route::supported() {
         return;
     }
-    let Some(key) = usable_key(&rules).await else { return };
+    let Some(key) = usable_key(&rules, false).await else { return };
     // Пока смотрели таблицу, настройку могли выключить или включить заново.
     if !vpn_live(state, &rules) {
         return;
@@ -1239,9 +1258,11 @@ fn vpn_route_json(state: &State, rules: &Rules, tunnel: Option<&(bypass::TunnelI
         "enabled": rules.vpn.on,
         // Имя VPN, который забирает весь трафик; null - такого нет.
         "tunnel": tunnel.map(|t| t.0.name.as_str()),
-        // Номер его интерфейса: вместе с именем программа одобряет туннель
-        // (rules vpn_tunnel).
+        // Номер его интерфейса и поколение: вместе с именем программа
+        // одобряет туннель (rules vpn_tunnel). Поколение растёт, когда туннель
+        // пропадал или сменился, и с каждым запуском моста.
         "tunnel_index": tunnel.map(|t| t.0.index),
+        "tunnel_gen": tunnel.map(|t| t.0.gen),
         "tunnels": tunnel.map_or(0, |t| t.1),
         // Запасной путь сейчас может идти через VPN: настройка включена, туннель
         // есть, и программа одобрила именно его.
@@ -3942,7 +3963,7 @@ async fn main() {
     if rules.get().vpn.on && vpn_route::supported() {
         let stored = vpn.load();
         for u in state.upstreams.iter() {
-            u.route.seed(&u.ident, stored.clone());
+            u.route.seed(&u.ident, &stored);
         }
         state.log_event("запасной путь к прокси: включён");
         ensure_route_loop(&state);

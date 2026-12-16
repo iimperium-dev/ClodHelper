@@ -106,13 +106,25 @@ pub fn remember_enabled(on: bool) {
 // ─── Правила моста ───────────────────────────────────────────────
 
 /// Туннель, через который программа разрешила мосту запасной путь: это не
-/// рабочий VPN. Имя и номер интерфейса - как их видит мост (общий
-/// bypass_route): другой VPN, даже с тем же именем utun, получает другой
-/// номер, и мост через него к прокси не пойдёт.
+/// рабочий VPN. Имя, номер интерфейса и поколение - как их видит мост
+/// (/healthz vpn_route: tunnel, tunnel_index, tunnel_gen). На Mac другой VPN
+/// часто получает тот же utunN с тем же номером; поколение у моста растёт,
+/// когда туннель пропадал, и с каждым его запуском. Одобрение старого
+/// поколения мост не примет: программа одобряет заново после проверки VPN.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovedTunnel {
     pub name: String,
     pub index: u32,
+    pub gen: u64,
+}
+
+/// Туннель из /healthz моста (vpn_route): имя, номер и поколение.
+fn bridge_tunnel(vr: &Value) -> Option<ApprovedTunnel> {
+    Some(ApprovedTunnel {
+        name: vr["tunnel"].as_str().filter(|n| !n.trim().is_empty())?.to_string(),
+        index: u32::try_from(vr["tunnel_index"].as_u64()?).ok()?,
+        gen: vr["tunnel_gen"].as_u64()?,
+    })
 }
 
 /// Что из живого VPN нужно правилам моста.
@@ -129,20 +141,27 @@ pub struct RulesCtx {
 
 impl RulesCtx {
     /// `route` - туннель по таблице маршрутов (net_bypass::route), тот же,
-    /// что выбирает мост. Одобряется, только если программа видит VPN и он не
-    /// рабочий: под рабочим VPN (и когда не узнали, какой VPN) - никогда.
-    pub fn from_status(v: &VpnStatus, route: Option<&crate::net_bypass::Bypass>) -> Self {
+    /// что выбирает мост; `bridge` - vpn_route из /healthz моста (Null - мост
+    /// не ответил). Одобряется, только если программа видит VPN и он не
+    /// рабочий (под рабочим VPN и когда не узнали, какой VPN, - никогда), а
+    /// мост видит тот же туннель (имя и номер): его поколение и уходит в
+    /// одобрение.
+    pub fn from_status(v: &VpnStatus, route: Option<&crate::net_bypass::Bypass>, bridge: &Value) -> Self {
         let work = v.active && v.work;
         let tunnel = route
             .filter(|b| v.active && !work && !b.tunnel.trim().is_empty())
-            .map(|b| ApprovedTunnel { name: b.tunnel.clone(), index: b.tunnel_index });
+            .and_then(|b| bridge_tunnel(bridge).filter(|t| t.name == b.tunnel && t.index == b.tunnel_index));
         RulesCtx { happ: is_happ(v), work, tunnel }
     }
 
-    /// Сейчас (блокирующий: vpn::status и таблица маршрутов).
+    /// Сейчас (блокирующий: /healthz моста, vpn::status и таблица маршрутов).
+    /// Сначала - что видит мост, потом - какой это VPN: VPN, сменившийся
+    /// после взгляда моста, мост увидит уже другим поколением.
     pub fn now() -> Self {
+        let health = crate::monitor::fetch_healthz_port(crate::shim::LISTEN_PORT, Duration::from_millis(500));
         let v = crate::vpn::status();
-        RulesCtx::from_status(&v, crate::net_bypass::route().as_ref())
+        let vr = health.as_ref().map_or(&Value::Null, |h| &h["vpn_route"]);
+        RulesCtx::from_status(&v, crate::net_bypass::route().as_ref(), vr)
     }
 }
 
@@ -212,7 +231,7 @@ pub fn rules_fields(s: &Settings, ctx: Option<&RulesCtx>) -> Vec<(&'static str, 
         }
     }
     if let Some(t) = &ctx.tunnel {
-        out.push(("vpn_tunnel", serde_json::json!({ "name": t.name, "index": t.index })));
+        out.push(("vpn_tunnel", serde_json::json!({ "name": t.name, "index": t.index, "gen": t.gen })));
     }
     if s.vpn_reset > 0 {
         out.push(("vpn_reset", serde_json::json!(s.vpn_reset)));
@@ -247,11 +266,13 @@ pub fn refresh_if_vpn_changed() {
 }
 
 /// Что монитор сверяет в /healthz, чтобы заметить смену VPN: есть ли
-/// туннель, его имя и номер интерфейса, сколько туннелей.
+/// туннель, его имя, номер интерфейса и поколение у моста (туннель пропадал,
+/// мост перезапустился), сколько туннелей.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TunnelSig {
     name: Option<String>,
     index: Option<u64>,
+    gen: Option<u64>,
     tunnels: u64,
 }
 
@@ -261,6 +282,7 @@ impl TunnelSig {
         TunnelSig {
             name: v["tunnel"].as_str().map(str::to_string),
             index: v["tunnel_index"].as_u64(),
+            gen: v["tunnel_gen"].as_u64(),
             tunnels: v["tunnels"].as_u64().unwrap_or(0),
         }
     }
@@ -762,9 +784,24 @@ pub fn usage_sent() {
     USAGE.lock().unwrap_or_else(|e| e.into_inner()).sent();
 }
 
-/// Хоть один прокси сейчас идёт через VPN.
+/// Тесты: память монитора «vpn_used уже записан».
+#[cfg(test)]
+pub fn usage_marked_for_test(marked: bool) {
+    USAGE.lock().unwrap_or_else(|e| e.into_inner()).marked = marked;
+}
+
+/// Тесты: записал бы монитор vpn_used сейчас.
+#[cfg(test)]
+pub fn usage_due_for_test(via_vpn: bool) -> bool {
+    USAGE.lock().unwrap_or_else(|e| e.into_inner()).due(via_vpn)
+}
+
+/// Хоть один прокси сейчас идёт через VPN: решение моста «через VPN» и
+/// туннель, через который можно идти (usable). VPN на миг пропал или туннель
+/// ещё не одобрен - мост ходит как в 1.0.
 pub fn any_via_vpn(raw: &Value) -> bool {
-    raw["upstreams"].as_array().is_some_and(|ups| ups.iter().any(|u| u["route"]["path"] == "vpn"))
+    raw["vpn_route"]["usable"] == true
+        && raw["upstreams"].as_array().is_some_and(|ups| ups.iter().any(|u| u["route"]["path"] == "vpn"))
 }
 
 /// Заголовок и строка уведомления о переходе на VPN.
@@ -780,17 +817,36 @@ pub fn bridge_enabled(raw: &Value) -> bool {
 
 // ─── Отчёт поддержки ─────────────────────────────────────────────
 
-/// Похоже ли имя прокси на адрес: IP, «host:port», адрес со схемой или
-/// логином, сам хост этого прокси. Такое имя в блоке отчёта не пишем (как в
-/// журнале связи: у прокси без подписи имя - его адрес).
+/// Есть ли в имени прокси адрес: IP, «host:port», адрес со схемой или
+/// логином, имя сервера («proxy.example.com»), сам хост этого прокси - целиком
+/// или словом среди других («VPS 5.6.7.8»). Такое имя в журнал и отчёт не
+/// пишем (как в журнале связи: у прокси без подписи имя - его адрес).
 fn looks_like_address(label: &str, url: &str) -> bool {
-    let l = label.trim().trim_matches(['[', ']']);
-    let port = l.rsplit_once(':').is_some_and(|(_, p)| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
-    l.parse::<std::net::IpAddr>().is_ok()
-        || port
-        || l.contains("://")
-        || l.contains('@')
-        || (!host_key(url).is_empty() && host_key(l) == host_key(url))
+    let own = host_key(url);
+    let address = |word: &str| {
+        let w = word.trim_matches(['[', ']', '(', ')', '«', '»', '"', '\'']);
+        let bare = w.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+        let port = w.rsplit_once(':').is_some_and(|(_, p)| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+        !w.is_empty()
+            && (w.parse::<std::net::IpAddr>().is_ok()
+                || bare.parse::<std::net::IpAddr>().is_ok()
+                || port
+                || w.contains("://")
+                || w.contains('@')
+                || domain_like(bare)
+                || (!own.is_empty() && host_key(bare) == own))
+    };
+    let l = label.trim();
+    address(l) || l.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '«' | '»' | '"' | '/' | '|')).any(address)
+}
+
+/// Слово похоже на имя сервера: латиница, цифры и дефисы через точки,
+/// в конце - буквенная зона («proxy.example.com», «vps-1.de»).
+fn domain_like(w: &str) -> bool {
+    let parts: Vec<&str> = w.split('.').collect();
+    parts.len() >= 2
+        && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        && parts.last().is_some_and(|z| z.len() >= 2 && z.chars().all(|c| c.is_ascii_alphabetic()))
 }
 
 /// Подпись человека у прокси с адресом `url` (как в настройках), если она не
@@ -991,7 +1047,7 @@ mod tests {
     /// /healthz, как его отдаёт мост 1.20: туннель есть и одобрен программой.
     fn health(route: Value) -> Value {
         json!({
-            "vpn_route": { "enabled": true, "tunnel": "wg0", "tunnel_index": 20, "tunnels": 1, "usable": true, "events": [], "stats": {} },
+            "vpn_route": { "enabled": true, "tunnel": "wg0", "tunnel_index": 20, "tunnel_gen": 5, "tunnels": 1, "usable": true, "events": [], "stats": {} },
             "upstreams": [{ "url": "http://5.6.7.8:8080", "healthy": true, "route": route }],
         })
     }
@@ -1065,7 +1121,7 @@ mod tests {
         let ctx = RulesCtx::default();
         let mut reset = conf(None);
         reset.vpn_reset = 3;
-        let with_tunnel = RulesCtx { tunnel: Some(ApprovedTunnel { name: "wg0".into(), index: 20 }), ..Default::default() };
+        let with_tunnel = RulesCtx { tunnel: Some(ApprovedTunnel { name: "wg0".into(), index: 20, gen: 5 }), ..Default::default() };
         assert!(rules_fields(&conf(None), Some(&ctx)).is_empty());
         assert!(rules_fields(&conf(Some(false)), Some(&with_tunnel)).is_empty());
         assert!(rules_fields(&reset, Some(&with_tunnel)).is_empty(), "выключено - ни туннеля, ни vpn_reset");
@@ -1085,22 +1141,33 @@ mod tests {
         if !supported() {
             return;
         }
-        let happ = RulesCtx::from_status(&vpn("Happ"), Some(&tunnel("utun4", 20)));
-        assert_eq!(happ.tunnel, Some(ApprovedTunnel { name: "utun4".into(), index: 20 }));
+        let seen = |name: &str, index: u32, gen: u64| json!({ "tunnel": name, "tunnel_index": index, "tunnel_gen": gen });
+        let happ = RulesCtx::from_status(&vpn("Happ"), Some(&tunnel("utun4", 20)), &seen("utun4", 20, 7));
+        assert_eq!(happ.tunnel, Some(ApprovedTunnel { name: "utun4".into(), index: 20, gen: 7 }));
         let mut s = conf(Some(true));
         let f = rules_fields(&s, Some(&happ));
-        assert_eq!(f.last(), Some(&("vpn_tunnel", json!({ "name": "utun4", "index": 20 }))));
+        assert_eq!(f.last(), Some(&("vpn_tunnel", json!({ "name": "utun4", "index": 20, "gen": 7 }))));
         // Happ сменился рабочим VPN с тем же utun4 (в пределах 30 с у моста):
         // программа туннель не одобряет, полей нет вовсе - пауза.
-        let work = RulesCtx::from_status(&VpnStatus { work: true, ..vpn("FortiClient") }, Some(&tunnel("utun4", 20)));
+        let work = RulesCtx::from_status(&VpnStatus { work: true, ..vpn("FortiClient") }, Some(&tunnel("utun4", 20)), &seen("utun4", 20, 9));
         assert!(work.work && work.tunnel.is_none());
         assert!(rules_fields(&s, Some(&work)).is_empty());
         // Тот же VPN переподключился с другим номером - другой контекст: правила заново.
-        let again = RulesCtx::from_status(&vpn("Happ"), Some(&tunnel("utun4", 21)));
+        let again = RulesCtx::from_status(&vpn("Happ"), Some(&tunnel("utun4", 21)), &seen("utun4", 21, 8));
         assert_ne!(again, happ);
+        // Mac: тот же utun4 и номер после перерыва - у моста новое поколение,
+        // одобрение новое (старое мост не примет).
+        let after_gap = RulesCtx::from_status(&vpn("Happ"), Some(&tunnel("utun4", 20)), &seen("utun4", 20, 9));
+        assert_ne!(after_gap, happ, "новое поколение - правила заново");
+        assert_eq!(after_gap.tunnel.map(|t| t.gen), Some(9));
+        // Мост видит другой туннель (или ещё не видит, или не ответил) - не одобряем.
+        assert_eq!(RulesCtx::from_status(&vpn("Happ"), Some(&tunnel("utun4", 20)), &seen("utun5", 20, 7)).tunnel, None);
+        assert_eq!(RulesCtx::from_status(&vpn("Happ"), Some(&tunnel("utun4", 20)), &seen("utun4", 21, 7)).tunnel, None);
+        assert_eq!(RulesCtx::from_status(&vpn("Happ"), Some(&tunnel("utun4", 20)), &Value::Null).tunnel, None);
+        assert_eq!(RulesCtx::from_status(&vpn("Happ"), Some(&tunnel("utun4", 20)), &json!({ "tunnel": "utun4", "tunnel_index": 20 })).tunnel, None, "мост без поколений");
         // Туннеля нет - одобрять нечего. Программа VPN не видит - тоже.
-        assert_eq!(RulesCtx::from_status(&vpn("Happ"), None).tunnel, None);
-        assert_eq!(RulesCtx::from_status(&VpnStatus::default(), Some(&tunnel("utun4", 20))).tunnel, None);
+        assert_eq!(RulesCtx::from_status(&vpn("Happ"), None, &seen("utun4", 20, 7)).tunnel, None);
+        assert_eq!(RulesCtx::from_status(&VpnStatus::default(), Some(&tunnel("utun4", 20)), &seen("utun4", 20, 7)).tunnel, None);
         s.vpn_reset = 2;
         let f = rules_fields(&s, Some(&happ));
         assert_eq!(f.last(), Some(&("vpn_reset", json!(2))));
@@ -1134,7 +1201,7 @@ mod tests {
         assert!(!state(&s, None, &VpnStatus { active: false, name: Some("Happ".into()), ..Default::default() }).excluded_in_happ);
         s.happ_direct_hosts.clear();
         assert!(!state(&s, None, &vpn("Happ")).excluded_in_happ);
-        assert_eq!(RulesCtx::from_status(&vpn("Happ"), None), RulesCtx { happ: true, work: false, tunnel: None });
+        assert_eq!(RulesCtx::from_status(&vpn("Happ"), None, &Value::Null), RulesCtx { happ: true, work: false, tunnel: None });
     }
 
     /// Правило Happ из 0.9.5-1.0.0 не запомнено: через Happ тоже не отвечает.
@@ -1242,16 +1309,33 @@ mod tests {
     /// он не идёт: прямой путь никто не проверял. Как и смена сети и выключение.
     #[test]
     fn resume_is_not_a_return_for_the_journal() {
-        let mut t = Tracker::default();
         let now = Instant::now();
-        t.observe(&health(route("vpn", 2)), &ids(), now);
-        let mut h = health(route("direct", 3));
-        h["vpn_route"]["events"] = json!([event(1, "direct", "resume")]);
-        let notes = t.observe(&h, &ids(), now + Duration::from_secs(5));
+        // Как после сна: мост начал с начала, а VPN ещё переподключается -
+        // туннеля нет. Прокси потом не отвечает напрямую.
+        let back = |stage: Option<&str>| {
+            let mut t = Tracker::default();
+            t.observe(&health(route("vpn", 2)), &ids(), now);
+            let mut h = health(route("direct", 3));
+            h["vpn_route"]["events"] = json!(stage.map(|s| vec![event(1, "direct", s)]).unwrap_or_default());
+            h["vpn_route"]["tunnel"] = Value::Null;
+            h["vpn_route"]["usable"] = json!(false);
+            let notes = t.observe(&h, &ids(), now + Duration::from_secs(5));
+            h["upstreams"][0]["healthy"] = json!(false);
+            (notes, t.observe(&h, &ids(), now + Duration::from_secs(10)))
+        };
+        let (notes, later) = back(Some("resume"));
         assert_eq!(notes, vec![to_direct(Some("resume"))]);
         assert!(!journal_worthy(&notes[0]));
-        h["upstreams"][0]["healthy"] = json!(false);
-        assert!(t.observe(&h, &ids(), now + Duration::from_secs(10)).is_empty(), "проснулся - это не «VPN выключили»");
+        assert!(later.is_empty(), "проснулся - это не «VPN выключили»");
+        for st in ["network", "off", "probe"] {
+            let (notes, later) = back(Some(st));
+            assert_eq!(notes, vec![to_direct(Some(st))]);
+            assert!(later.is_empty(), "{st}: это не «VPN выключили»");
+        }
+        // Та же картина без стадии - это «VPN выключили»: исключения выше не пустые.
+        let (notes, later) = back(None);
+        assert_eq!(notes, vec![to_direct(None)]);
+        assert_eq!(later, vec![RouteNote::VpnGoneDown { index: 0, url: URL.into() }]);
         for st in ["network", "off"] {
             assert!(!journal_worthy(&to_direct(Some(st))), "{st}");
         }
@@ -1405,6 +1489,16 @@ mod tests {
         assert!(fresh.due(true));
     }
 
+    /// «Шёл через VPN» (vu) - только когда мост правда идёт через VPN.
+    #[test]
+    fn via_vpn_needs_a_usable_tunnel() {
+        assert!(any_via_vpn(&health(route("vpn", 1))));
+        assert!(!any_via_vpn(&health(route("direct", 1))));
+        let mut gap = health(route("vpn", 1));
+        gap["vpn_route"]["usable"] = json!(false);
+        assert!(!any_via_vpn(&gap), "VPN на миг пропал - решение ждёт, а идём как в 1.0");
+    }
+
     /// Перепроверка VPN одна за раз, но просьба во время идущей не теряется.
     #[test]
     fn vpn_recheck_is_never_lost() {
@@ -1432,6 +1526,7 @@ mod tests {
         assert!(changed(&|x| x["vpn_route"]["tunnel"] = Value::Null), "пропал");
         assert!(changed(&|x| x["vpn_route"]["tunnel"] = json!("utun5")), "другое имя");
         assert!(changed(&|x| x["vpn_route"]["tunnel_index"] = json!(21)), "тот же utun, другой номер");
+        assert!(changed(&|x| x["vpn_route"]["tunnel_gen"] = json!(6)), "тот же utun и номер после перерыва");
         assert!(changed(&|x| x["vpn_route"]["tunnels"] = json!(2)), "второй VPN");
     }
 
@@ -1523,6 +1618,25 @@ mod tests {
             let r = report_block(&s, Some(&h), &vpn("Happ"), false);
             assert!(r.contains("  прокси №1: путь"), "{addr}: {r}");
             assert!(!r.contains(addr), "{addr}: {r}");
+        }
+        // Адрес словом среди других - тоже адрес: подписи нет ни в отчёте, ни в журнале.
+        for label in [
+            "VPS 5.6.7.8",
+            "Германия 45.12.3.4:3128 запасной",
+            "запасной (proxy.example.com)",
+            "5.6.7.8, Германия",
+            "Офис [2001:db8::1]",
+            "сервер vps-1.de",
+            "user@host запасной",
+        ] {
+            s.proxy_labels.insert(url.clone(), label.into());
+            let r = report_block(&s, Some(&h), &vpn("Happ"), false);
+            assert!(r.contains("  прокси №1: путь"), "{label}: {r}");
+            assert_eq!(label_of(&s, &url), None, "{label}");
+        }
+        for label in ["Финляндия v1.2", "Офис - Москва", "Германия, запасной", "№2 (быстрый)"] {
+            s.proxy_labels.insert(url.clone(), label.into());
+            assert_eq!(label_of(&s, &url).as_deref(), Some(label), "обычная подпись остаётся");
         }
     }
 }
