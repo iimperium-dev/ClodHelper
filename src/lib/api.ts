@@ -819,3 +819,28 @@ export async function shopRenew(url: string): Promise<void> {
 export async function trayPin(): Promise<void> {
   return invoke<void>("tray_pin");
 }
+
+/** macOS: версия Claude Desktop у вас и у Anthropic (через мост). */
+export interface ClaudeUpdateInfo {
+  installed: string | null;
+  latest: string;
+  available: boolean;
+}
+export type ClaudeUpdateStage = "download" | "verify" | "close" | "install" | "launch";
+export interface ClaudeUpdateProgress {
+  stage: ClaudeUpdateStage;
+  done: number;
+  total: number;
+}
+export interface ClaudeUpdateResult {
+  version: string;
+  relaunched: boolean;
+  launch_error: string | null;
+}
+export async function claudeUpdateCheck(): Promise<ClaudeUpdateInfo> {
+  return invoke<ClaudeUpdateInfo>("claude_update_check");
+}
+/** Скачать, проверить подпись и поставить. Ход - событие claude-update:progress. */
+export async function claudeUpdateInstall(): Promise<ClaudeUpdateResult> {
+  return invoke<ClaudeUpdateResult>("claude_update_install");
+}

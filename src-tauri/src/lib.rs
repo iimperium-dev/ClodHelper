@@ -46,6 +46,7 @@ mod browser_ext;
 mod browser_policy;
 mod bypass_watch;
 mod leak_guard;
+mod claude_update;
 mod privacy;
 mod sound;
 mod system_pac;
@@ -165,6 +166,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::check_proxy,
             commands::claude_proxy_status,
+            commands::claude_update_check,
+            commands::claude_update_install,
             commands::telegram_status,
             commands::apps_traffic,
             commands::apps_open_extension,
