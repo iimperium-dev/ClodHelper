@@ -404,7 +404,7 @@ export function ReportDialog({ open, onClose, returnFocusTo, initialText }: Prop
                 )}
                 {locked && slow && (
                   <p className="mt-3 text-[12px] leading-snug text-vb-silver-faint">
-                    Отправляю через запасной путь, это может занять до 40 секунд
+                    Отправляю другим путём, это может занять до 40 секунд
                   </p>
                 )}
                 <div className="mt-5 flex justify-end gap-2">

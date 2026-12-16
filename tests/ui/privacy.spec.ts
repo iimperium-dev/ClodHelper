@@ -437,12 +437,12 @@ test("отчёт: сервер не принимает - можно повтор
   await expect(dialog.getByRole("button", { name: "Повторить" })).toBeEnabled();
 });
 
-test("отчёт: долгая отправка - строка про запасной путь", async ({ page }) => {
+test("отчёт: долгая отправка - строка про другой путь", async ({ page }) => {
   const { dialog } = await openReport(page, "&reportslow");
   await dialog.getByLabel("Что случилось").fill("Долго");
   await dialog.getByRole("button", { name: "Отправить" }).click();
-  await expect(dialog.getByText("Отправляю через запасной путь, это может занять до 40 секунд")).toHaveCount(0);
-  await expect(dialog.getByText("Отправляю через запасной путь, это может занять до 40 секунд")).toBeVisible({ timeout: 10_000 });
+  await expect(dialog.getByText("Отправляю другим путём, это может занять до 40 секунд")).toHaveCount(0);
+  await expect(dialog.getByText("Отправляю другим путём, это может занять до 40 секунд")).toBeVisible({ timeout: 10_000 });
   await expect(dialog.getByText("Отправлено. Спасибо")).toBeVisible({ timeout: 10_000 });
 });
 
