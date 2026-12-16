@@ -466,11 +466,16 @@ pub async fn wizard_install(
 
 /// Проверка моста не прошла: отвечает ли прокси только через VPN. Тогда
 /// мастер предлагает запасной путь вместо «прокси не работает».
+/// Туннеля нет или запасной путь уже включён - не предлагаем и прокси не
+/// проверяем вовсе.
 async fn wizard_fallback_offer(url: &str) -> Option<crate::vpn_fallback::WizardOffer> {
-    if !crate::vpn_fallback::supported() {
+    if !crate::vpn_fallback::supported() || crate::vpn_fallback::enabled() {
         return None;
     }
     let tunnel = tokio::task::spawn_blocking(|| crate::net_bypass::route().is_some()).await.unwrap_or(false);
+    if !tunnel {
+        return None;
+    }
     let (probe, path) = super::probe_through_path(url).await;
     let via = super::ping_via_vpn(path, probe.is_ok(), tunnel);
     if !via {

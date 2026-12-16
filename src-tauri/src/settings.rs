@@ -211,6 +211,11 @@ pub struct Settings {
     /// через Happ к ним не пройти, мост такой путь не пробует.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub happ_direct_hosts: Vec<String>,
+    /// Сколько раз человек нажал «Убрал» в окне про исключения Happ. Растёт -
+    /// мост забывает прошлые неудачи через VPN и снова пробует (поле
+    /// vpn_reset в правилах моста). Остаётся на этом компьютере.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub vpn_reset: u64,
     /// Что уже отправлено в статистику (см. telemetry.rs).
     #[serde(default)]
     pub telemetry: TelemetryState,
@@ -357,6 +362,10 @@ fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
+}
+
 /// Запасной путь к прокси, пока человек сам не выбрал. Одна константа: если
 /// её когда-нибудь поменять, включится у всех, кто не выбирал, - поэтому
 /// выбор человека хранится отдельно (Some).
@@ -415,6 +424,16 @@ pub fn set_happ_direct_hosts(hosts: Vec<String>) -> Result<Settings, String> {
         clean.sort();
         clean.dedup();
         s.happ_direct_hosts = clean;
+        Ok(())
+    })
+}
+
+/// «Убрал» в окне про исключения Happ: забыть правило Happ «напрямую» и
+/// попросить мост забыть прошлые неудачи через VPN (vpn_reset растёт).
+pub fn forget_happ_rule() -> Result<Settings, String> {
+    with_settings(|s| {
+        s.happ_direct_hosts.clear();
+        s.vpn_reset = s.vpn_reset.wrapping_add(1).max(1);
         Ok(())
     })
 }

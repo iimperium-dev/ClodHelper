@@ -4,7 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { easeExit, easeQuint } from "./motion";
 import { useStatus } from "./status";
-import { loadRoute, routeChanged, useRouteSnap } from "./vpnRoute";
+import { HAPP_HOLD_MS, happHoldSeen, loadRoute, releaseHappHold, routeChanged, useRouteSnap } from "./vpnRoute";
 import type { VpnFallback } from "./types";
 import type { RouteWorld } from "./vpnRouteUi";
 
@@ -20,15 +20,42 @@ export function useRouteWorld(): RouteWorld {
   const snap = useRouteSnap();
   const running = status ? status.running : null;
   return useMemo(
-    () => ({ fb: snap.fb, fbState: snap.state, offerOff: snap.offerOff, seen: snap.seen, route, running, proxies }),
+    () => ({ fb: snap.fb, fbState: snap.state, offerOff: snap.offerOff, seen: snap.seen, happHold: snap.happHold !== null, route, running, proxies }),
     [snap, route, running, proxies],
   );
+}
+
+/** После «Убрал» (правило Happ): когда снова показывать неудачи через VPN.
+    Мост забыл прошлые неудачи (у прокси Claude их больше нет), через туннель
+    снова не вышло (счётчик неудач вырос) или прошло HAPP_HOLD_MS - как есть. */
+export function useHappHold() {
+  const { route } = useStatus();
+  const snap = useRouteSnap();
+  const hold = snap.happHold;
+  const u = route.ups[snap.fb?.upstream ?? 0];
+  const failed = !!u && (u.viaFailed || u.viaRefused);
+  const fails = route.tunnelFail;
+  const answered = route.bridge === true;
+  useEffect(() => {
+    if (!hold) return;
+    const left = HAPP_HOLD_MS - (Date.now() - hold.at);
+    if (left <= 0) return void releaseHappHold();
+    const t = window.setTimeout(releaseHappHold, left);
+    return () => window.clearTimeout(t);
+  }, [hold]);
+  useEffect(() => {
+    if (!hold || !answered) return;
+    if (!failed) releaseHappHold();
+    else if (hold.fails === null) happHoldSeen(fails);
+    else if (fails !== hold.fails) releaseHappHold();
+  }, [hold, answered, failed, fails]);
 }
 
 /** Окно без RouteWatch (трей): настройку читаем при показе окна и когда
     мост сменил путь, смену из другого окна слышим. */
 export function useRouteLoad() {
   const { route } = useStatus();
+  useHappHold();
   const key = `${route.bridge}|${route.enabled}|${route.tunnel}|${route.ups.map((u) => u.path + +u.viaFailed).join(",")}`;
   useEffect(() => {
     const t = window.setTimeout(() => void loadRoute(), 400);

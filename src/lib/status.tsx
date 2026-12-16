@@ -206,6 +206,12 @@ export interface RouteUp {
   failing: boolean;
   /** Прямой путь проверяли, и он не прошёл. */
   directDown: boolean;
+  /** Прямой путь до прокси работает (в том числе stage site: молчит сайт, а
+      не путь). Беда не в пути - VPN не поможет. */
+  directOk: boolean;
+  /** Второго пути нет вовсе (IPv6, свой адрес, имя не нашлось): мост через
+      VPN не пойдёт. */
+  noSecondPath: boolean;
 }
 
 /** Запасной путь к прокси, каким его видит мост. Меняется, только когда
@@ -217,11 +223,19 @@ export interface RouteLive {
   enabled: boolean;
   /** Мост видит VPN, который забирает весь трафик. */
   tunnel: boolean;
+  /** Через него можно идти: программа одобрила туннель (не рабочий VPN). */
+  usable: boolean;
+  /** Сколько раз через туннель не вышло (vpn_route.stats.tunnel_fail):
+      выросло - свежая неудача через VPN. */
+  tunnelFail: number;
   /** По индексу прокси в мосте (как health.upstreams). */
   ups: RouteUp[];
 }
 
-const NO_ROUTE: RouteLive = { bridge: null, enabled: false, tunnel: false, ups: [] };
+const NO_ROUTE: RouteLive = { bridge: null, enabled: false, tunnel: false, usable: false, tunnelFail: 0, ups: [] };
+
+/** Прямой путь невозможен, но этого второго пути у моста нет вовсе. */
+const NO_SECOND_PATH = new Set(["ipv6", "local", "dns"]);
 
 /** Сколько отказов подряд - уже не случайность (как у подсказки в 1.0). */
 const ROUTE_FAIL_STREAK = 3;
@@ -233,6 +247,8 @@ export function routeLiveOf(h: BridgeHealth | null): RouteLive {
     bridge: vr !== undefined && vr !== null,
     enabled: vr?.enabled === true,
     tunnel: !!vr?.tunnel,
+    usable: !!vr?.tunnel && vr?.usable === true,
+    tunnelFail: vr?.stats?.tunnel_fail ?? 0,
     ups: h.upstreams.map((u) => ({
       path: u.route?.path === "vpn" ? "vpn" : "direct",
       viaFailed: u.route?.via_failed === true,
@@ -240,6 +256,8 @@ export function routeLiveOf(h: BridgeHealth | null): RouteLive {
       excludedInHapp: u.route?.excluded_in_happ === true,
       failing: !u.healthy || (u.fail_streak ?? 0) >= ROUTE_FAIL_STREAK,
       directDown: u.route?.direct?.ok === false,
+      directOk: u.route?.direct?.ok === true,
+      noSecondPath: NO_SECOND_PATH.has(u.route?.direct_unknown ?? ""),
     })),
   };
 }

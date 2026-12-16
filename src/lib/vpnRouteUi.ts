@@ -178,6 +178,9 @@ export interface RouteWorld {
   /** Мост с запасным путём уже отвечал, пока программа запущена: раздел не
       прячем, если мост на миг не ответил. */
   seen?: boolean;
+  /** Нажали «Убрал» (правило Happ), а мост ещё не попробовал заново: прежние
+      неудачи через VPN и догадку про Happ не показываем. */
+  happHold?: boolean;
   /** Ответ моста. */
   route: RouteLive;
   /** Мост работает; null - ещё не знаем. */
@@ -193,14 +196,16 @@ export type RouteMode = "none" | "loading" | "off" | "waiting" | "paused" | "on"
 /** Имя VPN для текста: программа, которую знает человек; не узнали - «VPN». */
 export const vpnName = (fb: VpnFallback | null) => fb?.vpn_name || "VPN";
 
-/** Показывать ли запасной путь вообще (раздел в «Настройках»). На Linux и со
-    старым мостом - нет. Мост стоит или на миг не ответил - показываем
-    сохранённое значение. */
+/** Показывать ли запасной путь вообще (раздел в «Настройках»): система
+    поддерживается и мост умеет. На Linux и со старым мостом - нет. Мост на
+    миг не ответил - показываем, раз он уже отвечал; мост стоит - по версии
+    установленного (старый на паузе программа не обновляет). */
 export function routeVisible(w: RouteWorld): boolean {
   if (w.fbState === "none") return false;
   if (!w.fb) return w.route.bridge === true;
   if (!w.fb.platform) return false;
-  return w.fb.supported || w.route.bridge === true || w.running === false || w.seen === true;
+  if (w.fb.supported || w.route.bridge === true || w.seen === true) return true;
+  return w.running !== true && w.fb.bridge_installed === true;
 }
 
 export function routeMode(w: RouteWorld): RouteMode {
@@ -261,7 +266,7 @@ export function routeNotes(w: RouteWorld): RouteNote[] {
   else if (fb.enabled && fb.need_tun && !fb.tunnel) {
     out.push({ kind: "needTun", text: ROUTE_TEXT.needTun(fb.need_tun_app), link: { text: ROUTE_TEXT.howTun, does: "tun" } });
   }
-  if (fb.enabled && (fb.excluded_in_happ || fb.happ_rule_maybe)) {
+  if (fb.enabled && (fb.excluded_in_happ || (fb.happ_rule_maybe && !w.happHold))) {
     out.push({
       kind: "happ",
       text: ROUTE_TEXT.happNote(!fb.excluded_in_happ),
@@ -331,9 +336,21 @@ function netOk(w: RouteWorld): boolean {
 /** Через Happ не вышло, а правило Happ «напрямую» могло остаться. */
 const happMaybe = (fb: VpnFallback, u: RouteUp) => fb.happ_rule_maybe && !fb.excluded_in_happ && u.viaFailed && !u.viaRefused;
 
-/** VPN, который забирает весь трафик, видят и мост, и программа. Видит
-    только один - это на миг (VPN включают или выключают): молчим. */
-const tunnelSeen = (w: RouteWorld) => w.route.tunnel && !!w.fb?.tunnel;
+/** Путь моста к прокси №i. После «Убрал» (правило Happ), пока мост не
+    попробовал заново, прежние неудачи через VPN не в счёт. */
+function upAt(w: RouteWorld, i: number): RouteUp | undefined {
+  const u = w.route.ups[i];
+  return u && w.happHold ? { ...u, viaFailed: false, viaRefused: false } : u;
+}
+
+/** Мост выбрал путь через VPN и он не провален: если прокси не отвечает,
+    молчит не путь, а сайт или выход прокси (stage site) - «Пробую…» неправда. */
+const viaChosen = (u: RouteUp) => u.path === "vpn" && !u.viaFailed && !u.viaRefused;
+
+/** VPN, который забирает весь трафик, видят и мост, и программа, и через
+    него можно идти (программа одобрила туннель). Видит только один - это на
+    миг (VPN включают или выключают): молчим. */
+const tunnelSeen = (w: RouteWorld) => w.route.tunnel && w.route.usable && !!w.fb?.tunnel;
 const tunnelGone = (w: RouteWorld) => !w.route.tunnel && !w.fb?.tunnel;
 
 /** Подпись второй строкой у прокси №i (индекс как в мосте); null - ничего. */
@@ -341,12 +358,18 @@ export function routeLabelAt(w: RouteWorld, i: number): RouteLabel | null {
   const fb = w.fb;
   if (!fb || !applied(w)) return null;
   const p = w.proxies[i];
-  const u = w.route.ups[i];
+  const u = upAt(w, i);
   if (!p || !u) return null;
   const primary = i === fb.upstream;
   const vpn = vpnName(fb);
   if (viaWorks(p, u)) return { kind: "via", text: ROUTE_TEXT.via(vpn), tone: "muted", tip: primary };
+  // Второго пути нет вовсе (IPv6, свой адрес, имя не нашлось): совет 1.1.0.
+  if (u.noSecondPath) return null;
+  // Путь через VPN доказан, а прокси молчит: подпись пути, причина - из 1.1.0.
+  if (viaChosen(u)) return { kind: "via", text: ROUTE_TEXT.via(vpn), tone: "muted", tip: primary };
   if (!eligible(p, u)) return null;
+  // Прямой путь работает (stage site тоже): беда не в пути, VPN не поможет.
+  if (u.directOk) return null;
   const happAction = { text: ROUTE_TEXT.howRemove, does: "happ" as const };
   if (u.excludedInHapp || (primary && fb.excluded_in_happ)) {
     return primary ? { kind: "happ", text: ROUTE_TEXT.happLabel(false), tone: "warn", action: happAction } : null;
@@ -361,7 +384,7 @@ export function routeLabelAt(w: RouteWorld, i: number): RouteLabel | null {
   if (u.viaFailed || u.viaRefused) {
     if (netDown(fb)) return null;
     // Правило Happ могло остаться с прежних версий: «Как убрать» - на виду.
-    if (primary && happMaybe(fb, u)) return { kind: "happ", text: ROUTE_TEXT.happLabel(true), tone: "warn", action: happAction };
+    if (primary && !w.happHold && happMaybe(fb, u)) return { kind: "happ", text: ROUTE_TEXT.happLabel(true), tone: "warn", action: happAction };
     // Предлагать новый прокси - только когда ясно, что интернет есть.
     const add = primary && netOk(w) ? { text: ROUTE_TEXT.addProxy, does: "add" as const } : undefined;
     return u.viaRefused
@@ -386,13 +409,17 @@ export function routeCauseAt(w: RouteWorld, i: number): RouteCause | null {
   const fb = w.fb;
   if (!fb || !applied(w)) return null;
   const p = w.proxies[i];
-  const u = w.route.ups[i];
+  const u = upAt(w, i);
   if (!p || !u) return null;
   const primary = i === fb.upstream;
   const vpn = vpnName(fb);
   // Только что перешли на VPN: прокси ещё «сбоит» по старым обрывам.
   if (viaWorks(p, u) && p.state === "unstable") return { text: ROUTE_TEXT.causeVia(vpn), action: "recheck" };
+  // Второго пути нет, путь через VPN уже выбран или прямой путь работает:
+  // причина не в пути - совет 1.1.0.
+  if (u.noSecondPath || viaChosen(u)) return null;
   if (!eligible(p, u)) return null;
+  if (u.directOk) return null;
   const happLink = { text: ROUTE_TEXT.howRemove, does: "happ" as const };
   if (u.excludedInHapp || (primary && fb.excluded_in_happ)) return { text: ROUTE_TEXT.causeHappEx, action: "recheck", link: happLink };
   if (tunnelGone(w)) {
@@ -408,7 +435,7 @@ export function routeCauseAt(w: RouteWorld, i: number): RouteCause | null {
     if (fb.internet === "offline") return { text: ROUTE_TEXT.causeOffline, action: "recheck", net: "offline" };
     if (fb.internet === "captive") return { text: ROUTE_TEXT.causeCaptive, action: "recheck", net: "captive" };
     if (u.viaRefused) return { text: ROUTE_TEXT.causeRefused(vpn), action: add };
-    if (primary && happMaybe(fb, u)) return { text: ROUTE_TEXT.causeFailedHapp, action: "addPrimary", link: happLink };
+    if (primary && !w.happHold && happMaybe(fb, u)) return { text: ROUTE_TEXT.causeFailedHapp, action: "addPrimary", link: happLink };
     if (!netOk(w)) return { text: ROUTE_TEXT.causeFailedUnsure(vpn), action: "recheck" };
     return { text: ROUTE_TEXT.causeFailed(vpn), action: add };
   }

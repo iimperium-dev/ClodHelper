@@ -551,8 +551,6 @@ fn run(app: AppHandle, h: TrayHandles) {
     }
 }
 
-/// Имя прокси из ответа моста для журнала и уведомлений: метка человека или
-/// host:port. None - адреса нет.
 /// Запасной путь к прокси на тиках монитора: переходы путей (журнал,
 /// уведомление, статистика) и смена VPN (правила моста зависят от него).
 /// Запасной путь выключен - ничего сверх прежнего: ни vpn::status, ни записей.
@@ -560,11 +558,15 @@ fn run(app: AppHandle, h: TrayHandles) {
 struct RouteWatch {
     tracker: crate::vpn_fallback::Tracker,
     /// Туннель из /healthz на прошлом тике (Some - следили).
-    tunnel: Option<Option<String>>,
+    tunnel: Option<crate::vpn_fallback::TunnelSig>,
+    /// Прокси моста по номерам: адреса из настроек (подписи для журнала) и
+    /// их отпечатки (ключи переходов: у одного адреса бывает несколько логинов).
+    proxies: Vec<String>,
+    idents: Vec<String>,
+    /// Адреса из /healthz, к которым относятся `proxies`: сменились - перечитать.
+    /// None - ещё не читали.
+    heads: Option<Vec<String>>,
 }
-
-/// Идёт проверка «VPN сменился»: вторая разом не начинается.
-static VPN_RECHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 impl RouteWatch {
     /// `restarted` - мост перезапустился (счётчики переходов у него с нуля).
@@ -575,28 +577,30 @@ impl RouteWatch {
         // с прошлого запуска программы): за VPN всё равно следим, иначе пауза
         // не снимется. enabled() - из памяти, с выключенной ничего не стоит.
         if enabled || vf::watching() || vf::enabled() {
-            let tunnel = vf::bridge_tunnel(raw);
-            let changed = self.tunnel.as_ref() != Some(&tunnel);
-            self.tunnel = Some(tunnel);
-            // VPN включили, выключили или сменили - сразу; Happ поверх того же
-            // туннеля и рабочий VPN без туннеля видны только по программе - раз в минуту.
-            if (changed || tick % 12 == 0) && !VPN_RECHECK.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                std::thread::spawn(|| {
-                    vf::refresh_if_vpn_changed();
-                    VPN_RECHECK.store(false, std::sync::atomic::Ordering::Release);
-                });
+            let sig = vf::TunnelSig::of(raw);
+            let changed = self.tunnel.as_ref() != Some(&sig);
+            self.tunnel = Some(sig);
+            // Туннель появился, пропал, сменил имя или номер, туннелей стало
+            // больше или меньше - сразу; Happ поверх того же туннеля и рабочий
+            // VPN без туннеля видны только по программе - раз в минуту.
+            if changed || tick % 12 == 0 {
+                vf::recheck_vpn();
             }
         } else {
             self.tunnel = None;
         }
         if !enabled {
-            self.tracker = vf::Tracker::default();
+            // Выключили или пауза: пути забыть, а когда говорили уведомлением -
+            // помнить (иначе после паузы оно прозвучало бы снова сразу).
+            self.tracker.forget_paths();
             return;
         }
         if restarted {
             self.tracker.bridge_restarted();
         }
-        let notes = self.tracker.observe(raw, Instant::now());
+        self.load_proxies(raw, settings, restarted || tick % 12 == 0);
+        let now = Instant::now();
+        let notes = self.tracker.observe(raw, &self.idents, now);
         let via = vf::any_via_vpn(raw);
         let switches = notes.iter().filter(|n| matches!(n, vf::RouteNote::ToVpn { .. })).count() as u32;
         vf::note_usage(via, switches);
@@ -605,33 +609,56 @@ impl RouteWatch {
         }
         let vpn = crate::vpn::status().name;
         for note in notes {
-            let mut name = |url: &str| conn_log::display_name(&settings.get().proxy_labels, url);
+            if !vf::journal_worthy(&note) {
+                continue;
+            }
+            // Подпись человека, если она не адрес; адресов в журнале нет.
+            let mut name = |i: usize| self.proxies.get(i).and_then(|u| vf::label_of(settings.get(), u));
             match note {
-                vf::RouteNote::ToVpn { url, stage } => {
-                    let n = name(&url);
-                    conn_log::record_route(Kind::RouteVpn, Some(&n), vpn.as_deref(), stage.as_deref());
-                    if self.tracker.toast_due(&url, Instant::now()) {
+                vf::RouteNote::ToVpn { index, url, stage } => {
+                    let n = name(index);
+                    conn_log::record_route(Kind::RouteVpn, n.as_deref(), vpn.as_deref(), stage.as_deref());
+                    if self.tracker.toast_due(index, self.idents.get(index), &url, now) {
                         let (title, sub) = vf::toast_text(vpn.as_deref());
                         crate::update_notify::show_toast_text(app, vf::TOAST_ID, &title, &sub);
                     }
                 }
-                vf::RouteNote::ToDirect { url, stage } => {
-                    let n = name(&url);
-                    conn_log::record_route(Kind::RouteDirect, Some(&n), vpn.as_deref(), stage.as_deref());
+                vf::RouteNote::ToDirect { index, stage, .. } => {
+                    let n = name(index);
+                    conn_log::record_route(Kind::RouteDirect, n.as_deref(), vpn.as_deref(), stage.as_deref());
                 }
-                vf::RouteNote::Refused { url } => {
-                    let n = name(&url);
-                    conn_log::record_route(Kind::RouteRefused, Some(&n), vpn.as_deref(), None);
+                vf::RouteNote::Refused { index, .. } => {
+                    let n = name(index);
+                    conn_log::record_route(Kind::RouteRefused, n.as_deref(), vpn.as_deref(), None);
                 }
-                vf::RouteNote::VpnGoneDown { url } => {
-                    let n = name(&url);
-                    conn_log::record_route(Kind::VpnGoneProxyDown, Some(&n), None, None);
+                vf::RouteNote::VpnGoneDown { index, .. } => {
+                    let n = name(index);
+                    conn_log::record_route(Kind::VpnGoneProxyDown, n.as_deref(), None, None);
                 }
             }
         }
     }
+
+    /// Прокси моста по номерам из настроек (тот же список, что в правилах
+    /// моста). Перечитываем, когда сменился список в /healthz, после
+    /// перезапуска моста и раз в минуту (сменили логин у того же адреса).
+    fn load_proxies(&mut self, raw: &serde_json::Value, settings: &mut TickSettings, force: bool) {
+        let heads: Vec<String> = raw["upstreams"]
+            .as_array()
+            .map(|a| a.iter().map(|u| u["url"].as_str().unwrap_or("").to_string()).collect())
+            .unwrap_or_default();
+        if !force && self.heads.as_ref() == Some(&heads) {
+            return;
+        }
+        let list = crate::settings::bridge_upstreams(settings.get());
+        self.idents = list.iter().map(|u| crate::bridge_rules::proxy_ident(u)).collect();
+        self.proxies = list;
+        self.heads = Some(heads);
+    }
 }
 
+/// Имя прокси из ответа моста для журнала и уведомлений: метка человека или
+/// host:port. None - адреса нет.
 fn health_proxy_name(s: &crate::settings::Settings, url: Option<&str>) -> Option<String> {
     let url = url?;
     Some(conn_log::display_name(&s.proxy_labels, url)).filter(|n| !n.is_empty())

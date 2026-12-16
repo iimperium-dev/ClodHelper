@@ -314,7 +314,8 @@ export interface BridgeUpstreamHealth {
 export interface BridgeRouteStep {
   ok: boolean;
   age_sec: number;
-  /** ok, tcp, tls, socks, silent, closed, refused, intercepted, vpn_blocks_direct. */
+  /** ok, tcp, tls, socks, silent, closed, refused, intercepted, vpn_blocks_direct;
+      site (с ok: true) - путь до прокси доказан, молчит сайт или выход прокси. */
   stage: string;
 }
 
@@ -323,7 +324,8 @@ export interface BridgeUpstreamRoute {
   path: "direct" | "vpn";
   /** Сейчас через VPN из-за сбоя напрямую. */
   switched: boolean;
-  /** Сколько раз переходил (растёт с каждым переходом). */
+  /** Сколько раз переходил: растёт только с настоящим переходом (и событием
+      в vpn_route.events). Решение, восстановленное после перезапуска моста, - 0. */
   switch_id: number;
   since_sec: number | null;
   /** Путь восстановлен после перезапуска моста. */
@@ -332,8 +334,9 @@ export interface BridgeUpstreamRoute {
   via_failed: boolean;
   /** Через VPN прокси отказал сам (пускает только с домашнего адреса). */
   via_refused: boolean;
-  /** Почему напрямую не проверить: fake_ip, cgnat, vpn_blocks_direct, ipv6. */
-  direct_unknown: "fake_ip" | "cgnat" | "vpn_blocks_direct" | "ipv6" | null;
+  /** Почему напрямую не проверить. fake_ip, cgnat, vpn_blocks_direct - путь
+      через VPN единственный; ipv6, local, dns - второго пути нет вовсе. */
+  direct_unknown: "fake_ip" | "cgnat" | "vpn_blocks_direct" | "ipv6" | "local" | "dns" | null;
   direct: BridgeRouteStep | null;
   vpn: BridgeRouteStep | null;
   /** Прокси в правиле Happ «напрямую»: через Happ к нему не пройти. */
@@ -356,7 +359,11 @@ export interface BridgeRouteEvent {
 export interface BridgeVpnRoute {
   enabled: boolean;
   tunnel: string | null;
+  /** Номер интерфейса туннеля. */
+  tunnel_index?: number | null;
   tunnels: number;
+  /** Через туннель сейчас можно идти: он есть и программа его одобрила (не рабочий VPN). */
+  usable?: boolean;
   events: BridgeRouteEvent[];
   stats: {
     switches: number;
@@ -508,6 +515,8 @@ export interface VpnFallback {
   supported: boolean;
   platform: boolean;
   bridge: boolean;
+  /** Установленный мост умеет запасной путь (1.20.0+), даже если сейчас стоит. */
+  bridge_installed?: boolean;
   /** Мост применяет запасной путь сейчас. */
   active: boolean;
   /** Номер прокси Claude в списке моста. */

@@ -1486,25 +1486,34 @@ mod route_mode_tests {
 
     /// Запасной путь к прокси выключен (по умолчанию) - полей в правилах нет
     /// вовсе: текст тот же, что у 1.0. Включён - поле есть; список Happ - только
-    /// пока весь трафик забирает Happ; под рабочим VPN - пауза (полей нет).
+    /// пока весь трафик забирает Happ; одобренный туннель - только не рабочий
+    /// VPN; под рабочим VPN - пауза (полей нет).
     #[test]
     fn vpn_fallback_fields_only_when_on() {
-        use crate::vpn_fallback::RulesCtx;
+        use crate::vpn_fallback::{ApprovedTunnel, RulesCtx};
         let mut s = crate::settings::Settings::default();
         let plain = rules_json_with(&s, None);
         assert!(plain.get("vpn_fallback").is_none() && plain.get("vpn_direct_hosts").is_none());
         assert_eq!(rules_json(&s), plain, "выключен - как без VPN");
+        let plain_text = serde_json::to_string(&plain).unwrap();
         s.vpn_fallback = Some(false);
         s.happ_direct_hosts = vec!["5.6.7.8".into()];
-        let happ = RulesCtx { happ: true, work: false };
-        assert_eq!(rules_json_with(&s, Some(&happ)), plain, "выключен - список Happ не пишется");
+        s.vpn_reset = 4;
+        let tunnel = Some(ApprovedTunnel { name: "utun4".into(), index: 20 });
+        let happ = RulesCtx { happ: true, work: false, tunnel: tunnel.clone() };
+        assert_eq!(rules_json_with(&s, Some(&happ)), plain, "выключен - ни списка Happ, ни туннеля, ни vpn_reset");
+        assert_eq!(serde_json::to_string(&rules_json_with(&s, Some(&happ))).unwrap(), plain_text, "байт в байт");
         s.vpn_fallback = Some(true);
         let on = rules_json_with(&s, Some(&happ));
         if crate::vpn_fallback::supported() {
             assert_eq!(on["vpn_fallback"], true);
             assert_eq!(on["vpn_direct_hosts"], serde_json::json!(["5.6.7.8"]));
-            assert!(rules_json_with(&s, Some(&RulesCtx::default())).get("vpn_direct_hosts").is_none());
-            assert_eq!(rules_json_with(&s, Some(&RulesCtx { happ: true, work: true })), plain);
+            assert_eq!(on["vpn_tunnel"], serde_json::json!({ "name": "utun4", "index": 20 }));
+            assert_eq!(on["vpn_reset"], 4);
+            let bare = rules_json_with(&s, Some(&RulesCtx::default()));
+            assert!(bare.get("vpn_direct_hosts").is_none() && bare.get("vpn_tunnel").is_none());
+            // Рабочий VPN (даже с тем же именем туннеля): пауза, полей нет.
+            assert_eq!(rules_json_with(&s, Some(&RulesCtx { happ: true, work: true, tunnel: None })), plain);
         } else {
             assert_eq!(on, plain, "на системе без поддержки полей нет");
         }

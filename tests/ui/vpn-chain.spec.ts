@@ -22,8 +22,16 @@ type W = Window & {
   __fbVia: () => void;
   __fbDirect: () => void;
   __fbTunOn: () => void;
+  __fbReset: () => void;
+  __fbViaFail: () => void;
+  __fbGets?: number;
   __emit: (e: string, p?: unknown) => void;
 };
+
+/** Как назвать сценарий стенда в имени теста. happex - точное состояние
+    excluded_in_happ: в 1.1.0 его не бывает, к нему ведёт только vpn_happ_added
+    (кнопки «Добавил» в окне нет, команда оставлена на потом). */
+const named = (fb: string) => (fb === "happex" ? "happex (точное состояние, только после vpn_happ_added)" : fb);
 
 /** Адрес IPv4 - ни в одной подписи, подсказке, окне и озвучке запасного пути. */
 const IP = /\b\d{1,3}(?:\.\d{1,3}){3}\b/;
@@ -131,6 +139,8 @@ const LABELS = [
   { fb: "maybe", kind: "happ", text: "Возможно, в Happ прокси в исключениях", action: "Как убрать", tip: false },
   // Есть ли интернет, ещё не знаем: «Добавить прокси» не предлагаем.
   { fb: "failed&fbnet=unknown", kind: "failed", text: "Через Happ тоже не отвечает", action: null, tip: true },
+  // Напрямую нельзя (fake-ip), а через Happ не отвечает: путь через VPN был единственный.
+  { fb: "fakeip", kind: "failed", text: "Через Happ тоже не отвечает", action: "Добавить прокси", tip: true },
 ] as const;
 
 const SIZES = [
@@ -140,7 +150,7 @@ const SIZES = [
 
 for (const size of SIZES) {
   for (const c of LABELS) {
-    test(`${size.name}: ${c.fb} - «${c.text}» у основного на «Обзоре» и «Прокси», целиком`, async ({ page }) => {
+    test(`${size.name}: ${named(c.fb)} - «${c.text}» у основного на «Обзоре» и «Прокси», целиком`, async ({ page }) => {
       const errors = await open(page, `fb=${c.fb}`, size);
       for (const name of ["Обзор", "Прокси"] as const) {
         await tab(page, name);
@@ -232,7 +242,7 @@ const CAUSES = [
 ] as const;
 
 for (const c of CAUSES) {
-  test(`причина в раскрытой строке: ${c.fb}`, async ({ page }) => {
+  test(`причина в раскрытой строке: ${named(c.fb)}`, async ({ page }) => {
     const errors = await open(page, `fb=${c.fb}`);
     await issue(page).getByRole("button").first().click();
     await expect(issue(page).getByTestId("proxy-cause")).toHaveText(c.text, { timeout: 10_000 });
@@ -474,7 +484,7 @@ for (const c of [
   { fb: "happex", kind: "happ", text: "В Happ прокси в исключениях.", link: "Как убрать", opens: "happ-help" },
   { fb: "maybe", kind: "happ", text: "Возможно, в Happ прокси в исключениях.", link: "Как убрать", opens: "happ-help" },
 ] as const) {
-  test(`раздел раскрыт, ${c.fb}: тихая строка «${c.text}»`, async ({ page }) => {
+  test(`раздел раскрыт, ${named(c.fb)}: тихая строка «${c.text}»`, async ({ page }) => {
     const errors = await open(page, `fb=${c.fb}`);
     await tab(page, "Настройки");
     await fold(page).click();
@@ -728,7 +738,7 @@ test("VPN в режиме TUN не найден: «Подробнее» - окн
   expect(errors).toEqual([]);
 });
 
-test("исключения Happ: «Как убрать» - окно; «Убрал» забывает правило, подпись снова «пробую»", async ({ page }) => {
+test("исключения Happ, точное состояние (только после vpn_happ_added): «Как убрать» - окно; «Убрал» забывает правило, подпись снова «пробую»", async ({ page }) => {
   const errors = await open(page, "fb=happex");
   await tab(page, "Прокси");
   await expect(label(page)).toHaveAttribute("data-kind", "happ", { timeout: 10_000 });
@@ -775,7 +785,7 @@ test("исключения Happ, только «возможно»: окно г�
   expect(errors).toEqual([]);
 });
 
-test("исключения Happ: забыть не вышло - фраза в окне, окно остаётся", async ({ page }) => {
+test("исключения Happ, точное состояние (только после vpn_happ_added): забыть не вышло - фраза в окне, окно остаётся", async ({ page }) => {
   const errors = await open(page, "fb=happex&fbforgetfail");
   await labelAction(page).click();
   const d = happHelp(page);
@@ -785,6 +795,96 @@ test("исключения Happ: забыть не вышло - фраза в о
   expect((await fbState(page))!.excluded_in_happ).toBe(true);
   await expect(label(page)).toHaveAttribute("data-kind", "happ");
   expect(errors.filter((e) => !/Не получилось записать правила моста/.test(e))).toEqual([]);
+});
+
+test("«Убрал» при догадке про Happ: «возможно» и «тоже не отвечает» уходят до новой неудачи через VPN", async ({ page }) => {
+  const errors = await open(page, "fb=maybe&fbreset=never");
+  await tab(page, "Прокси");
+  await expect(label(page)).toHaveAttribute("data-kind", "happ", { timeout: 10_000 });
+  await expect(labelText(page)).toHaveText("Возможно, в Happ прокси в исключениях");
+  await labelAction(page).click();
+  await happHelp(page).getByRole("button", { name: "Убрал" }).click();
+  await expect(happHelp(page)).toHaveCount(0);
+  // Мост ещё не взял правила: прежняя неудача и догадка у программы остались, а
+  // подписи - нет: мост снова пробует через Happ.
+  expect((await fbState(page))!.happ_rule_maybe).toBe(true);
+  await expect(label(page)).toHaveAttribute("data-kind", "trying");
+  await page.waitForTimeout(6000);
+  await expect(label(page)).toHaveAttribute("data-kind", "trying");
+  await tab(page, "Настройки");
+  await fold(page).click();
+  await expect(settingsSwitch(page)).toBeVisible();
+  await expect(page.getByTestId("route-note-happ")).toHaveCount(0);
+  // Мост забыл прошлые неудачи - всё ещё «пробую».
+  await page.evaluate(() => (window as unknown as W).__fbReset());
+  await tab(page, "Прокси");
+  await expect(label(page)).toHaveAttribute("data-kind", "trying", { timeout: 15_000 });
+  // Через Happ снова не вышло: догадка снова на виду.
+  await page.evaluate(() => (window as unknown as W).__fbViaFail());
+  await expect(label(page)).toHaveAttribute("data-kind", "happ", { timeout: 20_000 });
+  await expect(labelText(page)).toHaveText("Возможно, в Happ прокси в исключениях");
+  expect(errors).toEqual([]);
+});
+
+test("путь через Happ доказан, а прокси молчит (stage site): подпись пути, совет 1.1.0, без «Пробую…»", async ({ page }) => {
+  const errors = await open(page, "fb=site");
+  await expect(label(page)).toHaveAttribute("data-kind", "via", { timeout: 10_000 });
+  await expect(labelText(page)).toHaveText("до прокси через Happ");
+  await issue(page).getByRole("button").first().click();
+  await expect(issue(page).getByTestId("proxy-cause")).toContainText("молчит", { timeout: 10_000 });
+  await expect(issue(page)).not.toContainText("Пробую");
+  await tab(page, "Прокси");
+  await expect(poolRow(page, 0).getByTestId("route-label")).toHaveAttribute("data-kind", "via");
+  await expect(page.locator("main")).not.toContainText("Пробую");
+  expect(errors).toEqual([]);
+});
+
+for (const [fb, why] of [
+  ["directok", "прямой путь доказан (stage site): беда не в пути"],
+  ["ipv6", "второго пути нет (IPv6)"],
+] as const) {
+  test(`${why}: подписи нет, без «Пробую…», совет 1.1.0`, async ({ page }) => {
+    const errors = await open(page, `fb=${fb}`);
+    await issue(page).getByRole("button").first().click();
+    await expect(issue(page).getByTestId("proxy-cause")).toContainText("молчит", { timeout: 10_000 });
+    await expect(issue(page).getByTestId("proxy-cause")).not.toContainText("Happ");
+    await page.waitForTimeout(800);
+    await expect(label(page)).toHaveCount(0);
+    await expect(page.locator("main")).not.toContainText("Пробую");
+    await tab(page, "Прокси");
+    await expect(poolRow(page, 0)).toBeVisible();
+    await page.waitForTimeout(500);
+    await expect(label(page)).toHaveCount(0);
+    expect(errors).toEqual([]);
+  });
+}
+
+test("«Пробую…» у прокси: настройка перечитывается раз в 30 с, пока подпись есть; ушла - перестаёт", async ({ page }) => {
+  test.setTimeout(120_000);
+  const errors = await open(page, "fb=trying");
+  await expect(label(page)).toHaveAttribute("data-kind", "trying", { timeout: 10_000 });
+  await page.waitForTimeout(1500);
+  const gets = () => page.evaluate(() => (window as unknown as W).__fbGets ?? 0);
+  const before = await gets();
+  await page.waitForTimeout(31_500);
+  expect(await gets()).toBeGreaterThan(before);
+  await page.evaluate(() => (window as unknown as W).__fbVia());
+  await expect(page.getByTestId("route-exit")).toBeVisible({ timeout: 20_000 });
+  await page.waitForTimeout(1500);
+  const settled = await gets();
+  await page.waitForTimeout(31_500);
+  expect(await gets()).toBe(settled);
+  expect(errors).toEqual([]);
+});
+
+test("мост стоит, а установлен старый мост (на паузе его не обновить): раздела нет", async ({ page }) => {
+  const errors = await open(page, "fb=stoppedold");
+  expect((await fbState(page))!.enabled).toBe(true);
+  await tab(page, "Настройки");
+  await page.waitForTimeout(700);
+  await expect(settings(page)).toHaveCount(0);
+  await expect(page.locator("main").getByText(/запасн[а-яё]* пут/i)).toHaveCount(0);
+  expect(errors).toEqual([]);
 });
 
 test("мост запущен, но на миг не ответил: раздел в «Настройках» не пропадает", async ({ page }) => {

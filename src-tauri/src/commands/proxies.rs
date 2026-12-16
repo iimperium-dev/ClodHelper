@@ -90,11 +90,14 @@ async fn probe_through(url: &str) -> Result<(), String> {
 /// То же и каким путём шла проверка (для отчёта поддержки).
 pub(crate) async fn probe_through_path(url: &str) -> (Result<(), String>, crate::diagnostics::CheckPath) {
     use crate::diagnostics::CheckPath;
+    // Отпечаток - по адресу из настроек (до socks5h): путь того самого прокси
+    // моста, на одном адресе бывают прокси с разными логинами.
+    let ident = crate::bridge_rules::proxy_ident(url);
     let url = remote_dns(url);
     let (host, port) = proxy_host_port(&url);
     // Как идти: решено вне async-потока (на Mac route() - netstat, с запасным
     // путём - ещё /healthz моста).
-    let plan = crate::net_bypass::plan(&host, port).await;
+    let plan = crate::net_bypass::plan(&host, port, Some(ident)).await;
     let builder = || -> Result<reqwest::ClientBuilder, String> {
         let proxy = reqwest::Proxy::all(&url).map_err(|e| format!("Неверный адрес прокси: {e}"))?;
         Ok(reqwest::Client::builder()
@@ -341,10 +344,11 @@ fn stall_verdict(flows: &[Flow]) -> Option<bool> {
     }
 }
 
-/// План пути для загрузок через прокси (тем же путём, что мост).
+/// План пути для загрузок через прокси (тем же путём, что мост). `url` - как
+/// в настройках (до socks5h): по нему отпечаток прокси.
 async fn plan_for(url: &str) -> crate::net_bypass::PathPlan {
     let (host, port) = proxy_host_port(url);
-    crate::net_bypass::plan(&host, port).await
+    crate::net_bypass::plan(&host, port, Some(crate::bridge_rules::proxy_ident(url))).await
 }
 
 /// Клиент через прокси мимо VPN, если пинг не выяснил, что VPN туда не
@@ -359,8 +363,8 @@ fn bypass_client(url: &str, plan: &crate::net_bypass::PathPlan) -> Result<reqwes
 
 /// Замирает ли соединение через прокси: загрузки с разных серверов разом.
 async fn stall_through(url: &str, targets: &[&str], idle: std::time::Duration) -> Option<bool> {
+    let plan = plan_for(url).await;
     let url = remote_dns(url);
-    let plan = plan_for(&url).await;
     let mut set = tokio::task::JoinSet::new();
     for target in targets {
         let client = bypass_client(&url, &plan).ok()?;
@@ -698,8 +702,8 @@ fn slow_count(conns: &[(u64, f64)]) -> usize {
 /// Скачать через прокси до потолка несколькими соединениями и посчитать
 /// скорость. Время считаем от ответа сервера: подключение - это пинг.
 async fn speed_through(url: &str, targets: &[&str]) -> Result<ProxySpeed, String> {
+    let plan = plan_for(url).await;
     let url = remote_dns(url);
-    let plan = plan_for(&url).await;
     let mut last = "Не удалось начать замер".to_string();
     for target in targets {
         let meter = Arc::new(Mutex::new(SpeedMeter::default()));
@@ -1539,6 +1543,7 @@ pub async fn proxies_ping(deep: Option<bool>) -> Vec<ProxyPing> {
                     }
                 };
                 let (h, p) = (host.clone(), port);
+                let ident = crate::bridge_rules::proxy_ident(&url);
                 // Три попытки, лучшая из удачных: один замер врёт - прокси,
                 // на секунды переставший принимать новые соединения (бывает у
                 // провайдеров), иначе висел бы красным «нет связи», хотя
@@ -1549,7 +1554,7 @@ pub async fn proxies_ping(deep: Option<bool>) -> Vec<ProxyPing> {
                     (0..3)
                         .filter_map(|_| {
                             let t = std::time::Instant::now();
-                            crate::net_bypass::connect_timeout(&addr, std::time::Duration::from_millis(2500))
+                            crate::net_bypass::connect_timeout_for(&addr, Some(&ident), std::time::Duration::from_millis(2500))
                                 .ok()
                                 .map(|_| t.elapsed().as_millis() as u64)
                         })

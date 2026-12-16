@@ -138,6 +138,13 @@ pub fn pool_digest(upstreams: &[String]) -> String {
     digest(&upstreams.iter().map(|u| pool_key(u)).collect::<Vec<_>>().join("\n"))
 }
 
+/// Отпечаток одного прокси: схема, логин, адрес и порт, без пароля, только
+/// хэш. Как Upstream.ident моста: один адрес с разными логинами - разные
+/// прокси. В /healthz адрес без логина, поэтому сверять прокси - по нему.
+pub fn proxy_ident(raw: &str) -> String {
+    digest(&pool_key(raw))
+}
+
 /// Чем кончилось ожидание новых правил.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Wait {
@@ -412,6 +419,18 @@ mod tests {
         assert_eq!(pool_digest(&other), pool_digest(&list));
         assert_eq!(pool_digest(&["http://127.0.0.1:1".into(), "http://127.0.0.1:2".into()]), "6e17180042b04364");
         assert_eq!(pool_key("http://u:p@ss@h.invalid:3"), "http://u@h.invalid:3");
+    }
+
+    /// Отпечаток одного прокси: пароль не влияет, логин - да; самого адреса
+    /// и логина в нём нет.
+    #[test]
+    fn proxy_ident_is_login_aware_hash() {
+        let a = proxy_ident("http://userA:p1@gw.example:8000");
+        assert_eq!(a, proxy_ident("http://userA:other@gw.example:8000"), "пароль не в счёт");
+        assert_ne!(a, proxy_ident("http://userB:p1@gw.example:8000"), "другой логин - другой прокси");
+        assert_ne!(a, proxy_ident("http://gw.example:8000"));
+        assert_eq!(a, digest("http://userA@gw.example:8000"), "как Upstream.ident моста");
+        assert!(!a.contains("gw") && !a.contains("userA") && a.len() == 16);
     }
 
     /// Сменился список прокси - индексы правил значат другие прокси:

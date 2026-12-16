@@ -62,6 +62,11 @@ pub async fn vpn_fallback_set(app: AppHandle, enabled: bool) -> Result<VpnFallba
 /// Человек подтвердил, что добавил в Happ правило «к этим прокси - напрямую»
 /// (после vpn_happ_add). Только теперь хосты запоминаются: мост не будет
 /// пробовать их через Happ.
+///
+/// В 1.1.0 окно эту команду не зовёт (в «Как добавить в Happ» нет кнопки
+/// «Добавил»): оставлена на потом. Это единственный путь к точному состоянию
+/// excluded_in_happ («прокси в правиле Happ напрямую»); без неё окно знает
+/// только догадку happ_rule_maybe.
 #[tauri::command]
 pub async fn vpn_happ_added(app: AppHandle, hosts: Vec<String>) -> Result<VpnFallback, String> {
     let prev = tokio::task::spawn_blocking(move || {
@@ -76,10 +81,11 @@ pub async fn vpn_happ_added(app: AppHandle, hosts: Vec<String>) -> Result<VpnFal
     .await
 }
 
-/// «Правило Happ убрано»: забыть хосты, мост снова пробует прокси через Happ.
+/// «Правило Happ убрано»: забыть хосты и прошлые неудачи через VPN (поле
+/// vpn_reset в правилах растёт) - мост снова пробует прокси через Happ.
 #[tauri::command]
 pub async fn vpn_fallback_happ_forget(app: AppHandle) -> Result<VpnFallback, String> {
-    tokio::task::spawn_blocking(|| crate::settings::set_happ_direct_hosts(Vec::new()))
+    tokio::task::spawn_blocking(crate::settings::forget_happ_rule)
         .await
         .map_err(|e| e.to_string())??;
     apply_and_emit(&app, || {}).await

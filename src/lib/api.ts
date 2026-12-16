@@ -464,7 +464,10 @@ export async function vpnHappAdd(hosts: string[]): Promise<void> {
   return invoke("vpn_happ_add", { hosts });
 }
 
-/** Человек подтвердил, что правило в Happ добавлено: запомнить хосты. */
+/** Человек подтвердил, что правило в Happ добавлено: запомнить хосты.
+    В 1.1.0 окно её не зовёт (кнопки «Добавил» в «Как добавить в Happ» нет):
+    оставлена на потом. Только она ведёт к точному состоянию excluded_in_happ
+    («прокси в исключениях Happ»); без неё есть лишь догадка happ_rule_maybe. */
 export function vpnHappAdded(hosts: string[]): Promise<VpnFallback> {
   return invoke<VpnFallback>("vpn_happ_added", { hosts });
 }
@@ -479,7 +482,8 @@ export function vpnFallbackSet(enabled: boolean): Promise<VpnFallback> {
   return invoke<VpnFallback>("vpn_fallback_set", { enabled });
 }
 
-/** Забыть правило Happ «напрямую»: мост снова пробует прокси через Happ. */
+/** Забыть правило Happ «напрямую» и прошлые неудачи через VPN (vpn_reset):
+    мост снова пробует прокси через Happ. */
 export function vpnFallbackHappForget(): Promise<VpnFallback> {
   return invoke<VpnFallback>("vpn_fallback_happ_forget");
 }

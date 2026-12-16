@@ -105,6 +105,16 @@ pub fn remember_enabled(on: bool) {
 
 // ─── Правила моста ───────────────────────────────────────────────
 
+/// Туннель, через который программа разрешила мосту запасной путь: это не
+/// рабочий VPN. Имя и номер интерфейса - как их видит мост (общий
+/// bypass_route): другой VPN, даже с тем же именем utun, получает другой
+/// номер, и мост через него к прокси не пойдёт.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovedTunnel {
+    pub name: String,
+    pub index: u32,
+}
+
 /// Что из живого VPN нужно правилам моста.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RulesCtx {
@@ -113,11 +123,26 @@ pub struct RulesCtx {
     pub happ: bool,
     /// Весь трафик забирает рабочий VPN: запасной путь на паузе.
     pub work: bool,
+    /// Туннель, который программа одобрила (None - нет туннеля или он рабочий).
+    pub tunnel: Option<ApprovedTunnel>,
 }
 
 impl RulesCtx {
-    pub fn from_status(v: &VpnStatus) -> Self {
-        RulesCtx { happ: is_happ(v), work: v.active && v.work }
+    /// `route` - туннель по таблице маршрутов (net_bypass::route), тот же,
+    /// что выбирает мост. Одобряется, только если программа видит VPN и он не
+    /// рабочий: под рабочим VPN (и когда не узнали, какой VPN) - никогда.
+    pub fn from_status(v: &VpnStatus, route: Option<&crate::net_bypass::Bypass>) -> Self {
+        let work = v.active && v.work;
+        let tunnel = route
+            .filter(|b| v.active && !work && !b.tunnel.trim().is_empty())
+            .map(|b| ApprovedTunnel { name: b.tunnel.clone(), index: b.tunnel_index });
+        RulesCtx { happ: is_happ(v), work, tunnel }
+    }
+
+    /// Сейчас (блокирующий: vpn::status и таблица маршрутов).
+    pub fn now() -> Self {
+        let v = crate::vpn::status();
+        RulesCtx::from_status(&v, crate::net_bypass::route().as_ref())
     }
 }
 
@@ -135,7 +160,7 @@ static LAST_CTX: Mutex<Option<RulesCtx>> = Mutex::new(None);
 /// remember_ctx: по нему монитор видит, что VPN сменился и правила пора
 /// переписать.
 pub fn rules_ctx(s: &Settings) -> Option<RulesCtx> {
-    (supported() && settings::vpn_fallback_on(s)).then(|| RulesCtx::from_status(&crate::vpn::status()))
+    (supported() && settings::vpn_fallback_on(s)).then(RulesCtx::now)
 }
 
 /// Файл правил записан с этим контекстом. Запись не удалась - не вызывать:
@@ -167,6 +192,9 @@ pub fn host_key(raw: &str) -> String {
 /// Поля запасного пути в файле правил моста. Пусто - выключено (так же, как
 /// у 1.0: текст правил не меняется), система без поддержки или пауза под
 /// рабочим VPN. Список Happ - только пока весь трафик забирает Happ.
+/// `vpn_tunnel` - туннель, который программа одобрила: через другой мост
+/// к прокси не пойдёт. `vpn_reset` - сколько раз нажали «Убрал» (сменился -
+/// мост забывает прошлые неудачи через VPN).
 pub fn rules_fields(s: &Settings, ctx: Option<&RulesCtx>) -> Vec<(&'static str, Value)> {
     let Some(ctx) = ctx.filter(|_| supported() && settings::vpn_fallback_on(s)) else {
         return Vec::new();
@@ -183,6 +211,12 @@ pub fn rules_fields(s: &Settings, ctx: Option<&RulesCtx>) -> Vec<(&'static str, 
             out.push(("vpn_direct_hosts", serde_json::json!(hosts)));
         }
     }
+    if let Some(t) = &ctx.tunnel {
+        out.push(("vpn_tunnel", serde_json::json!({ "name": t.name, "index": t.index })));
+    }
+    if s.vpn_reset > 0 {
+        out.push(("vpn_reset", serde_json::json!(s.vpn_reset)));
+    }
     out
 }
 
@@ -192,14 +226,16 @@ pub fn watching() -> bool {
 }
 
 /// VPN включили, выключили или сменили: правила моста зависят от него (Happ,
-/// рабочий VPN) - переписать, если контекст другой. Блокирующий.
+/// рабочий VPN, одобренный туннель) - переписать, если контекст другой.
+/// Таблицу маршрутов смотрим заново, без кэша. Блокирующий.
 pub fn refresh_if_vpn_changed() {
     let s = settings::load();
     if !supported() || !settings::vpn_fallback_on(&s) {
         // Выключили, а правила писались ещё включёнными: перепишет следующая запись.
         return;
     }
-    let now = RulesCtx::from_status(&crate::vpn::status());
+    let _ = crate::net_bypass::route_fresh();
+    let now = RulesCtx::now();
     let last = LAST_CTX.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if last.as_ref() == Some(&now) {
         return;
@@ -208,6 +244,75 @@ pub fn refresh_if_vpn_changed() {
     if let Err(e) = crate::bridge_rules::refresh() {
         tracing::warn!("запасной путь к прокси: правила моста: {e}");
     }
+}
+
+/// Что монитор сверяет в /healthz, чтобы заметить смену VPN: есть ли
+/// туннель, его имя и номер интерфейса, сколько туннелей.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TunnelSig {
+    name: Option<String>,
+    index: Option<u64>,
+    tunnels: u64,
+}
+
+impl TunnelSig {
+    pub fn of(raw: &Value) -> Self {
+        let v = &raw["vpn_route"];
+        TunnelSig {
+            name: v["tunnel"].as_str().map(str::to_string),
+            index: v["tunnel_index"].as_u64(),
+            tunnels: v["tunnels"].as_u64().unwrap_or(0),
+        }
+    }
+}
+
+/// Перепроверка VPN: одна за раз, а смена VPN во время идущей не теряется -
+/// следующая начнётся сразу после неё.
+#[derive(Debug, Default)]
+pub struct Recheck {
+    running: bool,
+    pending: bool,
+}
+
+impl Recheck {
+    /// Нужна перепроверка. true - начать сейчас; false - она уже идёт и
+    /// повторится сама.
+    pub fn request(&mut self) -> bool {
+        if self.running {
+            self.pending = true;
+            false
+        } else {
+            self.running = true;
+            true
+        }
+    }
+
+    /// Перепроверка кончилась. true - пока она шла, просили ещё: начать снова.
+    pub fn finished(&mut self) -> bool {
+        if self.pending {
+            self.pending = false;
+            true
+        } else {
+            self.running = false;
+            false
+        }
+    }
+}
+
+static RECHECK: Mutex<Recheck> = Mutex::new(Recheck { running: false, pending: false });
+
+/// Перепроверить VPN и правила моста в своём потоке (монитор не ждёт).
+pub fn recheck_vpn() {
+    let lock = || RECHECK.lock().unwrap_or_else(|e| e.into_inner());
+    if !lock().request() {
+        return;
+    }
+    std::thread::spawn(move || loop {
+        let _ = std::panic::catch_unwind(refresh_if_vpn_changed);
+        if !lock().finished() {
+            break;
+        }
+    });
 }
 
 // ─── Состояние для окна ──────────────────────────────────────────
@@ -227,6 +332,10 @@ pub struct VpnFallback {
     pub platform: bool,
     /// Мост отвечает и умеет запасной путь.
     pub bridge: bool,
+    /// Установленный мост умеет запасной путь (1.20.0 и новее), даже если
+    /// сейчас он стоит. Мост старый (на паузе программа его не обновляет) -
+    /// раздел в «Настройках» не показывается.
+    pub bridge_installed: bool,
     /// Мост применяет запасной путь сейчас (vpn_route.enabled).
     pub active: bool,
     /// Номер прокси Claude (в пуле и в мосте): о нём подсказки на «Обзоре».
@@ -276,9 +385,29 @@ fn route_of(health: Option<&Value>, i: usize) -> Value {
     health.map(|h| h["upstreams"][i]["route"].clone()).unwrap_or_default()
 }
 
-/// Прокси не отвечает ни напрямую, ни через VPN.
+/// Прямой путь к прокси невозможен, путь через VPN - единственный (адрес из
+/// подменной сети VPN, общий адрес провайдера, VPN режет всё мимо себя).
+pub fn only_via_vpn(route: &Value) -> bool {
+    matches!(route["direct_unknown"].as_str(), Some("fake_ip" | "cgnat" | "vpn_blocks_direct"))
+}
+
+/// Прокси не отвечает ни напрямую, ни через VPN. Путь через VPN единственный -
+/// его неудачи достаточно: другого пути нет.
 pub fn both_failed(route: &Value) -> bool {
-    route["via_failed"] == true && route["direct"]["ok"] == false
+    route["via_failed"] == true && (route["direct"]["ok"] == false || only_via_vpn(route))
+}
+
+/// Мост, который умеет запасной путь.
+pub const BRIDGE_MIN: (u32, u32, u32) = (1, 20, 0);
+
+/// Установленный мост умеет запасной путь (по версии exe; ответ кэшируется
+/// по времени файла). Блокирующий.
+fn installed_bridge_knows() -> bool {
+    crate::shim::bridge_exe_path()
+        .filter(|p| p.exists())
+        .and_then(|p| crate::tasks::exe_version(&p))
+        .and_then(|v| crate::tasks::parse_version(&v))
+        .is_some_and(|v| v >= BRIDGE_MIN)
 }
 
 /// Собрать состояние: настройки, ответ моста (None - не отвечает) и VPN.
@@ -301,6 +430,8 @@ pub fn state(s: &Settings, health: Option<&Value>, vpn: &VpnStatus) -> VpnFallba
         supported: platform && info.is_some(),
         platform,
         bridge: info.is_some(),
+        // Мост ответил с vpn_route - он умеет; иначе узнаёт read() по версии exe.
+        bridge_installed: platform && info.is_some(),
         active: platform && info.is_some_and(|v| v["enabled"] == true),
         upstream: i,
         tunnel: vpn.active,
@@ -324,7 +455,11 @@ fn read_with_health() -> (VpnFallback, Option<Value>) {
     let health = crate::monitor::fetch_healthz_port(crate::shim::LISTEN_PORT, Duration::from_millis(800));
     let s = settings::load();
     let vpn = if supported() { crate::vpn::status() } else { VpnStatus::default() };
-    (state(&s, health.as_ref(), &vpn), health)
+    let mut st = state(&s, health.as_ref(), &vpn);
+    if st.platform && !st.bridge_installed {
+        st.bridge_installed = installed_bridge_knows();
+    }
+    (st, health)
 }
 
 /// Прочитать и, если прокси Claude не отвечает ни напрямую, ни через VPN,
@@ -370,7 +505,7 @@ pub async fn internet_state() -> &'static str {
         c.get(NET_PROBE).send().await.ok().map(|r| r.status().as_u16())
     };
     // Мимо VPN: тот же план, что у проверок прокси (без запасного пути - как 1.0).
-    let plan = crate::net_bypass::plan("1.1.1.1", None).await;
+    let plan = crate::net_bypass::plan("1.1.1.1", None, None).await;
     let (bound, is_bound) = crate::net_bypass::apply(base(), &plan);
     let first = code(bound.build().ok()).await;
     let second = if first.is_none() && is_bound { code(base().build().ok()).await } else { None };
@@ -381,17 +516,33 @@ pub async fn internet_state() -> &'static str {
 
 // ─── Переходы пути: журнал, уведомление, статистика ──────────────
 
-/// Что монитор заметил в ответе моста.
+/// Что монитор заметил в ответе моста. `index` - номер прокси в мосте,
+/// `url` - его адрес из /healthz (без логина и пароля).
 #[derive(Debug, Clone, PartialEq)]
 pub enum RouteNote {
     /// Мост пошёл к прокси через VPN.
-    ToVpn { url: String, stage: Option<String> },
+    ToVpn { index: usize, url: String, stage: Option<String> },
     /// Снова напрямую.
-    ToDirect { url: String, stage: Option<String> },
+    ToDirect { index: usize, url: String, stage: Option<String> },
     /// Через VPN прокси отказал сам (похоже, пускает только с домашнего адреса).
-    Refused { url: String },
+    Refused { index: usize, url: String },
     /// VPN выключили, а напрямую прокси не отвечает.
-    VpnGoneDown { url: String },
+    VpnGoneDown { index: usize, url: String },
+}
+
+/// Стадии возврата к прямому пути, которые не говорят, что прямой путь
+/// снова работает: компьютер проснулся, сменились VPN или сеть, настройку
+/// выключили. Мост просто начинает с начала - в журнал это не пишем.
+pub const QUIET_RETURNS: &[&str] = &["resume", "network", "off"];
+
+/// Писать ли переход в журнал связи. На VPN - всегда; обратно - только
+/// настоящий возврат (проверка прямого пути прошла, VPN выключили, через VPN
+/// перестал отвечать), не «начал с начала».
+pub fn journal_worthy(note: &RouteNote) -> bool {
+    match note {
+        RouteNote::ToDirect { stage, .. } => !stage.as_deref().is_some_and(|s| QUIET_RETURNS.contains(&s)),
+        _ => true,
+    }
 }
 
 /// Что монитор видел у прокси в прошлый раз.
@@ -400,17 +551,38 @@ struct Seen {
     vpn: bool,
     switch_id: u64,
     refused: bool,
+    at: Instant,
 }
 
-/// После «VPN выключили» столько ждём, не перестанет ли прокси отвечать.
+/// После перехода с VPN на прямой путь столько ждём, не перестанет ли
+/// прокси отвечать (если VPN выключили).
 const GONE_WATCH: Duration = Duration::from_secs(3 * 60);
+/// Событие моста свежее, если случилось после прошлого взгляда (с запасом
+/// на время самого запроса /healthz).
+const FRESH_SLACK: Duration = Duration::from_secs(3);
 
-/// Переходы путей по ответам моста. Первый взгляд на прокси (запуск
-/// программы) - только запоминает: переход, случившийся до запуска, не
-/// повод для уведомления.
+/// Ключ прокси: номер в мосте и отпечаток (схема, логин, адрес, порт - без
+/// пароля, хэш: bridge_rules::proxy_ident). Адрес из /healthz ключом быть не
+/// может: у одного адреса с разными логинами он один и тот же.
+fn key_of(i: usize, ident: Option<&String>, url: &str) -> String {
+    match ident {
+        Some(id) => format!("{i}:{id}"),
+        None => format!("{i}:{}", crate::bridge_rules::digest(url)),
+    }
+}
+
+/// Переходы путей по ответам моста. Переход - только когда мост правда
+/// сменил путь: растёт switch_id (вместе с ним появляется событие в
+/// vpn_route.events). Первый взгляд (запуск программы, перезапуск моста,
+/// включение настройки) и решение, восстановленное мостом после перезапуска
+/// (restored, switch_id не растёт), - только запоминаются. Короткий пропуск
+/// VPN мост переживает с тем же решением - переходов нет.
 #[derive(Default)]
 pub struct Tracker {
     seen: HashMap<String, Seen>,
+    /// Настоящий уход с VPN на прямой путь: когда (ищем ещё событие vpn_gone).
+    left: HashMap<String, Instant>,
+    /// VPN выключили: ждём, не перестанет ли прокси отвечать напрямую.
     gone: HashMap<String, Instant>,
     toasted: HashMap<String, Instant>,
 }
@@ -420,98 +592,174 @@ impl Tracker {
     /// (или из его записи). Первый взгляд после этого - как после запуска
     /// программы: только запомнить. Когда говорили уведомлением, помним.
     pub fn bridge_restarted(&mut self) {
+        self.forget_paths();
+    }
+
+    /// Мост не применяет запасной путь (выключили, пауза под рабочим VPN):
+    /// пути забыть, следующий взгляд - первый. Когда говорили уведомлением,
+    /// помним: пауза и снова включение не повод повторить его раньше, чем
+    /// через NOTIFY_DEDUP.
+    pub fn forget_paths(&mut self) {
         self.seen.clear();
+        self.left.clear();
         self.gone.clear();
     }
 
-    /// Посмотреть на ответ моста. `raw` - /healthz.
-    pub fn observe(&mut self, raw: &Value, now: Instant) -> Vec<RouteNote> {
+    /// Посмотреть на ответ моста. `raw` - /healthz, `idents` - отпечатки
+    /// прокси из настроек по номерам моста (bridge_rules::proxy_ident).
+    pub fn observe(&mut self, raw: &Value, idents: &[String], now: Instant) -> Vec<RouteNote> {
         let mut out = Vec::new();
         let Some(ups) = raw["upstreams"].as_array() else { return out };
         let events = raw["vpn_route"]["events"].as_array();
+        // Через VPN сейчас идти можно: туннель есть, и программа его одобрила.
+        let usable = raw["vpn_route"]["usable"] == true && !raw["vpn_route"]["tunnel"].is_null();
         for (i, u) in ups.iter().enumerate() {
             let r = &u["route"];
-            let Some(url) = u["url"].as_str().filter(|_| r.is_object()) else { continue };
-            let url = url.to_string();
+            if !r.is_object() {
+                continue;
+            }
+            let url = u["url"].as_str().unwrap_or("").to_string();
+            let key = key_of(i, idents.get(i), &url);
             let cur = Seen {
                 vpn: r["path"] == "vpn",
                 switch_id: r["switch_id"].as_u64().unwrap_or(0),
                 refused: r["via_refused"] == true,
+                at: now,
             };
-            // Стадия последнего перехода этого прокси в нужную сторону.
-            let stage = |to: &str| {
+            let prev = self.seen.get(&key).copied();
+            // События этого прокси после прошлого взгляда; старые записи
+            // кольца (16 последних) не в счёт.
+            let since = prev.map_or(Duration::ZERO, |p| now.saturating_duration_since(p.at)) + FRESH_SLACK;
+            let fresh = |to: &str| {
                 events.and_then(|e| {
                     e.iter()
-                        .rev()
-                        .find(|ev| ev["upstream"].as_u64() == Some(i as u64) && ev["to"] == to)
+                        .filter(|ev| ev["upstream"].as_u64() == Some(i as u64) && ev["to"] == to)
+                        .filter(|ev| ev["age_sec"].as_u64().is_some_and(|a| Duration::from_secs(a) <= since))
+                        .min_by_key(|ev| ev["age_sec"].as_u64().unwrap_or(u64::MAX))
                         .and_then(|ev| ev["stage"].as_str())
                         .map(str::to_string)
                 })
             };
-            if let Some(prev) = self.seen.get(&url).copied() {
-                // Мост перезапустился - счётчик переходов с нуля: сравниваем только путь.
+            // switch_id меньше прежнего - мост перезапустился, а мы не
+            // заметили: как первый взгляд.
+            if let Some(prev) = prev.filter(|p| cur.switch_id >= p.switch_id) {
                 let grew = cur.switch_id > prev.switch_id;
-                if cur.vpn && (!prev.vpn || grew) {
-                    out.push(RouteNote::ToVpn { url: url.clone(), stage: stage("vpn") });
-                } else if !cur.vpn && prev.vpn {
-                    let st = stage("direct");
-                    if st.as_deref() == Some("vpn_gone") {
-                        self.gone.insert(url.clone(), now);
+                if grew && cur.vpn {
+                    out.push(RouteNote::ToVpn { index: i, url: url.clone(), stage: fresh("vpn") });
+                } else if grew && prev.vpn {
+                    let st = fresh("direct");
+                    self.left.insert(key.clone(), now);
+                    // VPN выключили: так говорит стадия, или туннеля, через
+                    // который можно идти, уже нет (а мост не сказал, что прямой
+                    // путь снова работает или что он просто начал с начала).
+                    let why = st.as_deref();
+                    let restart = why.is_some_and(|w| w == "probe" || QUIET_RETURNS.contains(&w));
+                    if why == Some("vpn_gone") || (!usable && !restart) {
+                        self.gone.insert(key.clone(), now);
                     }
-                    out.push(RouteNote::ToDirect { url: url.clone(), stage: st });
+                    out.push(RouteNote::ToDirect { index: i, url: url.clone(), stage: st });
+                } else if grew && cur.switch_id - prev.switch_id >= 2 {
+                    // Туда и обратно между двумя взглядами: и на VPN мост ходил.
+                    out.push(RouteNote::ToVpn { index: i, url: url.clone(), stage: fresh("vpn") });
+                    out.push(RouteNote::ToDirect { index: i, url: url.clone(), stage: fresh("direct") });
                 }
                 if cur.refused && !prev.refused {
-                    out.push(RouteNote::Refused { url: url.clone() });
+                    out.push(RouteNote::Refused { index: i, url: url.clone() });
                 }
             }
-            if let Some(at) = self.gone.get(&url).copied() {
+            // После ухода с VPN: событие «VPN выключили» может прийти и позже.
+            if let Some(at) = self.left.get(&key).copied() {
+                if cur.vpn || now.saturating_duration_since(at) > GONE_WATCH {
+                    self.left.remove(&key);
+                } else if !self.gone.contains_key(&key) && fresh("direct").as_deref() == Some("vpn_gone") {
+                    self.gone.insert(key.clone(), now);
+                }
+            }
+            if let Some(at) = self.gone.get(&key).copied() {
                 if now.saturating_duration_since(at) > GONE_WATCH || cur.vpn {
-                    self.gone.remove(&url);
+                    self.gone.remove(&key);
                 } else if u["healthy"] == false {
-                    self.gone.remove(&url);
-                    out.push(RouteNote::VpnGoneDown { url: url.clone() });
+                    self.gone.remove(&key);
+                    self.left.remove(&key);
+                    out.push(RouteNote::VpnGoneDown { index: i, url: url.clone() });
                 }
             }
-            self.seen.insert(url, cur);
+            self.seen.insert(key, cur);
         }
         out
     }
 
-    /// Пора ли уведомление о переходе на VPN для этого прокси: не чаще раза
-    /// в NOTIFY_DEDUP (в том числе после перезапуска моста).
-    pub fn toast_due(&mut self, url: &str, now: Instant) -> bool {
+    /// Пора ли уведомление о переходе на VPN для прокси №`index`: не чаще раза
+    /// в NOTIFY_DEDUP (в том числе после перезапуска моста, паузы и
+    /// повторного включения).
+    pub fn toast_due(&mut self, index: usize, ident: Option<&String>, url: &str, now: Instant) -> bool {
         if !NOTIFY_ON_SWITCH {
             return false;
         }
-        let due = self.toasted.get(url).is_none_or(|t| now.saturating_duration_since(*t) >= NOTIFY_DEDUP);
+        let key = key_of(index, ident, url);
+        let due = self.toasted.get(&key).is_none_or(|t| now.saturating_duration_since(*t) >= NOTIFY_DEDUP);
         if due {
-            self.toasted.insert(url.to_string(), now);
+            self.toasted.insert(key, now);
         }
         due
     }
 }
 
-/// Статистика (анонимная, флаги vu и vs): переходы на VPN - сразу, «шёл
-/// через VPN» - не чаще раза в сутки. Запись только при событии.
+/// Статистика (анонимная, флаг vu): мост шёл к прокси через VPN с прошлой
+/// принятой отметки. Отметка в настройках ставится, как только путь через
+/// VPN замечен, и снова - после каждой принятой отметки (её снимает
+/// telemetry), а не раз в сутки: путь через VPN, который держится и после
+/// отправки, и через полночь, и после перезапуска программы, попадёт в
+/// следующую отметку.
+#[derive(Debug, Default)]
+pub struct UsageMark {
+    /// В настройках vpn_used уже стоит (знаем это в этом процессе).
+    marked: bool,
+}
+
+impl UsageMark {
+    /// Нужно ли записать vpn_used сейчас.
+    pub fn due(&self, via_vpn: bool) -> bool {
+        via_vpn && !self.marked
+    }
+
+    /// Записали.
+    pub fn done(&mut self) {
+        self.marked = true;
+    }
+
+    /// Отметка ушла и принята, vpn_used снят: следующий путь через VPN -
+    /// снова отметить.
+    pub fn sent(&mut self) {
+        self.marked = false;
+    }
+}
+
+static USAGE: Mutex<UsageMark> = Mutex::new(UsageMark { marked: false });
+
+/// Статистика (флаги vu и vs): переходы на VPN - сразу; «шёл через VPN» -
+/// как только замечен после прошлой принятой отметки. Запись в настройки
+/// только при событии.
 pub fn note_usage(via_vpn: bool, switches: u32) {
-    static DAY: Mutex<u64> = Mutex::new(u64::MAX);
-    let today = crate::auto_update::now_secs() / 86_400;
-    let mark_used = via_vpn && {
-        let mut d = DAY.lock().unwrap_or_else(|e| e.into_inner());
-        let fresh = *d != today;
-        *d = today;
-        fresh
-    };
-    if switches == 0 && !mark_used {
+    let mut mark = USAGE.lock().unwrap_or_else(|e| e.into_inner());
+    // Переход на VPN - тоже путь через VPN (даже если к тику мост уже вернулся).
+    if switches == 0 && !mark.due(via_vpn) {
         return;
     }
     let r = settings::update_telemetry(|t| {
         t.vpn_used = true;
         t.vpn_switches = t.vpn_switches.saturating_add(switches);
     });
-    if let Err(e) = r {
-        tracing::info!("запасной путь к прокси: статистика: {e}");
+    match r {
+        Ok(_) => mark.done(),
+        Err(e) => tracing::info!("запасной путь к прокси: статистика: {e}"),
     }
+}
+
+/// Отметка статистики принята и vpn_used снят (telemetry): путь через VPN,
+/// если он ещё держится, отметить заново на следующем тике монитора.
+pub fn usage_sent() {
+    USAGE.lock().unwrap_or_else(|e| e.into_inner()).sent();
 }
 
 /// Хоть один прокси сейчас идёт через VPN.
@@ -530,23 +778,50 @@ pub fn bridge_enabled(raw: &Value) -> bool {
     raw["vpn_route"]["enabled"] == true
 }
 
-/// Имя туннеля в /healthz (чтобы заметить, что VPN сменился).
-pub fn bridge_tunnel(raw: &Value) -> Option<String> {
-    raw["vpn_route"]["tunnel"].as_str().map(str::to_string)
-}
-
 // ─── Отчёт поддержки ─────────────────────────────────────────────
 
-/// Блок «Запасной путь к прокси» в отчёте. `health` - /healthz общего входа,
-/// `name` - как назвать прокси №i (host:port, без логина). Без адресов VPN и
+/// Похоже ли имя прокси на адрес: IP, «host:port», адрес со схемой или
+/// логином, сам хост этого прокси. Такое имя в блоке отчёта не пишем (как в
+/// журнале связи: у прокси без подписи имя - его адрес).
+fn looks_like_address(label: &str, url: &str) -> bool {
+    let l = label.trim().trim_matches(['[', ']']);
+    let port = l.rsplit_once(':').is_some_and(|(_, p)| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+    l.parse::<std::net::IpAddr>().is_ok()
+        || port
+        || l.contains("://")
+        || l.contains('@')
+        || (!host_key(url).is_empty() && host_key(l) == host_key(url))
+}
+
+/// Подпись человека у прокси с адресом `url` (как в настройках), если она не
+/// адрес. Для журнала связи и отчёта: адресов прокси там нет.
+pub fn label_of(s: &Settings, url: &str) -> Option<String> {
+    s.proxy_labels
+        .get(url)
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !looks_like_address(l, url))
+        .map(|l| l.chars().take(40).collect())
+}
+
+/// Как назвать прокси №i в блоке отчёта: «прокси №N» и подпись человека, если
+/// она не адрес. Подписи - только в отчёте для себя (`redact` - без них, как
+/// в разделе «Прокси»). Ни адреса, ни логина.
+fn report_name(s: &Settings, i: usize, redact: bool) -> String {
+    let n = format!("прокси №{}", i + 1);
+    if redact {
+        return n;
+    }
+    let url = settings::bridge_upstreams(s).get(i).cloned().unwrap_or_default();
+    match label_of(s, &url) {
+        Some(l) => format!("{n} «{l}»"),
+        None => n,
+    }
+}
+
+/// Блок «Запасной путь к прокси» в отчёте. `health` - /healthz общего входа.
+/// Прокси - по номеру (и подписи человека), без адресов прокси, VPN и
 /// интерфейсов; имя VPN для сервера - только известная марка.
-pub fn report_block(
-    s: &Settings,
-    health: Option<&Value>,
-    vpn: &VpnStatus,
-    redact: bool,
-    name: impl Fn(usize, &str) -> String,
-) -> String {
+pub fn report_block(s: &Settings, health: Option<&Value>, vpn: &VpnStatus, redact: bool) -> String {
     use std::fmt::Write as _;
     let mut r = String::new();
     let _ = writeln!(r, "\n--- Запасной путь к прокси ---");
@@ -610,7 +885,7 @@ pub fn report_block(
             if !route.is_object() {
                 continue;
             }
-            let label = name(i, u["url"].as_str().unwrap_or(""));
+            let label = report_name(s, i, redact);
             let step = |v: &Value| match v["ok"].as_bool() {
                 Some(true) => format!("да ({} с назад)", v["age_sec"].as_u64().unwrap_or(0)),
                 Some(false) => format!("нет: {} ({} с назад)", v["stage"].as_str().unwrap_or("?"), v["age_sec"].as_u64().unwrap_or(0)),
@@ -618,7 +893,7 @@ pub fn report_block(
             };
             let _ = writeln!(
                 r,
-                "  #{i} {label}: путь {}, переходов {}, восстановлен {}, через VPN не вышло {}, отказ через VPN {}, Happ напрямую {}, напрямую {}; через VPN {}{}",
+                "  {label}: путь {}, переходов {}, восстановлен {}, через VPN не вышло {}, отказ через VPN {}, Happ напрямую {}, напрямую {}; через VPN {}{}",
                 if route["path"] == "vpn" { "через VPN" } else { "напрямую" },
                 route["switch_id"].as_u64().unwrap_or(0),
                 yes(route["restored"] == true),
@@ -635,9 +910,9 @@ pub fn report_block(
             for e in events.iter().rev().take(16).collect::<Vec<_>>().into_iter().rev() {
                 let _ = writeln!(
                     r,
-                    "  {} с назад: #{} {} -> {} ({})",
+                    "  {} с назад: прокси №{} {} -> {} ({})",
                     e["age_sec"].as_u64().unwrap_or(0),
-                    e["upstream"].as_u64().unwrap_or(0),
+                    e["upstream"].as_u64().unwrap_or(0) + 1,
                     word(&e["from"]),
                     word(&e["to"]),
                     e["stage"].as_str().unwrap_or("?")
@@ -713,16 +988,50 @@ mod tests {
         VpnStatus { active: true, name: Some(name.into()), ..Default::default() }
     }
 
+    /// /healthz, как его отдаёт мост 1.20: туннель есть и одобрен программой.
     fn health(route: Value) -> Value {
         json!({
-            "vpn_route": { "enabled": true, "tunnel": "wg0", "tunnels": 1, "events": [], "stats": {} },
+            "vpn_route": { "enabled": true, "tunnel": "wg0", "tunnel_index": 20, "tunnels": 1, "usable": true, "events": [], "stats": {} },
             "upstreams": [{ "url": "http://5.6.7.8:8080", "healthy": true, "route": route }],
         })
     }
 
     fn route(path: &str, switch_id: u64) -> Value {
-        json!({ "path": path, "switched": path == "vpn", "switch_id": switch_id, "via_failed": false, "via_refused": false,
-                "direct": null, "vpn": null, "excluded_in_happ": false })
+        json!({ "path": path, "switched": path == "vpn", "switch_id": switch_id, "restored": false, "via_failed": false,
+                "via_refused": false, "direct_unknown": null, "direct": null, "vpn": null, "excluded_in_happ": false })
+    }
+
+    /// Событие моста: прокси №0 сменил путь `age` секунд назад.
+    fn event(age: u64, to: &str, stage: &str) -> Value {
+        let from = if to == "vpn" { "direct" } else { "vpn" };
+        json!({ "age_sec": age, "upstream": 0, "from": from, "to": to, "stage": stage })
+    }
+
+    /// Туннель, каким его видит мост (bypass_route).
+    fn tunnel(name: &str, index: u32) -> crate::net_bypass::Bypass {
+        crate::net_bypass::Bypass {
+            index: 7,
+            iface: "Wi-Fi".into(),
+            tunnel: name.into(),
+            tunnel_index: index,
+            gateway: "192.168.1.1".into(),
+            gateway_id: String::new(),
+            tunnels: 1,
+        }
+    }
+
+    const URL: &str = "http://5.6.7.8:8080";
+
+    fn ids() -> Vec<String> {
+        vec![crate::bridge_rules::proxy_ident("http://u:p@5.6.7.8:8080")]
+    }
+
+    fn to_vpn(stage: Option<&str>) -> RouteNote {
+        RouteNote::ToVpn { index: 0, url: URL.into(), stage: stage.map(str::to_string) }
+    }
+
+    fn to_direct(stage: Option<&str>) -> RouteNote {
+        RouteNote::ToDirect { index: 0, url: URL.into(), stage: stage.map(str::to_string) }
     }
 
     #[test]
@@ -736,7 +1045,8 @@ mod tests {
 
     #[test]
     fn old_or_dead_bridge_hides_the_setting() {
-        assert!(!state(&conf(Some(true)), None, &VpnStatus::default()).supported);
+        let none = state(&conf(Some(true)), None, &VpnStatus::default());
+        assert!(!none.supported && !none.bridge_installed, "мост не ответил: про установленный узнаёт read() по версии");
         let old = json!({ "upstreams": [{ "url": "x" }] });
         assert!(!state(&conf(Some(true)), Some(&old), &VpnStatus::default()).supported);
         // Мост на системе без поддержки отдаёт null.
@@ -745,21 +1055,55 @@ mod tests {
         let st = state(&conf(Some(true)), Some(&health(route("direct", 0))), &VpnStatus::default());
         assert_eq!(st.supported, supported());
         assert_eq!(st.active, supported());
+        assert_eq!(st.bridge_installed, supported(), "ответил с vpn_route - умеет");
+        assert!(BRIDGE_MIN >= (1, 20, 0));
     }
 
     /// Правила моста: выключено - полей нет вовсе (текст как у 1.0).
     #[test]
     fn rules_fields_only_when_on() {
         let ctx = RulesCtx::default();
+        let mut reset = conf(None);
+        reset.vpn_reset = 3;
+        let with_tunnel = RulesCtx { tunnel: Some(ApprovedTunnel { name: "wg0".into(), index: 20 }), ..Default::default() };
         assert!(rules_fields(&conf(None), Some(&ctx)).is_empty());
-        assert!(rules_fields(&conf(Some(false)), Some(&ctx)).is_empty());
+        assert!(rules_fields(&conf(Some(false)), Some(&with_tunnel)).is_empty());
+        assert!(rules_fields(&reset, Some(&with_tunnel)).is_empty(), "выключено - ни туннеля, ни vpn_reset");
         assert!(rules_fields(&conf(Some(true)), None).is_empty());
         let on = rules_fields(&conf(Some(true)), Some(&ctx));
         if supported() {
-            assert_eq!(on, vec![("vpn_fallback", Value::Bool(true))]);
+            assert_eq!(on, vec![("vpn_fallback", Value::Bool(true))], "туннеля нет - не одобряем ничего");
         } else {
             assert!(on.is_empty());
         }
+    }
+
+    /// Мосту одобряется ровно тот туннель, что сейчас забирает трафик, и
+    /// только если это не рабочий VPN. «Убрал» растит vpn_reset.
+    #[test]
+    fn approved_tunnel_and_reset_in_rules() {
+        if !supported() {
+            return;
+        }
+        let happ = RulesCtx::from_status(&vpn("Happ"), Some(&tunnel("utun4", 20)));
+        assert_eq!(happ.tunnel, Some(ApprovedTunnel { name: "utun4".into(), index: 20 }));
+        let mut s = conf(Some(true));
+        let f = rules_fields(&s, Some(&happ));
+        assert_eq!(f.last(), Some(&("vpn_tunnel", json!({ "name": "utun4", "index": 20 }))));
+        // Happ сменился рабочим VPN с тем же utun4 (в пределах 30 с у моста):
+        // программа туннель не одобряет, полей нет вовсе - пауза.
+        let work = RulesCtx::from_status(&VpnStatus { work: true, ..vpn("FortiClient") }, Some(&tunnel("utun4", 20)));
+        assert!(work.work && work.tunnel.is_none());
+        assert!(rules_fields(&s, Some(&work)).is_empty());
+        // Тот же VPN переподключился с другим номером - другой контекст: правила заново.
+        let again = RulesCtx::from_status(&vpn("Happ"), Some(&tunnel("utun4", 21)));
+        assert_ne!(again, happ);
+        // Туннеля нет - одобрять нечего. Программа VPN не видит - тоже.
+        assert_eq!(RulesCtx::from_status(&vpn("Happ"), None).tunnel, None);
+        assert_eq!(RulesCtx::from_status(&VpnStatus::default(), Some(&tunnel("utun4", 20))).tunnel, None);
+        s.vpn_reset = 2;
+        let f = rules_fields(&s, Some(&happ));
+        assert_eq!(f.last(), Some(&("vpn_reset", json!(2))));
     }
 
     /// Список Happ - только пока весь трафик забирает Happ; под рабочим VPN - пауза.
@@ -770,11 +1114,11 @@ mod tests {
         }
         let mut s = conf(Some(true));
         s.happ_direct_hosts = vec!["5.6.7.8".into(), " Proxy.Example.com. ".into(), "5.6.7.8".into()];
-        let happ = RulesCtx { happ: true, work: false };
+        let happ = RulesCtx { happ: true, ..Default::default() };
         let f = rules_fields(&s, Some(&happ));
         assert_eq!(f[1], ("vpn_direct_hosts", json!(["5.6.7.8", "proxy.example.com"])));
         assert_eq!(rules_fields(&s, Some(&RulesCtx::default())).len(), 1, "не Happ - без списка");
-        assert!(rules_fields(&s, Some(&RulesCtx { happ: false, work: true })).is_empty(), "рабочий VPN");
+        assert!(rules_fields(&s, Some(&RulesCtx { work: true, ..Default::default() })).is_empty(), "рабочий VPN");
         let st = state(&s, None, &VpnStatus { work: true, ..vpn("FortiClient") });
         assert_eq!(st.paused, Some(paused::WORK_VPN));
         assert!(st.work_vpn);
@@ -790,17 +1134,20 @@ mod tests {
         assert!(!state(&s, None, &VpnStatus { active: false, name: Some("Happ".into()), ..Default::default() }).excluded_in_happ);
         s.happ_direct_hosts.clear();
         assert!(!state(&s, None, &vpn("Happ")).excluded_in_happ);
-        assert_eq!(RulesCtx::from_status(&vpn("Happ")), RulesCtx { happ: true, work: false });
+        assert_eq!(RulesCtx::from_status(&vpn("Happ"), None), RulesCtx { happ: true, work: false, tunnel: None });
     }
 
     /// Правило Happ из 0.9.5-1.0.0 не запомнено: через Happ тоже не отвечает.
+    /// После «Убрал» мост забывает неудачи (via_failed снят) - догадки нет.
     #[test]
     fn old_happ_rule_is_suspected() {
         let mut r = route("direct", 0);
         r["via_failed"] = json!(true);
         let st = state(&conf(Some(true)), Some(&health(r.clone())), &vpn("Happ"));
         assert_eq!(st.happ_rule_maybe, supported());
-        assert!(!state(&conf(Some(true)), Some(&health(r)), &vpn("Outline")).happ_rule_maybe);
+        assert!(!state(&conf(Some(true)), Some(&health(r.clone())), &vpn("Outline")).happ_rule_maybe);
+        r["via_failed"] = json!(false);
+        assert!(!state(&conf(Some(true)), Some(&health(r)), &vpn("Happ")).happ_rule_maybe);
     }
 
     #[test]
@@ -823,58 +1170,206 @@ mod tests {
         assert_eq!(host_key(" host.example. "), "host.example");
     }
 
+    /// Переходы - только настоящие: растёт switch_id (и есть событие моста).
     #[test]
     fn switches_are_noticed_once() {
         let mut t = Tracker::default();
         let now = Instant::now();
+        let at = |s: u64| now + Duration::from_secs(s);
         // Первый взгляд (запуск программы) - без событий, даже если уже через VPN.
-        assert!(t.observe(&health(route("vpn", 3)), now).is_empty());
-        assert!(t.observe(&health(route("vpn", 3)), now).is_empty());
+        assert!(t.observe(&health(route("vpn", 3)), &ids(), at(0)).is_empty());
+        assert!(t.observe(&health(route("vpn", 3)), &ids(), at(5)).is_empty());
         let mut h = health(route("direct", 4));
-        h["vpn_route"]["events"] = json!([{ "age_sec": 1, "upstream": 0, "from": "vpn", "to": "direct", "stage": "probe" }]);
-        assert_eq!(
-            t.observe(&h, now),
-            vec![RouteNote::ToDirect { url: "http://5.6.7.8:8080".into(), stage: Some("probe".into()) }]
-        );
+        h["vpn_route"]["events"] = json!([event(1, "direct", "probe")]);
+        assert_eq!(t.observe(&h, &ids(), at(10)), vec![to_direct(Some("probe"))]);
+        assert!(t.observe(&h, &ids(), at(15)).is_empty(), "тот же ответ - один раз");
         let mut h = health(route("vpn", 5));
-        h["vpn_route"]["events"] = json!([{ "age_sec": 1, "upstream": 0, "from": "direct", "to": "vpn", "stage": "silent" }]);
-        assert_eq!(t.observe(&h, now), vec![RouteNote::ToVpn { url: "http://5.6.7.8:8080".into(), stage: Some("silent".into()) }]);
-        // Туда и обратно между двумя взглядами - всё равно переход.
-        assert_eq!(t.observe(&health(route("vpn", 7)), now).len(), 1);
-        // Мост перезапустился с тем же решением (счётчик с нуля) - не переход.
+        h["vpn_route"]["events"] = json!([event(9, "direct", "probe"), event(1, "vpn", "silent")]);
+        assert_eq!(t.observe(&h, &ids(), at(20)), vec![to_vpn(Some("silent"))]);
+        // Туда и обратно между двумя взглядами - всё равно переход на VPN.
+        assert_eq!(t.observe(&health(route("vpn", 7)), &ids(), at(25)), vec![to_vpn(None)]);
+        // Путь сменился, а switch_id тот же (такого мост не отдаёт) - не переход.
+        assert!(t.observe(&health(route("direct", 7)), &ids(), at(30)).is_empty());
+        assert!(t.observe(&health(route("vpn", 7)), &ids(), at(35)).is_empty());
+    }
+
+    /// Мост перезапустился и сразу восстановил решение «через VPN» (restored,
+    /// switch_id 0, событий нет): ни журнала, ни уведомления, ни счёта.
+    #[test]
+    fn bridge_restart_with_a_restored_decision_is_quiet() {
+        let mut t = Tracker::default();
+        let now = Instant::now();
+        let at = |s: u64| now + Duration::from_secs(s);
+        t.observe(&health(route("vpn", 4)), &ids(), at(0));
+        t.bridge_restarted();
         let mut restored = route("vpn", 0);
         restored["restored"] = json!(true);
-        assert!(t.observe(&health(restored), now).is_empty());
+        assert!(t.observe(&health(restored.clone()), &ids(), at(5)).is_empty());
+        assert!(t.observe(&health(restored.clone()), &ids(), at(10)).is_empty());
+        // VPN ещё не поднялся к старту моста: сначала напрямую, потом фоновый
+        // круг моста восстановил решение - тоже без перехода.
+        t.bridge_restarted();
+        assert!(t.observe(&health(route("direct", 0)), &ids(), at(15)).is_empty());
+        assert!(t.observe(&health(restored), &ids(), at(20)).is_empty());
+        // Перезапуск, которого монитор не заметил: номер стал меньше - первый взгляд.
+        t.observe(&health(route("vpn", 6)), &ids(), at(25));
+        assert!(t.observe(&health(route("vpn", 1)), &ids(), at(30)).is_empty());
+        // Настоящий переход после перезапуска замечен.
+        let mut h = health(route("direct", 2));
+        h["vpn_route"]["events"] = json!([event(2, "direct", "probe")]);
+        assert_eq!(t.observe(&h, &ids(), at(35)), vec![to_direct(Some("probe"))]);
+    }
+
+    /// Короткое переподключение VPN (в пределах 30 с у моста): решение то же,
+    /// путь «vpn», switch_id тот же, туннеля нет - ничего не происходит.
+    #[test]
+    fn vpn_reconnect_within_grace_is_quiet() {
+        let mut t = Tracker::default();
+        let now = Instant::now();
+        let at = |s: u64| now + Duration::from_secs(s);
+        t.observe(&health(route("vpn", 2)), &ids(), at(0));
+        let mut gap = health(route("vpn", 2));
+        gap["vpn_route"]["tunnel"] = Value::Null;
+        gap["vpn_route"]["tunnel_index"] = Value::Null;
+        gap["vpn_route"]["tunnels"] = json!(0);
+        gap["vpn_route"]["usable"] = json!(false);
+        assert!(t.observe(&gap, &ids(), at(5)).is_empty());
+        assert!(t.observe(&gap, &ids(), at(10)).is_empty());
+        assert!(t.observe(&health(route("vpn", 2)), &ids(), at(15)).is_empty());
+    }
+
+    /// Компьютер проснулся (мост начинает с начала) - переход есть, но в журнал
+    /// он не идёт: прямой путь никто не проверял. Как и смена сети и выключение.
+    #[test]
+    fn resume_is_not_a_return_for_the_journal() {
+        let mut t = Tracker::default();
+        let now = Instant::now();
+        t.observe(&health(route("vpn", 2)), &ids(), now);
+        let mut h = health(route("direct", 3));
+        h["vpn_route"]["events"] = json!([event(1, "direct", "resume")]);
+        let notes = t.observe(&h, &ids(), now + Duration::from_secs(5));
+        assert_eq!(notes, vec![to_direct(Some("resume"))]);
+        assert!(!journal_worthy(&notes[0]));
+        h["upstreams"][0]["healthy"] = json!(false);
+        assert!(t.observe(&h, &ids(), now + Duration::from_secs(10)).is_empty(), "проснулся - это не «VPN выключили»");
+        for st in ["network", "off"] {
+            assert!(!journal_worthy(&to_direct(Some(st))), "{st}");
+        }
+        for st in [Some("probe"), Some("vpn_gone"), Some("silent"), None] {
+            assert!(journal_worthy(&to_direct(st)), "{st:?}");
+        }
+        assert!(journal_worthy(&to_vpn(Some("silent"))));
     }
 
     #[test]
     fn refusal_and_vpn_gone_are_noticed() {
         let mut t = Tracker::default();
         let now = Instant::now();
-        t.observe(&health(route("vpn", 1)), now);
+        let at = |s: u64| now + Duration::from_secs(s);
+        t.observe(&health(route("vpn", 1)), &ids(), at(0));
         let mut r = route("vpn", 1);
         r["via_refused"] = json!(true);
-        assert_eq!(t.observe(&health(r), now), vec![RouteNote::Refused { url: "http://5.6.7.8:8080".into() }]);
+        assert_eq!(t.observe(&health(r), &ids(), at(5)), vec![RouteNote::Refused { index: 0, url: URL.into() }]);
+        // Как отдаёт мост: VPN пропал больше 30 с назад - переход и событие vpn_gone
+        // в одном ответе, туннеля нет.
         let mut h = health(route("direct", 2));
-        h["vpn_route"]["events"] = json!([{ "age_sec": 1, "upstream": 0, "from": "vpn", "to": "direct", "stage": "vpn_gone" }]);
-        assert_eq!(t.observe(&h, now).len(), 1);
+        h["vpn_route"]["tunnel"] = Value::Null;
+        h["vpn_route"]["usable"] = json!(false);
+        h["vpn_route"]["events"] = json!([event(1, "direct", "vpn_gone")]);
+        assert_eq!(t.observe(&h, &ids(), at(10)), vec![to_direct(Some("vpn_gone"))]);
         h["upstreams"][0]["healthy"] = json!(false);
-        assert_eq!(
-            t.observe(&h, now + Duration::from_secs(30)),
-            vec![RouteNote::VpnGoneDown { url: "http://5.6.7.8:8080".into() }]
-        );
-        assert!(t.observe(&h, now + Duration::from_secs(40)).is_empty(), "один раз");
+        assert_eq!(t.observe(&h, &ids(), at(40)), vec![RouteNote::VpnGoneDown { index: 0, url: URL.into() }]);
+        assert!(t.observe(&h, &ids(), at(45)).is_empty(), "один раз");
     }
 
-    /// Одно уведомление на прокси за 10 минут, в том числе после перезапуска моста.
+    /// «VPN выключили» узнаём и по туннелю (его нет), и по событию vpn_gone,
+    /// пришедшему позже перехода. Старое событие из кольца - не повод.
+    #[test]
+    fn vpn_gone_from_the_tunnel_or_a_later_event_only() {
+        let now = Instant::now();
+        let at = |s: u64| now + Duration::from_secs(s);
+        // Туннеля, через который можно идти, нет; стадия неизвестна.
+        let mut t = Tracker::default();
+        t.observe(&health(route("vpn", 1)), &ids(), at(0));
+        let mut h = health(route("direct", 2));
+        h["vpn_route"]["usable"] = json!(false);
+        h["upstreams"][0]["healthy"] = json!(false);
+        assert_eq!(
+            t.observe(&h, &ids(), at(5)),
+            vec![to_direct(None), RouteNote::VpnGoneDown { index: 0, url: URL.into() }]
+        );
+        // Туннель есть, стадия ещё неизвестна; событие vpn_gone - следующим ответом.
+        let mut t = Tracker::default();
+        t.observe(&health(route("vpn", 1)), &ids(), at(0));
+        assert_eq!(t.observe(&health(route("direct", 2)), &ids(), at(5)), vec![to_direct(None)]);
+        let mut h = health(route("direct", 2));
+        h["vpn_route"]["events"] = json!([event(2, "direct", "vpn_gone")]);
+        assert!(t.observe(&h, &ids(), at(10)).is_empty());
+        h["upstreams"][0]["healthy"] = json!(false);
+        assert_eq!(t.observe(&h, &ids(), at(15)), vec![RouteNote::VpnGoneDown { index: 0, url: URL.into() }]);
+        // В кольце лежит vpn_gone от прошлого раза (давно): прокси вернулся
+        // напрямую по проверке, туннель на месте - не «VPN выключили».
+        let mut t = Tracker::default();
+        t.observe(&health(route("vpn", 3)), &ids(), at(0));
+        let mut h = health(route("direct", 4));
+        h["vpn_route"]["events"] = json!([event(900, "direct", "vpn_gone"), event(1, "direct", "probe")]);
+        assert_eq!(t.observe(&h, &ids(), at(5)), vec![to_direct(Some("probe"))]);
+        h["upstreams"][0]["healthy"] = json!(false);
+        assert!(t.observe(&h, &ids(), at(10)).is_empty());
+        let mut old = health(route("direct", 4));
+        old["vpn_route"]["events"] = json!([event(600, "direct", "vpn_gone")]);
+        old["upstreams"][0]["healthy"] = json!(false);
+        assert!(t.observe(&old, &ids(), at(15)).is_empty());
+    }
+
+    /// Два прокси на одном адресе с разными логинами: у моста это разные
+    /// прокси с разными путями. Ключ - номер и отпечаток, а не адрес из /healthz.
+    #[test]
+    fn same_address_with_another_login_is_another_proxy() {
+        let ids = vec![
+            crate::bridge_rules::proxy_ident("http://userA:p@gw.example:8000"),
+            crate::bridge_rules::proxy_ident("http://userB:p@gw.example:8000"),
+        ];
+        assert_ne!(ids[0], ids[1]);
+        let pair = |a: &str, b: &str, sa: u64, sb: u64| {
+            json!({
+                "vpn_route": { "enabled": true, "tunnel": "wg0", "tunnel_index": 20, "tunnels": 1, "usable": true, "events": [], "stats": {} },
+                "upstreams": [
+                    { "url": "http://gw.example:8000", "healthy": true, "route": route(a, sa) },
+                    { "url": "http://gw.example:8000", "healthy": true, "route": route(b, sb) },
+                ],
+            })
+        };
+        let mut t = Tracker::default();
+        let now = Instant::now();
+        assert!(t.observe(&pair("vpn", "direct", 1, 0), &ids, now).is_empty());
+        for s in 1..20 {
+            assert!(t.observe(&pair("vpn", "direct", 1, 0), &ids, now + Duration::from_secs(5 * s)).is_empty(), "тик {s}");
+        }
+        // Второй перешёл на VPN - замечен только он.
+        let notes = t.observe(&pair("vpn", "vpn", 1, 1), &ids, now + Duration::from_secs(200));
+        assert_eq!(notes, vec![RouteNote::ToVpn { index: 1, url: "http://gw.example:8000".into(), stage: None }]);
+        // Уведомление у каждого своё.
+        let then = now + Duration::from_secs(200);
+        assert!(t.toast_due(0, ids.first(), "http://gw.example:8000", then) == NOTIFY_ON_SWITCH);
+        assert!(t.toast_due(1, ids.get(1), "http://gw.example:8000", then) == NOTIFY_ON_SWITCH);
+    }
+
+    /// Одно уведомление на прокси за 10 минут, в том числе после перезапуска
+    /// моста, паузы под рабочим VPN и выключения-включения настройки.
     #[test]
     fn toast_is_deduplicated() {
         let mut t = Tracker::default();
         let now = Instant::now();
-        assert_eq!(t.toast_due("a", now), NOTIFY_ON_SWITCH);
-        assert!(!t.toast_due("a", now + Duration::from_secs(60)));
-        assert_eq!(t.toast_due("b", now), NOTIFY_ON_SWITCH);
-        assert_eq!(t.toast_due("a", now + NOTIFY_DEDUP), NOTIFY_ON_SWITCH);
+        let a = ids();
+        assert_eq!(t.toast_due(0, a.first(), URL, now), NOTIFY_ON_SWITCH);
+        assert!(!t.toast_due(0, a.first(), URL, now + Duration::from_secs(60)));
+        assert_eq!(t.toast_due(1, None, "http://9.9.9.9:80", now), NOTIFY_ON_SWITCH);
+        t.bridge_restarted();
+        assert!(!t.toast_due(0, a.first(), URL, now + Duration::from_secs(120)));
+        t.forget_paths();
+        assert!(!t.toast_due(0, a.first(), URL, now + Duration::from_secs(180)), "пауза не сбрасывает память");
+        assert_eq!(t.toast_due(0, a.first(), URL, now + NOTIFY_DEDUP), NOTIFY_ON_SWITCH);
     }
 
     /// Мост перезапустился: прежний путь и номера переходов не в счёт -
@@ -883,14 +1378,61 @@ mod tests {
     fn bridge_restart_is_a_fresh_look() {
         let mut t = Tracker::default();
         let now = Instant::now();
-        t.observe(&health(route("vpn", 4)), now);
+        let at = |s: u64| now + Duration::from_secs(s);
+        t.observe(&health(route("vpn", 4)), &ids(), at(0));
         t.bridge_restarted();
-        assert!(t.observe(&health(route("direct", 0)), now).is_empty(), "не «снова напрямую»");
-        assert_eq!(t.observe(&health(route("vpn", 1)), now).len(), 1, "новый переход замечен");
-        // Перезапуск, когда уже шли через VPN: новый переход с меньшим номером.
-        t.bridge_restarted();
-        t.observe(&health(route("direct", 0)), now);
-        assert_eq!(t.observe(&health(route("vpn", 1)), now).len(), 1);
+        assert!(t.observe(&health(route("direct", 0)), &ids(), at(5)).is_empty(), "не «снова напрямую»");
+        assert_eq!(t.observe(&health(route("vpn", 1)), &ids(), at(10)).len(), 1, "новый переход замечен");
+        // Пауза или выключение (мост не применяет) - тоже первый взгляд потом.
+        t.forget_paths();
+        assert!(t.observe(&health(route("direct", 2)), &ids(), at(15)).is_empty());
+    }
+
+    /// vu: путь через VPN отмечается снова после каждой принятой отметки -
+    /// и в тот же день, и через полночь, и после перезапуска программы.
+    #[test]
+    fn vpn_usage_is_marked_after_every_sent_ping() {
+        let mut m = UsageMark::default();
+        assert!(!m.due(false));
+        assert!(m.due(true));
+        m.done();
+        assert!(!m.due(true), "уже стоит - второй раз не пишем");
+        m.sent(); // отметка ушла, vpn_used снят - в тот же день
+        assert!(m.due(true), "мост всё ещё через VPN - отметить снова");
+        m.done();
+        // Перезапуск программы: память с нуля, запись одна.
+        let fresh = UsageMark::default();
+        assert!(fresh.due(true));
+    }
+
+    /// Перепроверка VPN одна за раз, но просьба во время идущей не теряется.
+    #[test]
+    fn vpn_recheck_is_never_lost() {
+        let mut r = Recheck::default();
+        assert!(r.request(), "начать сразу");
+        assert!(!r.request(), "уже идёт");
+        assert!(!r.request());
+        assert!(r.finished(), "просили ещё - снова");
+        assert!(!r.finished(), "больше не просили - конец");
+        assert!(r.request());
+        assert!(!r.finished());
+    }
+
+    /// Смену VPN монитор замечает по имени, номеру туннеля и их числу.
+    #[test]
+    fn tunnel_signature_sees_every_change() {
+        let h = health(route("direct", 0));
+        let base = TunnelSig::of(&h);
+        let changed = |f: &dyn Fn(&mut Value)| {
+            let mut x = h.clone();
+            f(&mut x);
+            TunnelSig::of(&x) != base
+        };
+        assert!(!changed(&|_| {}));
+        assert!(changed(&|x| x["vpn_route"]["tunnel"] = Value::Null), "пропал");
+        assert!(changed(&|x| x["vpn_route"]["tunnel"] = json!("utun5")), "другое имя");
+        assert!(changed(&|x| x["vpn_route"]["tunnel_index"] = json!(21)), "тот же utun, другой номер");
+        assert!(changed(&|x| x["vpn_route"]["tunnels"] = json!(2)), "второй VPN");
     }
 
     #[test]
@@ -919,6 +1461,20 @@ mod tests {
         assert!(both_failed(&r));
         r["direct"]["ok"] = json!(true);
         assert!(!both_failed(&r));
+        // Путь через VPN единственный (fake-ip, CGNAT, VPN режет прямой путь):
+        // его неудачи достаточно - прямой путь не пробуется вовсе.
+        for class in ["fake_ip", "cgnat", "vpn_blocks_direct"] {
+            let mut only = route("vpn", 1);
+            only["via_failed"] = json!(true);
+            only["direct_unknown"] = json!(class);
+            assert!(both_failed(&only), "{class}");
+            only["via_failed"] = json!(false);
+            assert!(!both_failed(&only), "{class}: через VPN работает");
+        }
+        // Второго пути нет вовсе (IPv6, свой адрес, имя не нашлось) - мост через VPN не ходит.
+        let mut v6 = route("direct", 0);
+        v6["direct_unknown"] = json!("ipv6");
+        assert!(!both_failed(&v6));
     }
 
     #[test]
@@ -933,7 +1489,8 @@ mod tests {
         assert!(wizard_offer(&st, true).is_none(), "уже включён");
     }
 
-    /// Отчёт: коды и счётчики, без адресов VPN и интерфейсов.
+    /// Отчёт: коды и счётчики; прокси - по номеру и подписи, без адресов
+    /// прокси, VPN и интерфейсов.
     #[test]
     fn report_has_codes_without_addresses() {
         let mut h = health(route("vpn", 2));
@@ -942,17 +1499,30 @@ mod tests {
         h["vpn_route"]["stats"] = json!({ "switches": 2, "to_vpn": 1, "to_direct": 1, "via_failed": 0, "tunnel_ok": 9, "tunnel_fail": 0 });
         h["vpn_route"]["events"] = json!([{ "age_sec": 60, "upstream": 0, "from": "direct", "to": "vpn", "stage": "silent" }]);
         h["vpn_bypass"] = json!({ "tunnel": "Офис Иванова", "via": "Wi-Fi", "ok": false });
-        let r = report_block(&conf(Some(true)), Some(&h), &vpn("Рабочий"), true, |_, u| u.to_string());
+        let mut s = conf(Some(true));
+        let r = report_block(&s, Some(&h), &vpn("Рабочий"), true);
         if !supported() {
             assert!(r.contains("На этой системе нет"));
             return;
         }
         assert!(r.contains("Настройка: включён"), "{r}");
         assert!(r.contains("VPN на весь трафик: да (<vpn>)"), "{r}");
-        assert!(r.contains("путь через VPN, переходов 2"), "{r}");
-        assert!(r.contains("60 с назад: #0 напрямую -> VPN (silent)"), "{r}");
+        assert!(r.contains("  прокси №1: путь через VPN, переходов 2"), "{r}");
+        assert!(r.contains("60 с назад: прокси №1 напрямую -> VPN (silent)"), "{r}");
         assert!(r.contains("Переходов: 2 (на VPN 1, обратно 1)"), "{r}");
         assert!(r.contains("Обход VPN 1.0: удаётся: нет"), "{r}");
         assert!(!r.contains("Иванова") && !r.contains("wg0"), "{r}");
+        assert!(!r.contains("5.6.7.8") && !r.contains("8080"), "адреса прокси нет: {r}");
+        // Подпись человека - только в отчёте для себя и только если она не адрес.
+        let url = "http://u:p@5.6.7.8:8080".to_string();
+        s.proxy_labels.insert(url.clone(), "Финляндия".into());
+        assert!(report_block(&s, Some(&h), &vpn("Happ"), false).contains("  прокси №1 «Финляндия»: путь"));
+        assert!(!report_block(&s, Some(&h), &vpn("Happ"), true).contains("Финляндия"), "для сервера - без подписей");
+        for addr in ["5.6.7.8", "5.6.7.8:8080", "http://5.6.7.8:8080", "[2001:db8::1]", "gw.example:3128"] {
+            s.proxy_labels.insert(url.clone(), addr.into());
+            let r = report_block(&s, Some(&h), &vpn("Happ"), false);
+            assert!(r.contains("  прокси №1: путь"), "{addr}: {r}");
+            assert!(!r.contains(addr), "{addr}: {r}");
+        }
     }
 }

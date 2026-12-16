@@ -27,6 +27,16 @@ export interface RouteSnap {
   /** Мост с запасным путём уже отвечал, пока программа запущена: если он на
       миг не ответит (занят, перезапускается), раздел в «Настройках» не пропадёт. */
   seen: boolean;
+  /** Нажали «Убрал» (правило Happ): мост забывает прошлые неудачи через VPN.
+      Пока он не попробовал заново, «тоже не отвечает» и догадку про Happ не
+      показываем. at - когда нажали; fails - счётчик неудач через туннель,
+      каким его увидели после нажатия (null - ещё не видели). */
+  happHold: HappHold | null;
+}
+
+export interface HappHold {
+  at: number;
+  fails: number | null;
 }
 
 const GET_MS = 12_000;
@@ -34,6 +44,9 @@ const SET_MS = 15_000;
 const RETRY_MS = 5000;
 const RETRIES = 2;
 const OFFER_KEY = "clod.vpn-offer-off";
+/** «Убрал» помним для всех окон (трей тоже) не дольше этого. */
+export const HAPP_HOLD_MS = 2 * 60_000;
+const HOLD_KEY = "clod.vpn-happ-hold";
 
 const within = <T,>(p: Promise<T>, ms: number) =>
   new Promise<T>((ok, fail) => {
@@ -52,7 +65,16 @@ function storedOffer(): string | null {
   }
 }
 
-let snap: RouteSnap = { fb: null, state: "loading", error: null, offerOff: storedOffer(), seen: false };
+function storedHold(): HappHold | null {
+  try {
+    const v = JSON.parse(localStorage.getItem(HOLD_KEY) ?? "null") as HappHold | null;
+    return v && typeof v.at === "number" && Date.now() - v.at < HAPP_HOLD_MS ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+let snap: RouteSnap = { fb: null, state: "loading", error: null, offerOff: storedOffer(), seen: false, happHold: storedHold() };
 /** Последнее, что подтвердила программа: сюда возвращаемся, если сохранить не вышло. */
 let real: VpnFallback | null = null;
 let seq = 0;
@@ -148,7 +170,36 @@ export const clearRouteError = () => void (snap.error !== null && publish({ erro
 export async function happForget(): Promise<void> {
   const r = await within(vpnFallbackHappForget(), SET_MS);
   gen++;
+  setHappHold({ at: Date.now(), fails: null });
   if (isFallback(r)) confirm(r);
+}
+
+/** «Убрал» помним во всех окнах: другое окно слышит это через storage. */
+function setHappHold(h: HappHold | null) {
+  if (JSON.stringify(h) === JSON.stringify(snap.happHold)) return;
+  publish({ happHold: h });
+  try {
+    if (h) localStorage.setItem(HOLD_KEY, JSON.stringify(h));
+    else localStorage.removeItem(HOLD_KEY);
+  } catch {
+    /* только это окно */
+  }
+}
+
+/** После «Убрал» мост попробовал заново (через VPN не вышло снова или
+    вышло) или прошло HAPP_HOLD_MS: показываем как есть. */
+export const releaseHappHold = () => setHappHold(null);
+
+/** Первый взгляд на счётчик неудач через туннель после «Убрал». */
+export function happHoldSeen(fails: number) {
+  const h = snap.happHold;
+  if (h && h.fails === null) setHappHold({ ...h, fails });
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (e) => {
+    if (e.key === HOLD_KEY && JSON.stringify(storedHold()) !== JSON.stringify(snap.happHold)) publish({ happHold: storedHold() });
+  });
 }
 
 /** Подсказку скрыли (хост) или прокси заработал (null): после нового обрыва покажем снова. */

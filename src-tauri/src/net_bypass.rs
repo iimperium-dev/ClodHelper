@@ -65,6 +65,20 @@ pub fn route() -> Option<Bypass> {
     route_live()
 }
 
+/// То же, но без кэша: таблицу маршрутов смотрим сейчас (VPN только что
+/// сменился - одобрить мосту туннель надо по свежему взгляду). Блокирующий.
+pub fn route_fresh() -> Option<Bypass> {
+    #[cfg(test)]
+    {
+        route()
+    }
+    #[cfg(not(test))]
+    {
+        with(|m| m.checked = None);
+        route_live()
+    }
+}
+
 #[cfg_attr(test, allow(dead_code))]
 fn route_live() -> Option<Bypass> {
     if let Some(r) = with(|m| m.checked.is_some_and(|t| t.elapsed() < ROUTE_TTL).then(|| m.route.clone())) {
@@ -122,12 +136,16 @@ const PATHS_TTL: Duration = Duration::from_secs(3);
 struct BridgePath {
     host: String,
     port: u16,
+    /// Отпечаток прокси с тем же номером в настройках (bridge_rules::proxy_ident):
+    /// у одного адреса с разными логинами пути бывают разные.
+    ident: Option<String>,
     /// Адреса, если прокси задан именем (только у тех, что через VPN).
     ips: Vec<IpAddr>,
     via_vpn: bool,
 }
 
-/// None - запасной путь выключен или мост его не умеет.
+/// None - запасной путь выключен, мост его не умеет или VPN для него не
+/// годится (нет туннеля, который одобрила программа): мост идёт как в 1.0.
 type Paths = Option<Vec<BridgePath>>;
 static PATHS: Mutex<Option<(Instant, Paths)>> = Mutex::new(None);
 
@@ -136,16 +154,20 @@ pub fn forget_bridge_paths() {
     *PATHS.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-/// Пути из /healthz моста. Мост держит запасной путь выключенным (или он
-/// старый) - None.
-fn parse_paths(health: &serde_json::Value) -> Paths {
-    if health["vpn_route"]["enabled"] != true {
+/// Пути из /healthz моста. `idents` - отпечатки прокси из настроек по
+/// номерам моста. Мост держит запасной путь выключенным (или он старый),
+/// или одобренного туннеля нет (`usable`), - None: соединения у моста идут
+/// как в 1.0, решение «через VPN» он сейчас не применяет.
+fn parse_paths(health: &serde_json::Value, idents: &[String]) -> Paths {
+    let info = &health["vpn_route"];
+    if info["enabled"] != true || info["usable"] != true {
         return None;
     }
     let ups = health["upstreams"].as_array()?;
     Some(
         ups.iter()
-            .filter_map(|u| {
+            .enumerate()
+            .filter_map(|(i, u)| {
                 // Мост отдаёт адрес без логина: «http://host:port».
                 let rest = u["url"].as_str()?.split_once("://")?.1;
                 let rest = rest.rsplit_once('@').map_or(rest, |(_, h)| h).trim_end_matches('/');
@@ -153,6 +175,7 @@ fn parse_paths(health: &serde_json::Value) -> Paths {
                 Some(BridgePath {
                     host: host.trim_matches(['[', ']']).to_lowercase(),
                     port: port.parse().ok()?,
+                    ident: idents.get(i).cloned(),
                     ips: Vec::new(),
                     via_vpn: u["route"]["path"] == "vpn",
                 })
@@ -181,9 +204,13 @@ fn bridge_paths() -> Paths {
     if let Some(p) = cached() {
         return p;
     }
+    let idents: Vec<String> = crate::settings::bridge_upstreams(&crate::settings::load())
+        .iter()
+        .map(|u| crate::bridge_rules::proxy_ident(u))
+        .collect();
     let mut paths = crate::monitor::fetch_healthz_port(crate::shim::LISTEN_PORT, Duration::from_millis(300))
         .as_ref()
-        .and_then(parse_paths);
+        .and_then(|h| parse_paths(h, &idents));
     // Прокси именем: пинг знает только адрес. Нужно лишь для тех, что через VPN.
     for p in paths.iter_mut().flatten().filter(|p| p.via_vpn && p.host.parse::<IpAddr>().is_err()) {
         use std::net::ToSocketAddrs;
@@ -204,13 +231,20 @@ enum Choice {
     Vpn,
 }
 
-fn choose(paths: &Paths, host: &str, port: Option<u16>) -> Choice {
+/// Путь к прокси `host:port`. `ident` - отпечаток прокси (bridge_rules::proxy_ident):
+/// у моста бывают два прокси на одном адресе с разными логинами и разными
+/// путями, тогда решает тот, что с тем же отпечатком (тот же номер в списке).
+/// Отпечаток не дан или такого прокси у моста нет - как у любого на этом адресе.
+fn choose(paths: &Paths, host: &str, port: Option<u16>, ident: Option<&str>) -> Choice {
     let Some(list) = paths else { return Choice::Own };
     let host = host.trim_matches(['[', ']']).to_lowercase();
     let ip = host.parse::<IpAddr>().ok();
-    let via = list.iter().any(|p| {
-        p.via_vpn && port.is_none_or(|n| n == p.port) && (p.host == host || ip.is_some_and(|ip| p.ips.contains(&ip)))
-    });
+    let same: Vec<&BridgePath> = list
+        .iter()
+        .filter(|p| port.is_none_or(|n| n == p.port) && (p.host == host || ip.is_some_and(|ip| p.ips.contains(&ip))))
+        .collect();
+    let mine: Vec<&&BridgePath> = same.iter().filter(|p| ident.is_some() && p.ident.as_deref() == ident).collect();
+    let via = if mine.is_empty() { same.iter().any(|p| p.via_vpn) } else { mine.iter().any(|p| p.via_vpn) };
     if via {
         Choice::Vpn
     } else {
@@ -219,11 +253,11 @@ fn choose(paths: &Paths, host: &str, port: Option<u16>) -> Choice {
 }
 
 /// Идти ли к этому прокси мимо VPN: с запасным путём - как мост, иначе как в 1.0.
-fn bypass_for(ip: IpAddr, host: &str, port: Option<u16>) -> Option<Bypass> {
+fn bypass_for(ip: IpAddr, host: &str, port: Option<u16>, ident: Option<&str>) -> Option<Bypass> {
     if !is_public(ip) {
         return None;
     }
-    match choose(&bridge_paths(), host, port) {
+    match choose(&bridge_paths(), host, port, ident) {
         Choice::Vpn => None,
         Choice::Direct => direct_capable(ip).then(route).flatten(),
         Choice::Own => usable_for(ip),
@@ -241,8 +275,9 @@ pub struct PathPlan {
     pub via_vpn: bool,
 }
 
-/// План для прокси `host` (`port` - если известен). Блокирующий.
-pub fn plan_now(host: &str, port: Option<u16>) -> PathPlan {
+/// План для прокси `host` (`port` - если известен, `ident` - отпечаток
+/// прокси, если проверяем прокси из списка). Блокирующий.
+pub fn plan_now(host: &str, port: Option<u16>, ident: Option<&str>) -> PathPlan {
     let ip = match host.trim_matches(['[', ']']).parse::<IpAddr>() {
         Ok(ip) => ip,
         // Имя: локальным не бывает, проверяем только туннель.
@@ -252,7 +287,7 @@ pub fn plan_now(host: &str, port: Option<u16>) -> PathPlan {
     if !is_public(ip) {
         return PathPlan::default();
     }
-    match choose(&bridge_paths(), host, port) {
+    match choose(&bridge_paths(), host, port, ident) {
         Choice::Own => PathPlan { bypass: usable_for(ip), decides: false, via_vpn: false },
         Choice::Vpn => PathPlan { bypass: None, decides: true, via_vpn: true },
         Choice::Direct => PathPlan { bypass: direct_capable(ip).then(route).flatten(), decides: true, via_vpn: false },
@@ -260,9 +295,9 @@ pub fn plan_now(host: &str, port: Option<u16>) -> PathPlan {
 }
 
 /// То же из async-кода: блокирующее - в spawn_blocking.
-pub async fn plan(host: &str, port: Option<u16>) -> PathPlan {
+pub async fn plan(host: &str, port: Option<u16>, ident: Option<String>) -> PathPlan {
     let host = host.to_string();
-    tokio::task::spawn_blocking(move || plan_now(&host, port)).await.unwrap_or_default()
+    tokio::task::spawn_blocking(move || plan_now(&host, port, ident.as_deref())).await.unwrap_or_default()
 }
 
 /// Сколько ещё секунд проверки идут обычным путём (мимо VPN не пустил,
@@ -279,7 +314,13 @@ pub fn note_blocked() {
 /// TCP-коннект с таймаутом: мимо VPN, если он есть, иначе (или если мимо
 /// не пускают) - обычным путём.
 pub fn connect_timeout(addr: &SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
-    if let Some(r) = bypass_for(addr.ip(), &addr.ip().to_string(), Some(addr.port())) {
+    connect_timeout_for(addr, None, timeout)
+}
+
+/// То же для прокси из списка: `ident` - его отпечаток (bridge_rules::proxy_ident),
+/// чтобы путь взять у того самого прокси моста.
+pub fn connect_timeout_for(addr: &SocketAddr, ident: Option<&str>, timeout: Duration) -> io::Result<TcpStream> {
+    if let Some(r) = bypass_for(addr.ip(), &addr.ip().to_string(), Some(addr.port()), ident) {
         if let Ok(s) = bound_connect(addr, r.index, timeout.min(BYPASS_TRY)) {
             return Ok(s);
         }
@@ -390,23 +431,56 @@ mod tests {
     #[test]
     fn follows_the_path_the_bridge_chose() {
         let h = serde_json::json!({
-            "vpn_route": { "enabled": true, "tunnel": "wg0" },
+            "vpn_route": { "enabled": true, "tunnel": "wg0", "usable": true },
             "upstreams": [
                 { "url": "http://5.6.7.8:8080", "route": { "path": "vpn" } },
                 { "url": "https://proxy.test:443", "route": { "path": "vpn" } },
                 { "url": "http://5.6.7.9:8080", "route": { "path": "direct" } },
             ],
         });
-        let mut p = parse_paths(&h);
+        let mut p = parse_paths(&h, &[]);
         p.as_mut().unwrap()[1].ips = vec!["9.9.9.9".parse().unwrap()];
-        assert_eq!(choose(&p, "5.6.7.8", Some(8080)), Choice::Vpn);
-        assert_eq!(choose(&p, "5.6.7.8", Some(9000)), Choice::Direct, "другой прокси на том же сервере");
-        assert_eq!(choose(&p, "Proxy.Test", Some(443)), Choice::Vpn);
-        assert_eq!(choose(&p, "9.9.9.9", Some(443)), Choice::Vpn, "пинг знает только адрес");
-        assert_eq!(choose(&p, "5.6.7.9", Some(8080)), Choice::Direct);
+        assert_eq!(choose(&p, "5.6.7.8", Some(8080), None), Choice::Vpn);
+        assert_eq!(choose(&p, "5.6.7.8", Some(9000), None), Choice::Direct, "другой прокси на том же сервере");
+        assert_eq!(choose(&p, "Proxy.Test", Some(443), None), Choice::Vpn);
+        assert_eq!(choose(&p, "9.9.9.9", Some(443), None), Choice::Vpn, "пинг знает только адрес");
+        assert_eq!(choose(&p, "5.6.7.9", Some(8080), None), Choice::Direct);
         // Выключено или мост старый - как в 1.0.
         for off in [serde_json::json!({}), serde_json::json!({ "vpn_route": { "enabled": false } }), serde_json::json!({ "vpn_route": null })] {
-            assert_eq!(choose(&parse_paths(&off), "5.6.7.8", Some(8080)), Choice::Own);
+            assert_eq!(choose(&parse_paths(&off, &[]), "5.6.7.8", Some(8080), None), Choice::Own);
+        }
+        // Туннель не одобрен (рабочий VPN, программа ещё не одобрила) или его
+        // нет: мост идёт как в 1.0, решение «через VPN» сейчас не в деле.
+        for usable in [serde_json::json!(false), serde_json::Value::Null] {
+            let mut h = h.clone();
+            h["vpn_route"]["usable"] = usable;
+            assert_eq!(choose(&parse_paths(&h, &[]), "5.6.7.8", Some(8080), None), Choice::Own);
+        }
+    }
+
+    /// Один адрес и порт с разными логинами - разные прокси моста, пути у
+    /// них свои: проверка идёт путём того прокси, чей отпечаток.
+    #[test]
+    fn same_address_with_another_login_has_its_own_path() {
+        let a = "http://userA:p@gw.example:8000";
+        let b = "http://userB:p@gw.example:8000";
+        let idents = [crate::bridge_rules::proxy_ident(a), crate::bridge_rules::proxy_ident(b)];
+        for (first, second) in [("vpn", "direct"), ("direct", "vpn")] {
+            let h = serde_json::json!({
+                "vpn_route": { "enabled": true, "tunnel": "wg0", "usable": true },
+                "upstreams": [
+                    { "url": "http://gw.example:8000", "route": { "path": first } },
+                    { "url": "http://gw.example:8000", "route": { "path": second } },
+                ],
+            });
+            let p = parse_paths(&h, &idents);
+            let want = |path: &str| if path == "vpn" { Choice::Vpn } else { Choice::Direct };
+            assert_eq!(choose(&p, "gw.example", Some(8000), Some(&idents[0])), want(first), "№1 {first}");
+            assert_eq!(choose(&p, "gw.example", Some(8000), Some(&idents[1])), want(second), "№2 {second}");
+            // Отпечаток не дан или прокси не из списка - как раньше: хоть один через VPN.
+            assert_eq!(choose(&p, "gw.example", Some(8000), None), Choice::Vpn);
+            let other = crate::bridge_rules::proxy_ident("http://userC:p@gw.example:8000");
+            assert_eq!(choose(&p, "gw.example", Some(8000), Some(&other)), Choice::Vpn);
         }
     }
 
@@ -428,17 +502,17 @@ mod tests {
     fn plan_follows_the_bridge_and_fake_tunnel() {
         crate::vpn_fallback::test_set_enabled(false);
         test_set_route(Some(fake_tunnel()));
-        let p = plan_now("5.6.7.8", Some(8080));
+        let p = plan_now("5.6.7.8", Some(8080), None);
         assert!(p.bypass.is_some() && !p.decides, "выключено - как 1.0: мимо VPN");
         let paths: Paths = Some(vec![
-            BridgePath { host: "5.6.7.8".into(), port: 8080, ips: vec![], via_vpn: true },
-            BridgePath { host: "198.18.0.9".into(), port: 1080, ips: vec![], via_vpn: false },
+            BridgePath { host: "5.6.7.8".into(), port: 8080, ident: None, ips: vec![], via_vpn: true },
+            BridgePath { host: "198.18.0.9".into(), port: 1080, ident: None, ips: vec![], via_vpn: false },
         ]);
-        assert_eq!(choose(&paths, "5.6.7.8", Some(8080)), Choice::Vpn);
-        assert_eq!(choose(&paths, "198.18.0.9", Some(1080)), Choice::Direct);
+        assert_eq!(choose(&paths, "5.6.7.8", Some(8080), None), Choice::Vpn);
+        assert_eq!(choose(&paths, "198.18.0.9", Some(1080), None), Choice::Direct);
         assert!(!direct_capable("198.18.0.9".parse().unwrap()));
         test_set_route(None);
-        assert!(plan_now("5.6.7.8", Some(8080)).bypass.is_none(), "туннеля нет");
+        assert!(plan_now("5.6.7.8", Some(8080), None).bypass.is_none(), "туннеля нет");
     }
 
     /// Подменные адреса DNS внутри VPN и общий адрес провайдера - не прямой путь.
@@ -461,7 +535,7 @@ mod tests {
         forget_bridge_paths();
         assert_eq!(bridge_paths(), None);
         assert!(PATHS.lock().unwrap().is_none(), "ответ моста не запрашивался");
-        let p = plan_now("127.0.0.1", Some(8080));
+        let p = plan_now("127.0.0.1", Some(8080), None);
         assert!(!p.decides && !p.via_vpn && p.bypass.is_none());
     }
 

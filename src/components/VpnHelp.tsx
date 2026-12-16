@@ -211,6 +211,10 @@ function HostList({ hosts }: { hosts: string[] }) {
   Happ настраивается ссылкой: правило маршрутизации «к прокси - напрямую».
   Знаем, что VPN - Happ (по адаптеру или процессу), - сразу кнопка. Не знаем -
   сначала спросим: в другом VPN ссылка ничего не сделает.
+
+  Кнопки «Добавил» здесь в 1.1.0 нет: хосты не запоминаются. vpnHappAdded
+  (команда vpn_happ_added) оставлена на потом - только она ведёт к точному
+  состоянию excluded_in_happ; до тех пор окно знает лишь догадку happ_rule_maybe.
 */
 function HappBlock({ sure, hosts }: { sure: boolean; hosts: string[] }) {
   const [asked, setAsked] = useState(false);

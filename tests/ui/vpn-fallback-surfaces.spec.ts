@@ -99,7 +99,7 @@ test("проверка: в интернете пусто - без «сервер
   await expect(dialog(page).getByText(/сервер не работает/)).toHaveCount(0);
 });
 
-test("проверка: прокси в исключениях Happ - «Как убрать» открывает окно", async ({ page }) => {
+test("проверка: прокси в исключениях Happ, точное состояние (только после vpn_happ_added) - «Как убрать» открывает окно", async ({ page }) => {
   const errors = await checks(page, "fb=happex");
   await expect(step(page, "vpn")).toHaveAttribute("data-state", "bad");
   await expect(step(page, "vpn")).toContainText("В Happ прокси в исключениях");
@@ -261,7 +261,7 @@ test("«Обзор»: запасной путь включён, прокси н�
 });
 
 for (const fb of ["failed", "offline", "happex"]) {
-  test(`«Обзор»: запасной путь не помог (${fb}) - строки «исключения не нужны» нет, и совета 1.1.0 тоже`, async ({ page }) => {
+  test(`«Обзор»: запасной путь не помог (${fb === "happex" ? "happex, точное состояние после vpn_happ_added" : fb}) - строки «исключения не нужны» нет, и совета 1.1.0 тоже`, async ({ page }) => {
     const errors = collectErrors(page);
     await page.goto(`/mock.html?still&fb=${fb}`);
     await expect(page.getByTestId("proxy-issue").first()).toBeVisible({ timeout: 20_000 });

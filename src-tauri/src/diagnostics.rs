@@ -416,7 +416,7 @@ fn build(redact: bool) -> String {
 
     let vpn_now = crate::vpn::status();
     vpn_section(&mut r, &vpn_now, bypass.as_ref(), redact);
-    r.push_str(&crate::vpn_fallback::report_block(&s, general.as_ref(), &vpn_now, redact, |_, u| host_port(u)));
+    r.push_str(&crate::vpn_fallback::report_block(&s, general.as_ref(), &vpn_now, redact));
     if crate::vpn_fallback::supported() {
         let _ = writeln!(
             r,

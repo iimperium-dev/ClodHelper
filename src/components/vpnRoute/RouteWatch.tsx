@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { useStatus } from "../../lib/status";
 import { loadRoute, routeChanged, setOfferOff, useRouteSnap } from "../../lib/vpnRoute";
 import { ROUTE_TEXT, routeLabelAt } from "../../lib/vpnRouteUi";
-import { useRouteWorld } from "../../lib/useVpnRoute";
+import { useHappHold, useRouteWorld } from "../../lib/useVpnRoute";
 import type { VpnFallback } from "../../lib/types";
 
 /*
@@ -14,6 +14,9 @@ import type { VpnFallback } from "../../lib/types";
 */
 
 const SETTLE_MS = 400;
+/** Пока у прокси «Пробую…» или «тоже не отвечает»: так часто перечитываем
+    настройку (есть ли интернет, догадка про Happ), пока окно на экране. */
+const STUCK_RELOAD_MS = 30_000;
 /** Сколько после запуска первая подпись у прокси Claude считается исходной, а не переменой. */
 const FIRST_LABEL_MS = 15_000;
 
@@ -49,6 +52,21 @@ export function RouteWatch() {
     const un = listen<VpnFallback>("vpn-fallback", (e) => routeChanged(e.payload));
     return () => void un.then((f) => f()).catch(() => {});
   }, []);
+
+  useHappHold();
+
+  // У какого-то прокси запасной путь «пробует» или не помог: путь моста не
+  // меняется, а интернет и правило Happ - могут. Перечитываем раз в 30 с,
+  // пока окно видно; подпись ушла - перестаём.
+  const stuck = route.ups.some((_, i) => {
+    const k = routeLabelAt(w, i)?.kind;
+    return k === "trying" || k === "failed" || k === "refused" || k === "happ";
+  });
+  useEffect(() => {
+    if (!stuck) return;
+    const t = window.setInterval(() => !document.hidden && void loadRoute(), STUCK_RELOAD_MS);
+    return () => window.clearInterval(t);
+  }, [stuck]);
 
   // Мост сменил путь к прокси: проверка, которая уже идёт, начата по старому
   // пути - ждём её и проверяем заново.

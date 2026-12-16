@@ -230,7 +230,10 @@ function TunHelp({
 
 /*
   Прокси в правиле Happ «напрямую»: пока правило там, через Happ к прокси не
-  дойти. «Убрал» - программа забывает правило, мост снова пробует через Happ.
+  дойти. «Убрал» - программа забывает правило и прошлые неудачи через VPN
+  (vpn_reset в правилах моста), мост снова пробует через Happ. Подписи
+  «тоже не отвечает» и «Возможно, в Happ…» до новой неудачи не показываются
+  (vpnRoute.ts, happHold).
 */
 function HappHelp({ open, onClose }: { open: boolean; onClose: () => void }) {
   const okRef = useRef<HTMLButtonElement>(null);
@@ -248,7 +251,8 @@ function HappHelp({ open, onClose }: { open: boolean; onClose: () => void }) {
     try {
       await happForget();
       onClose();
-      // «Как убрать», откуда открыли окно, пропадёт вместе с подписью.
+      // «Как убрать», откуда открыли окно, пропадёт вместе с подписью: до
+      // новой неудачи через VPN её нет (happHold).
       keepFocus();
       void refresh().catch(() => {});
     } catch {

@@ -805,7 +805,8 @@ async fn ping_if_due() {
             })
             .await;
             match res {
-                Ok(Ok(_)) => {}
+                // vpn_used снят: путь через VPN, если держится, монитор отметит снова.
+                Ok(Ok(_)) => crate::vpn_fallback::usage_sent(),
                 Ok(Err(e)) => tracing::warn!("статистика: пинг за {day} принят, но запись не удалась: {e}"),
                 Err(e) => tracing::warn!("статистика: запись отметки пинга оборвалась: {e}"),
             }
@@ -2043,6 +2044,14 @@ mod tests {
         let mut t = s.telemetry.clone();
         commit_ping_planned(&mut t, &p, &now, &None, &None);
         assert_eq!((t.vpn_switches, t.vpn_used), (0, false));
+        // Мост всё ещё через VPN: монитор отмечает снова (vpn_fallback::UsageMark),
+        // и следующая отметка - хоть в тот же день, хоть после полуночи по UTC
+        // или перезапуска программы - уходит с vu.
+        t.vpn_used = true;
+        let s2 = settings::Settings { vpn_fallback: Some(true), telemetry: t, ..Default::default() };
+        for day in [now.clone(), at(2026, 11, 21)] {
+            assert!(ping_cfg(&s2, SysFlags::default(), &day).vu);
+        }
         assert!(!ping_cfg(&settings::Settings::default(), SysFlags::default(), &now).vf, "по умолчанию выключен");
     }
 
