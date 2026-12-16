@@ -3970,6 +3970,12 @@ mod procmap_tests {
 
 #[cfg(test)]
 mod tests {
+    /// Запасной путь к прокси через VPN: тесты на поддельных прокси. На
+    /// Linux запасного пути нет (vpn_route::supported).
+    #[cfg(any(windows, target_os = "macos"))]
+    mod vpn_path {
+        include!("vpn_path_tests.rs");
+    }
 
     #[test]
     fn service_ips_go_upstream() {
