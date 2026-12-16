@@ -826,7 +826,7 @@ export interface ClaudeUpdateInfo {
   latest: string;
   available: boolean;
 }
-export type ClaudeUpdateStage = "download" | "verify" | "close" | "install" | "launch";
+export type ClaudeUpdateStage = "download" | "verify" | "close" | "install" | "launch" | "wait";
 export interface ClaudeUpdateProgress {
   stage: ClaudeUpdateStage;
   done: number;
@@ -837,10 +837,36 @@ export interface ClaudeUpdateResult {
   relaunched: boolean;
   launch_error: string | null;
 }
+/** Что делается в Claude Desktop (по процессам и сети, чаты не читаются). */
+export interface ClaudeActivity {
+  running: boolean;
+  sessions: number;
+  working: number;
+  chat: boolean;
+  busy: boolean;
+  window_s: number;
+}
+export interface ClaudeUpdatePrepared {
+  version: string;
+  activity: ClaudeActivity;
+  /** install - Claude закрыт; countdown - тихо; ask - идёт работа. */
+  next: "install" | "countdown" | "ask";
+}
+export type ClaudeUpdateMode = "closed" | "if_quiet" | "now";
 export async function claudeUpdateCheck(): Promise<ClaudeUpdateInfo> {
   return invoke<ClaudeUpdateInfo>("claude_update_check");
 }
-/** Скачать, проверить подпись и поставить. Ход - событие claude-update:progress. */
-export async function claudeUpdateInstall(): Promise<ClaudeUpdateResult> {
-  return invoke<ClaudeUpdateResult>("claude_update_install");
+/** Скачать и проверить подпись; Claude не трогает. Ход - событие claude-update:progress. */
+export async function claudeUpdatePrepare(): Promise<ClaudeUpdatePrepared> {
+  return invoke<ClaudeUpdatePrepared>("claude_update_prepare");
+}
+export async function claudeUpdateApply(mode: ClaudeUpdateMode): Promise<ClaudeUpdateResult> {
+  return invoke<ClaudeUpdateResult>("claude_update_apply", { mode });
+}
+/** Поставить, когда в Claude 2 минуты тихо или его закроют. */
+export async function claudeUpdateWait(): Promise<ClaudeUpdateResult> {
+  return invoke<ClaudeUpdateResult>("claude_update_wait");
+}
+export async function claudeUpdateCancelWait(): Promise<void> {
+  return invoke<void>("claude_update_cancel_wait");
 }

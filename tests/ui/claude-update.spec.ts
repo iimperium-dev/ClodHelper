@@ -3,9 +3,13 @@ import { expect, test, type Page } from "@playwright/test";
 /*
   «Обновить Claude» в окне Claude Desktop (только macOS): встроенный обновлятор
   Claude на Маке идёт мимо прокси, и защита от утечек его сбрасывает. Clod
-  Helper качает новую версию через мост и ставит сам. ?claudeupdated - уже
-  последняя, ?claudeupdatefail - проверка подписи не прошла.
+  Helper качает новую версию через мост и ставит сам, но не закрывает Claude
+  посреди работы: пока идёт загрузка, смотрит на сессии и чат.
+  Мок: по умолчанию Claude открыт и тихо, ?claudebusy - идёт работа,
+  ?claudeclosed - закрыт, ?claudebecamebusy - работа началась к концу отсчёта.
 */
+
+type W = Window & { __claudeApplied?: string[]; __claudeWaitHold?: boolean };
 
 async function openClaude(page: Page, query: string) {
   const errors: string[] = [];
@@ -21,31 +25,101 @@ async function openClaude(page: Page, query: string) {
   return { errors, section: page.getByRole("dialog").getByTestId("claude-update") };
 }
 
-test("mac: есть новая версия - «Обновить» качает, ставит и открывает Claude", async ({ page }) => {
+const applied = (page: Page) => page.evaluate(() => (window as unknown as W).__claudeApplied ?? []);
+
+test("тихо: отсчёт 10 секунд, потом закрыть, поставить и открыть", async ({ page }) => {
   const { errors, section } = await openClaude(page, "");
   await expect(section.getByText("Есть версия 19.28495.1, у вас 4.16336.0")).toBeVisible();
   await section.getByRole("button", { name: "Обновить" }).click();
-  await expect(section.getByText(/Скачиваю: \d+ МБ из 427 МБ|Проверяю подпись Anthropic|Ставлю новую версию/).first()).toBeVisible();
-  await expect(section.getByText("Claude обновлён до 19.28495.1 и открыт через прокси")).toBeVisible();
-  await expect(section.getByRole("button", { name: "Обновить" })).toBeDisabled();
-  expect(await page.evaluate(() => (window as unknown as { __claudeUpdates?: number }).__claudeUpdates)).toBe(1);
-  await page.screenshot({ path: "test-results/claude-update.png" });
+  await expect(section.getByText(/Скачиваю: \d+ МБ из 427 МБ|Проверяю подпись Anthropic/).first()).toBeVisible();
+  const countdown = section.getByRole("status");
+  await expect(countdown).toHaveText(/В Claude сейчас тихо\. Закрою его через \d+ с, поставлю 19\.28495\.1/);
+  await section.screenshot({ path: "test-results/claude-update-countdown.png" });
+  // До конца отсчёта Claude не тронут.
+  expect(await applied(page)).toEqual([]);
+  await expect(section.getByText("Claude обновлён до 19.28495.1 и открыт через прокси")).toBeVisible({ timeout: 15_000 });
+  // Закрыть - только если всё ещё тихо.
+  expect(await applied(page)).toEqual(["if_quiet"]);
   expect(errors).toEqual([]);
 });
 
-test("mac: уже последняя версия - кнопка неактивна", async ({ page }) => {
+test("тихо, но «Отмена»: Claude не закрывается, обновление ждёт решения", async ({ page }) => {
+  const { section } = await openClaude(page, "");
+  await section.getByRole("button", { name: "Обновить" }).click();
+  await section.getByRole("button", { name: "Отмена" }).click();
+  await expect(section.getByText("Обновление 19.28495.1 скачано и проверено")).toBeVisible();
+  await page.waitForTimeout(11_000);
+  expect(await applied(page)).toEqual([]);
+  await expect(section.getByRole("button", { name: "Обновить сейчас" })).toBeVisible();
+  await expect(section.getByRole("button", { name: "Подождать" })).toBeVisible();
+});
+
+test("идёт работа: вопрос, «Обновить сейчас» закрывает только после согласия", async ({ page }) => {
+  const { errors, section } = await openClaude(page, "&claudebusy");
+  await section.getByRole("button", { name: "Обновить" }).click();
+  await expect(section.getByRole("status")).toHaveText(
+    "В Claude идёт работа: работает 1 сессия Claude Code, идёт ответ в чате",
+  );
+  await expect(section.getByText(/Если обновить сейчас, работа прервётся/)).toBeVisible();
+  await section.screenshot({ path: "test-results/claude-update-ask.png" });
+  await page.waitForTimeout(1_500);
+  expect(await applied(page)).toEqual([]);
+  await section.getByRole("button", { name: "Обновить сейчас" }).click();
+  await expect(section.getByText("Claude обновлён до 19.28495.1 и открыт через прокси")).toBeVisible();
+  expect(await applied(page)).toEqual(["now"]);
+  expect(errors).toEqual([]);
+});
+
+test("идёт работа: «Подождать» ставит, когда станет тихо; ожидание можно отменить", async ({ page }) => {
+  const { section } = await openClaude(page, "&claudebusy");
+  await section.getByRole("button", { name: "Обновить" }).click();
+  await section.getByRole("button", { name: "Подождать" }).click();
+  await expect(section.getByText(/Поставлю, когда в Claude 2 минуты будет тихо или вы его закроете/)).toBeVisible();
+  await expect(section.getByText("Claude обновлён до 19.28495.1 и открыт через прокси")).toBeVisible();
+  expect(await applied(page)).toEqual(["wait"]);
+
+  // Отмена ожидания.
+  const second = await openClaude(page, "&claudebusy");
+  await page.evaluate(() => ((window as unknown as W).__claudeWaitHold = true));
+  await second.section.getByRole("button", { name: "Обновить" }).click();
+  await second.section.getByRole("button", { name: "Подождать" }).click();
+  await second.section.getByRole("button", { name: "Отменить" }).click();
+  await expect(second.section.getByText("Обновление 19.28495.1 скачано и проверено")).toBeVisible();
+  await page.waitForTimeout(800);
+  expect(await applied(page)).toEqual([]);
+  await expect(second.section.getByText("Ожидание отменено")).toHaveCount(0);
+});
+
+test("работа началась к концу отсчёта: не ставим, предлагаем выбор", async ({ page }) => {
+  const { section } = await openClaude(page, "&claudebecamebusy");
+  await section.getByRole("button", { name: "Обновить" }).click();
+  await expect(section.getByText("В Claude началась работа - обновление не ставлю, чтобы её не прервать")).toBeVisible({
+    timeout: 15_000,
+  });
+  await expect(section.getByRole("button", { name: "Подождать" })).toBeVisible();
+  expect(await applied(page)).toEqual(["if_quiet"]);
+});
+
+test("Claude закрыт: ставим сразу и сами не открываем", async ({ page }) => {
+  const { section } = await openClaude(page, "&claudeclosed");
+  await section.getByRole("button", { name: "Обновить" }).click();
+  await expect(section.getByText("Claude обновлён до 19.28495.1", { exact: true })).toBeVisible();
+  expect(await applied(page)).toEqual(["closed"]);
+});
+
+test("уже последняя версия - кнопка неактивна", async ({ page }) => {
   const { errors, section } = await openClaude(page, "&claudeupdated");
   await expect(section.getByText("У вас последняя версия (19.28495.1)")).toBeVisible();
   await expect(section.getByRole("button", { name: "Обновить" })).toBeDisabled();
   expect(errors).toEqual([]);
 });
 
-test("mac: подпись не прошла - причина видна, Claude не тронут", async ({ page }) => {
+test("подпись не прошла - причина видна, Claude не тронут", async ({ page }) => {
   const { section } = await openClaude(page, "&claudeupdatefail");
   await section.getByRole("button", { name: "Обновить" }).click();
   await expect(section.getByText(/не прошёл проверку \(подписан не Anthropic\)/)).toBeVisible();
   await expect(section.getByRole("button", { name: "Обновить" })).toBeEnabled();
-  expect(await page.evaluate(() => (window as unknown as { __claudeUpdates?: number }).__claudeUpdates)).toBeUndefined();
+  expect(await applied(page)).toEqual([]);
 });
 
 test("windows: раздела обновления Claude нет", async ({ page }) => {

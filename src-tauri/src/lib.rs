@@ -47,6 +47,7 @@ mod browser_policy;
 mod bypass_watch;
 mod leak_guard;
 mod claude_update;
+mod claude_activity;
 mod privacy;
 mod sound;
 mod system_pac;
@@ -167,7 +168,10 @@ pub fn run() {
             commands::check_proxy,
             commands::claude_proxy_status,
             commands::claude_update_check,
-            commands::claude_update_install,
+            commands::claude_update_prepare,
+            commands::claude_update_apply,
+            commands::claude_update_wait,
+            commands::claude_update_cancel_wait,
             commands::telegram_status,
             commands::apps_traffic,
             commands::apps_open_extension,
