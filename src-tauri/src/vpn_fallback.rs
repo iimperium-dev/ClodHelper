@@ -34,9 +34,10 @@ pub const fn supported() -> bool {
 /// (одно на переход, не чаще раза в NOTIFY_DEDUP на прокси). Журнал связи
 /// пишется всегда.
 pub const NOTIFY_ON_SWITCH: bool = true;
-/// Текст уведомления: заголовок до первой точки, остальное - строка под ним.
-/// `{vpn}` - имя VPN («Happ»); не узнали - «VPN».
-pub const SWITCH_TOAST: &str = "До прокси через {vpn}. Приложения по-прежнему выходят через прокси.";
+/// Заголовок уведомления. `{vpn}` - имя VPN («Happ»); не узнали - «VPN».
+pub const SWITCH_TOAST: &str = "До прокси через {vpn}";
+/// Строка под заголовком.
+pub const SWITCH_TOAST_LINE: &str = "Приложения по-прежнему выходят через прокси.";
 /// Тот же прокси ушёл на VPN снова (в том числе после перезапуска моста) -
 /// не чаще раза в столько.
 pub const NOTIFY_DEDUP: Duration = Duration::from_secs(10 * 60);
@@ -130,24 +131,37 @@ pub fn is_happ(v: &VpnStatus) -> bool {
 static LAST_CTX: Mutex<Option<RulesCtx>> = Mutex::new(None);
 
 /// Контекст для правил: только если запасной путь включён (иначе VPN не
-/// смотрим вовсе). Блокирующий: vpn::status. Запоминается - по нему монитор
-/// видит, что VPN сменился и правила пора переписать.
+/// смотрим вовсе). Блокирующий: vpn::status. После записи файла правил -
+/// remember_ctx: по нему монитор видит, что VPN сменился и правила пора
+/// переписать.
 pub fn rules_ctx(s: &Settings) -> Option<RulesCtx> {
-    let ctx = (supported() && settings::vpn_fallback_on(s)).then(|| RulesCtx::from_status(&crate::vpn::status()));
-    *LAST_CTX.lock().unwrap_or_else(|e| e.into_inner()) = ctx.clone();
-    ctx
+    (supported() && settings::vpn_fallback_on(s)).then(|| RulesCtx::from_status(&crate::vpn::status()))
+}
+
+/// Файл правил записан с этим контекстом. Запись не удалась - не вызывать:
+/// монитор увидит разницу и попробует снова.
+pub fn remember_ctx(ctx: Option<RulesCtx>) {
+    *LAST_CTX.lock().unwrap_or_else(|e| e.into_inner()) = ctx;
 }
 
 /// Хост для списка Happ: без схемы, логина и порта, в нижнем регистре.
+/// IPv6 без скобок («2001:db8::1:2») - весь адрес: порт у IPv6 бывает
+/// только после скобок.
 pub fn host_key(raw: &str) -> String {
     let rest = raw.trim().split_once("://").map_or(raw.trim(), |(_, r)| r);
     let rest = rest.rsplit_once('@').map_or(rest, |(_, r)| r);
     let hostport = rest.split('/').next().unwrap_or(rest);
-    let host = match hostport.rsplit_once(':') {
-        Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !h.ends_with(':') => h,
-        _ => hostport,
+    let host = if let Some(inner) = hostport.strip_prefix('[') {
+        inner.split_once(']').map_or(inner, |(h, _)| h)
+    } else if hostport.matches(':').count() == 1 {
+        match hostport.split_once(':') {
+            Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => h,
+            _ => hostport,
+        }
+    } else {
+        hostport
     };
-    host.trim_matches(['[', ']']).trim_end_matches('.').to_lowercase()
+    host.trim_end_matches('.').to_lowercase()
 }
 
 /// Поля запасного пути в файле правил моста. Пусто - выключено (так же, как
@@ -304,28 +318,21 @@ pub fn state(s: &Settings, health: Option<&Value>, vpn: &VpnStatus) -> VpnFallba
     }
 }
 
-/// Прочитать всё сейчас. Блокирующий (vpn::status, /healthz).
-pub fn read_now() -> VpnFallback {
+/// Прочитать всё сейчас и ответ моста (None - не отвечает): второй раз его
+/// не спрашивать. Блокирующий (vpn::status, /healthz).
+fn read_with_health() -> (VpnFallback, Option<Value>) {
     let health = crate::monitor::fetch_healthz_port(crate::shim::LISTEN_PORT, Duration::from_millis(800));
     let s = settings::load();
     let vpn = if supported() { crate::vpn::status() } else { VpnStatus::default() };
-    state(&s, health.as_ref(), &vpn)
+    (state(&s, health.as_ref(), &vpn), health)
 }
 
 /// Прочитать и, если прокси Claude не отвечает ни напрямую, ни через VPN,
 /// проверить, есть ли интернет вообще.
 pub async fn read() -> VpnFallback {
-    let mut st = tokio::task::spawn_blocking(read_now).await.unwrap_or_default();
-    if st.supported && st.enabled {
-        let health = tokio::task::spawn_blocking(|| {
-            crate::monitor::fetch_healthz_port(crate::shim::LISTEN_PORT, Duration::from_millis(500))
-        })
-        .await
-        .ok()
-        .flatten();
-        if both_failed(&route_of(health.as_ref(), st.upstream)) {
-            st.internet = Some(internet_state().await);
-        }
+    let (mut st, health) = tokio::task::spawn_blocking(read_with_health).await.unwrap_or_default();
+    if st.supported && st.enabled && both_failed(&route_of(health.as_ref(), st.upstream)) {
+        st.internet = Some(internet_state().await);
     }
     st
 }
@@ -409,6 +416,14 @@ pub struct Tracker {
 }
 
 impl Tracker {
+    /// Мост перезапустился: номера переходов у него с нуля, путь - с начала
+    /// (или из его записи). Первый взгляд после этого - как после запуска
+    /// программы: только запомнить. Когда говорили уведомлением, помним.
+    pub fn bridge_restarted(&mut self) {
+        self.seen.clear();
+        self.gone.clear();
+    }
+
     /// Посмотреть на ответ моста. `raw` - /healthz.
     pub fn observe(&mut self, raw: &Value, now: Instant) -> Vec<RouteNote> {
         let mut out = Vec::new();
@@ -506,11 +521,8 @@ pub fn any_via_vpn(raw: &Value) -> bool {
 
 /// Заголовок и строка уведомления о переходе на VPN.
 pub fn toast_text(vpn: Option<&str>) -> (String, String) {
-    let text = SWITCH_TOAST.replace("{vpn}", vpn.filter(|v| !v.trim().is_empty()).unwrap_or("VPN"));
-    match text.split_once(". ") {
-        Some((title, sub)) => (title.to_string(), sub.to_string()),
-        None => (text, String::new()),
-    }
+    let title = SWITCH_TOAST.replace("{vpn}", vpn.filter(|v| !v.trim().is_empty()).unwrap_or("VPN"));
+    (title, SWITCH_TOAST_LINE.to_string())
 }
 
 /// Мост включил запасной путь (по /healthz).
@@ -806,6 +818,8 @@ mod tests {
         assert_eq!(host_key("5.6.7.8"), "5.6.7.8");
         assert_eq!(host_key("5.6.7.8:3128"), "5.6.7.8");
         assert_eq!(host_key("[2001:db8::1]:8080"), "2001:db8::1");
+        assert_eq!(host_key("2001:db8::1:2"), "2001:db8::1:2", "IPv6 без скобок - целиком");
+        assert_eq!(host_key("socks5://u:p@[2001:db8::7]:1080"), "2001:db8::7");
         assert_eq!(host_key(" host.example. "), "host.example");
     }
 
@@ -863,12 +877,29 @@ mod tests {
         assert_eq!(t.toast_due("a", now + NOTIFY_DEDUP), NOTIFY_ON_SWITCH);
     }
 
+    /// Мост перезапустился: прежний путь и номера переходов не в счёт -
+    /// ни ложного «снова напрямую», ни пропущенного перехода на VPN.
+    #[test]
+    fn bridge_restart_is_a_fresh_look() {
+        let mut t = Tracker::default();
+        let now = Instant::now();
+        t.observe(&health(route("vpn", 4)), now);
+        t.bridge_restarted();
+        assert!(t.observe(&health(route("direct", 0)), now).is_empty(), "не «снова напрямую»");
+        assert_eq!(t.observe(&health(route("vpn", 1)), now).len(), 1, "новый переход замечен");
+        // Перезапуск, когда уже шли через VPN: новый переход с меньшим номером.
+        t.bridge_restarted();
+        t.observe(&health(route("direct", 0)), now);
+        assert_eq!(t.observe(&health(route("vpn", 1)), now).len(), 1);
+    }
+
     #[test]
     fn toast_text_has_title_and_line() {
         let (title, sub) = toast_text(Some("Happ"));
         assert_eq!(title, "До прокси через Happ");
         assert_eq!(sub, "Приложения по-прежнему выходят через прокси.");
         assert_eq!(toast_text(None).0, "До прокси через VPN");
+        assert_eq!(toast_text(Some("Corp. VPN")).0, "До прокси через Corp. VPN", "точка в имени не режет заголовок");
     }
 
     #[test]

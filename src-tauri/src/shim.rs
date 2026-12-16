@@ -712,8 +712,9 @@ pub async fn test() -> ShimTestResult {
 /// Сколько ждём ответа на проверке.
 const TEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// С запасным путём к прокси: мост пробует напрямую, потом через VPN (в
-/// худшем случае около 28 с).
-const TEST_TIMEOUT_FALLBACK: Duration = Duration::from_secs(30);
+/// худшем случае около 28 с, второй попытки после этого нет) - с запасом,
+/// чтобы человек увидел причину моста, а не «нет ответа».
+const TEST_TIMEOUT_FALLBACK: Duration = Duration::from_secs(35);
 
 fn test_timeout() -> Duration {
     if crate::vpn_fallback::enabled() {

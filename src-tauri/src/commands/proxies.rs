@@ -57,10 +57,11 @@ pub(crate) fn answers_only_via_vpn(path: crate::diagnostics::CheckPath, ok: bool
 }
 
 /// То же для итога проверки: ещё и когда проверка шла сразу обычным путём,
-/// потому что недавно мимо VPN не пустило (те же 10 минут, что у моста 1.0).
-pub(crate) fn ping_via_vpn(path: crate::diagnostics::CheckPath, ok: bool) -> bool {
+/// потому что недавно мимо VPN не пустило (те же 10 минут, что у моста 1.0),
+/// и туннель всё ещё есть (`tunnel`): VPN выключили - прошлый отказ не в счёт.
+pub(crate) fn ping_via_vpn(path: crate::diagnostics::CheckPath, ok: bool, tunnel: bool) -> bool {
     answers_only_via_vpn(path, ok)
-        || (ok && path == crate::diagnostics::CheckPath::Plain && crate::net_bypass::prefer_plain_left().is_some())
+        || (tunnel && ok && path == crate::diagnostics::CheckPath::Plain && crate::net_bypass::prefer_plain_left().is_some())
 }
 
 /// Прокси ответил 403 вместо сайта: не оплачен или пускает только с
@@ -1359,26 +1360,6 @@ pub async fn vpn_status() -> crate::vpn::VpnStatus {
     tokio::task::spawn_blocking(crate::vpn::status).await.unwrap_or_default()
 }
 
-/// Хосты из правила Happ, которые через Happ всё же проходят: забыть (только
-/// пока весь трафик забирает Happ) и переписать правила моста.
-fn forget_stale_happ_hosts(stale: &[String]) {
-    if !crate::vpn_fallback::is_happ(&crate::vpn::status()) {
-        return;
-    }
-    let keys: Vec<String> = stale.iter().map(|h| crate::vpn_fallback::host_key(h)).collect();
-    let left: Vec<String> = settings::load()
-        .happ_direct_hosts
-        .into_iter()
-        .filter(|h| !keys.contains(&crate::vpn_fallback::host_key(h)))
-        .collect();
-    tracing::info!("правило Happ «напрямую»: прокси идут через Happ - забываю {}", keys.len());
-    if settings::set_happ_direct_hosts(left).is_ok() {
-        if let Err(e) = crate::bridge_rules::refresh() {
-            tracing::warn!("правила моста: {e}");
-        }
-    }
-}
-
 /// «Добавить исключения в Happ»: открыть Happ ссылкой с правилом «к прокси -
 /// напрямую». Из Rust, а не из окна: окну разрешены только веб-ссылки.
 /// Хосты запоминаются только после подтверждения человека (vpn_happ_added).
@@ -1519,6 +1500,9 @@ pub async fn proxy_assignments_set(
 #[tauri::command]
 pub async fn proxies_ping(deep: Option<bool>) -> Vec<ProxyPing> {
     let deep = deep.unwrap_or(false);
+    // Туннель - до проверок: свежий взгляд на таблицу маршрутов заодно
+    // забывает прошлый отказ обхода, если VPN выключили.
+    let tunnel = tokio::task::spawn_blocking(|| crate::net_bypass::route().is_some()).await.unwrap_or(false);
     // Пул и резервы - в порядке моста: индексы совпадают с /healthz.
     let s = settings::load();
     let pool = settings::effective_proxies(&s);
@@ -1591,7 +1575,7 @@ pub async fn proxies_ping(deep: Option<bool>) -> Vec<ProxyPing> {
                         (Err(e), p) => (Some(false), Some(e), p, false),
                     }
                 };
-                let via_vpn = ping_via_vpn(path, alive == Some(true));
+                let via_vpn = ping_via_vpn(path, alive == Some(true), tunnel);
                 ProxyPing { url, host, port, ms, alive, error, backup_of, stalled, via_vpn, path }
             })
         })
@@ -1619,19 +1603,11 @@ pub async fn proxies_ping(deep: Option<bool>) -> Vec<ProxyPing> {
             path: p.path,
         })
         .collect();
-    let tunnel = tokio::task::spawn_blocking(|| crate::net_bypass::route().is_some()).await.unwrap_or(false);
     crate::diagnostics::note_pool_ping(&items, tunnel);
-    // Правило Happ «напрямую» больше не действует: мимо VPN прокси не ответил,
-    // а обычным путём (через Happ) ответил - Happ ведёт его через себя.
-    let stale: Vec<String> = out
-        .iter()
-        .filter(|p| p.path == crate::diagnostics::CheckPath::BypassRefused)
-        .filter(|p| crate::vpn_fallback::in_happ_rule(&s, &p.host))
-        .map(|p| p.host.clone())
-        .collect();
-    if !stale.is_empty() {
-        tokio::task::spawn_blocking(move || forget_stale_happ_hosts(&stale));
-    }
+    // Правило Happ «напрямую» сами не забываем: «мимо VPN не пустило, через
+    // Happ прошло» бывает и при работающем правиле (строгий Happ режет
+    // привязанные сокеты, а свой путь «напрямую» ведёт сам). Убирает человек
+    // («Убрал» - vpn_fallback_happ_forget).
     // Скрытое предупреждение о прокси, который снова заработал, снимаем:
     // сломается ещё раз - человек увидит это как новую поломку.
     let alive: Vec<String> = out.iter().filter(|p| p.alive == Some(true)).map(|p| p.url.clone()).collect();

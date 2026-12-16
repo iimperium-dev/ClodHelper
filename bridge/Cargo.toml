@@ -31,6 +31,10 @@ libc = "0.2"
 [build-dependencies]
 winresource = "0.1"
 
+# Тесты: время на паузе (фоновые круги без настоящего ожидания).
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
 # Маленький exe: он копируется в resources и ставится каждому пользователю.
 [profile.release]
 opt-level = "z"

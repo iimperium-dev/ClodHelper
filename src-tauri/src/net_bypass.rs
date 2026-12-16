@@ -167,11 +167,19 @@ fn bridge_paths() -> Paths {
     if !crate::vpn_fallback::enabled() {
         return None;
     }
-    let cached = PATHS.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if let Some((t, p)) = cached {
-        if t.elapsed() < PATHS_TTL {
-            return p;
-        }
+    let cached = || {
+        let c = PATHS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        c.filter(|(t, _)| t.elapsed() < PATHS_TTL).map(|(_, p)| p)
+    };
+    if let Some(p) = cached() {
+        return p;
+    }
+    // Мост спрашивает один вызов за раз: пинг пула проверяет прокси разом,
+    // и каждый иначе спросил бы мост сам.
+    static FETCH: Mutex<()> = Mutex::new(());
+    let _one = FETCH.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(p) = cached() {
+        return p;
     }
     let mut paths = crate::monitor::fetch_healthz_port(crate::shim::LISTEN_PORT, Duration::from_millis(300))
         .as_ref()
@@ -403,7 +411,14 @@ mod tests {
     }
 
     fn fake_tunnel() -> Bypass {
-        Bypass { index: 7, iface: "Wi-Fi".into(), tunnel: "wg0".into(), gateway: "192.168.1.1".into(), tunnels: 1 }
+        Bypass {
+            index: 7,
+            iface: "Wi-Fi".into(),
+            tunnel: "wg0".into(),
+            gateway: "192.168.1.1".into(),
+            gateway_id: String::new(),
+            tunnels: 1,
+        }
     }
 
     /// Мост идёт к прокси через VPN - проверка тоже (не привязываемся мимо);

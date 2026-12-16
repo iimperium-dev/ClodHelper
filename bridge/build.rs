@@ -6,6 +6,7 @@
 
 fn main() {
     static_vcruntime();
+    vpn_fallback_cfg();
     // Целевая ОС, а не ОС сборки: #[cfg] в build.rs смотрит на хост.
     // Для macOS ресурсы не нужны (метаданные несёт Info.plist бандла).
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
@@ -40,6 +41,17 @@ fn main() {
         );
         res.compile()
             .expect("winresource: не удалось вкомпилировать ресурсы");
+    }
+}
+
+/// Запасной путь к прокси через VPN (vpn_route): на каких системах он есть.
+/// Одно место на всё: и работу моста (vpn_route::supported), и его тесты.
+/// Выключить на Mac - оставить здесь только "windows".
+fn vpn_fallback_cfg() {
+    println!("cargo:rustc-check-cfg=cfg(vpn_fallback)");
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if matches!(os.as_str(), "windows" | "macos") {
+        println!("cargo:rustc-cfg=vpn_fallback");
     }
 }
 

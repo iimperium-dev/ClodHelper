@@ -26,15 +26,16 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Работает ли запасной путь на этой системе. Одно место на все решения:
-/// Linux - нет (нет таблицы маршрутов и привязки к интерфейсу). Чтобы
-/// выключить на Mac, оставить здесь только windows.
+/// Работает ли запасной путь на этой системе. Linux - нет (нет таблицы
+/// маршрутов и привязки к интерфейсу). Системы задаёт build.rs
+/// (vpn_fallback_cfg) одной строкой: по тому же признаку собираются и
+/// тесты запасного пути, поэтому выключенная система не ломает их.
 pub const fn supported() -> bool {
-    cfg!(any(target_os = "windows", target_os = "macos"))
+    cfg!(vpn_fallback)
 }
 
 const SWITCH_AFTER: u32 = 2;
@@ -666,7 +667,11 @@ pub struct Shared {
     tick: Mutex<Option<(Instant, SystemTime)>>,
     /// Файл решений (рядом с файлом правил); None - не пишем.
     store: Option<PathBuf>,
+    /// Когда писали. Замок держится и на время записи: две записи разом
+    /// не смешают файл.
     saved: Mutex<Option<Instant>>,
+    /// Путь сменился, а запись ещё не обновлена.
+    dirty: AtomicBool,
 }
 
 impl Shared {
@@ -750,16 +755,28 @@ impl Shared {
         *self.tick.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    /// Пора обновить запись (решение «через VPN» держится долго).
-    pub fn store_due(&self, now: Instant) -> bool {
-        self.store.is_some()
-            && self.saved.lock().unwrap_or_else(|e| e.into_inner()).is_none_or(|t| now.saturating_duration_since(t) >= STORE_REFRESH)
+    /// Путь сменился: записать на следующем круге.
+    pub fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::Relaxed);
+    }
+
+    /// Пора записать: путь сменился или (`tunnel` - кто-то идёт через VPN)
+    /// запись пора освежить, чтобы она не устарела к перезапуску.
+    pub fn save_due(&self, now: Instant, tunnel: bool) -> bool {
+        if self.store.is_none() {
+            return false;
+        }
+        let dirty = self.dirty.swap(false, Ordering::Relaxed);
+        dirty
+            || tunnel
+                && self.saved.lock().unwrap_or_else(|e| e.into_inner()).is_none_or(|t| now.saturating_duration_since(t) >= STORE_REFRESH)
     }
 
     /// Записать решения «через VPN» (без адресов: только отпечатки).
     pub fn save(&self, routes: Vec<Stored>) {
         let Some(path) = self.store.as_ref() else { return };
-        *self.saved.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        let mut saved = self.saved.lock().unwrap_or_else(|e| e.into_inner());
+        *saved = Some(Instant::now());
         let text = serde_json::json!({ "v": 1, "saved": unix(SystemTime::now()), "routes": routes }).to_string();
         let tmp = path.with_extension("json.tmp");
         if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, path).is_err() {

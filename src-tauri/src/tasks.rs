@@ -318,6 +318,8 @@ pub fn write_rules() -> Result<RulesWrite, String> {
     // VPN не смотрим вовсе.
     let ctx = crate::vpn_fallback::rules_ctx(&s);
     let json = rules_json_with(&s, ctx.as_ref());
+    // Контекст запоминаем, только когда файл правда такой (записан или уже был).
+    let remember = |ctx| crate::vpn_fallback::remember_ctx(ctx);
     let path = shim::install_dir()
         .map(|d| d.join(RULES_FILE))
         .ok_or_else(|| "Не нашёл папку ClaudeDesktopProxy".to_string())?;
@@ -328,9 +330,11 @@ pub fn write_rules() -> Result<RulesWrite, String> {
     let text = serde_json::to_string_pretty(&json).map_err(|e| format!("serialize rules: {e}"))?;
     let old = std::fs::read_to_string(&path).ok();
     if old.as_deref() == Some(text.as_str()) {
+        remember(ctx);
         return Ok(RulesWrite { path, old, new: text });
     }
     replace_file(&path, &text)?;
+    remember(ctx);
     Ok(RulesWrite { path, old, new: text })
 }
 

@@ -295,8 +295,11 @@ fn run(app: AppHandle, h: TrayHandles) {
                     // Запасной путь включён: «не пускает мимо себя» - не беда,
                     // мост сам пойдёт к прокси через VPN. Совет «выключите VPN»
                     // тут лишний.
+                    // Итог «не пускает» при включённом не запоминаем: выключат
+                    // запасной путь - совет понадобится, и он прозвучит.
                     let fallback_on = crate::vpn_fallback::bridge_enabled(&raw);
-                    if let Some(ok) = vpn_toast_due(&mut vpn_told, bypass).filter(|ok| *ok || !fallback_on) {
+                    let quiet = fallback_on && bypass.as_ref().is_some_and(|b| b.ok == Some(false));
+                    if let Some(ok) = if quiet { None } else { vpn_toast_due(&mut vpn_told, bypass) } {
                         // Чаще раза в 10 минут не говорим: VPN, который то
                         // пускает, то нет, иначе сыпал бы уведомлениями.
                         if nf_vpn.ready() {
@@ -306,9 +309,9 @@ fn run(app: AppHandle, h: TrayHandles) {
                             crate::update_notify::show_toast_text(&app, id, &title, sub);
                         }
                     }
-                    route.tick(&app, &raw, &mut tick_settings, tick);
                     let uptime = raw.get("uptime_sec").and_then(|v| v.as_u64());
                     let restarted = matches!((last_uptime, uptime), (Some(a), Some(b)) if b < a);
+                    route.tick(&app, &raw, &mut tick_settings, tick, restarted);
                     last_uptime = uptime;
                     bridge_restarted = restarted;
                     if restarted && !poll_extra {
@@ -564,10 +567,14 @@ struct RouteWatch {
 static VPN_RECHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 impl RouteWatch {
-    fn tick(&mut self, app: &AppHandle, raw: &serde_json::Value, settings: &mut TickSettings, tick: u32) {
+    /// `restarted` - мост перезапустился (счётчики переходов у него с нуля).
+    fn tick(&mut self, app: &AppHandle, raw: &serde_json::Value, settings: &mut TickSettings, tick: u32, restarted: bool) {
         use crate::vpn_fallback as vf;
         let enabled = vf::bridge_enabled(raw);
-        if enabled || vf::watching() {
+        // Настройка включена, а мост её не применяет (пауза под рабочим VPN
+        // с прошлого запуска программы): за VPN всё равно следим, иначе пауза
+        // не снимется. enabled() - из памяти, с выключенной ничего не стоит.
+        if enabled || vf::watching() || vf::enabled() {
             let tunnel = vf::bridge_tunnel(raw);
             let changed = self.tunnel.as_ref() != Some(&tunnel);
             self.tunnel = Some(tunnel);
@@ -585,6 +592,9 @@ impl RouteWatch {
         if !enabled {
             self.tracker = vf::Tracker::default();
             return;
+        }
+        if restarted {
+            self.tracker.bridge_restarted();
         }
         let notes = self.tracker.observe(raw, Instant::now());
         let via = vf::any_via_vpn(raw);

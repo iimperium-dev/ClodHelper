@@ -254,7 +254,7 @@ async fn refusal_on_the_vpn_path_is_not_a_path_success() {
     assert_eq!((r["via_failed"].as_bool(), r["via_refused"].as_bool()), (Some(true), Some(true)));
     assert_eq!(r["vpn"]["stage"], "refused");
     assert_eq!(v.hits(), 1, "отказ через VPN - пауза запасного пути");
-    assert_eq!(d.hits(), 3);
+    assert_eq!(d.hits(), 2, "в паузе - одна попытка прямо, без второго захода");
     let errors = health(&st)["last_errors"].to_string();
     assert!(errors.contains("молчит"), "{errors}");
     assert!(!errors.contains("407"), "неправды про пароль нет: {errors}");
@@ -662,6 +662,8 @@ async fn route_decision_survives_bridge_restart() {
     };
     let st = make();
     switched(&st).await;
+    assert!(!file.exists(), "соединения файл не пишут");
+    tick(&st, Instant::now(), SystemTime::now()).await;
     let text = std::fs::read_to_string(&file).unwrap();
     assert!(!text.contains("proxy.test") && !text.contains("127.0.0.1"), "{text}");
 
@@ -745,7 +747,7 @@ async fn open_vpn_tunnel_survives_reload_that_turns_fallback_off() {
 }
 
 /// Включили на лету - фоновый круг запустился; выключили - он сам выходит.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn route_loop_runs_only_while_enabled() {
     let st = Arc::new(test_state(RoutingPolicy::Rules, Vec::new()));
     let off = (*st.rules.get()).clone();
@@ -757,4 +759,132 @@ async fn route_loop_runs_only_while_enabled() {
     vpn_setting_changed(&st, &on, &st.rules.get());
     // Круг заметит выключение на следующем шаге (ROUTE_TICK) и выйдет сам.
     assert!(st.vpn.looping.load(Ordering::SeqCst));
+    tokio::time::sleep(ROUTE_TICK * 2).await;
+    assert!(!st.vpn.looping.load(Ordering::SeqCst), "круг вышел");
+    // Включили снова - круг снова идёт.
+    let off = (*st.rules.get()).clone();
+    vpn_on(&st);
+    vpn_setting_changed(&st, &off, &st.rules.get());
+    tokio::time::sleep(ROUTE_TICK * 2).await;
+    assert!(st.vpn.looping.load(Ordering::SeqCst));
+}
+
+/// Другой роутер с тем же адресом шлюза (192.168.1.1 у многих): сеть другая,
+/// решение не переносится.
+#[tokio::test]
+async fn same_gateway_address_other_router_starts_with_direct_again() {
+    let (st, d, _) = bridge("http", Act::Silent, Act::Say(OK)).await;
+    switched(&st).await;
+    let n = fake::get().unwrap();
+    fake::set(Some(Net { gateway_id: "mac-office", ..n }));
+    let before = d.hits();
+    assert!(ask(&st, REQ).await.starts_with("HTTP/1.1 200"));
+    assert_eq!(d.hits(), before + 1, "сначала прямо");
+    let h = health(&st);
+    let last = h["vpn_route"]["events"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!((last["to"].as_str(), last["stage"].as_str()), (Some("direct"), Some("network")));
+}
+
+/// Путь у плана один (адрес fake-ip): прокси молчит - одна попытка, без
+/// второго захода того же пути. Иначе проверка в программе ждала бы вдвое.
+#[tokio::test]
+async fn single_path_plan_is_not_retried() {
+    let (st, d, v) = bridge("http", Act::Silent, Act::Silent).await;
+    fake::set(Some(Net { class: Some("fake_ip"), ..fake::get().unwrap() }));
+    let t0 = Instant::now();
+    assert!(ask(&st, REQ).await.starts_with("HTTP/1.1 502"));
+    assert_eq!((d.hits(), v.hits()), (0, 1), "через VPN - один раз");
+    assert!(t0.elapsed() < UPSTREAM_REPLY_TIMEOUT * 2, "{:?}", t0.elapsed());
+    // Пауза запасного пути после неудачи обоих: тоже одна попытка.
+    let (st, d, v) = bridge("http", Act::Silent, Act::Drop).await;
+    assert!(ask(&st, REQ).await.starts_with("HTTP/1.1 502"));
+    assert_eq!((d.hits(), v.hits()), (1, 1));
+    assert!(ask(&st, REQ).await.starts_with("HTTP/1.1 502"));
+    assert_eq!((d.hits(), v.hits()), (2, 1), "прямо один раз, через VPN - пауза");
+}
+
+/// Вторая попытка того же прокси: с выключенным запасным путём - как в
+/// 1.19; со включённым обычный HTTP, который мог уйти, не повторяется
+/// никогда, даже когда путь не выбирался.
+#[test]
+fn second_attempt_rules() {
+    let off = Rules::builtin();
+    let on = Rules { vpn: VpnRules { on: true, ..Default::default() }, ..Rules::builtin() };
+    let tcp = || AttemptErr::path(vpn_route::stage::TCP, "x");
+    let sent = || AttemptErr::path(vpn_route::stage::CLOSED, "x").sent();
+    let routed = |e: AttemptErr, exhausted: bool| AttemptErr { routed: true, exhausted, ..e };
+    // Выключено: как в 1.19 - повтор всегда.
+    assert!(!no_second_attempt(&tcp(), &off, false));
+    assert!(!no_second_attempt(&sent(), &off, false));
+    // Включено, путь не выбирался (адрес не определился, исключение Happ).
+    assert!(!no_second_attempt(&tcp(), &on, false));
+    assert!(no_second_attempt(&sent(), &on, false), "обычный HTTP мог уйти");
+    assert!(!no_second_attempt(&sent(), &on, true), "CONNECT повторять можно");
+    // Путь выбирался.
+    assert!(no_second_attempt(&routed(tcp(), true), &on, true), "все пути пробовали");
+    assert!(!no_second_attempt(&routed(tcp(), false), &on, true));
+    assert!(no_second_attempt(&routed(sent(), false), &on, false));
+}
+
+/// Запись запроса к HTTP-прокси оборвалась: запрос мог уйти (sent), второй
+/// раз его не шлём.
+#[tokio::test]
+async fn failed_write_to_http_proxy_counts_as_sent() {
+    let up = parse_upstream("http://proxy.test:8080").unwrap();
+    let (ours, theirs) = tokio::io::duplex(64);
+    drop(theirs);
+    let post = b"POST http://example.org/pay HTTP/1.1\r\nHost: example.org\r\nContent-Length: 2\r\n\r\nhi";
+    let Err(e) = http_upstream(&up, Box::new(ours), post, false, Budget::Each(IO_WAIT), false).await else {
+        panic!("запись должна оборваться");
+    };
+    assert!(e.sent);
+    assert!(no_second_attempt(&e, &Rules { vpn: VpnRules { on: true, ..Default::default() }, ..Rules::builtin() }, false));
+}
+
+/// Устаревший снимок правил (взят до выключения) решение не оживляет.
+#[tokio::test]
+async fn stale_rules_snapshot_does_not_revive_the_route_after_off() {
+    let (st, d, v) = bridge("http", Act::Say(OK), Act::Say(OK)).await;
+    let old = st.rules.get();
+    let off = r#"{"mode":"smart","vpn_fallback":false}"#;
+    let on = r#"{"mode":"smart","vpn_fallback":true}"#;
+    st.rules.set(parse_rules(on, 1).unwrap());
+    assert_eq!(reload_rules(off, &pool(1), &st.rules), Ok(true));
+    let calls = fake::PATHS_CALLS.with(|c| c.get());
+    assert!(attempt_upstream(&st, &old, 0, REQ.as_bytes(), true).await.is_ok());
+    assert_eq!(fake::PATHS_CALLS.with(|c| c.get()), calls, "путей не искали");
+    assert!(!st.upstreams[0].route.active(), "решения нет");
+    assert_eq!((d.hits(), v.hits()), (1, 0));
+}
+
+/// «Авто»: прокси, к которому мост идёт через VPN, - после тех, что
+/// отвечают напрямую, даже если по прошлым замерам он быстрее.
+#[tokio::test]
+async fn auto_order_puts_proxies_on_the_vpn_path_last() {
+    let (d, v) = (Proxy::start(Act::Say(OK)).await, Proxy::start(Act::Say(OK)).await);
+    net(&d, &v, "wg0");
+    let ups = vec![parse_upstream("http://a.test:8080").unwrap(), parse_upstream("http://b.test:8080").unwrap()];
+    let st = Arc::new(test_state(RoutingPolicy::Rules, ups));
+    vpn_on(&st);
+    st.upstreams[0].ewma_ms.store(10, Ordering::Relaxed);
+    st.upstreams[1].ewma_ms.store(50, Ordering::Relaxed);
+    let rules = st.rules.get();
+    assert_eq!(connect_upstream(&st, &rules, None, REQ.as_bytes(), true).await.map(|c| c.1), Some(0));
+    // Прокси №1 переходит на VPN (метка - как у моста).
+    let key = format!("{}|{}", rules.vpn.gen, bypass::key().await.unwrap());
+    let r = &st.upstreams[0].route;
+    let t = Instant::now();
+    for n in 0..2u64 {
+        let at = t + Duration::from_secs(n * 2);
+        let (p, _) = r.plan(&key, None, at);
+        r.report(p.epoch, vpn_route::Path::Direct, at, vpn_route::Outcome::Blocked(vpn_route::stage::TCP), "a", at);
+        r.report(p.epoch, vpn_route::Path::Tunnel, at, vpn_route::Outcome::Ok, "a", at);
+    }
+    assert!(r.on_tunnel());
+    assert_eq!(connect_upstream(&st, &rules, None, REQ.as_bytes(), true).await.map(|c| c.1), Some(1));
+    // Выключено - порядок как в 1.19, по замерам.
+    st.upstreams[0].ewma_ms.store(10, Ordering::Relaxed);
+    st.upstreams[1].ewma_ms.store(50, Ordering::Relaxed);
+    let off = Rules::builtin();
+    assert_eq!(connect_upstream(&st, &off, None, REQ.as_bytes(), true).await.map(|c| c.1), Some(0));
 }

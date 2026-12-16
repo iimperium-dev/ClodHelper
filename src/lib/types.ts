@@ -325,7 +325,7 @@ export interface BridgeUpstreamRoute {
   switched: boolean;
   /** Сколько раз переходил (растёт с каждым переходом). */
   switch_id: number;
-  since_sec: number;
+  since_sec: number | null;
   /** Путь восстановлен после перезапуска моста. */
   restored: boolean;
   /** Через VPN тоже не вышло. */

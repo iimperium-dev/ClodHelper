@@ -1067,11 +1067,20 @@ async fn route_loop(state: Arc<State>) {
 }
 
 /// Один круг: компьютер проснулся - всё с начала; VPN пропал или сменилась
-/// сеть - учесть; пора - проверить прямой путь.
+/// сеть - учесть; пора - проверить прямой путь. Решения на диск пишет
+/// только круг: соединения файлы не трогают.
 async fn route_tick(state: &Arc<State>, rules: &Rules, now: Instant, wall: std::time::SystemTime) {
     if !rules.vpn.on || !vpn_route::supported() {
         return;
     }
+    route_tick_paths(state, rules, now, wall).await;
+    let tunnel = state.upstreams.iter().any(|u| u.route.on_tunnel());
+    if state.vpn.save_due(now, tunnel) {
+        save_routes(state);
+    }
+}
+
+async fn route_tick_paths(state: &Arc<State>, rules: &Rules, now: Instant, wall: std::time::SystemTime) {
     if state.vpn.note_tick(now, wall, ROUTE_TICK) {
         for (i, u) in state.upstreams.iter().enumerate() {
             if let Some(ch) = u.route.reset(vpn_route::stage::RESUME) {
@@ -1096,9 +1105,6 @@ async fn route_tick(state: &Arc<State>, rules: &Rules, now: Instant, wall: std::
             tokio::spawn(async move { probe_direct(&st, i, epoch).await });
         }
     }
-    if state.upstreams.iter().any(|u| u.route.on_tunnel()) && state.vpn.store_due(now) {
-        save_routes(state);
-    }
 }
 
 /// Полная проверка прямого пути (TCP, рукопожатие, ответ). Отказ прокси -
@@ -1117,11 +1123,12 @@ async fn probe_direct(state: &Arc<State>, i: usize, epoch: u64) {
 }
 
 /// Смена пути прокси №i: в журнал событий, в лог (виден и с --quiet) и в
-/// файл решений.
+/// файл решений (его пишет фоновый круг, не соединение). В логе - номер
+/// прокси, а не адрес: эти строки пишутся при каждой смене.
 fn note_switch(state: &State, i: usize, ch: vpn_route::Switch) {
     use vpn_route::{stage, Path};
     state.vpn.record(i, ch);
-    let m = &state.upstreams[i].masked;
+    let m = format!("№{}", i + 1);
     let msg = match (ch.to, ch.stage) {
         (Path::Tunnel, stage::FAKE_IP | stage::CGNAT) => {
             format!("прокси {m}: его адрес достижим только через VPN, иду к нему через VPN")
@@ -1138,7 +1145,7 @@ fn note_switch(state: &State, i: usize, ch: vpn_route::Switch) {
         (Path::Direct, why) => format!("прокси {m} не отвечает через VPN ({why}), иду к нему напрямую"),
     };
     state.log_event(&msg);
-    save_routes(state);
+    state.vpn.mark_dirty();
 }
 
 /// Записать решения «через VPN» на диск (если файл решений задан).
@@ -2045,14 +2052,15 @@ struct AttemptErr {
     sent: bool,
     /// Попытка шла запасным путём (attempt_routed).
     routed: bool,
-    /// Пробовали оба пути, не вышло ни так, ни так: вторая попытка того же
-    /// прокси была бы третьим таймаутом.
-    tried_both: bool,
+    /// Пробовали все пути, которые позволял план (оба или единственный: адрес
+    /// fake-ip, пауза запасного пути): вторая попытка того же прокси только
+    /// удвоила бы ожидание.
+    exhausted: bool,
 }
 
 impl AttemptErr {
     fn new(fail: Fail, msg: impl Into<String>) -> Self {
-        AttemptErr { msg: msg.into(), fail, sent: false, routed: false, tried_both: false }
+        AttemptErr { msg: msg.into(), fail, sent: false, routed: false, exhausted: false }
     }
 
     fn path(stage: &'static str, msg: impl Into<String>) -> Self {
@@ -2119,8 +2127,9 @@ const DIRECT_CONNECT_TIMEOUT: Duration = UPSTREAM_CONNECT_TIMEOUT;
 /// Весь один путь запасного пути: TCP, TLS, вход, ответ на CONNECT. Ответ
 /// прокси при этом ждём столько же, сколько без запасного пути (медленный
 /// сайт не должен выглядеть молчанием прокси), но не дольше этого срока.
-/// Худший случай двух путей - 2 x 12 с: проверка моста в программе с
-/// включённым запасным путём должна ждать дольше (30 с).
+/// Худший случай попытки - адрес прокси (до 4 с) и два пути по 12 с, 28 с:
+/// второй попытки после неё нет (exhausted). Проверка моста в программе с
+/// включённым запасным путём ждёт дольше (35 с).
 const PATH_TOTAL: Duration = Duration::from_secs(12);
 
 /// Одна попытка: TCP-коннект, отправка первого запроса с auth и - для
@@ -2135,11 +2144,13 @@ async fn attempt_upstream(
     is_connect: bool,
 ) -> Result<UpstreamConn, AttemptErr> {
     let u = &state.upstreams[i];
-    if rules.vpn.on && vpn_route::supported() {
+    if rules.vpn.on && vpn_route::supported() && vpn_live(state, rules) {
         match timeout(UPSTREAM_CONNECT_TIMEOUT, bypass::paths(&u.host, u.port)).await {
             Err(_) => return Err(AttemptErr::path(vpn_route::stage::TCP, "нет ответа на TCP-коннект")),
             // Адрес не определился: дальше как без запасного пути, с той же ошибкой.
             Ok(Err(_)) => {}
+            // Пока искали адрес, запасной путь выключили: решение не трогаем.
+            Ok(Ok(_)) if !vpn_live(state, rules) => {}
             Ok(Ok(bypass::Found::Paths(p))) => {
                 u.route.note(None);
                 // Прокси в исключениях Happ: Happ сам ведёт его напрямую,
@@ -2160,6 +2171,15 @@ async fn attempt_upstream(
         }
     }
     attempt_plain(u, head, is_connect).await
+}
+
+/// Снимок правил соединения ещё держит запасной путь: его не выключили и
+/// не включили заново после того, как снимок взят (долгий круг проверок,
+/// долгое соединение). Иначе устаревший снимок оживил бы решение после
+/// выключения.
+fn vpn_live(state: &State, rules: &Rules) -> bool {
+    let now = state.rules.get();
+    now.vpn.on && now.vpn.gen == rules.vpn.gen
 }
 
 /// Попытка как без запасного пути (как в 1.19): TCP через bypass::connect -
@@ -2202,7 +2222,8 @@ async fn attempt_routed(
         Ok(c) => return Ok(c),
     };
     let Some(second) = plan.second else {
-        return Err(AttemptErr { routed: true, ..first });
+        // Другого пути план не даёт: повтор того же пути - лишнее ожидание.
+        return Err(AttemptErr { routed: true, exhausted: true, ..first });
     };
     match routed_try(state, i, p, plan, second, &host, head, is_connect).await {
         Ok(c) => Ok(c),
@@ -2215,7 +2236,7 @@ async fn attempt_routed(
             let (direct, tunnel) = if plan.first == vpn_route::Path::Direct { (first, e) } else { (e, first) };
             let sent = direct.sent || tunnel.sent;
             let main = if direct.fail == Fail::Local { tunnel } else { direct };
-            Err(AttemptErr { sent, routed: true, tried_both: true, ..main })
+            Err(AttemptErr { sent, routed: true, exhausted: true, ..main })
         }
     }
 }
@@ -2248,10 +2269,7 @@ async fn routed_try(
         note_switch(state, i, ch);
     }
     if r.refused {
-        state.log_event(&format!(
-            "прокси {} через VPN отказал: похоже, он пускает только с вашего адреса",
-            u.masked
-        ));
+        state.log_event(&format!("прокси №{} через VPN отказал: похоже, он пускает только с вашего адреса", i + 1));
     }
     match (res, outcome) {
         // Отказ через VPN ничего не доказывает: клиенту - ошибка первого пути.
@@ -2523,6 +2541,15 @@ fn origin_form(head: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Вторую попытку того же прокси не делать. Запасной путь: все пути уже
+/// пробовали - лишнего таймаута не будет; обычный HTTP, который мог уйти,
+/// вторым заходом не повторяем (с включённым запасным путём - и когда путь
+/// не выбирался). Выключен - как в 1.19.
+fn no_second_attempt(e: &AttemptErr, rules: &Rules, is_connect: bool) -> bool {
+    let fallback = e.routed || (rules.vpn.on && vpn_route::supported());
+    (e.routed && e.exhausted) || (fallback && e.sent && !is_connect)
+}
+
 /// Попытки к upstream'у №i с учётом статистики. `retry` - повторить один раз
 /// тот же прокси (IP не меняется), прежде чем сдаться.
 async fn try_upstream(
@@ -2577,9 +2604,7 @@ async fn try_upstream(
                 return Some(conn);
             }
             Err(e) => {
-                // Запасной путь: оба пути уже пробовали - третьего таймаута не
-                // будет; обычный HTTP, который мог уйти, другим заходом не повторяем.
-                let stop = e.routed && (e.tried_both || (e.sent && !is_connect));
+                let stop = no_second_attempt(&e, rules, is_connect);
                 last_err = e.msg;
                 if stop {
                     break;
@@ -2630,11 +2655,20 @@ async fn connect_upstream(
             // «Авто»: сначала стабильные (меньше отказов подряд), среди них -
             // быстрые (сглаженное время подключения; ещё не мерянные - после).
             let mut idx: Vec<usize> = (0..n).collect();
+            // Запасной путь: прокси, к которому мост сейчас идёт через VPN, -
+            // после тех, что отвечают напрямую (его скорость - прошлая, прямого
+            // пути). Меньше хождения через VPN.
+            let via_vpn = rules.vpn.on && vpn_route::supported();
             idx.sort_by_key(|&i| {
                 let u = &state.upstreams[i];
                 let ms = u.ewma_ms.load(Ordering::Relaxed);
+                let ms = match ms {
+                    0 => u64::MAX / 2,
+                    _ if via_vpn && u.route.on_tunnel() => u64::MAX / 4,
+                    ms => ms,
+                };
                 // Резервы - после всех обычных прокси: они для своих «хозяев».
-                (fallbacks.is_backup(i), u.streak.load(Ordering::Relaxed).min(UNHEALTHY_STREAK), if ms == 0 { u64::MAX / 2 } else { ms }, i)
+                (fallbacks.is_backup(i), u.streak.load(Ordering::Relaxed).min(UNHEALTHY_STREAK), ms, i)
             });
             (idx, false)
         }
@@ -3970,9 +4004,9 @@ mod procmap_tests {
 
 #[cfg(test)]
 mod tests {
-    /// Запасной путь к прокси через VPN: тесты на поддельных прокси. На
-    /// Linux запасного пути нет (vpn_route::supported).
-    #[cfg(any(windows, target_os = "macos"))]
+    /// Запасной путь к прокси через VPN: тесты на поддельных прокси. Только
+    /// там, где он есть (vpn_route::supported, признак из build.rs).
+    #[cfg(vpn_fallback)]
     mod vpn_path {
         include!("vpn_path_tests.rs");
     }

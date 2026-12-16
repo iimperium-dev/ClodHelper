@@ -470,8 +470,9 @@ async fn wizard_fallback_offer(url: &str) -> Option<crate::vpn_fallback::WizardO
     if !crate::vpn_fallback::supported() {
         return None;
     }
+    let tunnel = tokio::task::spawn_blocking(|| crate::net_bypass::route().is_some()).await.unwrap_or(false);
     let (probe, path) = super::probe_through_path(url).await;
-    let via = super::ping_via_vpn(path, probe.is_ok());
+    let via = super::ping_via_vpn(path, probe.is_ok(), tunnel);
     if !via {
         return None;
     }

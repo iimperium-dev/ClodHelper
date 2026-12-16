@@ -64,8 +64,22 @@ fn with<R>(f: impl FnOnce(&mut Memo) -> R) -> R {
 /// Выход мимо VPN сейчас (с кэшем). Туннель сменился - прежний итог забыт.
 #[cfg(not(test))]
 async fn current() -> Option<Bypass> {
-    let fresh = with(|m| m.checked.is_some_and(|t| t.elapsed() < ROUTE_TTL).then(|| m.route.clone()));
-    if let Some(r) = fresh {
+    current_within(ROUTE_TTL).await
+}
+
+/// То же с кэшем на `ttl`. Таблицу смотрит один вызов за раз: пачка
+/// соединений после конца кэша не запускает пачку проверок (на Mac каждая -
+/// запуск netstat).
+#[cfg(not(test))]
+async fn current_within(ttl: Duration) -> Option<Bypass> {
+    static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let fresh = || with(|m| m.checked.is_some_and(|t| t.elapsed() < ttl).then(|| m.route.clone()));
+    if let Some(r) = fresh() {
+        return r;
+    }
+    let _one = REFRESH.lock().await;
+    // Пока ждали, таблицу могли уже посмотреть.
+    if let Some(r) = fresh() {
         return r;
     }
     let route = tokio::task::spawn_blocking(crate::bypass_route::detect).await.ok().flatten();
@@ -82,16 +96,29 @@ async fn current() -> Option<Bypass> {
     route
 }
 
-fn remember(route: Option<Bypass>) {
+fn remember(mut route: Option<Bypass>) {
     with(|m| {
         if m.route.as_ref().map(|b| &b.tunnel) != route.as_ref().map(|b| &b.tunnel) {
             m.ok = None;
             m.ok_at = None;
             m.prefer_plain_until = None;
         }
+        // Аппаратный адрес шлюза на миг не узнали (запись соседа обновляется) -
+        // тот же выход и тот же шлюз: сеть прежняя, метка не прыгает.
+        if let (Some(new), Some(old)) = (route.as_mut(), m.route.as_ref()) {
+            if new.gateway_id.is_empty() && new.index == old.index && new.gateway == old.gateway {
+                new.gateway_id = old.gateway_id.clone();
+            }
+        }
         m.route = route;
         m.checked = Some(Instant::now());
     });
+}
+
+/// Посмотреть таблицу маршрутов заново при следующем соединении (номер
+/// интерфейса мог устареть, пока менялась сеть).
+fn forget_route() {
+    with(|m| m.checked = None);
 }
 
 /// Для /healthz: туннель, через какой интерфейс идём мимо и получилось ли.
@@ -221,15 +248,26 @@ fn note(ok: bool, plain_ok: bool) {
 
 /// Метка сети для vpn_route: какой VPN и какой выход мимо него. Сменилась -
 /// прошлый опыт не в счёт. Номер в имени туннеля (utun4 - utun5 после
-/// переподключения на Mac) в метку не входит, шлюз выхода входит: другой
-/// Wi-Fi на том же адаптере - другая сеть.
+/// переподключения на Mac) в метку не входит, шлюз выхода входит, и его
+/// аппаратный адрес тоже: другой Wi-Fi с тем же адресом шлюза (192.168.1.1
+/// почти у всех) - другой роутер, другая сеть.
 pub async fn key() -> Option<String> {
-    current().await.map(|b| route_key(&b))
+    #[cfg(test)]
+    let route = current().await;
+    // Фоновый круг: на Mac каждая проверка таблицы - запуск netstat, круг
+    // сам по себе смотрит её реже. Соединения смотрят её по-прежнему.
+    #[cfg(not(test))]
+    let route = current_within(KEY_TTL).await;
+    route.map(|b| route_key(&b))
 }
+
+/// Как давно смотренная таблица годится фоновому кругу (ROUTE_TICK 10 с).
+#[cfg(not(test))]
+const KEY_TTL: Duration = if cfg!(target_os = "macos") { Duration::from_secs(20) } else { ROUTE_TTL };
 
 fn route_key(b: &Bypass) -> String {
     let kind = b.tunnel.trim_end_matches(|c: char| c.is_ascii_digit());
-    format!("{kind}|{}|{}", b.index, b.gateway)
+    format!("{kind}|{}|{}|{}", b.index, b.gateway, b.gateway_id)
 }
 
 /// Два пути до одного и того же прокси.
@@ -341,11 +379,17 @@ impl Paths {
         }
         let t0 = Instant::now();
         let res = match self.index {
-            Some(i) => {
-                // Не дала привязаться к Wi-Fi сама система - прямой путь закрыт.
-                let sock = bound_socket(i).map_err(DirectErr::Vpn)?;
-                sock.connect(self.direct).await
-            }
+            Some(i) => match bound_socket(i) {
+                Ok(sock) => sock.connect(self.direct).await,
+                // Привязаться к Wi-Fi не дала сама система («нельзя») - прямой
+                // путь закрыт. Другая ошибка - скорее устаревший номер
+                // интерфейса (сеть менялась): таблицу посмотрим заново.
+                Err(e) if denied(&e) => return Err(DirectErr::Vpn(e)),
+                Err(e) => {
+                    forget_route();
+                    return Err(DirectErr::Net(e));
+                }
+            },
             None => TcpStream::connect(self.direct).await,
         };
         res.map_err(|e| {
@@ -364,21 +408,23 @@ impl Paths {
 }
 
 /// Привязанный сокет отказал сразу и с ошибкой «нельзя», а не «нет ответа»:
-/// так отвечает система, когда VPN закрыл всё мимо себя. Ошибка привязки
-/// к интерфейсу (IP_BOUND_IF, IP_UNICAST_IF) - то же самое.
+/// так отвечает система, когда VPN закрыл всё мимо себя. «Сеть или узел
+/// недоступны» на Mac бывает и от роутера по дороге - это сеть, не VPN.
 fn vpn_refused(e: &std::io::Error, took: Duration) -> bool {
-    if took > LOCAL_REFUSAL {
-        return false;
-    }
+    took <= LOCAL_REFUSAL && denied(e)
+}
+
+/// Ошибка «нельзя» от самой системы: Windows - WSAEACCES и WSAEHOSTUNREACH
+/// (так режет фильтр VPN с kill switch), Unix - EACCES и EPERM.
+fn denied(e: &std::io::Error) -> bool {
     let Some(code) = e.raw_os_error() else { return false };
     #[cfg(windows)]
     {
-        // WSAEACCES, WSAENETUNREACH, WSAEHOSTUNREACH.
-        matches!(code, 10013 | 10051 | 10065)
+        matches!(code, 10013 | 10065)
     }
     #[cfg(unix)]
     {
-        matches!(code, libc::EACCES | libc::EPERM | libc::ENETUNREACH | libc::EHOSTUNREACH)
+        matches!(code, libc::EACCES | libc::EPERM)
     }
     #[cfg(not(any(windows, unix)))]
     {
@@ -449,8 +495,9 @@ fn bind_to_interface(_: &socket2::Socket, _: u32) -> std::io::Result<()> {
 /// На поток, чтобы параллельные тесты не мешали друг другу. Не задана -
 /// VPN нет.
 #[cfg(test)]
-// На Linux тесты запасного пути не собираются: подделка там не нужна.
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+// Где запасного пути нет (vpn_route::supported), его тесты не собираются:
+// подделка там не нужна.
+#[cfg_attr(not(vpn_fallback), allow(dead_code))]
 pub mod fake {
     use std::cell::Cell;
     use std::net::SocketAddr;
@@ -483,6 +530,8 @@ pub mod fake {
         pub name: &'static str,
         /// Шлюз физического выхода (метка сети).
         pub gateway: &'static str,
+        /// Его аппаратный адрес (метка сети).
+        pub gateway_id: &'static str,
         /// Что за адрес у прокси: None - обычный, «fake_ip», «cgnat»,
         /// «local», «ipv6».
         pub class: Option<&'static str>,
@@ -491,7 +540,7 @@ pub mod fake {
 
     impl Net {
         pub fn new(direct: SocketAddr, tunnel: SocketAddr, name: &'static str) -> Net {
-            Net { direct, tunnel, name, gateway: "gw-home", class: None, fail: None }
+            Net { direct, tunnel, name, gateway: "gw-home", gateway_id: "mac-home", class: None, fail: None }
         }
 
         pub fn bypass(&self) -> crate::bypass_route::Bypass {
@@ -500,6 +549,7 @@ pub mod fake {
                 iface: "Wi-Fi".into(),
                 tunnel: self.name.into(),
                 gateway: self.gateway.into(),
+                gateway_id: self.gateway_id.into(),
                 tunnels: 1,
             }
         }
@@ -562,11 +612,35 @@ mod tests {
             iface: "en0".into(),
             tunnel: tunnel.into(),
             gateway: gw.into(),
+            gateway_id: "a0:b1:c2:d3:e4:f5".into(),
             tunnels: 1,
         };
         assert_eq!(route_key(&b("utun4", "192.168.1.1")), route_key(&b("utun5", "192.168.1.1")));
         assert_ne!(route_key(&b("utun4", "192.168.1.1")), route_key(&b("utun4", "10.0.0.1")));
         assert_ne!(route_key(&b("utun4", "192.168.1.1")), route_key(&b("wg", "192.168.1.1")));
+        // Тот же адрес шлюза, другой роутер - другая сеть.
+        let other = Bypass { gateway_id: "00:11:22:33:44:55".into(), ..b("utun4", "192.168.1.1") };
+        assert_ne!(route_key(&b("utun4", "192.168.1.1")), route_key(&other));
+    }
+
+    /// Адрес роутера на миг не узнали - метка та же; пропал выход - забыли.
+    #[test]
+    fn gateway_id_is_kept_while_the_same_gateway_is_seen() {
+        let with_id = Bypass {
+            index: 6,
+            iface: "en0".into(),
+            tunnel: "utun4".into(),
+            gateway: "192.168.1.1".into(),
+            gateway_id: "a0:b1:c2:d3:e4:f5".into(),
+            tunnels: 1,
+        };
+        let blank = Bypass { gateway_id: String::new(), ..with_id.clone() };
+        remember(Some(with_id.clone()));
+        remember(Some(blank.clone()));
+        assert_eq!(with(|m| m.route.clone()), Some(with_id.clone()));
+        remember(None);
+        remember(Some(blank.clone()));
+        assert_eq!(with(|m| m.route.clone()), Some(blank));
     }
 
     #[test]
@@ -574,10 +648,18 @@ mod tests {
         #[cfg(windows)]
         let (deny, unreach) = (10013, 10065);
         #[cfg(unix)]
-        let (deny, unreach) = (libc::EACCES, libc::EHOSTUNREACH);
+        let (deny, unreach) = (libc::EACCES, libc::EPERM);
         let fast = Duration::from_millis(5);
         assert!(vpn_refused(&std::io::Error::from_raw_os_error(deny), fast));
         assert!(vpn_refused(&std::io::Error::from_raw_os_error(unreach), fast));
+        // «Сеть или узел недоступны» быстро бывает и от роутера по дороге: это сеть.
+        #[cfg(windows)]
+        let net = [10051, 10060, 10061];
+        #[cfg(unix)]
+        let net = [libc::ENETUNREACH, libc::EHOSTUNREACH, libc::ECONNREFUSED];
+        for code in net {
+            assert!(!vpn_refused(&std::io::Error::from_raw_os_error(code), fast), "{code}");
+        }
         assert!(!vpn_refused(&std::io::Error::from_raw_os_error(deny), Duration::from_secs(2)), "долго - это сеть");
         let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
         assert!(!vpn_refused(&refused, fast), "отказ прокси - не VPN");

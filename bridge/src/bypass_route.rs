@@ -25,6 +25,9 @@ pub struct Bypass {
     /// Шлюз физического выхода: другая сеть (другой Wi-Fi) - другой шлюз.
     /// Только для сравнения «сеть та же», наружу не показывается.
     pub gateway: String,
+    /// Аппаратный адрес шлюза (пусто - не узнали). Адрес шлюза у многих
+    /// сетей один (192.168.1.1), а сам роутер в каждой сети свой.
+    pub gateway_id: String,
     /// Сколько туннелей забирают маршрут по умолчанию (2 - включены два VPN).
     pub tunnels: usize,
 }
@@ -40,10 +43,15 @@ pub struct DefaultRoute {
     pub whole: bool,
     /// Через шлюз (у физического выхода в интернет он есть).
     pub gateway: bool,
-    /// Чем меньше, тем главнее.
+    /// Метрика маршрута: чем меньше, тем главнее.
     pub metric: u32,
+    /// Метрика интерфейса (Windows). Система сравнивает сумму: маршрут
+    /// плюс интерфейс. На Mac 0.
+    pub if_metric: u32,
     /// Адрес шлюза (пусто - без шлюза): по нему видно, что сеть сменилась.
     pub next_hop: String,
+    /// Аппаратный адрес шлюза (пусто - не узнали).
+    pub hop_id: String,
 }
 
 /// Есть туннель с маршрутом по умолчанию и рядом физический выход - вернуть
@@ -51,10 +59,17 @@ pub struct DefaultRoute {
 ///
 /// Туннелей несколько (два VPN сразу) - берём тот, через который система
 /// на деле ведёт трафик: половинки 0/1 и 128/1 точнее /0 и всегда главнее
-/// его, а среди равных главнее меньшая метрика. Первый в таблице мог бы
-/// оказаться не тем VPN.
+/// его, а среди равных главнее меньшая метрика (маршрут плюс интерфейс, как
+/// считает Windows: у VPN метрика маршрута часто 0 у обоих). Первый в
+/// таблице мог бы оказаться не тем VPN.
+///
+/// Физический выход выбирается как в 1.0 (по метрике маршрута): с
+/// выключенным запасным путём обход ведёт себя как раньше.
 pub fn pick(routes: &[DefaultRoute]) -> Option<Bypass> {
-    let tunnel = routes.iter().filter(|r| r.tunnel).min_by_key(|r| (r.whole, r.metric))?;
+    let tunnel = routes
+        .iter()
+        .filter(|r| r.tunnel)
+        .min_by_key(|r| (r.whole, r.metric.saturating_add(r.if_metric)))?;
     let phys = routes
         .iter()
         .filter(|r| !r.tunnel && r.whole && r.gateway && r.index != 0)
@@ -67,8 +82,17 @@ pub fn pick(routes: &[DefaultRoute]) -> Option<Bypass> {
         iface: phys.iface.clone(),
         tunnel: tunnel.iface.clone(),
         gateway: phys.next_hop.clone(),
+        gateway_id: phys.hop_id.clone(),
         tunnels: names.len(),
     })
+}
+
+/// Аппаратный адрес из колонки netstat («a0:b1:c2:3:4:5»), нижний регистр.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn link_addr(s: &str) -> Option<String> {
+    let parts: Vec<&str> = s.split(':').collect();
+    let ok = parts.len() == 6 && parts.iter().all(|p| (1..=2).contains(&p.len()) && p.chars().all(|c| c.is_ascii_hexdigit()));
+    ok.then(|| s.to_ascii_lowercase())
 }
 
 /// Найти выход мимо VPN сейчас. Блокирующий вызов: на Mac запускает netstat.
@@ -87,6 +111,14 @@ pub fn live_physical() -> Option<(u32, String)> {
 fn parse_netstat(text: &str, index_of: impl Fn(&str) -> u32) -> Vec<DefaultRoute> {
     // ppp не туннель: так выглядит и PPPoE домашнего провайдера.
     const TUN: &[&str] = &["utun", "ipsec", "tun", "tap"];
+    // Строки соседей (ARP): «192.168.1.1  a0:b1:c2:d3:e4:f5  UHLWIir  en0» -
+    // аппаратный адрес шлюза из того же вывода, без второго запуска.
+    let link = |ip: &str, iface: &str| {
+        text.lines().find_map(|line| {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            (cols.first() == Some(&ip) && cols.get(3) == Some(&iface)).then(|| cols.get(1).and_then(|g| link_addr(g))).flatten()
+        })
+    };
     text.lines()
         .enumerate()
         .filter_map(|(n, line)| {
@@ -100,7 +132,67 @@ fn parse_netstat(text: &str, index_of: impl Fn(&str) -> u32) -> Vec<DefaultRoute
             let next_hop = cols.get(1).map(|g| g.to_string()).unwrap_or_default();
             let iface = (*cols.get(3)?).to_string();
             let tunnel = TUN.iter().any(|t| iface.starts_with(t));
-            Some(DefaultRoute { index: index_of(&iface), tunnel, whole, gateway, metric: n as u32, next_hop, iface })
+            let hop_id = if gateway && !tunnel { link(&next_hop, &iface).unwrap_or_default() } else { String::new() };
+            Some(DefaultRoute {
+                index: index_of(&iface),
+                tunnel,
+                whole,
+                gateway,
+                metric: n as u32,
+                if_metric: 0,
+                next_hop,
+                hop_id,
+                iface,
+            })
+        })
+        .collect()
+}
+
+/// Строка таблицы маршрутов Windows (только /0 и /1).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+struct WinRow {
+    index: u32,
+    prefix: u8,
+    /// Шлюз; None - без шлюза.
+    hop: Option<std::net::Ipv4Addr>,
+    metric: u32,
+}
+
+/// Поднятый адаптер Windows для разбора маршрутов.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+struct WinAdapter {
+    index: u32,
+    name: String,
+    tunnel: bool,
+    /// Метрика интерфейса IPv4.
+    metric: u32,
+}
+
+/// Маршруты по умолчанию Windows: строки таблицы с их адаптерами.
+/// `hop_id(номер, шлюз)` - аппаратный адрес шлюза (спрашивается только у
+/// физического выхода).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn windows_routes(rows: &[WinRow], ads: &[WinAdapter], hop_id: impl Fn(u32, std::net::Ipv4Addr) -> String) -> Vec<DefaultRoute> {
+    rows.iter()
+        .filter(|r| r.prefix <= 1)
+        .filter_map(|r| {
+            // Маршрут через поднятый адаптер - остальные не в счёт.
+            let a = ads.iter().find(|a| a.index == r.index)?;
+            let whole = r.prefix == 0;
+            Some(DefaultRoute {
+                iface: a.name.clone(),
+                index: r.index,
+                tunnel: a.tunnel,
+                whole,
+                gateway: r.hop.is_some(),
+                metric: r.metric,
+                if_metric: a.metric,
+                next_hop: r.hop.map(|h| h.to_string()).unwrap_or_default(),
+                hop_id: match r.hop {
+                    Some(h) if whole && !a.tunnel => hop_id(r.index, h),
+                    _ => String::new(),
+                },
+            })
         })
         .collect()
 }
@@ -157,12 +249,57 @@ mod backend {
 
 #[cfg(target_os = "windows")]
 mod backend {
-    use super::DefaultRoute;
+    use super::{DefaultRoute, WinAdapter, WinRow};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        FreeMibTable, GetAdaptersAddresses, GetIpForwardTable2, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
-        GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH, MIB_IPFORWARD_TABLE2,
+        FreeMibTable, GetAdaptersAddresses, GetIpForwardTable2, GetIpInterfaceEntry, GetIpNetTable2,
+        InitializeIpInterfaceEntry, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+        IP_ADAPTER_ADDRESSES_LH, MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW, MIB_IPNET_TABLE2,
     };
     use windows_sys::Win32::Networking::WinSock::AF_INET;
+
+    /// Метрика интерфейса IPv4 (0 - не узнали).
+    fn if_metric(index: u32) -> u32 {
+        // SAFETY: строка на стеке, функции только заполняют её.
+        unsafe {
+            let mut row: MIB_IPINTERFACE_ROW = std::mem::zeroed();
+            InitializeIpInterfaceEntry(&mut row);
+            row.Family = AF_INET;
+            row.InterfaceIndex = index;
+            if GetIpInterfaceEntry(&mut row) == 0 {
+                row.Metric
+            } else {
+                0
+            }
+        }
+    }
+
+    /// Соседи IPv4 с аппаратным адресом: (номер интерфейса, адрес, MAC).
+    fn neighbours() -> Vec<(u32, std::net::Ipv4Addr, String)> {
+        let mut table: *mut MIB_IPNET_TABLE2 = std::ptr::null_mut();
+        // SAFETY: таблицу выделяет и освобождает iphlpapi.
+        unsafe {
+            if GetIpNetTable2(AF_INET, &mut table) != 0 || table.is_null() {
+                return Vec::new();
+            }
+            let n = (*table).NumEntries as usize;
+            let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), n);
+            let out = rows
+                .iter()
+                .filter_map(|r| {
+                    let len = (r.PhysicalAddressLength as usize).min(r.PhysicalAddress.len());
+                    let mac = &r.PhysicalAddress[..len];
+                    if len != 6 || mac.iter().all(|b| *b == 0) {
+                        return None;
+                    }
+                    let ip = std::net::Ipv4Addr::from(u32::from_be(r.Address.Ipv4.sin_addr.S_un.S_addr));
+                    let text = mac.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":");
+                    Some((r.InterfaceIndex, ip, text))
+                })
+                .collect();
+            FreeMibTable(table as *const _);
+            out
+        }
+    }
 
     fn wide(p: *const u16) -> String {
         if p.is_null() {
@@ -215,10 +352,9 @@ mod backend {
     }
 
     pub fn default_routes() -> Vec<DefaultRoute> {
-        let ads = adapters();
         let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
         // SAFETY: таблицу выделяет и освобождает iphlpapi.
-        unsafe {
+        let rows: Vec<WinRow> = unsafe {
             if GetIpForwardTable2(AF_INET, &mut table) != 0 || table.is_null() {
                 return Vec::new();
             }
@@ -227,25 +363,33 @@ mod backend {
             let out = rows
                 .iter()
                 .filter(|r| r.DestinationPrefix.PrefixLength <= 1)
-                .filter_map(|r| {
-                    // Маршрут через поднятый адаптер - остальные не в счёт.
-                    let (_, name, tunnel) = ads.iter().find(|(i, _, _)| *i == r.InterfaceIndex)?;
+                .map(|r| {
+                    // S_addr - в сетевом порядке байт.
                     let hop = r.NextHop.Ipv4.sin_addr.S_un.S_addr;
-                    Some(DefaultRoute {
-                        iface: name.clone(),
+                    WinRow {
                         index: r.InterfaceIndex,
-                        tunnel: *tunnel,
-                        whole: r.DestinationPrefix.PrefixLength == 0,
-                        gateway: hop != 0,
+                        prefix: r.DestinationPrefix.PrefixLength,
+                        hop: (hop != 0).then(|| std::net::Ipv4Addr::from(u32::from_be(hop))),
                         metric: r.Metric,
-                        // S_addr - в сетевом порядке байт.
-                        next_hop: if hop == 0 { String::new() } else { std::net::Ipv4Addr::from(u32::from_be(hop)).to_string() },
-                    })
+                    }
                 })
                 .collect();
             FreeMibTable(table as *const _);
             out
+        };
+        if rows.is_empty() {
+            return Vec::new();
         }
+        let ads: Vec<WinAdapter> = adapters()
+            .into_iter()
+            .filter(|(i, _, _)| rows.iter().any(|r| r.index == *i))
+            .map(|(index, name, tunnel)| WinAdapter { index, name, tunnel, metric: if_metric(index) })
+            .collect();
+        // Соседей спрашиваем, только если есть туннель: без него обходить нечего.
+        let near = if ads.iter().any(|a| a.tunnel) { neighbours() } else { Vec::new() };
+        super::windows_routes(&rows, &ads, |index, hop| {
+            near.iter().find(|(i, ip, _)| *i == index && *ip == hop).map(|(_, _, mac)| mac.clone()).unwrap_or_default()
+        })
     }
 }
 
@@ -277,7 +421,14 @@ mod tests {
                  127                127.0.0.1          UCS                   lo0\n\
                  128.0/1            198.18.0.1         UGSc                utun4\n";
         let b = pick(&parse_netstat(t, idx)).unwrap();
-        let want = Bypass { index: 6, iface: "en0".into(), tunnel: "utun4".into(), gateway: "192.168.1.1".into(), tunnels: 1 };
+        let want = Bypass {
+            index: 6,
+            iface: "en0".into(),
+            tunnel: "utun4".into(),
+            gateway: "192.168.1.1".into(),
+            gateway_id: String::new(),
+            tunnels: 1,
+        };
         assert_eq!(b, want);
     }
 
@@ -316,6 +467,7 @@ mod tests {
             iface: "Ethernet".into(),
             tunnel: "happ-tun".into(),
             gateway: "gw-Ethernet".into(),
+            gateway_id: "mac-Ethernet".into(),
             tunnels: 1,
         };
         assert_eq!(pick(&routes), Some(want));
@@ -323,7 +475,48 @@ mod tests {
 
     fn route(iface: &str, index: u32, tunnel: bool, whole: bool, gateway: bool, metric: u32) -> DefaultRoute {
         let next_hop = if gateway { format!("gw-{iface}") } else { String::new() };
-        DefaultRoute { iface: iface.into(), index, tunnel, whole, gateway, metric, next_hop }
+        let hop_id = if gateway { format!("mac-{iface}") } else { String::new() };
+        DefaultRoute { iface: iface.into(), index, tunnel, whole, gateway, metric, if_metric: 0, next_hop, hop_id }
+    }
+
+    fn ad(index: u32, name: &str, tunnel: bool, metric: u32) -> WinAdapter {
+        WinAdapter { index, name: name.into(), tunnel, metric }
+    }
+
+    fn row(index: u32, prefix: u8, hop: Option<&str>, metric: u32) -> WinRow {
+        WinRow { index, prefix, hop: hop.map(|h| h.parse().unwrap()), metric }
+    }
+
+    /// Два VPN на /0 с метрикой маршрута 0 у обоих: главный тот, у кого
+    /// меньше метрика интерфейса (так считает Windows), а не первый в таблице.
+    #[test]
+    fn windows_two_tunnels_tie_on_route_metric_and_interface_metric_decides() {
+        let rows = [row(30, 0, None, 0), row(40, 0, None, 0), row(9, 0, Some("192.168.1.1"), 0)];
+        let ads = [ad(30, "WARP", true, 25), ad(40, "happ-tun", true, 5), ad(9, "Wi-Fi", false, 35)];
+        let routes = windows_routes(&rows, &ads, |i, ip| format!("{i}-{ip}"));
+        let b = pick(&routes).unwrap();
+        assert_eq!((b.tunnel.as_str(), b.tunnels, b.iface.as_str()), ("happ-tun", 2, "Wi-Fi"));
+        assert_eq!((b.gateway.as_str(), b.gateway_id.as_str()), ("192.168.1.1", "9-192.168.1.1"));
+        // Порядок строк таблицы на выбор не влияет.
+        let rows = [row(40, 0, None, 0), row(30, 0, None, 0), row(9, 0, Some("192.168.1.1"), 0)];
+        assert_eq!(pick(&windows_routes(&rows, &ads, |_, _| String::new())).unwrap().tunnel, "happ-tun");
+        // Маршрут через лежащий адаптер не в счёт; у туннеля MAC не спрашиваем.
+        let routes = windows_routes(&[row(77, 0, None, 0), row(30, 1, Some("10.0.0.1"), 0)], &ads, |_, _| "x".into());
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].hop_id, "");
+    }
+
+    /// Mac: аппаратный адрес шлюза - из строки соседа в том же выводе netstat.
+    #[test]
+    fn mac_gateway_link_address_from_netstat() {
+        let t = "0/1                198.18.0.1         UGScg               utun4\n\
+                 default            192.168.1.1        UGScg                 en0\n\
+                 192.168.1.1/32     link#6             UCS                   en0      !\n\
+                 192.168.1.1        a0:b1:c2:3:4:5     UHLWIir               en0   1187\n";
+        let b = pick(&parse_netstat(t, idx)).unwrap();
+        assert_eq!((b.gateway.as_str(), b.gateway_id.as_str()), ("192.168.1.1", "a0:b1:c2:3:4:5"));
+        assert_eq!(link_addr("link#6"), None);
+        assert_eq!(link_addr("192.168.1.1"), None);
     }
 
     /// Два VPN сразу: туннель - тот, через который система на деле ведёт

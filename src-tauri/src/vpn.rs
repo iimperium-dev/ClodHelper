@@ -228,6 +228,10 @@ pub struct Adapter {
     pub up: bool,
     /// Через адаптер идёт маршрут по умолчанию (/0 или /1).
     pub default_route: bool,
+    /// Подключение встроенного VPN Windows (RAS, тип устройства «vpn»). Имя
+    /// и описание у такого адаптера - имя подключения, которое задал
+    /// человек: по ним его не узнать, а PPPoE провайдера выглядит так же.
+    pub ras_vpn: bool,
 }
 
 /// Найденный туннель: марка (по адаптеру или службе) и рабочий ли он.
@@ -240,13 +244,14 @@ pub struct Tunnel {
 /// Найти включённый VPN среди адаптеров. Some(имя или пусто) - есть.
 #[cfg(test)]
 pub fn classify(adapters: &[Adapter]) -> Option<Option<String>> {
-    classify_tunnel(adapters, None).map(|t| t.brand)
+    classify_tunnel(adapters, || None).map(|t| t.brand)
 }
 
 /// То же, с рабочим VPN. Туннелей несколько (два VPN сразу) - берём тот, что
-/// мост выбрал по таблице маршрутов (`prefer` - имя адаптера), иначе первый.
+/// мост выбрал по таблице маршрутов (`prefer` - имя адаптера; спрашивается,
+/// только когда туннелей правда несколько), иначе первый.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-fn classify_tunnel(adapters: &[Adapter], prefer: Option<&str>) -> Option<Tunnel> {
+fn classify_tunnel(adapters: &[Adapter], prefer: impl FnOnce() -> Option<String>) -> Option<Tunnel> {
     let found: Vec<(&Adapter, Tunnel)> = adapters
         .iter()
         .filter_map(|a| {
@@ -258,38 +263,48 @@ fn classify_tunnel(adapters: &[Adapter], prefer: Option<&str>) -> Option<Tunnel>
                 return None;
             }
             let brand = brand_in(&text);
-            let tunnel_type = matches!(a.if_type, IF_TYPE_PROP_VIRTUAL | IF_TYPE_TUNNEL);
+            let tunnel_type = matches!(a.if_type, IF_TYPE_PROP_VIRTUAL | IF_TYPE_TUNNEL) || a.ras_vpn;
             let looks_tunnel = TUNNEL_HINTS.iter().any(|k| text.contains(k));
-            let work = brand.is_some_and(|b| b.tier == Tier::Work) || WORK_ADAPTERS.iter().any(|k| text.contains(k));
+            let work = brand.is_some_and(|b| b.tier == Tier::Work)
+                || a.ras_vpn
+                || WORK_ADAPTERS.iter().any(|k| text.contains(k));
             // Драйвер TAP ставят разные программы (Outline, OpenVPN): по нему
             // имя не решаем, его скажет запущенная программа.
             let named = brand.filter(|b| b.key != "tap-windows").map(|b| b.name.to_string());
             (brand.is_some() || tunnel_type || looks_tunnel).then(|| (a, Tunnel { brand: named, work }))
         })
         .collect();
-    let preferred = prefer.and_then(|p| found.iter().position(|(a, _)| a.name == p));
+    let preferred = if found.len() > 1 { prefer().and_then(|p| found.iter().position(|(a, _)| a.name == p)) } else { None };
     found.into_iter().nth(preferred.unwrap_or(0)).map(|(_, t)| t)
 }
 
 /// Имя VPN по запущенным процессам (когда адаптер безымянный, например
-/// Wintun) и запущен ли SOTA VPN.
+/// Wintun) и запущен ли SOTA VPN. Рабочие VPN по процессу не называем: их
+/// агенты (FortiTray, ZSATray) запущены всегда, подключены или нет, и
+/// назвали бы чужой туннель рабочим.
 fn from_processes(names: &[String]) -> (Option<String>, bool) {
     let sota = stems(names).iter().any(|n| n.starts_with("sota"));
-    let brand = brand_running(names, |_| true).map(|b| b.name.to_string());
+    let brand = brand_running(names, |b| b.tier != Tier::Work).map(|b| b.name.to_string());
     (brand, sota)
 }
 
 /// Как назвать включённый VPN: марка адаптера честнее процесса (процесс может
-/// быть запущен, но не подключён). Но адаптер без имени или с именем ядра
-/// (у v2rayN адаптер «singbox_tun») уступает программе, которую человек знает.
-/// `process` - первая запущенная марка по порядку BRANDS (программы раньше
-/// ядер и служб).
+/// быть запущен, но не подключён). Но адаптер без имени, с именем ядра (у
+/// v2rayN адаптер «singbox_tun») или общего драйвера (WireGuard, OpenVPN -
+/// их ставят и программы: Happ с профилем WireGuard) уступает программе,
+/// которую человек знает. `process` - первая запущенная марка по порядку
+/// BRANDS (программы раньше ядер и служб).
 fn pick_name(adapter: Option<String>, process: Option<String>) -> Option<String> {
     match adapter {
         None => process,
-        Some(a) if tier_of(&a) == Some(Tier::Engine) => process.filter(|p| tier_of(p) == Some(Tier::App)).or(Some(a)),
+        Some(a) if shared_driver(&a) => process.filter(|p| tier_of(p) == Some(Tier::App)).or(Some(a)),
         Some(a) => Some(a),
     }
+}
+
+/// Имя адаптера - ядро или драйвер, который ставят разные программы.
+fn shared_driver(name: &str) -> bool {
+    tier_of(name) == Some(Tier::Engine) || matches!(name, "WireGuard" | "OpenVPN")
 }
 
 /// Запущенная программа, у которой есть режим TUN.
@@ -335,9 +350,9 @@ pub fn status() -> VpnStatus {
     let (proc_brand, sota) = from_processes(&procs);
     match backend::tunnel() {
         Some(t) => {
+            // Рабочий - только по самому туннелю (адаптер, служба VPN), не по процессу.
             let name = pick_name(t.brand, proc_brand);
-            let work = t.work || name.as_deref().and_then(tier_of) == Some(Tier::Work);
-            VpnStatus { active: true, name, sota, work, need_tun: false, need_tun_app: None }
+            VpnStatus { active: true, name, sota, work: t.work, need_tun: false, need_tun_app: None }
         }
         None => {
             let app = need_tun(&procs);
@@ -349,9 +364,10 @@ pub fn status() -> VpnStatus {
 /// Нужен ли режим TUN: туннеля нет, работает программа с режимом TUN, и
 /// системный прокси ведёт в программу на этом компьютере (VPN включён как
 /// системный прокси). Просто запущенная, но не подключённая программа - не
-/// повод. Linux - никогда: там запасного пути нет.
+/// повод. Только с включённым запасным путём (выключен - статус VPN как в
+/// 1.0, без лишних проверок) и где он есть.
 fn need_tun(procs: &[String]) -> Option<String> {
-    if cfg!(not(any(target_os = "windows", target_os = "macos"))) {
+    if !crate::vpn_fallback::enabled() {
         return None;
     }
     let app = tun_app(procs)?;
@@ -369,9 +385,18 @@ fn need_tun(procs: &[String]) -> Option<String> {
 fn system_proxy_is_local() -> bool {
     let Ok(now) = crate::system_pac::read() else { return false };
     if now.is_ours() {
-        return crate::settings::load().system_pac_saved.as_ref().is_some_and(crate::system_pac::points_to_local_app);
+        // Запись старая: программа с тех пор могла отключиться (а окно её
+        // осталось в трее). Верим, только если её порт и сейчас слушает.
+        let saved = crate::settings::load().system_pac_saved;
+        return saved.as_ref().and_then(crate::system_pac::local_app_port).is_some_and(port_listens);
     }
     crate::system_pac::points_to_local_app(&now)
+}
+
+/// Порт на этом компьютере принимает соединения.
+fn port_listens(port: u16) -> bool {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    port != 0 && std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(100)).is_ok()
 }
 
 #[cfg(target_os = "windows")]
@@ -448,10 +473,55 @@ mod backend {
                     // IfOperStatusUp = 1.
                     up: a.OperStatus == 1,
                     default_route: routes.iter().any(|&r| r != 0 && (r == idx4 || r == a.Ipv6IfIndex)),
+                    ras_vpn: false,
                 });
                 p = a.Next;
             }
+            // Подключение RAS (PPP, ifType 23) с маршрутом по умолчанию: VPN
+            // это или PPPoE провайдера, скажет только RAS. Нет таких - не спрашиваем.
+            if out.iter().any(|a| a.up && a.default_route && a.if_type == 23) {
+                let vpn = ras_vpn_entries();
+                for a in out.iter_mut().filter(|a| a.if_type == 23) {
+                    a.ras_vpn = vpn.iter().any(|e| e.eq_ignore_ascii_case(&a.name));
+                }
+            }
             return out;
+        }
+        Vec::new()
+    }
+
+    /// Имена подключённых соединений RAS с типом устройства «vpn» (встроенный
+    /// VPN Windows: IKEv2, L2TP, PPTP, SSTP).
+    fn ras_vpn_entries() -> Vec<String> {
+        use windows_sys::Win32::NetworkManagement::Rras::{RasEnumConnectionsW, RASCONNW};
+        let one = std::mem::size_of::<RASCONNW>() as u32;
+        let mut n = 4usize;
+        for _ in 0..3 {
+            let mut buf = vec![RASCONNW::default(); n];
+            for c in buf.iter_mut() {
+                c.dwSize = one;
+            }
+            let (mut cb, mut count) = (one * n as u32, 0u32);
+            // SAFETY: буфер на n записей с заполненным dwSize, cb - его размер.
+            let rc = unsafe { RasEnumConnectionsW(buf.as_mut_ptr(), &mut cb, &mut count) };
+            if rc == 603 {
+                // ERROR_BUFFER_TOO_SMALL: cb - нужный размер.
+                n = (cb / one) as usize + 1;
+                continue;
+            }
+            if rc != 0 {
+                return Vec::new();
+            }
+            let text = |w: &[u16]| String::from_utf16_lossy(&w[..w.iter().position(|c| *c == 0).unwrap_or(w.len())]);
+            return buf
+                .iter()
+                .take(count as usize)
+                .filter_map(|c| {
+                    // Поля упакованной структуры - копией, не ссылкой.
+                    let (kind, entry) = (c.szDeviceType, c.szEntryName);
+                    text(&kind).eq_ignore_ascii_case("vpn").then(|| text(&entry))
+                })
+                .collect();
         }
         Vec::new()
     }
@@ -459,8 +529,8 @@ mod backend {
     pub fn tunnel() -> Option<Tunnel> {
         // Два VPN сразу: туннель тот, через который система ведёт трафик (его
         // же выбирает мост по таблице маршрутов), а не первый в списке.
-        let prefer = crate::net_bypass::route().map(|b| b.tunnel);
-        classify_tunnel(&adapters(), prefer.as_deref())
+        // Таблицу маршрутов смотрим, только когда туннелей правда два.
+        classify_tunnel(&adapters(), || crate::net_bypass::route().map(|b| b.tunnel))
     }
 
     /// Программы VPN, которые бывают только туннелем: на Windows таких не различаем.
@@ -527,15 +597,18 @@ fn mac_service_parts(line: &str) -> (&str, &str) {
     (bundle, service)
 }
 
-/// Подключённая служба - рабочий VPN: встроенный VPN macOS (IKEv2, IPSec,
-/// L2TP, PPTP) или рабочая программа (Cisco, FortiClient, GlobalProtect).
+/// Подключённая служба - рабочий VPN: рабочая программа (Cisco,
+/// FortiClient, GlobalProtect) или встроенный VPN macOS (IKEv2, IPSec,
+/// L2TP, PPTP), если это не служба известной программы: потребительские VPN
+/// в режиме IKEv2 выглядят как встроенный, но в имени у них марка.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 fn mac_connected_work(scutil: &str) -> bool {
     scutil.lines().filter(|l| l.contains("(Connected)")).any(|line| {
         let builtin = ["[IPSec", "[IKEv2", "[L2TP", "[PPTP"].iter().any(|k| line.contains(k));
         let (bundle, service) = mac_service_parts(line);
-        let work = |t: &str| brand_in(t).is_some_and(|b| b.tier == Tier::Work);
-        builtin || work(bundle) || work(service)
+        let tier = |t: &str| brand_in(t).map(|b| b.tier);
+        let app = tier(bundle) == Some(Tier::App) || tier(service) == Some(Tier::App);
+        (builtin && !app) || tier(bundle) == Some(Tier::Work) || tier(service) == Some(Tier::Work)
     })
 }
 
@@ -594,7 +667,7 @@ mod tests {
     use super::*;
 
     fn ad(name: &str, desc: &str, if_type: u32, route: bool) -> Adapter {
-        Adapter { name: name.into(), description: desc.into(), if_type, up: true, default_route: route }
+        Adapter { name: name.into(), description: desc.into(), if_type, up: true, default_route: route, ras_vpn: false }
     }
 
     #[test]
@@ -775,30 +848,38 @@ mod tests {
             6,
             true,
         );
-        let t = classify_tunnel(&[cisco], None).unwrap();
+        let t = classify_tunnel(&[cisco], || None).unwrap();
         assert!(t.work);
         assert_eq!(t.brand.as_deref(), Some("Cisco AnyConnect"));
-        let gp = classify_tunnel(&[ad("Ethernet 3", "PANGP Virtual Ethernet Adapter Secure", 6, true)], None).unwrap();
+        let gp = classify_tunnel(&[ad("Ethernet 3", "PANGP Virtual Ethernet Adapter Secure", 6, true)], || None).unwrap();
         assert!(gp.work && gp.brand.as_deref() == Some("GlobalProtect"));
         // Встроенный VPN Windows - рабочий, имя человек задал сам.
-        let ras = classify_tunnel(&[ad("Работа", "WAN Miniport (IKEv2)", 23, true)], None).unwrap();
+        let ras = classify_tunnel(&[ad("Работа", "WAN Miniport (IKEv2)", 23, true)], || None).unwrap();
         assert_eq!(ras, Tunnel { brand: None, work: true });
+        // На деле у подключения RAS описание - имя подключения: узнаём по RAS.
+        let named = Adapter { ras_vpn: true, ..ad("Работа", "Работа", 23, true) };
+        assert_eq!(classify_tunnel(&[named], || None), Some(Tunnel { brand: None, work: true }));
+        // То же имя без RAS-«vpn» - PPPoE провайдера, не VPN.
+        assert_eq!(classify_tunnel(&[ad("Дом", "Дом", 23, true)], || None), None);
         // Свой VPN - не рабочий.
-        let wg = classify_tunnel(&[ad("wg0", "WireGuard Tunnel", 53, true)], None).unwrap();
+        let wg = classify_tunnel(&[ad("wg0", "WireGuard Tunnel", 53, true)], || None).unwrap();
         assert!(!wg.work);
         // PPPoE провайдера - не VPN вовсе.
-        assert_eq!(classify_tunnel(&[ad("Ростелеком", "WAN Miniport (PPPOE)", 23, true)], None), None);
+        assert_eq!(classify_tunnel(&[ad("Ростелеком", "WAN Miniport (PPPOE)", 23, true)], || None), None);
     }
 
     /// Два VPN сразу: туннель - тот, что выбрал мост по таблице маршрутов.
     #[test]
     fn two_tunnels_take_the_one_with_the_route() {
         let list = [ad("Работа", "WAN Miniport (IKEv2)", 23, true), ad("happ-tun", "Wintun Userspace Tunnel", 53, true)];
-        assert!(classify_tunnel(&list, None).unwrap().work, "без подсказки - первый");
-        let t = classify_tunnel(&list, Some("happ-tun")).unwrap();
+        assert!(classify_tunnel(&list, || None).unwrap().work, "без подсказки - первый");
+        let t = classify_tunnel(&list, || Some("happ-tun".into())).unwrap();
         assert!(!t.work);
         assert_eq!(t.brand.as_deref(), Some("Happ"));
-        assert!(classify_tunnel(&list, Some("нет-такого")).unwrap().work);
+        assert!(classify_tunnel(&list, || Some("нет-такого".into())).unwrap().work);
+        // Туннель один - таблицу маршрутов не спрашиваем.
+        let one = [ad("happ-tun", "Wintun Userspace Tunnel", 53, true)];
+        assert!(classify_tunnel(&one, || panic!("лишний запрос маршрутов")).is_some());
     }
 
     #[test]
@@ -811,5 +892,25 @@ mod tests {
         assert!(!mac_connected_work(outline));
         let cisco = "* (Connected)      A4 VPN (com.cisco.anyconnect.macos) \"Cisco\"  [VPN:com.cisco.anyconnect.macos]\n";
         assert!(mac_connected_work(cisco));
+        // Потребительский VPN в режиме IKEv2 - не рабочий.
+        let nord = "* (Connected)      A5 IKEv2 \"NordVPN IKEv2\"  [IKEv2]\n";
+        assert!(!mac_connected_work(nord));
+    }
+
+    /// Рабочий VPN - только по туннелю: агент FortiClient запущен всегда и
+    /// чужой безымянный туннель своим не называет.
+    #[test]
+    fn idle_work_agent_does_not_name_the_tunnel() {
+        let names = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (brand, _) = from_processes(&names(&["FortiTray", "explorer"]));
+        assert_eq!(brand, None);
+        let (brand, _) = from_processes(&names(&["FortiTray", "Happ"]));
+        assert_eq!(brand.as_deref(), Some("Happ"));
+        // Happ с профилем WireGuard: адаптер «WireGuard Tunnel», имя - Happ.
+        let wg = classify(&[ad("Happ", "WireGuard Tunnel", 53, true)]).flatten();
+        assert_eq!(wg.as_deref(), Some("Happ"), "имя адаптера Happ - его и берём");
+        let wg = classify(&[ad("wg0", "WireGuard Tunnel", 53, true)]).flatten();
+        assert_eq!(pick_name(wg.clone(), Some("Happ".into())).as_deref(), Some("Happ"));
+        assert_eq!(pick_name(wg, None).as_deref(), Some("WireGuard"));
     }
 }

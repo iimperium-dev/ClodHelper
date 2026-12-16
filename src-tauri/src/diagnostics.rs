@@ -421,9 +421,10 @@ fn build(redact: bool) -> String {
         let _ = writeln!(
             r,
             "Проверки программы: {}",
-            match crate::net_bypass::prefer_plain_left() {
-                Some(left) => format!("мимо VPN не пустил, ещё {left} с идут обычным путём"),
-                None => "идут как мост".to_string(),
+            match (crate::vpn_fallback::enabled(), crate::net_bypass::prefer_plain_left()) {
+                (true, _) => "идут тем же путём, что мост".to_string(),
+                (false, Some(left)) => format!("как в 1.0; мимо VPN не пустил, ещё {left} с идут обычным путём"),
+                (false, None) => "как в 1.0 (мимо VPN, если он есть)".to_string(),
             }
         );
     }
