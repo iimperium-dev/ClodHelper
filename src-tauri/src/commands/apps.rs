@@ -422,3 +422,24 @@ pub async fn browser_policy_set(id: String, enable: bool) -> Result<crate::brows
         .await
         .map_err(|e| format!("Внутренняя ошибка: {e}"))?
 }
+
+/// macOS: есть ли новая версия Claude Desktop (спрашиваем через мост).
+#[tauri::command]
+pub async fn claude_update_check() -> Result<crate::claude_update::ClaudeUpdateInfo, String> {
+    crate::claude_update::check().await
+}
+
+/// macOS: скачать, проверить и поставить новую версию Claude Desktop.
+/// Ход - событие `claude-update:progress`.
+#[tauri::command]
+pub async fn claude_update_install(app: tauri::AppHandle) -> Result<crate::claude_update::InstallResult, String> {
+    use tauri::Emitter;
+    let r = crate::claude_update::install(std::sync::Arc::new(move |p| {
+        let _ = app.emit("claude-update:progress", p);
+    }))
+    .await;
+    if let Err(e) = &r {
+        tracing::warn!("обновление Claude: {e}");
+    }
+    r
+}
