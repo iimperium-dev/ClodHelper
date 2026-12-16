@@ -34,6 +34,7 @@ import { ProgramIcon, useProgramIcons } from "../components/ProgramIcon";
 import { WizardFooter, WizardTitle } from "../components/WizardShell";
 import { WizardReport } from "./WizardReport";
 import { useFailureCause } from "./failureCause";
+import { FallbackOffer } from "./FallbackOffer";
 import { BackLink, DrawCheck, Spinner, WizButton, WizSwitch, blockDelay, keepDash, mainThread, rise } from "./ui";
 import { AV_HINT } from "../lib/winSecurity";
 import { cn } from "../lib/cn";
@@ -325,7 +326,9 @@ export function StepChoose({ install, proxyUrl, picks, onPicks, onBack, onRetryI
   const busy = phase === "enabling" || phase === "skipping";
   const failed = install.state.kind === "err" && !busy ? install.state.error : null;
   const badTest = install.state.kind === "ok" && !install.state.result.test.ok && !busy ? install.state.result.test : null;
-  const cause = useFailureCause(!!badTest, proxyUrl, badTest?.error, attempt);
+  // Напрямую прокси не отвечает, а через VPN отвечает: можно включить запасной путь.
+  const fallback = badTest && install.state.kind === "ok" ? (install.state.result.fallback_offer ?? null) : null;
+  const cause = useFailureCause(!!badTest, proxyUrl, badTest?.error, attempt, !!fallback);
   const retest = async () => {
     if (rechecking) return;
     setRechecking(true);
@@ -399,8 +402,13 @@ export function StepChoose({ install, proxyUrl, picks, onPicks, onBack, onRetryI
         >
           Прокси не прошёл проверку
         </WizardTitle>
+        {/* Запасной путь: включается только этой кнопкой, потом - та же «Проверить снова». */}
+        {fallback && <FallbackOffer offer={fallback} onEnabled={retest} at={blockDelay(0)} className="mt-[22px]" />}
         {/* Та же ширина и интерлиньяж, что у причины выше: у двух абзацев один правый край. */}
-        <p {...rise(blockDelay(0))} className="wz-in mt-[22px] max-w-[62ch] text-[13px] leading-[1.5] text-vb-silver-dim [text-wrap:pretty]">
+        <p
+          {...rise(blockDelay(fallback ? 1 : 0))}
+          className={cn("wz-in max-w-[62ch] text-[13px] leading-[1.5] text-vb-silver-dim [text-wrap:pretty]", fallback ? "mt-3.5" : "mt-[22px]")}
+        >
           Пока прокси не работает, ничего не включаю: иначе Claude и сайты остались бы без связи.
         </p>
         <WizardFooter

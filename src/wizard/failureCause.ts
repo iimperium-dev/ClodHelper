@@ -3,6 +3,7 @@ import { proxiesPing } from "../lib/api";
 import { causeOf } from "../lib/proxyCause";
 import { hostPort } from "../lib/proxyGeo";
 import { poolOnly, proxyStatesOf } from "../lib/status";
+import { ROUTE_TEXT } from "../lib/vpnRouteUi";
 
 /** Причина не нашлась: что проверить и что сделать (как в «Проверке по шагам»). */
 export const GENERIC_CAUSE =
@@ -13,8 +14,16 @@ export const GENERIC_CAUSE =
   и та же разборка причин, что на «Обзоре» (causeOf). Прокси на связи, а мост
   не прошёл - причина из самой проверки моста. undefined - ещё ищем.
   Нужна шагу выбора (проверка не прошла - ничего не включаем) и «Готово».
+  viaVpn - напрямую прокси не ответил, а через VPN ответил (мастер предлагает
+  запасной путь): «выключен или закончилась оплата» было бы неправдой.
 */
-export function useFailureCause(failed: boolean, proxyUrl: string | null, testError: string | null | undefined, attempt: number) {
+export function useFailureCause(
+  failed: boolean,
+  proxyUrl: string | null,
+  testError: string | null | undefined,
+  attempt: number,
+  viaVpn = false,
+) {
   const [cause, setCause] = useState<string | undefined>(undefined);
   useEffect(() => {
     if (!failed) return;
@@ -26,7 +35,9 @@ export function useFailureCause(failed: boolean, proxyUrl: string | null, testEr
       const key = proxyUrl ? hostPort(proxyUrl) : null;
       const carrier = pool.find((p) => key !== null && hostPort(p.url) === key) ?? pool[0];
       let text: string;
-      if (carrier?.state === "down") {
+      if (viaVpn && carrier?.state !== "down") {
+        text = testError ? `${testError.replace(/\.$/, "")}.` : ROUTE_TEXT.wizCause;
+      } else if (carrier?.state === "down") {
         const c = causeOf(carrier, { canAddSpare: false });
         // Голое «Прокси не отвечает» ничего не объясняет - говорим, что делать.
         // Длинную причину - в две строки: экран тесный.
@@ -39,6 +50,6 @@ export function useFailureCause(failed: boolean, proxyUrl: string | null, testEr
     return () => {
       alive = false;
     };
-  }, [failed, proxyUrl, testError, attempt]);
+  }, [failed, proxyUrl, testError, attempt, viaVpn]);
   return failed ? cause : undefined;
 }

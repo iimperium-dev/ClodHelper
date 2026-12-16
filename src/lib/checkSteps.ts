@@ -13,6 +13,7 @@ import {
   proxiesPing,
   proxyAssignmentsGet,
   shimStatus,
+  vpnFallbackGet,
   vpnStatus,
 } from "./api";
 import { causeOf, isRefusedReason } from "./proxyCause";
@@ -20,7 +21,9 @@ import { hostPort, loadGeoCache } from "./proxyGeo";
 import { pauseResumePhrase } from "./pause";
 import { loadCutOff, pauseStepNote } from "./pauseImpact";
 import { restoreStateNow } from "./restore";
-import { poolOnly, proxyStatesOf, type ProxyState } from "./status";
+import { poolOnly, proxyStatesOf, routeLiveOf, type ProxyState } from "./status";
+import { isFallback } from "./vpnRoute";
+import { ROUTE_TEXT, routeCauseAt, routeCheck, routeOn, type RouteCheck, type RouteWorld } from "./vpnRouteUi";
 import type { BridgeHealth } from "./types";
 
 /*
@@ -56,7 +59,11 @@ export type StepAction =
   | { kind: "connect"; label: string; desktop: boolean; env: boolean }
   | { kind: "vpnHelp"; label: string }
   /** Программа отключена: «Включить снова» - мастер, как полоса сверху окна. */
-  | { kind: "rewizard"; label: string };
+  | { kind: "rewizard"; label: string }
+  /** Запасной путь к прокси: раздел в «Настройках», окна «Режим TUN» и «Исключения Happ». */
+  | { kind: "routeSettings"; label: string }
+  | { kind: "tunHelp"; label: string; vpn: string | null }
+  | { kind: "happHelp"; label: string };
 
 export interface StepView {
   state: StepState;
@@ -68,6 +75,9 @@ export interface StepView {
   cause?: string;
   /** Проблема целиком из-за VPN: в итоге считается одной причиной с шагом VPN. */
   byVpn?: boolean;
+  /** Шаг VPN объясняет, почему не отвечают прокси или Claude (запасной путь):
+      итог - по нему. */
+  root?: boolean;
   action?: StepAction;
 }
 
@@ -108,6 +118,10 @@ interface Ctx {
   unreachable: boolean;
   /** Сколько прокси в пуле (без запасных). */
   poolCount: number;
+  /** Запасной путь к прокси: настройка, путь моста и проверка прокси (null - его нет). */
+  world: RouteWorld | null;
+  /** Прокси Claude - индекс в мосте. */
+  exitIndex: number | null;
 }
 
 async function stepNet(): Promise<Outcome> {
@@ -180,7 +194,8 @@ async function stepProxy(ctx: Ctx): Promise<Outcome> {
     return bad("Прокси не добавлен", "нет прокси", "В программе нет ни одного прокси. Добавьте прокси в разделе «Прокси».", open, "proxy");
   }
   // Полная проверка: человек ищет причину - смотрим и не замирает ли соединение.
-  const ping = await proxiesPing(true).catch(() => null);
+  // Заодно - запасной путь к прокси: с ним причина и совет другие.
+  const [ping, fb] = await Promise.all([proxiesPing(true).catch(() => null), soon(vpnFallbackGet(), FB_MS)]);
   if (!ping) return unknown();
   const states = proxyStatesOf(ping, ctx.health, []);
   const pool = poolOnly(states);
@@ -192,6 +207,15 @@ async function stepProxy(ctx: Ctx): Promise<Outcome> {
   const carrier = states[wanted] && states[wanted].backupOf === undefined ? states[wanted] : pool[0];
   const via = carrier.coveredBy !== undefined ? states[carrier.coveredBy] : carrier;
   ctx.exit = via;
+  const idx = states.indexOf(carrier);
+  ctx.exitIndex = idx;
+  if (isFallback(fb)) {
+    // Путь к прокси - по свежему ответу моста: пока шла проверка, он мог смениться.
+    const h = await soon(bridgeHealth(), FB_MS);
+    ctx.world = { fb, fbState: "ready", offerOff: null, route: routeLiveOf(h ?? ctx.health), running: true, proxies: states };
+  }
+  // Мост пробует дойти до прокси через VPN, не вышло и так, нет интернета.
+  const routeCause = ctx.world ? routeCauseAt(ctx.world, idx) : null;
   if (carrier.state === "down" && carrier.coveredBy === undefined) {
     ctx.proxyBad = true;
     // Маленький запрос прошёл, большой встал: дело в сети до сервера, а не в
@@ -216,23 +240,29 @@ async function stepProxy(ctx: Ctx): Promise<Outcome> {
     const c = causeOf(carrier, { canAddSpare: false });
     // Голое «Прокси не отвечает» ничего не объясняет - говорим, что делать.
     const bare = c.generic || /^Прокси не отвечает.?$/.test(c.text);
-    let text = bare
-      ? "Прокси выключен, сменил адрес или закончилась оплата. Проверьте у продавца или добавьте другой прокси. Если сервер новый и на нём всё работает, ваш интернет-провайдер может не пускать к его адресу: проверьте через мобильный интернет или возьмите сервер в другой стране."
-      : c.text;
-    const idx = states.indexOf(carrier);
+    let text = routeCause
+      ? routeCause.text
+      : bare
+        ? "Прокси выключен, сменил адрес или закончилась оплата. Проверьте у продавца или добавьте другой прокси. Если сервер новый и на нём всё работает, ваш интернет-провайдер может не пускать к его адресу: проверьте через мобильный интернет или возьмите сервер в другой стране."
+        : c.text;
     const spares = states.filter((s) => s.backupOf === idx);
     if (spares.length > 0 && spares.every((s) => s.state === "down")) {
       text += " Запасные прокси тоже не отвечают.";
     }
     // Отвечает, но отказывает: «не отвечает» было бы неправдой.
     if (isRefusedReason(carrier.reason)) return bad("Не пускает", "прокси не пускает", text, open, "proxy");
-    return bad("Не отвечает", "прокси не отвечает", text, open, "proxy");
+    // Запасной путь: пробует через VPN или нет интернета - ждать, а не искать
+    // другой прокси; не вышло и так - добавить прокси.
+    const add: StepAction = { kind: "addProxy", label: ROUTE_TEXT.addProxy, primary: true };
+    const act = routeCause ? (routeCause.action === "addPrimary" ? add : undefined) : open;
+    return bad("Не отвечает", "прокси не отвечает", text, act, "proxy");
   }
   if (carrier.state === "down") return done("Основной не отвечает, Claude идёт через запасной");
   if (carrier.state === "unstable") {
     ctx.proxyBad = true;
     ctx.unreachable = true;
-    return bad("Отвечает с перебоями", "прокси работает с перебоями", causeOf(carrier, { canAddSpare: false }).text, open);
+    const text = routeCause?.text ?? causeOf(carrier, { canAddSpare: false }).text;
+    return bad("Отвечает с перебоями", "прокси работает с перебоями", text, routeCause ? undefined : open);
   }
   return done(carrier.ms != null ? `Отвечает за ${carrier.ms} мс` : "Отвечает");
 }
@@ -355,12 +385,37 @@ async function stepApps(ctx: Ctx): Promise<Outcome> {
   return out;
 }
 
+/** Действие шага VPN при запасном пути. */
+function routeAction(d: NonNullable<RouteCheck["does"]>, ctx: Ctx): StepAction {
+  switch (d.kind) {
+    case "add":
+      return { kind: "addProxy", label: d.text, primary: true };
+    case "tun":
+      return { kind: "tunHelp", label: d.text, vpn: ctx.world?.fb?.need_tun_app ?? null };
+    case "happ":
+      return { kind: "happHelp", label: d.text };
+    case "settings":
+      return { kind: "routeSettings", label: d.text };
+  }
+}
+
 async function stepVpn(ctx: Ctx): Promise<Outcome> {
   const vpn = await vpnStatus().catch(() => null);
+  // Запасной путь к прокси: до прокси через VPN, что ему мешает или его можно включить.
+  const rc = ctx.world && ctx.exitIndex !== null ? routeCheck(ctx.world, ctx.exitIndex, vpn?.active === true) : null;
+  if (rc) {
+    if (!rc.bad) return done(rc.summary);
+    const out = bad(rc.summary, rc.cause ?? rc.summary, rc.detail ?? "", rc.does && routeAction(rc.does, ctx));
+    return rc.root ? { ...out, root: true } : out;
+  }
   if (!vpn || (!vpn.active && !vpn.sota)) return done("Не включён");
   const help: StepAction = { kind: "vpnHelp", label: "Как добавить исключение" };
   const who = vpn.name ? `VPN ${vpn.name}` : "VPN";
+  // Запасной путь включён: программа сама пойдёт к прокси через VPN, совет
+  // «исключения или выключите VPN» ему противоречит.
+  const routeLive = !!ctx.world && routeOn(ctx.world);
   if (vpn.active) {
+    if (ctx.unreachable && routeLive) return done(ROUTE_TEXT.stepOn(who));
     // VPN - причина, только если ниже по списку что-то сломалось: иначе он просто включён.
     if (ctx.unreachable) {
       return bad(
@@ -386,6 +441,11 @@ async function stepVpn(ctx: Ctx): Promise<Outcome> {
 const MIN_STEP_MS = 260;
 const SKIP_MS = 70;
 const sleep = (ms: number) => new Promise<void>((r) => window.setTimeout(r, ms));
+/** Сколько ждать настройку запасного пути и свежий ответ моста. */
+const FB_MS = 6000;
+/** Ответ или null: упало или не успело. */
+const soon = <T,>(p: Promise<T>, ms: number): Promise<T | null> =>
+  Promise.race([p.catch(() => null), sleep(ms).then(() => null)]);
 
 /**
  * Прогнать все шаги. onStep зовётся при смене шага; stale() - проверку
@@ -395,7 +455,17 @@ export async function runChecks(
   onStep: (id: StepId, v: StepView) => void,
   stale: () => boolean,
 ): Promise<Record<StepId, StepView>> {
-  const ctx: Ctx = { health: null, exit: null, proxyBad: false, ru: false, envBroken: false, unreachable: false, poolCount: 0 };
+  const ctx: Ctx = {
+    health: null,
+    exit: null,
+    proxyBad: false,
+    ru: false,
+    envBroken: false,
+    unreachable: false,
+    poolCount: 0,
+    world: null,
+    exitIndex: null,
+  };
   const out = {} as Record<StepId, StepView>;
   const runners: Record<StepId, () => Promise<Outcome>> = {
     net: stepNet,
@@ -441,8 +511,10 @@ export function conclusion(res: Partial<Record<StepId, StepView>>): { ok: boolea
   if (res.apps?.byVpn && res.vpn?.state === "bad") bads = bads.filter((id) => id !== "apps");
   let firstBad: StepId | null = bads[0] ?? null;
   // VPN не пускает мост к прокси: прокси «не отвечает» из-за него, настоящая причина - VPN.
-  if (res.vpn?.state === "bad" && res.vpn.cause === "VPN мешает мосту" && (firstBad === "proxy" || firstBad === "reach")) {
+  if (res.vpn?.state === "bad" && (res.vpn.cause === "VPN мешает мосту" || res.vpn.root) && (firstBad === "proxy" || firstBad === "reach")) {
     firstBad = "vpn";
+    // Запасной путь: прокси и Claude не отвечают по той же причине - это одна проблема.
+    if (res.vpn.root) bads = bads.filter((id) => id !== "proxy" && id !== "reach");
   }
   const partial = STEP_ORDER.some((id) => res[id]?.state === "unknown");
   if (!firstBad && partial) {

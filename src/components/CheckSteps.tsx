@@ -5,6 +5,7 @@ import { AlertCircle, CheckCircle2, ChevronDown, Circle, HelpCircle, Loader2, Mi
 import { Button } from "./Button";
 import { ReportDialog } from "./ReportDialog";
 import { openVpnHelp } from "./VpnHelp";
+import { openHappHelp, openTunHelp } from "./vpnRoute/RouteDialogs";
 import { claudeProxyEnable, setGlobalProxyEnv, shimRestart, shimStart } from "../lib/api";
 import {
   STEP_ORDER,
@@ -18,6 +19,7 @@ import {
 } from "../lib/checkSteps";
 import { useStatus } from "../lib/status";
 import { openRewizard } from "../lib/restore";
+import { openRouteNext } from "../lib/vpnRoute";
 import { setProxyIntent } from "../lib/proxyCause";
 import { useDialogFocus } from "../lib/useDialogFocus";
 import { cn } from "../lib/cn";
@@ -46,6 +48,9 @@ const ACTION_FAIL: Record<StepAction["kind"], string> = {
   openApps: "",
   vpnHelp: "",
   rewizard: "",
+  routeSettings: "",
+  tunHelp: "",
+  happHelp: "",
 };
 
 const WAITING: Record<StepId, StepView> = Object.fromEntries(
@@ -184,6 +189,19 @@ function CheckSteps({
     if (a.kind === "vpnHelp") {
       onClose();
       return openVpnHelp();
+    }
+    // Запасной путь к прокси: раздел в «Настройках» (открыт, фокус на нём) и его окна.
+    if (a.kind === "routeSettings") {
+      openRouteNext();
+      return onNavigate("settings");
+    }
+    if (a.kind === "tunHelp") {
+      onClose();
+      return openTunHelp(a.vpn);
+    }
+    if (a.kind === "happHelp") {
+      onClose();
+      return openHappHelp();
     }
     // Программа отключена: включают мастером (он вернёт и терминал, и Claude
     // Desktop), а не одним запуском моста.

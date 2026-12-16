@@ -3,7 +3,7 @@ import { AnimatePresence, motion } from "framer-motion";
 import { ChevronDown } from "lucide-react";
 import { Toggle } from "../Toggle";
 import { cn } from "../../lib/cn";
-import { routeFold, setRouteEnabled, useRouteSnap } from "../../lib/vpnRoute";
+import { ROUTE_OPEN_EVENT, routeFold, setRouteEnabled, useRouteSnap } from "../../lib/vpnRoute";
 import { ROUTE_TEXT, routeMode, routeNotes, routeSummary, routeVisible, vpnName, type RouteNote } from "../../lib/vpnRouteUi";
 import { useRouteEase, useRouteWorld } from "../../lib/useVpnRoute";
 import { openHappHelp, openTunHelp } from "./RouteDialogs";
@@ -35,11 +35,20 @@ export function RouteSettings() {
   // Пришли по «Открыть настройку»: раздел открыт, фокус на строке.
   const visible = routeVisible(w);
   useEffect(() => {
-    if (!visible || !routeFold.focus) return;
-    routeFold.focus = false;
-    setOpen(true);
-    ref.current?.scrollIntoView({ block: "nearest" });
-    rowRef.current?.focus({ preventScroll: true });
+    if (!visible) return;
+    const reveal = () => {
+      if (!routeFold.focus) return;
+      routeFold.focus = false;
+      setOpen(true);
+      ref.current?.scrollIntoView({ block: "nearest" });
+      rowRef.current?.focus({ preventScroll: true });
+    };
+    reveal();
+    // «Настройки» уже открыты (например, «Проверка по шагам» поверх них):
+    // окно закроется и вернёт фокус - раздел открываем после этого.
+    const later = () => window.setTimeout(reveal, 120);
+    window.addEventListener(ROUTE_OPEN_EVENT, later);
+    return () => window.removeEventListener(ROUTE_OPEN_EVENT, later);
   }, [visible]);
   useEffect(() => {
     routeFold.open = open;

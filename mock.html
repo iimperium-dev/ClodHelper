@@ -17,6 +17,8 @@
   &wizfail=auth - с отказом в пароле (407); window.__wizHeal = true - «Проверить снова»
   пройдёт; ?wizfail=denied - установка падает на запуске моста (антивирус, кнопка
   «Безопасность Windows»), ?wizfail=sac - мост не пускает Smart App Control;
+  ?wizfail=vpn - напрямую прокси не отвечает, а через Happ отвечает: мастер предлагает запасной путь
+  (&wizvpn=none - VPN без имени, &fbnoheal - и с ним проверка не проходит, &fbsetfail - включить не вышло);
   ?wizhold - в конце установка ждёт window.__wizRelease(), чтобы тест успел прочитать строки).
   Мастер, шаг «Что пустить через прокси» (с ?fresh): строки - из apps_list, apps_traffic, claude_proxy_status,
   global_proxy_env, telegram_status и wizard_browser. С ?fresh политики Claude Desktop и переменных
@@ -720,6 +722,8 @@
       health.upstreams = health.upstreams.map((u, i) => ({ ...u, route: i === 0 ? route : { ...route, path: "direct", switched: false, via_failed: false, via_refused: false, direct: null, vpn: null, excluded_in_happ: false } }));
     }
     if (primaryDown) Object.assign(health.upstreams[0], { healthy: false, fail_streak: 9, fail: 60 });
+    // Выключено, а прокси отвечает только через Happ: Claude через мост не открывается.
+    if (fbMode === "offer") R.claude_reach = { ok: false, ms: null, error: "Мост не смог подключиться к прокси: соединение не прошло." };
     if (fbMode === "stopped") R.shim_status = { ...R.shim_status, running: false };
     R.proxies_ping = R.proxies_ping.map((x, i) =>
       i !== 0
@@ -970,6 +974,19 @@
         const answer = await window.__TAURI_INTERNALS__.invoke(cmd, args);
         await new Promise((r) => (window.__pingUnlatch = r));
         return answer;
+      }
+      // Мастер, ?wizfail=vpn: напрямую прокси не отвечает, а через Happ отвечает - мастер
+      // предлагает запасной путь (&wizvpn=none - VPN без имени). vpn_fallback_set включает его,
+      // и проверка проходит (&fbnoheal - не проходит и так, ?fbsetfail - включить не вышло).
+      if (cmd === "proxies_ping" && params.get("wizfail") === "vpn" && !window.__wizHeal) {
+        return R.proxies_ping.map((x, i) => (i === 0 ? { ...x, ms: 80, alive: true, via_vpn: true } : x));
+      }
+      if (cmd === "vpn_fallback_set" && params.get("wizfail") === "vpn" && !window.__fb) {
+        (window.__fbSets ||= []).push(args.enabled);
+        await wait(250);
+        if (params.has("fbsetfail")) throw "Не получилось записать правила моста";
+        if (!params.has("fbnoheal")) window.__wizHeal = true;
+        return null;
       }
       // Мастер, ?wizfail: проверка через мост не прошла - прокси выключен или не принял пароль.
       if (cmd === "proxies_ping" && params.has("wizfail") && !window.__wizHeal) {
@@ -1748,7 +1765,8 @@
         const test = params.has("wizfail") && !window.__wizHeal
           ? { ok: false, error: wizfail === "auth" ? "Прокси не принял логин или пароль" : "Мост не смог открыть соединение через прокси" }
           : structuredClone(R.shim_test);
-        return { test };
+        const fallback_offer = wizfail === "vpn" && !test.ok ? { vpn_name: params.get("wizvpn") === "none" ? null : "Happ", plain_auth: false } : null;
+        return { test, fallback_offer };
       }
       // Шаг выбора: строка «Сайты в браузерах» (wizard_browser) и её включение (wizard_browser_enable).
       if (cmd === "wizard_browser") {

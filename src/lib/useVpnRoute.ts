@@ -1,8 +1,11 @@
-import { useLayoutEffect, useMemo, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useMemo, type RefObject } from "react";
 import { useReducedMotion } from "framer-motion";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { easeExit, easeQuint } from "./motion";
 import { useStatus } from "./status";
-import { useRouteSnap } from "./vpnRoute";
+import { loadRoute, routeChanged, useRouteSnap } from "./vpnRoute";
+import type { VpnFallback } from "./types";
 import type { RouteWorld } from "./vpnRouteUi";
 
 /*
@@ -20,6 +23,30 @@ export function useRouteWorld(): RouteWorld {
     () => ({ fb: snap.fb, fbState: snap.state, offerOff: snap.offerOff, route, running, proxies }),
     [snap, route, running, proxies],
   );
+}
+
+/** Окно без RouteWatch (трей): настройку читаем при показе окна и когда
+    мост сменил путь, смену из другого окна слышим. */
+export function useRouteLoad() {
+  const { route } = useStatus();
+  const key = `${route.bridge}|${route.enabled}|${route.tunnel}|${route.ups.map((u) => u.path + +u.viaFailed).join(",")}`;
+  useEffect(() => {
+    const t = window.setTimeout(() => void loadRoute(), 400);
+    return () => window.clearTimeout(t);
+  }, [key]);
+  useEffect(() => {
+    const un = listen<VpnFallback>("vpn-fallback", (e) => routeChanged(e.payload));
+    let focus: Promise<() => void> | null = null;
+    try {
+      focus = getCurrentWindow().onFocusChanged(({ payload }) => payload && void loadRoute());
+    } catch {
+      focus = null;
+    }
+    return () => {
+      void un.then((f) => f()).catch(() => {});
+      void focus?.then((f) => f()).catch(() => {});
+    };
+  }, []);
 }
 
 type Tween = { duration: number; ease: readonly [number, number, number, number] };

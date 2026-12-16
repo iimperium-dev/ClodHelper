@@ -71,7 +71,7 @@ const subscribe = (l: () => void) => {
 };
 
 /** Ответ похож на VpnFallback (стенд без команды отвечает null). */
-const valid = (r: unknown): r is VpnFallback => !!r && typeof r === "object" && "enabled" in r && "supported" in r;
+export const isFallback = (r: unknown): r is VpnFallback => !!r && typeof r === "object" && "enabled" in r && "supported" in r;
 
 function confirm(r: VpnFallback) {
   real = r;
@@ -89,7 +89,7 @@ export async function loadRoute() {
   try {
     const r = await within(vpnFallbackGet(), GET_MS);
     retries = 0;
-    if (!valid(r)) {
+    if (!isFallback(r)) {
       if (!snap.fb) publish({ state: "none" });
     } else if (g === gen && queued === 0) confirm(r);
   } catch {
@@ -109,7 +109,7 @@ export const reloadRoute = () => void loadRoute();
 
 /** Настройку сменили: мы сами или другое окно (событие "vpn-fallback"). */
 export function routeChanged(r: VpnFallback) {
-  if (queued > 0 || !valid(r)) return;
+  if (queued > 0 || !isFallback(r)) return;
   gen++;
   // Сохранение шло дольше, чем ждали, и всё же вышло.
   clearRouteError();
@@ -129,7 +129,7 @@ export function setRouteEnabled(enabled: boolean) {
       if (mine !== seq) return; // позднее нажатие отправит своё
       try {
         const r = await within(vpnFallbackSet(enabled), SET_MS);
-        if (valid(r)) real = r;
+        if (isFallback(r)) real = r;
         if (mine === seq) publish({ fb: real ?? { ...cur, enabled }, state: "ready" });
       } catch {
         if (mine === seq) publish({ fb: real, error: ROUTE_TEXT.saveError });
@@ -144,7 +144,7 @@ export const clearRouteError = () => void (snap.error !== null && publish({ erro
 export async function happForget(): Promise<void> {
   const r = await within(vpnFallbackHappForget(), SET_MS);
   gen++;
-  if (valid(r)) confirm(r);
+  if (isFallback(r)) confirm(r);
 }
 
 /** Подсказку скрыли (хост) или прокси заработал (null): после нового обрыва покажем снова. */
@@ -166,8 +166,11 @@ export function useRouteSnap(): RouteSnap {
 
 /** «Настройки»: раздел помнит, что открыт, пока программа запущена. */
 export const routeFold = { open: false, focus: false };
+/** «Настройки» уже на экране: раздел слышит это событие и открывается сам. */
+export const ROUTE_OPEN_EVENT = "clod:route-open";
 /** Открыть раздел и поставить на него фокус при следующем показе «Настроек». */
 export function openRouteNext() {
   routeFold.open = true;
   routeFold.focus = true;
+  window.dispatchEvent(new Event(ROUTE_OPEN_EVENT));
 }

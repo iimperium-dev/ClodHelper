@@ -5,7 +5,7 @@ import { openVpnHelp } from "./VpnHelp";
 import { setGlobalProxyEnv } from "../lib/api";
 import { useStatus } from "../lib/status";
 import { cn } from "../lib/cn";
-import { vpnNoticeQuiet } from "../lib/vpnRouteUi";
+import { ROUTE_TEXT, vpnNoticeQuiet } from "../lib/vpnRouteUi";
 import { useRouteWorld } from "../lib/useVpnRoute";
 
 /*
@@ -29,9 +29,12 @@ export function VpnNotice({ problems, hosts, className }: { problems: boolean; h
   // Мимо VPN ходим - или не пускает, но прокси отвечают и через него.
   const calm = !quiet.calm && bypass !== null && (bypass.ok === true || (bypass.ok === false && !problems));
   const tunnel = !quiet.warning && !quiet.calm && vpn.active && problems && !calm;
+  // Запасной путь включён, а прокси не отвечают: вместо совета про исключения -
+  // одна строка, что они не нужны (что с прокси - в строках прокси ниже).
+  const routeOn = quiet.on && vpn.active && problems && !calm;
   // SOTA виноват, только когда настройки прокси правда пропали.
   const sotaWiped = vpn.sota && env !== null && !env.points_to_bridge;
-  if (!tunnel && !sotaWiped && !calm) return null;
+  if (!tunnel && !sotaWiped && !calm && !routeOn) return null;
 
   const copy = () => {
     void navigator.clipboard.writeText(hosts.join(", ")).then(() => {
@@ -50,6 +53,15 @@ export function VpnNotice({ problems, hosts, className }: { problems: boolean; h
       setFixing(false);
     }
   };
+
+  if (routeOn && !sotaWiped) {
+    return (
+      <p data-testid="vpn-route-on" className={cn("flex items-center gap-2 px-1 text-[12px] text-vb-silver-dim", className)}>
+        <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-vb-silver-faint" />
+        {ROUTE_TEXT.helpOn}
+      </p>
+    );
+  }
 
   if (calm && !sotaWiped) {
     return (

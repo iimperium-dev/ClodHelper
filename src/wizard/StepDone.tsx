@@ -12,6 +12,7 @@ import { PrivacyPeek } from "./PrivacyPeek";
 import { TrayLegend, TrayPicture, TrayPinControl, useTrayPin } from "./TrayHint";
 import { WizardReport } from "./WizardReport";
 import { useFailureCause } from "./failureCause";
+import { FallbackOffer } from "./FallbackOffer";
 import { useRefreshWhenInstalled } from "../lib/wizardInstall";
 import { DrawCheck, Spinner, WizButton, blockDelay, keepDash, rise } from "./ui";
 import { ALREADY, BROWSER_ID, OPEN_FROM_APP, TERMINAL_ID, type Outcome } from "../lib/wizardChoices";
@@ -79,7 +80,9 @@ export function StepDone({ result, outcomes, proxyUrl, chipShown, privacy, onPri
   // Каждая проверка заново ищет причину и заново спрашивает сайт Claude.
   const [attempt, setAttempt] = useState(0);
   const ok = test.ok;
-  const cause = useFailureCause(!ok, proxyUrl ?? null, test.error, attempt);
+  // Напрямую прокси не отвечает, а через VPN отвечает: можно включить запасной путь.
+  const offer = ok ? null : (result.fallback_offer ?? null);
+  const cause = useFailureCause(!ok, proxyUrl ?? null, test.error, attempt, !!offer);
   const reach = useClaudeReach(ok, attempt);
   const geo = useExitGeo(ok ? (proxyUrl ?? null) : null);
   // Мост работает, а сайт Claude через прокси не открывается: в России -
@@ -159,6 +162,8 @@ export function StepDone({ result, outcomes, proxyUrl, chipShown, privacy, onPri
               {reachText} {report}
             </p>
           )}
+          {/* Запасной путь: включается только этой кнопкой, потом - та же «Проверить снова». */}
+          {offer && <FallbackOffer offer={offer} onEnabled={recheck} at={blockDelay(AT.cause)} className="mt-3.5" />}
           <div className={cn("mt-3.5 flex flex-wrap items-center gap-2", reachText && "pl-[23px]")}>
             {onBack && (
               <WizButton size="sm" variant="secondary" onClick={onBack} disabled={rechecking}>

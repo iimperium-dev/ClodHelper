@@ -16,6 +16,8 @@ import {
 } from "../lib/proxyCause";
 import { hostPort, loadGeoCache } from "../lib/proxyGeo";
 import { poolOnly, useStatus, type ProxyState } from "../lib/status";
+import { routeCauseAt } from "../lib/vpnRouteUi";
+import { useRouteLoad, useRouteWorld } from "../lib/useVpnRoute";
 import { cn } from "../lib/cn";
 
 /*
@@ -80,6 +82,10 @@ function whatOf(p: ProxyState, ru: boolean): string {
 /** Главная проблема пула, если она есть. Самая важная - одна. */
 export function useTrayProblem(): TrayProblem | null {
   const { status, proxies, poolDownSince } = useStatus();
+  // Запасной путь к прокси: пока программа пробует дойти до прокси через VPN,
+  // «напишите продавцу» рано - причина та же, что на «Обзоре».
+  useRouteLoad();
+  const route = useRouteWorld();
   const running = status?.running ?? false;
   const [geo] = useState(loadGeoCache);
   const [labels, setLabels] = useState<Record<string, string>>({});
@@ -140,7 +146,10 @@ export function useTrayProblem(): TrayProblem | null {
     const top = [...items].sort((a, b) => rank(a) - rank(b) || a.i - b.i)[0];
     // Как назвать прокси: своё имя, иначе страна по-русски, иначе адрес.
     const name = labels[top.p.url] || countryOf(geo[hostPort(top.p.url)]) || top.p.host;
-    let cause = causeOf(top.p, { inRussia: top.ru, canAddSpare: pool.length < 5, ...stallContext(proxies, top.i, { pinned: Object.values(assign).includes(top.i) }) });
+    const routeCause = top.ru ? null : routeCauseAt(route, top.i);
+    let cause: ProxyCause = routeCause
+      ? { text: routeCause.text, action: routeCause.action }
+      : causeOf(top.p, { inRussia: top.ru, canAddSpare: pool.length < 5, ...stallContext(proxies, top.i, { pinned: Object.values(assign).includes(top.i) }) });
     // Общая причина без подробностей: говорим, что это значит и что делать.
     if (all && cause.text === "Прокси не отвечает.") {
       cause = {
@@ -171,7 +180,7 @@ export function useTrayProblem(): TrayProblem | null {
       url: top.p.url,
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [running, key, all, labels, assign, poolDownSince, now, pool.length]);
+  }, [running, key, all, labels, assign, poolDownSince, now, pool.length, route]);
 }
 
 /** Итог: после перезапуска (by) и проверки. "checking" - мост перезапущен, ждём ответ. */

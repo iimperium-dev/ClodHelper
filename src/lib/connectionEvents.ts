@@ -39,9 +39,16 @@ const TONE: Record<ConnectionEventKind, Tone> = {
   vpn_gone_proxy_down: "warn",
 };
 
+/** Запасной путь: мост пошёл к прокси через VPN не потому, что прокси молчит,
+    а потому, что VPN не пускает к нему напрямую (подменяет адреса, держит всё у себя). */
+const VPN_HOLDS = new Set(["vpn_blocks_direct", "fake_ip", "cgnat"]);
+
 /** «Прокси Финляндия перестал отвечать»: имя - из данных события, если оно есть. */
 export function eventText(e: ConnectionEvent): string {
   const name = e.proxy ? ` ${e.proxy}` : "";
+  // Запасной путь к прокси: имя в кавычках («До прокси «Финляндия» через Happ»).
+  const quoted = e.proxy ? ` «${e.proxy}»` : "";
+  const vpn = e.vpn?.trim() || "VPN";
   switch (e.kind) {
     case "net_down":
       return "Связи нет: прокси не отвечают";
@@ -66,13 +73,15 @@ export function eventText(e: ConnectionEvent): string {
     case "vpn_off":
       return "VPN выключен";
     case "route_vpn":
-      return `До прокси${name} через ${e.vpn ?? "VPN"}`;
+      return VPN_HOLDS.has(e.stage ?? "")
+        ? `До прокси${quoted} через ${vpn}: напрямую ${vpn} к нему не пускает`
+        : `До прокси${quoted} через ${vpn}: напрямую он не отвечает`;
     case "route_direct":
-      return `До прокси${name} снова напрямую`;
+      return `До прокси${quoted} снова напрямую`;
     case "route_refused":
-      return `Прокси${name} не пускает через ${e.vpn ?? "VPN"}`;
+      return `Через ${vpn} прокси${quoted} не пускает`;
     case "vpn_gone_proxy_down":
-      return `VPN выключен, а прокси${name} напрямую не отвечает`;
+      return `VPN выключен, а напрямую прокси${quoted} не отвечает`;
     default:
       return "Событие связи";
   }
