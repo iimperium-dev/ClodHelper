@@ -22,6 +22,11 @@ pub struct Bypass {
     pub iface: String,
     /// Имя туннеля VPN («utun4», «happ-tun»).
     pub tunnel: String,
+    /// Шлюз физического выхода: другая сеть (другой Wi-Fi) - другой шлюз.
+    /// Только для сравнения «сеть та же», наружу не показывается.
+    pub gateway: String,
+    /// Сколько туннелей забирают маршрут по умолчанию (2 - включены два VPN).
+    pub tunnels: usize,
 }
 
 /// Маршрут по умолчанию (0.0.0.0/0 или половинка 0/1, 128/1).
@@ -37,17 +42,33 @@ pub struct DefaultRoute {
     pub gateway: bool,
     /// Чем меньше, тем главнее.
     pub metric: u32,
+    /// Адрес шлюза (пусто - без шлюза): по нему видно, что сеть сменилась.
+    pub next_hop: String,
 }
 
 /// Есть туннель с маршрутом по умолчанию и рядом физический выход - вернуть
 /// физический. Нет туннеля - обходить нечего (None).
+///
+/// Туннелей несколько (два VPN сразу) - берём тот, через который система
+/// на деле ведёт трафик: половинки 0/1 и 128/1 точнее /0 и всегда главнее
+/// его, а среди равных главнее меньшая метрика. Первый в таблице мог бы
+/// оказаться не тем VPN.
 pub fn pick(routes: &[DefaultRoute]) -> Option<Bypass> {
-    let tunnel = routes.iter().find(|r| r.tunnel)?;
+    let tunnel = routes.iter().filter(|r| r.tunnel).min_by_key(|r| (r.whole, r.metric))?;
     let phys = routes
         .iter()
         .filter(|r| !r.tunnel && r.whole && r.gateway && r.index != 0)
         .min_by_key(|r| r.metric)?;
-    Some(Bypass { index: phys.index, iface: phys.iface.clone(), tunnel: tunnel.iface.clone() })
+    let mut names: Vec<&str> = routes.iter().filter(|r| r.tunnel).map(|r| r.iface.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    Some(Bypass {
+        index: phys.index,
+        iface: phys.iface.clone(),
+        tunnel: tunnel.iface.clone(),
+        gateway: phys.next_hop.clone(),
+        tunnels: names.len(),
+    })
 }
 
 /// Найти выход мимо VPN сейчас. Блокирующий вызов: на Mac запускает netstat.
@@ -76,9 +97,10 @@ fn parse_netstat(text: &str, index_of: impl Fn(&str) -> u32) -> Vec<DefaultRoute
                 return None;
             }
             let gateway = cols.get(2).is_some_and(|f| f.contains('G'));
+            let next_hop = cols.get(1).map(|g| g.to_string()).unwrap_or_default();
             let iface = (*cols.get(3)?).to_string();
             let tunnel = TUN.iter().any(|t| iface.starts_with(t));
-            Some(DefaultRoute { index: index_of(&iface), tunnel, whole, gateway, metric: n as u32, iface })
+            Some(DefaultRoute { index: index_of(&iface), tunnel, whole, gateway, metric: n as u32, next_hop, iface })
         })
         .collect()
 }
@@ -208,13 +230,16 @@ mod backend {
                 .filter_map(|r| {
                     // Маршрут через поднятый адаптер - остальные не в счёт.
                     let (_, name, tunnel) = ads.iter().find(|(i, _, _)| *i == r.InterfaceIndex)?;
+                    let hop = r.NextHop.Ipv4.sin_addr.S_un.S_addr;
                     Some(DefaultRoute {
                         iface: name.clone(),
                         index: r.InterfaceIndex,
                         tunnel: *tunnel,
                         whole: r.DestinationPrefix.PrefixLength == 0,
-                        gateway: r.NextHop.Ipv4.sin_addr.S_un.S_addr != 0,
+                        gateway: hop != 0,
                         metric: r.Metric,
+                        // S_addr - в сетевом порядке байт.
+                        next_hop: if hop == 0 { String::new() } else { std::net::Ipv4Addr::from(u32::from_be(hop)).to_string() },
                     })
                 })
                 .collect();
@@ -252,7 +277,8 @@ mod tests {
                  127                127.0.0.1          UCS                   lo0\n\
                  128.0/1            198.18.0.1         UGSc                utun4\n";
         let b = pick(&parse_netstat(t, idx)).unwrap();
-        assert_eq!(b, Bypass { index: 6, iface: "en0".into(), tunnel: "utun4".into() });
+        let want = Bypass { index: 6, iface: "en0".into(), tunnel: "utun4".into(), gateway: "192.168.1.1".into(), tunnels: 1 };
+        assert_eq!(b, want);
     }
 
     #[test]
@@ -279,21 +305,51 @@ mod tests {
 
     #[test]
     fn windows_routes_pick_lowest_metric_physical() {
-        let r = |iface: &str, index, tunnel, whole, gateway, metric| DefaultRoute {
-            iface: iface.into(),
-            index,
-            tunnel,
-            whole,
-            gateway,
-            metric,
-        };
         let routes = [
-            r("happ-tun", 40, true, false, false, 0),
-            r("happ-tun", 40, true, false, false, 0),
-            r("Ethernet", 12, false, true, true, 25),
-            r("Wi-Fi", 9, false, true, true, 35),
+            route("happ-tun", 40, true, false, false, 0),
+            route("happ-tun", 40, true, false, false, 0),
+            route("Ethernet", 12, false, true, true, 25),
+            route("Wi-Fi", 9, false, true, true, 35),
         ];
-        assert_eq!(pick(&routes), Some(Bypass { index: 12, iface: "Ethernet".into(), tunnel: "happ-tun".into() }));
+        let want = Bypass {
+            index: 12,
+            iface: "Ethernet".into(),
+            tunnel: "happ-tun".into(),
+            gateway: "gw-Ethernet".into(),
+            tunnels: 1,
+        };
+        assert_eq!(pick(&routes), Some(want));
+    }
+
+    fn route(iface: &str, index: u32, tunnel: bool, whole: bool, gateway: bool, metric: u32) -> DefaultRoute {
+        let next_hop = if gateway { format!("gw-{iface}") } else { String::new() };
+        DefaultRoute { iface: iface.into(), index, tunnel, whole, gateway, metric, next_hop }
+    }
+
+    /// Два VPN сразу: туннель - тот, через который система на деле ведёт
+    /// трафик, а не первый в таблице.
+    #[test]
+    fn two_tunnels_pick_the_one_that_owns_the_default_route() {
+        let wifi = route("Wi-Fi", 9, false, true, true, 35);
+        // Оба на /0: меньшая метрика главнее.
+        let routes = [route("WARP", 30, true, true, false, 50), route("happ-tun", 40, true, true, false, 5), wifi.clone()];
+        let b = pick(&routes).unwrap();
+        assert_eq!((b.tunnel.as_str(), b.tunnels), ("happ-tun", 2));
+        // Половинки точнее /0 с любой метрикой.
+        let routes = [route("WARP", 30, true, true, false, 1), route("happ-tun", 40, true, false, false, 90), wifi];
+        assert_eq!(pick(&routes).unwrap().tunnel, "happ-tun");
+    }
+
+    /// Другой Wi-Fi на том же адаптере - другой шлюз: сеть другая.
+    #[test]
+    fn gateway_tells_networks_apart() {
+        let home = "0/1                198.18.0.1         UGScg               utun4\n\
+                    default            192.168.1.1        UGScg                 en0\n";
+        let cafe = "0/1                198.18.0.1         UGScg               utun4\n\
+                    default            10.20.0.1          UGScg                 en0\n";
+        let (a, b) = (pick(&parse_netstat(home, idx)).unwrap(), pick(&parse_netstat(cafe, idx)).unwrap());
+        assert_eq!((a.index, &a.tunnel), (b.index, &b.tunnel));
+        assert_ne!(a.gateway, b.gateway);
     }
 
     #[test]

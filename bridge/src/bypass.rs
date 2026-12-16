@@ -6,23 +6,30 @@
 //! говорит человеку, что VPN обойдён или что он не пускает мимо себя.
 //! Если мимо не пускает, а через VPN прокси отвечает, следующие соединения
 //! какое-то время идут сразу через VPN, без лишней задержки.
+//!
+//! Это поведение 1.0, и при выключенном запасном пути оно не меняется. С
+//! включённым запасным путём (vpn_route) мост берёт здесь оба пути до прокси
+//! по отдельности (paths) и выбирает сам.
 
-use std::net::SocketAddr;
-use std::sync::Mutex;
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use tokio::net::TcpStream;
 
-use crate::bypass_route::{self, Bypass};
+use crate::bypass_route::Bypass;
 
 /// Сколько ждём соединение мимо VPN, прежде чем параллельно пробовать
 /// обычный путь. Физический путь обычно быстрее туннеля.
 const BYPASS_HEAD_START: Duration = Duration::from_millis(1500);
 /// Как часто заново смотрим таблицу маршрутов.
+#[cfg_attr(test, allow(dead_code))]
 const ROUTE_TTL: Duration = Duration::from_secs(5);
 /// Мимо VPN не пускает, а через VPN прокси отвечает - столько идём сразу
 /// через VPN, потом пробуем обход снова (VPN могли переключить).
 const PREFER_PLAIN_FOR: Duration = Duration::from_secs(10 * 60);
+/// Привязанный к Wi-Fi сокет отказал быстрее этого - отказала система, а не
+/// сеть: так режет VPN с kill switch («весь трафик только через меня»).
+const LOCAL_REFUSAL: Duration = Duration::from_millis(300);
 
 #[derive(Default)]
 struct Memo {
@@ -35,30 +42,56 @@ struct Memo {
     prefer_plain_until: Option<Instant>,
 }
 
-static MEMO: Mutex<Option<Memo>> = Mutex::new(None);
+#[cfg(not(test))]
+static MEMO: std::sync::Mutex<Option<Memo>> = std::sync::Mutex::new(None);
 
+#[cfg(not(test))]
 fn with<R>(f: impl FnOnce(&mut Memo) -> R) -> R {
     let mut g = MEMO.lock().unwrap_or_else(|e| e.into_inner());
     f(g.get_or_insert_with(Memo::default))
 }
 
+// Тесты идут параллельно в одном процессе: память обхода у каждого потока
+// своя, иначе prefer_plain одного теста утекал бы в другой.
+#[cfg(test)]
+thread_local!(static MEMO: std::cell::RefCell<Memo> = std::cell::RefCell::new(Memo::default()));
+
+#[cfg(test)]
+fn with<R>(f: impl FnOnce(&mut Memo) -> R) -> R {
+    MEMO.with(|m| f(&mut m.borrow_mut()))
+}
+
 /// Выход мимо VPN сейчас (с кэшем). Туннель сменился - прежний итог забыт.
+#[cfg(not(test))]
 async fn current() -> Option<Bypass> {
     let fresh = with(|m| m.checked.is_some_and(|t| t.elapsed() < ROUTE_TTL).then(|| m.route.clone()));
     if let Some(r) = fresh {
         return r;
     }
-    let route = tokio::task::spawn_blocking(bypass_route::detect).await.ok().flatten();
+    let route = tokio::task::spawn_blocking(crate::bypass_route::detect).await.ok().flatten();
+    remember(route.clone());
+    route
+}
+
+/// В тестах настоящую таблицу маршрутов не смотрим никогда: на машине
+/// разработчика может быть включён свой VPN. Сеть задаёт fake.
+#[cfg(test)]
+async fn current() -> Option<Bypass> {
+    let route = fake::get().map(|n| n.bypass());
+    remember(route.clone());
+    route
+}
+
+fn remember(route: Option<Bypass>) {
     with(|m| {
         if m.route.as_ref().map(|b| &b.tunnel) != route.as_ref().map(|b| &b.tunnel) {
             m.ok = None;
             m.ok_at = None;
             m.prefer_plain_until = None;
         }
-        m.route = route.clone();
+        m.route = route;
         m.checked = Some(Instant::now());
     });
-    route
 }
 
 /// Для /healthz: туннель, через какой интерфейс идём мимо и получилось ли.
@@ -75,8 +108,21 @@ pub fn status_json() -> serde_json::Value {
     })
 }
 
+/// Туннель по последней проверке (без новой): имя и сколько их. Для /healthz.
+pub fn tunnel() -> Option<(String, usize)> {
+    #[cfg(test)]
+    fake::get()?;
+    with(|m| m.route.as_ref().map(|b| (b.tunnel.clone(), b.tunnels)))
+}
+
 /// TCP к прокси: мимо VPN, если он есть, с подстраховкой обычным путём.
 pub async fn connect(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    #[cfg(test)]
+    if let Some(n) = fake::get() {
+        // Та же гонка, что в жизни: «мимо VPN» - адрес direct, «через VPN» - tunnel.
+        remember(Some(n.bypass()));
+        return race(n.dial_direct(), TcpStream::connect(n.tunnel)).await;
+    }
     let Some(route) = current().await else {
         return TcpStream::connect((host, port)).await;
     };
@@ -85,11 +131,19 @@ pub async fn connect(host: &str, port: u16) -> std::io::Result<TcpStream> {
     let Some(addr) = addr else {
         return TcpStream::connect((host, port)).await;
     };
+    race(bound(addr, route.index), TcpStream::connect(addr)).await
+}
+
+/// Гонка 1.0: сначала мимо VPN (`bypass`), через BYPASS_HEAD_START -
+/// параллельно обычным путём (`plain`). Итог запоминается (prefer_plain).
+async fn race(
+    bypass: impl std::future::Future<Output = std::io::Result<TcpStream>>,
+    plain: impl std::future::Future<Output = std::io::Result<TcpStream>>,
+) -> std::io::Result<TcpStream> {
     if with(|m| m.prefer_plain_until.is_some_and(|t| Instant::now() < t)) {
-        return TcpStream::connect(addr).await;
+        return plain.await;
     }
 
-    let bypass = bound(addr, route.index);
     tokio::pin!(bypass);
     // Обход успел сам - лучший случай.
     let early = tokio::time::timeout(BYPASS_HEAD_START, &mut bypass).await;
@@ -102,7 +156,6 @@ pub async fn connect(host: &str, port: u16) -> std::io::Result<TcpStream> {
         Err(_) => None,
     };
     // Обход отказал сразу или молчит - пробуем и обычный путь.
-    let plain = TcpStream::connect(addr);
     tokio::pin!(plain);
     if let Some(e) = bypass_err {
         return finish_plain(plain.await, e);
@@ -164,14 +217,199 @@ fn note(ok: bool, plain_ok: bool) {
     });
 }
 
+// ─── Два пути до прокси (запасной путь, vpn_route) ───────────────
+
+/// Метка сети для vpn_route: какой VPN и какой выход мимо него. Сменилась -
+/// прошлый опыт не в счёт. Номер в имени туннеля (utun4 - utun5 после
+/// переподключения на Mac) в метку не входит, шлюз выхода входит: другой
+/// Wi-Fi на том же адаптере - другая сеть.
+pub async fn key() -> Option<String> {
+    current().await.map(|b| route_key(&b))
+}
+
+fn route_key(b: &Bypass) -> String {
+    let kind = b.tunnel.trim_end_matches(|c: char| c.is_ascii_digit());
+    format!("{kind}|{}|{}", b.index, b.gateway)
+}
+
+/// Два пути до одного и того же прокси.
+pub struct Paths {
+    direct: SocketAddr,
+    tunnel: SocketAddr,
+    /// Интерфейс для прямого пути; None - без привязки (только в тестах).
+    index: Option<u32>,
+    pub key: String,
+    /// Прямой путь невозможен по адресу (fake_ip, cgnat): идём только через VPN.
+    pub direct_unknown: Option<&'static str>,
+    #[cfg(test)]
+    fail: Option<fake::Fail>,
+}
+
+/// Что нашлось для прокси.
+pub enum Found {
+    /// Выбирать не из чего: VPN нет, адрес свой (домашняя сеть) или только
+    /// IPv6. Идём как без запасного пути. Внутри - почему, если это стоит
+    /// сказать (ipv6).
+    None(Option<&'static str>),
+    Paths(Paths),
+}
+
+/// Пути до прокси сейчас.
+pub async fn paths(host: &str, port: u16) -> std::io::Result<Found> {
+    #[cfg(test)]
+    {
+        fake::PATHS_CALLS.with(|c| c.set(c.get() + 1));
+        if let Some(n) = fake::get() {
+            remember(Some(n.bypass()));
+            return Ok(match n.class {
+                Some("local") => Found::None(None),
+                Some("ipv6") => Found::None(Some("ipv6")),
+                class => Found::Paths(Paths {
+                    direct: n.direct,
+                    tunnel: n.tunnel,
+                    index: None,
+                    key: route_key(&n.bypass()),
+                    direct_unknown: class,
+                    fail: n.fail,
+                }),
+            });
+        }
+    }
+    let Some(b) = current().await else { return Ok(Found::None(None)) };
+    let all: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+    let Some(addr) = all.iter().copied().find(SocketAddr::is_ipv4) else {
+        return Ok(Found::None(all.first().map(|_| "ipv6")));
+    };
+    let class = match addr_class(addr.ip()) {
+        AddrClass::Local => return Ok(Found::None(None)),
+        AddrClass::Public => None,
+        AddrClass::FakeIp => Some("fake_ip"),
+        AddrClass::Cgnat => Some("cgnat"),
+    };
+    let key = route_key(&b);
+    Ok(Found::Paths(Paths {
+        direct: addr,
+        tunnel: addr,
+        index: Some(b.index),
+        key,
+        direct_unknown: class,
+        #[cfg(test)]
+        fail: None,
+    }))
+}
+
+#[derive(Debug, PartialEq)]
+enum AddrClass {
+    Public,
+    /// Свой компьютер, домашняя сеть: VPN тут ни при чём.
+    Local,
+    /// 198.18.0.0/15: адрес выдал DNS самого VPN (fake-ip), настоящего
+    /// адреса мост не знает, мимо VPN по нему не дойти.
+    FakeIp,
+    /// 100.64.0.0/10: адрес внутри другой сети (Tailscale, провайдер),
+    /// мимо VPN через Wi-Fi до него тоже не дойти.
+    Cgnat,
+}
+
+fn addr_class(ip: IpAddr) -> AddrClass {
+    let IpAddr::V4(v4) = ip else { return AddrClass::Local };
+    let [a, b, ..] = v4.octets();
+    if v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified() {
+        AddrClass::Local
+    } else if a == 198 && (b & 0xfe) == 18 {
+        AddrClass::FakeIp
+    } else if a == 100 && (b & 0xc0) == 64 {
+        AddrClass::Cgnat
+    } else {
+        AddrClass::Public
+    }
+}
+
+/// Почему не открылся прямой путь.
+pub enum DirectErr {
+    /// Отказала сама система сразу: прямой путь закрыл VPN (kill switch).
+    Vpn(std::io::Error),
+    Net(std::io::Error),
+}
+
+impl Paths {
+    /// TCP до прокси строго мимо VPN.
+    pub async fn dial_direct(&self) -> Result<TcpStream, DirectErr> {
+        #[cfg(test)]
+        if let Some(f) = self.fail {
+            return Err(f.error());
+        }
+        let t0 = Instant::now();
+        let res = match self.index {
+            Some(i) => {
+                // Не дала привязаться к Wi-Fi сама система - прямой путь закрыт.
+                let sock = bound_socket(i).map_err(DirectErr::Vpn)?;
+                sock.connect(self.direct).await
+            }
+            None => TcpStream::connect(self.direct).await,
+        };
+        res.map_err(|e| {
+            if vpn_refused(&e, t0.elapsed()) {
+                DirectErr::Vpn(e)
+            } else {
+                DirectErr::Net(e)
+            }
+        })
+    }
+
+    /// TCP до того же прокси обычным путём, то есть через VPN.
+    pub async fn dial_tunnel(&self) -> std::io::Result<TcpStream> {
+        TcpStream::connect(self.tunnel).await
+    }
+}
+
+/// Привязанный сокет отказал сразу и с ошибкой «нельзя», а не «нет ответа»:
+/// так отвечает система, когда VPN закрыл всё мимо себя. Ошибка привязки
+/// к интерфейсу (IP_BOUND_IF, IP_UNICAST_IF) - то же самое.
+fn vpn_refused(e: &std::io::Error, took: Duration) -> bool {
+    if took > LOCAL_REFUSAL {
+        return false;
+    }
+    let Some(code) = e.raw_os_error() else { return false };
+    #[cfg(windows)]
+    {
+        // WSAEACCES, WSAENETUNREACH, WSAEHOSTUNREACH.
+        matches!(code, 10013 | 10051 | 10065)
+    }
+    #[cfg(unix)]
+    {
+        matches!(code, libc::EACCES | libc::EPERM | libc::ENETUNREACH | libc::EHOSTUNREACH)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = code;
+        false
+    }
+}
+
+/// Итог для «vpn_bypass»: Some(true) - прокси ответил мимо VPN, Some(false) -
+/// не открылось соединение ни мимо, ни через него, None - идём через VPN,
+/// любой итог про путь мимо VPN был бы неправдой.
+pub fn note_routed(ok: Option<bool>) {
+    match ok {
+        Some(ok) => note(ok, false),
+        None => with(|m| m.ok = None),
+    }
+}
+
 /// TCP-коннект с сокетом, привязанным к интерфейсу `index`.
 async fn bound(addr: SocketAddr, index: u32) -> std::io::Result<TcpStream> {
+    bound_socket(index)?.connect(addr).await
+}
+
+/// Сокет IPv4, привязанный к интерфейсу `index`, ещё без соединения.
+fn bound_socket(index: u32) -> std::io::Result<tokio::net::TcpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
     bind_to_interface(&sock, index)?;
     sock.set_nonblocking(true)?;
     let std: std::net::TcpStream = sock.into();
-    tokio::net::TcpSocket::from_std_stream(std).connect(addr).await
+    Ok(tokio::net::TcpSocket::from_std_stream(std))
 }
 
 #[cfg(target_os = "macos")]
@@ -207,8 +445,144 @@ fn bind_to_interface(_: &socket2::Socket, _: u32) -> std::io::Result<()> {
     Err(std::io::Error::other("обход VPN не поддерживается"))
 }
 
+/// Подставная сеть для тестов: у прямого пути и пути через VPN свои адреса.
+/// На поток, чтобы параллельные тесты не мешали друг другу. Не задана -
+/// VPN нет.
+#[cfg(test)]
+// На Linux тесты запасного пути не собираются: подделка там не нужна.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+pub mod fake {
+    use std::cell::Cell;
+    use std::net::SocketAddr;
+
+    /// Прямой путь не открывается.
+    #[derive(Clone, Copy, Debug)]
+    pub enum Fail {
+        /// Обычный отказ сети.
+        Refused,
+        /// Систему не пускает VPN (kill switch).
+        Vpn,
+    }
+
+    impl Fail {
+        pub fn error(self) -> super::DirectErr {
+            match self {
+                Fail::Refused => {
+                    super::DirectErr::Net(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+                }
+                Fail::Vpn => super::DirectErr::Vpn(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    pub struct Net {
+        pub direct: SocketAddr,
+        pub tunnel: SocketAddr,
+        /// Имя туннеля.
+        pub name: &'static str,
+        /// Шлюз физического выхода (метка сети).
+        pub gateway: &'static str,
+        /// Что за адрес у прокси: None - обычный, «fake_ip», «cgnat»,
+        /// «local», «ipv6».
+        pub class: Option<&'static str>,
+        pub fail: Option<Fail>,
+    }
+
+    impl Net {
+        pub fn new(direct: SocketAddr, tunnel: SocketAddr, name: &'static str) -> Net {
+            Net { direct, tunnel, name, gateway: "gw-home", class: None, fail: None }
+        }
+
+        pub fn bypass(&self) -> crate::bypass_route::Bypass {
+            crate::bypass_route::Bypass {
+                index: 7,
+                iface: "Wi-Fi".into(),
+                tunnel: self.name.into(),
+                gateway: self.gateway.into(),
+                tunnels: 1,
+            }
+        }
+
+        /// Прямой путь для гонки 1.0.
+        pub async fn dial_direct(self) -> std::io::Result<tokio::net::TcpStream> {
+            match self.fail {
+                Some(f) => Err(match f.error() {
+                    super::DirectErr::Vpn(e) | super::DirectErr::Net(e) => e,
+                }),
+                None => tokio::net::TcpStream::connect(self.direct).await,
+            }
+        }
+    }
+
+    thread_local! {
+        static NET: Cell<Option<Net>> = const { Cell::new(None) };
+        /// Сколько раз мост искал два пути: с выключенной настройкой - ни разу.
+        pub static PATHS_CALLS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// None - «VPN выключен».
+    pub fn set(n: Option<Net>) {
+        NET.with(|c| c.set(n));
+    }
+
+    pub fn get() -> Option<Net> {
+        NET.with(|c| c.get())
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn address_classes() {
+        for (a, want) in [
+            ("8.8.8.8", AddrClass::Public),
+            ("127.0.0.1", AddrClass::Local),
+            ("192.168.1.5", AddrClass::Local),
+            ("10.0.0.1", AddrClass::Local),
+            ("169.254.1.1", AddrClass::Local),
+            ("198.18.0.5", AddrClass::FakeIp),
+            ("198.19.255.1", AddrClass::FakeIp),
+            ("198.20.0.1", AddrClass::Public),
+            ("100.100.1.1", AddrClass::Cgnat),
+            ("100.63.0.1", AddrClass::Public),
+            ("100.128.0.1", AddrClass::Public),
+            ("::1", AddrClass::Local),
+        ] {
+            assert_eq!(addr_class(a.parse().unwrap()), want, "{a}");
+        }
+    }
+
+    #[test]
+    fn route_key_ignores_tunnel_number_but_not_network() {
+        let b = |tunnel: &str, gw: &str| Bypass {
+            index: 6,
+            iface: "en0".into(),
+            tunnel: tunnel.into(),
+            gateway: gw.into(),
+            tunnels: 1,
+        };
+        assert_eq!(route_key(&b("utun4", "192.168.1.1")), route_key(&b("utun5", "192.168.1.1")));
+        assert_ne!(route_key(&b("utun4", "192.168.1.1")), route_key(&b("utun4", "10.0.0.1")));
+        assert_ne!(route_key(&b("utun4", "192.168.1.1")), route_key(&b("wg", "192.168.1.1")));
+    }
+
+    #[test]
+    fn instant_permission_errors_mean_the_vpn_blocks_direct() {
+        #[cfg(windows)]
+        let (deny, unreach) = (10013, 10065);
+        #[cfg(unix)]
+        let (deny, unreach) = (libc::EACCES, libc::EHOSTUNREACH);
+        let fast = Duration::from_millis(5);
+        assert!(vpn_refused(&std::io::Error::from_raw_os_error(deny), fast));
+        assert!(vpn_refused(&std::io::Error::from_raw_os_error(unreach), fast));
+        assert!(!vpn_refused(&std::io::Error::from_raw_os_error(deny), Duration::from_secs(2)), "долго - это сеть");
+        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        assert!(!vpn_refused(&refused, fast), "отказ прокси - не VPN");
+    }
+
     /// Живая привязка к интерфейсу этой машины: cargo test live_bound -- --ignored --nocapture
     #[tokio::test]
     #[ignore]
