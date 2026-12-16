@@ -314,7 +314,10 @@ static RULES_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub fn write_rules() -> Result<RulesWrite, String> {
     let _one = RULES_WRITE.lock().unwrap_or_else(|p| p.into_inner());
     let s = crate::settings::load();
-    let json = rules_json(&s);
+    // Запасной путь к прокси зависит от живого VPN (Happ, рабочий VPN). Выключен -
+    // VPN не смотрим вовсе.
+    let ctx = crate::vpn_fallback::rules_ctx(&s);
+    let json = rules_json_with(&s, ctx.as_ref());
     let path = shim::install_dir()
         .map(|d| d.join(RULES_FILE))
         .ok_or_else(|| "Не нашёл папку ClaudeDesktopProxy".to_string())?;
@@ -358,8 +361,18 @@ fn replace_file(path: &std::path::Path, text: &str) -> Result<(), String> {
     }
 }
 
-/// Содержимое rules-файла моста по настройкам.
+/// Содержимое rules-файла моста по настройкам (без живого VPN: запасной путь
+/// к прокси - только если он включён, как при VPN без особенностей).
+#[cfg(test)]
 fn rules_json(s: &crate::settings::Settings) -> serde_json::Value {
+    let ctx = crate::vpn_fallback::RulesCtx::default();
+    rules_json_with(s, Some(&ctx))
+}
+
+/// Содержимое rules-файла моста по настройкам и живому VPN (`ctx`, None -
+/// запасной путь выключен). Выключен - полей запасного пути нет, текст
+/// правил тот же, что у 1.0.
+fn rules_json_with(s: &crate::settings::Settings, ctx: Option<&crate::vpn_fallback::RulesCtx>) -> serde_json::Value {
     let mode = crate::settings::route_mode(s);
     // Назначения: группа → индекс прокси; разворачиваем в домен → индекс.
     let assignments = crate::site_rule::assignment_domains(s);
@@ -377,14 +390,19 @@ fn rules_json(s: &crate::settings::Settings) -> serde_json::Value {
     // Для какого списка прокси составлены индексы: мост ≥1.19 на ходу не
     // применит правила для другого списка (его применит перезапуск).
     let pool = crate::bridge_rules::pool_digest(&crate::settings::bridge_upstreams(s));
-    serde_json::json!({
+    let mut rules = serde_json::json!({
         "mode": mode,
         "proxy_domains": proxy_domains,
         "assignments": assignments,
         "fallbacks": fallbacks,
         "block_domains": block,
         "pool": pool,
-    })
+    });
+    // Мост ≥1.20: запасной путь к прокси через VPN, на лету (старый поля игнорирует).
+    for (k, v) in crate::vpn_fallback::rules_fields(s, ctx) {
+        rules[k] = v;
+    }
+    rules
 }
 
 /// Зарегистрирована ли задача (быстрая проверка для ветвления start/stop).
@@ -1461,6 +1479,32 @@ mod block_tests {
 #[cfg(test)]
 mod route_mode_tests {
     use super::*;
+
+    /// Запасной путь к прокси выключен (по умолчанию) - полей в правилах нет
+    /// вовсе: текст тот же, что у 1.0. Включён - поле есть; список Happ - только
+    /// пока весь трафик забирает Happ; под рабочим VPN - пауза (полей нет).
+    #[test]
+    fn vpn_fallback_fields_only_when_on() {
+        use crate::vpn_fallback::RulesCtx;
+        let mut s = crate::settings::Settings::default();
+        let plain = rules_json_with(&s, None);
+        assert!(plain.get("vpn_fallback").is_none() && plain.get("vpn_direct_hosts").is_none());
+        assert_eq!(rules_json(&s), plain, "выключен - как без VPN");
+        s.vpn_fallback = Some(false);
+        s.happ_direct_hosts = vec!["5.6.7.8".into()];
+        let happ = RulesCtx { happ: true, work: false };
+        assert_eq!(rules_json_with(&s, Some(&happ)), plain, "выключен - список Happ не пишется");
+        s.vpn_fallback = Some(true);
+        let on = rules_json_with(&s, Some(&happ));
+        if crate::vpn_fallback::supported() {
+            assert_eq!(on["vpn_fallback"], true);
+            assert_eq!(on["vpn_direct_hosts"], serde_json::json!(["5.6.7.8"]));
+            assert!(rules_json_with(&s, Some(&RulesCtx::default())).get("vpn_direct_hosts").is_none());
+            assert_eq!(rules_json_with(&s, Some(&RulesCtx { happ: true, work: true })), plain);
+        } else {
+            assert_eq!(on, plain, "на системе без поддержки полей нет");
+        }
+    }
 
     #[test]
     fn empty_mode_means_only_services() {

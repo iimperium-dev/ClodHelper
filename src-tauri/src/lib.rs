@@ -63,6 +63,7 @@ mod webview_vis;
 mod webview_guard;
 mod webview2_route;
 mod vpn;
+mod vpn_fallback;
 mod usage;
 #[cfg(target_os = "windows")]
 mod win;
@@ -334,6 +335,10 @@ pub fn run() {
             commands::internet_check,
             commands::claude_reach,
             commands::vpn_happ_add,
+            commands::vpn_happ_added,
+            commands::vpn_fallback_get,
+            commands::vpn_fallback_set,
+            commands::vpn_fallback_happ_forget,
             commands::proxy_speedtest,
             // Окна (трей-попап)
             commands::show_main_window,

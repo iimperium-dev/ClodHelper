@@ -202,6 +202,15 @@ pub struct Settings {
     /// предложения или плашка). Пока false, ничего автоматически не уходит.
     #[serde(default)]
     pub privacy_notice_seen: bool,
+    /// Запасной путь к прокси через VPN (vpn_fallback.rs). None - человек не
+    /// выбирал: действует VPN_FALLBACK_DEFAULT. Остаётся на этом компьютере
+    /// (в перенос настроек не входит).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn_fallback: Option<bool>,
+    /// Хосты прокси, для которых человек подтвердил правило Happ «напрямую»:
+    /// через Happ к ним не пройти, мост такой путь не пробует.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub happ_direct_hosts: Vec<String>,
     /// Что уже отправлено в статистику (см. telemetry.rs).
     #[serde(default)]
     pub telemetry: TelemetryState,
@@ -334,6 +343,28 @@ pub struct TelemetryState {
     /// Обновились со старой версии (до статистики): не новая установка,
     /// первый пинг идёт без first/iw/how.
     pub legacy: bool,
+    /// Мост ходил к прокси через VPN (запасной путь) с прошлой принятой
+    /// отметки. Уходит флагом `vu` и стирается после ответа 2xx.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub vpn_used: bool,
+    /// Сколько раз мост перешёл на путь через VPN с прошлой отметки. Уходит
+    /// корзиной `vs` (0-3).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub vpn_switches: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// Запасной путь к прокси, пока человек сам не выбрал. Одна константа: если
+/// её когда-нибудь поменять, включится у всех, кто не выбирал, - поэтому
+/// выбор человека хранится отдельно (Some).
+pub const VPN_FALLBACK_DEFAULT: bool = false;
+
+/// Включён ли запасной путь в настройках (без учёта системы и моста).
+pub fn vpn_fallback_on(s: &Settings) -> bool {
+    s.vpn_fallback.unwrap_or(VPN_FALLBACK_DEFAULT)
 }
 
 pub fn crash_reports_on(s: &Settings) -> bool {
@@ -363,6 +394,27 @@ pub fn set_usage_stats(on: bool) -> Result<Settings, String> {
 pub fn set_privacy_notice_seen() -> Result<Settings, String> {
     with_settings_strict(|s| {
         s.privacy_notice_seen = true;
+        Ok(())
+    })
+}
+
+/// Запасной путь к прокси через VPN: выбор человека.
+pub fn set_vpn_fallback(on: bool) -> Result<Settings, String> {
+    with_settings(|s| {
+        s.vpn_fallback = Some(on);
+        Ok(())
+    })
+}
+
+/// Человек подтвердил, что добавил правило Happ «к этим прокси - напрямую»:
+/// запомнить хосты (без схемы, логина и порта). Пустой список - забыть.
+pub fn set_happ_direct_hosts(hosts: Vec<String>) -> Result<Settings, String> {
+    with_settings(|s| {
+        let mut clean: Vec<String> =
+            hosts.iter().map(|h| crate::vpn_fallback::host_key(h)).filter(|h| !h.is_empty()).collect();
+        clean.sort();
+        clean.dedup();
+        s.happ_direct_hosts = clean;
         Ok(())
     })
 }

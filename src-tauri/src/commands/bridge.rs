@@ -60,6 +60,10 @@ pub struct BridgeUpstreamHealth {
     /// Отказов подряд (мост 1.5.0+; у старых - 0).
     #[serde(default)]
     pub fail_streak: u64,
+    /// Всё, что мост добавил сверх этих полей (задержка, путь запасного пути
+    /// `route` и другие): окно получает ответ моста целиком.
+    #[serde(flatten)]
+    pub rest: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Одна ошибка из кольцевого буфера моста: секунды-от-старта + текст.
@@ -86,6 +90,41 @@ pub struct BridgeHealth {
     /// Последние ошибки моста (мост 1.1.0+; у старых версий поля нет).
     #[serde(default)]
     pub last_errors: Vec<BridgeErrorEntry>,
+    /// Остальное от моста (vpn_bypass, vpn_route, rules_digest и другие).
+    #[serde(flatten)]
+    pub rest: serde_json::Map<String, serde_json::Value>,
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+
+    /// Ответ моста проходит через программу без потерь: поля, которых нет в
+    /// структуре (запасной путь, обход VPN), окно получает как есть.
+    #[test]
+    fn health_keeps_what_the_bridge_adds() {
+        let raw = serde_json::json!({
+            "status": "ok", "version": "1.20.0", "uptime_sec": 5, "listen": "127.0.0.1:8889", "mode": "smart",
+            "active": 1, "total": 2, "via_upstream": 1, "via_direct": 1, "errors": 0,
+            "upstreams": [{ "url": "http://5.6.7.8:8080", "healthy": true, "ok": 3, "fail": 0, "fail_streak": 0,
+                "latency_ms": 40, "route": { "path": "vpn", "switch_id": 2, "direct": null } }],
+            "last_errors": [],
+            "vpn_bypass": { "tunnel": "wg0", "via": "Wi-Fi", "ok": false },
+            "vpn_route": { "enabled": true, "tunnel": "wg0", "events": [], "stats": { "switches": 2 } },
+            "rules_digest": "abc",
+        });
+        let h: BridgeHealth = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(h.upstreams[0].rest["route"]["path"], "vpn");
+        assert_eq!(serde_json::to_value(&h).unwrap(), raw);
+        // Старый мост без новых полей разбирается как раньше.
+        let old = serde_json::json!({
+            "status": "ok", "version": "1.0.0", "uptime_sec": 5, "listen": "x", "mode": "all",
+            "active": 0, "total": 0, "via_upstream": 0, "via_direct": 0, "errors": 0,
+            "upstreams": [{ "url": "u", "healthy": true, "ok": 0, "fail": 0 }],
+        });
+        let h: BridgeHealth = serde_json::from_value(old).unwrap();
+        assert!(h.rest.is_empty() && h.upstreams[0].rest.is_empty());
+    }
 }
 
 /// Установленный мост - старый python-exe (без /healthz и --rules)?

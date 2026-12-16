@@ -9,7 +9,9 @@
 //! Входит: пул прокси (без логина и пароля, если так выбрано), резервы,
 //! имена прокси, сайты, закрепления сервисов, свои приложения и настройки
 //! встроенных, браузеры «не трогать». Не входит: ключи и сроки магазина,
-//! приватность, автозапуск, системные политики, счётчики.
+//! приватность, автозапуск, системные политики, счётчики, запасной путь к
+//! прокси через VPN (он про VPN этого компьютера). Замена списка прокси
+//! забывает правило Happ «напрямую»: оно было для прежних прокси.
 //!
 //! Решения - в чистых функциях над `Settings` (тесты без диска); файлы и
 //! мост - в командах (commands::transfer).
@@ -406,6 +408,8 @@ pub fn apply(s: &mut Settings, d: &Data, mode: Mode, exists: &dyn Fn(&str) -> bo
         s.proxy_backups.clear();
         s.proxy_labels.clear();
         s.proxy_assignments.clear();
+        // Правило Happ «напрямую» было для прежних прокси.
+        s.happ_direct_hosts.clear();
     }
     let known = |s: &Settings, pool: &[String], addr: &str| {
         find_addr(pool, addr).is_some()
@@ -798,10 +802,19 @@ mod tests {
     #[test]
     fn replace_keeps_local_passwords() {
         let data = round_trip(&source(), false);
-        let mut dst = Settings { proxies: vec![B.into()], proxy_url: Some(B.into()), ..Default::default() };
+        let mut dst = Settings {
+            proxies: vec![B.into()],
+            proxy_url: Some(B.into()),
+            happ_direct_hosts: vec!["9.9.9.9".into()],
+            vpn_fallback: Some(true),
+            ..Default::default()
+        };
         apply(&mut dst, &data, Mode::Replace, &exists).unwrap();
         assert_eq!(dst.proxies, vec!["http://1.1.1.1:8000".to_string(), B.to_string()]);
         assert_eq!(dst.proxy_assignments.get("anthropic"), Some(&1));
+        // Правило Happ было для прежних прокси; запасной путь - про этот компьютер.
+        assert!(dst.happ_direct_hosts.is_empty());
+        assert_eq!(dst.vpn_fallback, Some(true));
     }
 
     #[test]

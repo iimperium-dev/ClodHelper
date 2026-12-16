@@ -30,6 +30,7 @@ mod proxies;
 mod windows;
 mod sites;
 mod transfer;
+mod vpn_fallback;
 
 pub(crate) use setup::*;
 pub(crate) use sites::*;
@@ -44,6 +45,7 @@ pub(crate) use autostart::*;
 pub(crate) use wizard::*;
 pub(crate) use proxies::*;
 pub(crate) use windows::*;
+pub(crate) use vpn_fallback::*;
 
 #[cfg(test)]
 mod tests {

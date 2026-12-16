@@ -205,8 +205,16 @@ static REFRESH: Mutex<()> = Mutex::new(());
 
 /// Записать правила по настройкам и применить к работающему мосту.
 pub fn refresh() -> Result<Apply, String> {
+    refresh_parts()?
+}
+
+/// То же, но сбой записи файла (внешний Err) отдельно от сбоя применения к
+/// мосту (внутренний): настройку, которую не удалось записать в правила,
+/// окно возвращает назад, а неудачный перезапуск моста - не повод.
+pub fn refresh_parts() -> Result<Result<Apply, String>, String> {
     let _one = REFRESH.lock().unwrap_or_else(|p| p.into_inner());
-    apply(&crate::tasks::write_rules()?)
+    let w = crate::tasks::write_rules()?;
+    Ok(apply(&w))
 }
 
 /// Применить уже записанные правила: перечитыванием, если мост это умеет,
@@ -306,6 +314,22 @@ mod tests {
             &["claude.ai", "whatsapp.com", "whatsapp.net"],
         );
         assert_eq!(plan(Some(&added), &moved, true, Some(&holds(&added))), Apply::Reload);
+    }
+
+    /// Запасной путь к прокси включили, выключили или сменился список Happ:
+    /// мост перечитывает файл сам, открытые соединения не рвутся.
+    #[test]
+    fn vpn_fallback_reloads_without_restart() {
+        let off = rules("smart", json!({"claude.ai": 0}), &["claude.ai"]);
+        let mut v: Value = serde_json::from_str(&off).unwrap();
+        v["vpn_fallback"] = json!(true);
+        let on = serde_json::to_string_pretty(&v).unwrap();
+        v["vpn_direct_hosts"] = json!(["5.6.7.8"]);
+        let happ = serde_json::to_string_pretty(&v).unwrap();
+        assert_eq!(plan(Some(&off), &on, true, Some(&holds(&off))), Apply::Reload);
+        assert_eq!(plan(Some(&on), &off, true, Some(&holds(&on))), Apply::Reload, "выключили");
+        assert_eq!(plan(Some(&on), &happ, true, Some(&holds(&on))), Apply::Reload, "список Happ");
+        assert_eq!(plan(Some(&happ), &off, true, Some(&holds(&happ))), Apply::Reload);
     }
 
     /// Старый мост не умеет перечитывать правила - перезапуск, как раньше.
