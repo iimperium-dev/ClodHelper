@@ -66,7 +66,8 @@ export function FallbackOffer({
       <p className="mt-1 max-w-[62ch] text-[12.5px] leading-[1.5] text-vb-silver-dim [text-wrap:pretty]">
         {ROUTE_TEXT.wizText(vpn)}
       </p>
-      <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2">
+      {/* Высота кнопки и после «Запасной путь включён»: карточка не прыгает. */}
+      <div className="mt-3 flex min-h-7 flex-wrap items-center gap-x-3 gap-y-2">
         {phase === "on" ? (
           <p role="status" className="flex items-center gap-1.5 text-[12.5px] text-vb-silver">
             <Check className="h-3.5 w-3.5 text-vb-emerald" aria-hidden />

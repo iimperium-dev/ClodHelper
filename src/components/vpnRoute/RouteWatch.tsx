@@ -14,6 +14,8 @@ import type { VpnFallback } from "../../lib/types";
 */
 
 const SETTLE_MS = 400;
+/** Сколько после запуска первая подпись у прокси Claude считается исходной, а не переменой. */
+const FIRST_LABEL_MS = 15_000;
 
 export function RouteWatch() {
   const { vpn, route, proxies, status, refreshPoolPing } = useStatus();
@@ -76,15 +78,36 @@ export function RouteWatch() {
   }, [healed]);
 
   // Озвучка: подпись у прокси Claude сменилась (сама, без действий человека).
+  // Первую подпись после запуска не говорим: это не перемена, а то, что есть.
+  // Имени прокси нет (оно бывает адресом) - вместо него «Запасной путь: …».
   const primary = snap.fb?.upstream ?? 0;
   const label = routeLabelAt(w, primary);
-  const said = label ? ROUTE_TEXT.announce(null, label.text) : "";
+  const said = label ? ROUTE_TEXT.announce(label.text) : "";
+  const ready = snap.state === "ready" && route.bridge !== null && proxies.length > 0;
   const [live, setLive] = useState("");
-  const prev = useRef<string | null>(null);
+  const prev = useRef("");
+  const startedAt = useRef<number | null>(null);
+  const seeded = useRef(false);
+  const timer = useRef<number | undefined>(undefined);
   useEffect(() => {
-    if (prev.current !== null && said !== prev.current && said) setLive(said);
+    if (!ready) return;
+    if (startedAt.current === null) startedAt.current = Date.now();
+    if (!seeded.current && Date.now() - startedAt.current < FIRST_LABEL_MS) {
+      // Проверки прокси после запуска приходят не сразу: первая подпись - не новость.
+      if (said) seeded.current = true;
+      prev.current = said;
+      return;
+    }
+    seeded.current = true;
+    if (said === prev.current) return;
     prev.current = said;
-  }, [said]);
+    if (!said) return;
+    // Тот же текст ещё раз (подпись пропадала): очистить, чтобы его сказали снова.
+    setLive("");
+    window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => setLive(said), 60);
+  }, [said, ready]);
+  useEffect(() => () => window.clearTimeout(timer.current), []);
 
   return (
     <div role="status" aria-live="polite" className="sr-only" data-testid="route-live">

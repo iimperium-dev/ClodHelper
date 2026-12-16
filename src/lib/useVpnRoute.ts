@@ -20,7 +20,7 @@ export function useRouteWorld(): RouteWorld {
   const snap = useRouteSnap();
   const running = status ? status.running : null;
   return useMemo(
-    () => ({ fb: snap.fb, fbState: snap.state, offerOff: snap.offerOff, route, running, proxies }),
+    () => ({ fb: snap.fb, fbState: snap.state, offerOff: snap.offerOff, seen: snap.seen, route, running, proxies }),
     [snap, route, running, proxies],
   );
 }

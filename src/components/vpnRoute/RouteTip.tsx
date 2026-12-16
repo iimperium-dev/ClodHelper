@@ -120,7 +120,7 @@ export function RouteTip({ now, extra, className }: { now?: string | null; extra
         type="button"
         data-testid="route-tip-button"
         aria-label={ROUTE_TEXT.tipButton}
-        aria-expanded={open}
+        // Без aria-expanded: сама подсказка для читалки скрыта, текст - в описании кнопки.
         aria-describedby={descId}
         onPointerEnter={(e) => e.pointerType === "mouse" && later(true, 120)}
         onPointerLeave={(e) => e.pointerType === "mouse" && !pinned.current && later(false, 160)}

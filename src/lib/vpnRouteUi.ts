@@ -15,6 +15,11 @@ import { isMac } from "./platform";
 
 /* ───────────────────────── Тексты ───────────────────────── */
 
+/** «В Happ нужен…» - «в Happ нужен…»; «VPN …» остаётся как есть. */
+function lowerFirst(t: string): string {
+  return /^[А-ЯЁA-Z][а-яёa-z]/.test(t) ? t.charAt(0).toLowerCase() + t.slice(1) : t;
+}
+
 export const ROUTE_TEXT = {
   group: "Запасной путь к прокси",
   rowTitle: "Если прокси не отвечает напрямую",
@@ -24,7 +29,11 @@ export const ROUTE_TEXT = {
   summaryLoading: "Узнаю…",
   summaryWaiting: "Включится, когда мост заработает",
   summaryPaused: "Включён, но сейчас на паузе",
+  summaryNeedTun: (app: string | null) => `Включён, но в ${app ?? "VPN"} нужен режим TUN`,
+  summaryHapp: "Включён, но прокси в исключениях Happ",
   explain: "Если прокси не отвечает напрямую, программа подключится к нему через VPN, который вы включили.",
+  /** То же в раскрытом разделе «Настроек»: «Если прокси не отвечает напрямую» - уже в строке над ним. */
+  explainThen: "Тогда программа подключится к нему через VPN, который вы включили.",
   chain: ["Вы", "VPN", "прокси", "Claude"],
   chainLabel: "Вы - VPN - прокси - Claude",
   where: "VPN только помогает дойти до прокси. Приложения, как и раньше, выходят в интернет через прокси.",
@@ -48,20 +57,32 @@ export const ROUTE_TEXT = {
   refused: (vpn: string) => `Через ${vpn} прокси не пускает`,
   needTunLabel: (app: string | null) => `В ${app ?? "VPN"} нужен режим TUN`,
   noTun: "VPN в режиме TUN не найден",
-  happLabel: "В Happ прокси в исключениях",
+  happLabel: (maybe: boolean) => (maybe ? "Возможно, в Happ прокси в исключениях" : "В Happ прокси в исключениях"),
   addProxy: "Добавить прокси",
   howTun: "Как включить",
   more: "Подробнее",
   howRemove: "Как убрать",
 
-  // Причина в раскрытой строке («Обзор», «Прокси»).
-  causeTryingSilent: "Прокси принимает соединение, но молчит. Пробую дойти до него через VPN.",
-  causeTrying: "Напрямую прокси не отвечает. Пробую дойти до него через VPN.",
-  causeFailed:
-    "Прокси не отвечает ни напрямую, ни через VPN. Похоже, сервер не работает. Уточните у продавца или добавьте другой прокси.",
+  // Причина в раскрытой строке («Обзор», «Прокси», трей).
+  causeTryingSilent: (vpn: string) => `Прокси принимает соединение, но молчит. Пробую дойти до него через ${vpn}.`,
+  causeTrying: (vpn: string) => `Напрямую прокси не отвечает. Пробую дойти до него через ${vpn}.`,
+  causeFailed: (vpn: string) =>
+    `Прокси не отвечает ни напрямую, ни через ${vpn}. Похоже, сервер не работает. Уточните у продавца или добавьте другой прокси.`,
+  /** Не вышло и так, а есть ли интернет, программа ещё не знает: о «сервер не работает» молчим. */
+  causeFailedUnsure: (vpn: string) => `Прокси не отвечает ни напрямую, ни через ${vpn}. Проверьте ещё раз через минуту.`,
+  /** Не вышло и так, а правило Happ «напрямую» могло остаться с прежних версий. */
+  causeFailedHapp:
+    "Прокси не отвечает ни напрямую, ни через Happ. Возможно, он в исключениях Happ: тогда уберите его оттуда. Если нет, уточните у продавца или добавьте другой прокси.",
   causeHapp: "Если в Happ прокси стоит в исключениях, уберите его оттуда.",
-  causeRefused:
-    "Через VPN прокси не пускает: похоже, он пускает только с вашего адреса. Уточните у продавца или добавьте другой прокси.",
+  causeHappEx: "Напрямую прокси не отвечает, а через Happ к нему не дойти: он в исключениях Happ. Уберите его оттуда.",
+  causeNeedTun: (app: string | null) => {
+    const v = app ?? "VPN";
+    return `Напрямую прокси не отвечает, а через ${v} программа к нему не пойдёт: ${v} работает без режима TUN.`;
+  },
+  causeRefused: (vpn: string) =>
+    `Через ${vpn} прокси отказывает: похоже, он принимает подключения только с вашего адреса. Уточните у продавца или добавьте другой прокси.`,
+  /** Только что перешли на путь через VPN: перебои - от прежних обрывов. */
+  causeVia: (vpn: string) => `Напрямую прокси перестал отвечать. Теперь программа подключается к нему через ${vpn}.`,
   causeOffline: "Похоже, пропал интернет. Когда он вернётся, программа сама подключится к прокси.",
   causeCaptive: "Похоже, сеть просит войти через браузер, как в кафе или гостинице. Откройте любой сайт и войдите.",
 
@@ -73,9 +94,8 @@ export const ROUTE_TEXT = {
   offerHide: "Скрыть",
   offerHideSr: "Скрыть подсказку про запасной путь",
 
-  // Озвучка подписи у прокси.
-  announce: (name: string | null, text: string) =>
-    name ? `Прокси «${name}»: ${text}` : text.charAt(0).toUpperCase() + text.slice(1),
+  // Озвучка подписи у прокси Claude: что это за строка, без имени и адреса прокси.
+  announce: (text: string) => `Запасной путь: ${lowerFirst(text)}`,
 
   // Окно «Режим TUN».
   tunTitle: (name: string | null) => (name ? `Режим TUN в ${name}` : "Запасной путь к прокси"),
@@ -86,8 +106,8 @@ export const ROUTE_TEXT = {
   tunUnknown: [
     "Программа не нашла VPN в режиме TUN.",
     "Если VPN включён, включите в нём режим TUN. Без него программа не может дойти через VPN до прокси.",
+    "Запасному пути нужен VPN на этом компьютере: VPN на роутере или телефоне ему не поможет.",
     "Если VPN нет, запасной путь не поможет. Добавьте другой прокси.",
-    "VPN на роутере или телефоне программе не поможет: ей нужен VPN на этом компьютере.",
   ],
   tunStep1: (name: string) => `Откройте ${name}.`,
   tunStep2: (name: string) =>
@@ -102,7 +122,7 @@ export const ROUTE_TEXT = {
   ok: "Понятно",
 
   // Окно «Прокси в исключениях Happ».
-  happTitle: "Прокси в исключениях Happ",
+  happTitle: (maybe: boolean) => (maybe ? "Возможно, прокси в исключениях Happ" : "Прокси в исключениях Happ"),
   happText: (maybe: boolean) =>
     `${maybe ? "Возможно, раньше" : "Раньше"} программа добавила прокси в исключения Happ. Пока он там, Happ не поможет дойти до прокси.`,
   happSteps: [
@@ -113,25 +133,28 @@ export const ROUTE_TEXT = {
   happDone: "Убрал",
   happError: "Не получилось. Попробуйте ещё раз.",
 
-  // Окно «Исключения VPN» и подсказка на «Обзоре», пока запасной путь включён.
-  helpOn: "Запасной путь включён: программа сама пойдёт к прокси через VPN. Исключения не нужны.",
+  // Окно «Исключения VPN» и строка на «Обзоре», пока запасной путь включён.
+  helpOn: "Запасной путь включён: если напрямую прокси не ответит, программа сама попробует дойти до него через VPN. Исключения не нужны.",
 
-  // «Проверка по шагам», шаг VPN.
-  stepVia: (vpn: string) => `До прокси через ${vpn}. Приложения выходят через прокси.`,
-  stepFailed: "Прокси не отвечает ни напрямую, ни через VPN",
+  // «Проверка по шагам».
+  stepVia: (vpn: string) => `До прокси через ${vpn}`,
   stepOffer: (vpn: string) =>
     `Есть запасной путь. Напрямую прокси не отвечает, через ${vpn} отвечает. Включите запасной путь в «Настройках».`,
   stepOn: (vpn: string) => `${vpn} включён`,
+  /** Шаг «Прокси отвечает», когда причину объясняет шаг VPN. */
+  stepProxyDirect: "Напрямую прокси не отвечает.",
   causeVpn: "VPN мешает мосту",
-  causeFailedShort: "прокси не отвечает ни напрямую, ни через VPN",
-  causeRefusedShort: "прокси не пускает через VPN",
+  causeFailedShort: (vpn: string) => `прокси не отвечает ни напрямую, ни через ${vpn}`,
+  causeRefusedShort: (vpn: string) => `прокси не пускает через ${vpn}`,
   causeHappShort: "прокси в исключениях Happ",
-  causeNeedTunShort: (app: string | null) => `${app ?? "VPN"} без режима TUN`,
+  causeNeedTunShort: (app: string | null) => `в ${app ?? "VPN"} нужен режим TUN`,
 
   // Мастер: проверка не прошла, а через VPN прокси отвечает.
   wizTitle: "Есть запасной путь",
-  wizText: (vpn: string) =>
-    `Напрямую прокси не отвечает, а через ${vpn} отвечает. Программа может подключаться к нему через VPN. Приложения всё равно выходят в интернет через прокси.`,
+  wizText: (vpn: string | null) =>
+    vpn
+      ? `Напрямую прокси не отвечает, а через ${vpn} отвечает. Программа может подключаться к нему через VPN. Приложения всё равно выходят в интернет через прокси.`
+      : "Напрямую прокси не отвечает, а через VPN отвечает. Программа может подключаться к нему так. Приложения всё равно выходят в интернет через прокси.",
   wizOn: "Запасной путь включён",
   wizCause: "Напрямую прокси не отвечает.",
 } as const;
@@ -152,6 +175,9 @@ export interface RouteWorld {
   fb: VpnFallback | null;
   fbState: "loading" | "ready" | "none";
   offerOff: string | null;
+  /** Мост с запасным путём уже отвечал, пока программа запущена: раздел не
+      прячем, если мост на миг не ответил. */
+  seen?: boolean;
   /** Ответ моста. */
   route: RouteLive;
   /** Мост работает; null - ещё не знаем. */
@@ -168,12 +194,13 @@ export type RouteMode = "none" | "loading" | "off" | "waiting" | "paused" | "on"
 export const vpnName = (fb: VpnFallback | null) => fb?.vpn_name || "VPN";
 
 /** Показывать ли запасной путь вообще (раздел в «Настройках»). На Linux и со
-    старым мостом - нет. Мост стоит - показываем сохранённое значение. */
+    старым мостом - нет. Мост стоит или на миг не ответил - показываем
+    сохранённое значение. */
 export function routeVisible(w: RouteWorld): boolean {
   if (w.fbState === "none") return false;
   if (!w.fb) return w.route.bridge === true;
   if (!w.fb.platform) return false;
-  return w.fb.supported || w.route.bridge === true || w.running === false;
+  return w.fb.supported || w.route.bridge === true || w.running === false || w.seen === true;
 }
 
 export function routeMode(w: RouteWorld): RouteMode {
@@ -195,6 +222,7 @@ const applied = (w: RouteWorld) => {
 
 /** Свёрнутая строка в «Настройках». */
 export function routeSummary(w: RouteWorld): string {
+  const fb = w.fb;
   switch (routeMode(w)) {
     case "loading":
       return ROUTE_TEXT.summaryLoading;
@@ -205,8 +233,11 @@ export function routeSummary(w: RouteWorld): string {
     case "paused":
       return ROUTE_TEXT.summaryPaused;
     case "via":
-      return ROUTE_TEXT.summaryVia(vpnName(w.fb));
+      return ROUTE_TEXT.summaryVia(vpnName(fb));
     case "on":
+      // Включён, а работать не может: видно и в свёрнутом виде.
+      if (fb?.need_tun && !fb.tunnel) return ROUTE_TEXT.summaryNeedTun(fb.need_tun_app);
+      if (fb?.excluded_in_happ) return ROUTE_TEXT.summaryHapp;
       return ROUTE_TEXT.summaryOn;
     default:
       return "";
@@ -226,7 +257,8 @@ export function routeNotes(w: RouteWorld): RouteNote[] {
   if (!fb || !routeVisible(w)) return [];
   const out: RouteNote[] = [];
   if (fb.work_vpn) out.push({ kind: "work", text: ROUTE_TEXT.workVpn });
-  else if (fb.need_tun && !fb.tunnel) {
+  // Выключено - «заработает, когда…» было бы неправдой: ничего не советуем.
+  else if (fb.enabled && fb.need_tun && !fb.tunnel) {
     out.push({ kind: "needTun", text: ROUTE_TEXT.needTun(fb.need_tun_app), link: { text: ROUTE_TEXT.howTun, does: "tun" } });
   }
   if (fb.enabled && (fb.excluded_in_happ || fb.happ_rule_maybe)) {
@@ -274,8 +306,30 @@ function eligible(p: ProxyState, u: RouteUp): boolean {
   return p.viaVpn === true || routeCauseKind(p.reason) !== null;
 }
 
+/** Мост сам ходит к прокси и не дошёл напрямую: только тогда он пробует
+    через VPN. К прокси без трафика (запасной в пуле, Claude молчит) мост не
+    идёт вовсе - «Пробую…» было бы неправдой. */
+const bridgeTries = (u: RouteUp) => u.failing || u.directDown;
+
+/** Путь через VPN работает: прокси отвечает (или сбоит от прежних обрывов). */
+const viaWorks = (p: ProxyState, u: RouteUp) =>
+  u.path === "vpn" && (p.state === "ok" || p.state === "slow" || (p.state === "unstable" && !u.failing));
+
 /** Нет интернета или страница входа: про «сервер не работает» молчим. */
 const netDown = (fb: VpnFallback) => fb.internet === "offline" || fb.internet === "captive";
+
+/** Интернет точно есть: программа проверила его (у прокси Claude) или прокси
+    Claude отвечает. Пока не знаем - про «сервер не работает» тоже молчим. */
+function netOk(w: RouteWorld): boolean {
+  const fb = w.fb;
+  if (!fb || netDown(fb)) return false;
+  if (fb.internet === "ok") return true;
+  const p = w.proxies[fb.upstream];
+  return !!p && (p.state === "ok" || p.state === "slow");
+}
+
+/** Через Happ не вышло, а правило Happ «напрямую» могло остаться. */
+const happMaybe = (fb: VpnFallback, u: RouteUp) => fb.happ_rule_maybe && !fb.excluded_in_happ && u.viaFailed && !u.viaRefused;
 
 /** VPN, который забирает весь трафик, видят и мост, и программа. Видит
     только один - это на миг (VPN включают или выключают): молчим. */
@@ -291,14 +345,11 @@ export function routeLabelAt(w: RouteWorld, i: number): RouteLabel | null {
   if (!p || !u) return null;
   const primary = i === fb.upstream;
   const vpn = vpnName(fb);
-  if (u.path === "vpn" && (p.state === "ok" || p.state === "slow")) {
-    return { kind: "via", text: ROUTE_TEXT.via(vpn), tone: "muted", tip: primary };
-  }
+  if (viaWorks(p, u)) return { kind: "via", text: ROUTE_TEXT.via(vpn), tone: "muted", tip: primary };
   if (!eligible(p, u)) return null;
+  const happAction = { text: ROUTE_TEXT.howRemove, does: "happ" as const };
   if (u.excludedInHapp || (primary && fb.excluded_in_happ)) {
-    return primary
-      ? { kind: "happ", text: ROUTE_TEXT.happLabel, tone: "warn", action: { text: ROUTE_TEXT.howRemove, does: "happ" } }
-      : null;
+    return primary ? { kind: "happ", text: ROUTE_TEXT.happLabel(false), tone: "warn", action: happAction } : null;
   }
   if (tunnelGone(w)) {
     if (!primary) return null;
@@ -307,22 +358,28 @@ export function routeLabelAt(w: RouteWorld, i: number): RouteLabel | null {
       : { kind: "noTun", text: ROUTE_TEXT.noTun, tone: "warn", action: { text: ROUTE_TEXT.more, does: "tun" } };
   }
   if (!tunnelSeen(w)) return null;
-  const add = primary ? { text: ROUTE_TEXT.addProxy, does: "add" as const } : undefined;
   if (u.viaFailed || u.viaRefused) {
     if (netDown(fb)) return null;
+    // Правило Happ могло остаться с прежних версий: «Как убрать» - на виду.
+    if (primary && happMaybe(fb, u)) return { kind: "happ", text: ROUTE_TEXT.happLabel(true), tone: "warn", action: happAction };
+    // Предлагать новый прокси - только когда ясно, что интернет есть.
+    const add = primary && netOk(w) ? { text: ROUTE_TEXT.addProxy, does: "add" as const } : undefined;
     return u.viaRefused
-      ? { kind: "refused", text: ROUTE_TEXT.refused(vpn), tone: "warn", action: add, tip: primary }
+      ? { kind: "refused", text: ROUTE_TEXT.refused(vpn), tone: "warn", action: primary ? { text: ROUTE_TEXT.addProxy, does: "add" } : undefined, tip: primary }
       : { kind: "failed", text: ROUTE_TEXT.failed(vpn), tone: "warn", action: add, tip: primary };
   }
+  if (!bridgeTries(u)) return null;
   return { kind: "trying", text: ROUTE_TEXT.trying(vpn), tone: "muted", tip: primary };
 }
 
 /** Причина в раскрытой строке вместо совета 1.1.0; null - совет 1.1.0.
-    happ - рядом ссылка «Как убрать» (окно про исключения Happ). */
+    link - ссылка рядом: окно про исключения Happ или про режим TUN.
+    net - причина в интернете, а не в прокси (offline или captive). */
 export interface RouteCause {
   text: string;
   action: CauseAction;
-  happ?: boolean;
+  link?: { text: string; does: "happ" | "tun"; app?: string | null };
+  net?: "offline" | "captive";
 }
 
 export function routeCauseAt(w: RouteWorld, i: number): RouteCause | null {
@@ -330,20 +387,34 @@ export function routeCauseAt(w: RouteWorld, i: number): RouteCause | null {
   if (!fb || !applied(w)) return null;
   const p = w.proxies[i];
   const u = w.route.ups[i];
-  if (!p || !u || !eligible(p, u)) return null;
+  if (!p || !u) return null;
   const primary = i === fb.upstream;
-  if (u.excludedInHapp || (primary && fb.excluded_in_happ) || !tunnelSeen(w)) return null;
-  if (u.viaFailed || u.viaRefused) {
-    if (fb.internet === "offline") return { text: ROUTE_TEXT.causeOffline, action: "recheck" };
-    if (fb.internet === "captive") return { text: ROUTE_TEXT.causeCaptive, action: "recheck" };
-    const action: CauseAction = primary ? "addPrimary" : "recheck";
-    if (u.viaRefused) return { text: ROUTE_TEXT.causeRefused, action };
-    return fb.happ
-      ? { text: `${ROUTE_TEXT.causeFailed} ${ROUTE_TEXT.causeHapp}`, action, happ: primary }
-      : { text: ROUTE_TEXT.causeFailed, action };
+  const vpn = vpnName(fb);
+  // Только что перешли на VPN: прокси ещё «сбоит» по старым обрывам.
+  if (viaWorks(p, u) && p.state === "unstable") return { text: ROUTE_TEXT.causeVia(vpn), action: "recheck" };
+  if (!eligible(p, u)) return null;
+  const happLink = { text: ROUTE_TEXT.howRemove, does: "happ" as const };
+  if (u.excludedInHapp || (primary && fb.excluded_in_happ)) return { text: ROUTE_TEXT.causeHappEx, action: "recheck", link: happLink };
+  if (tunnelGone(w)) {
+    // VPN без режима TUN: через него не пойти. VPN нет вовсе - совет 1.1.0 и так верен.
+    if (primary && fb.need_tun) {
+      return { text: ROUTE_TEXT.causeNeedTun(fb.need_tun_app), action: "recheck", link: { text: ROUTE_TEXT.howTun, does: "tun", app: fb.need_tun_app } };
+    }
+    return null;
   }
+  if (!tunnelSeen(w)) return null;
+  const add: CauseAction = primary ? "addPrimary" : "recheck";
+  if (u.viaFailed || u.viaRefused) {
+    if (fb.internet === "offline") return { text: ROUTE_TEXT.causeOffline, action: "recheck", net: "offline" };
+    if (fb.internet === "captive") return { text: ROUTE_TEXT.causeCaptive, action: "recheck", net: "captive" };
+    if (u.viaRefused) return { text: ROUTE_TEXT.causeRefused(vpn), action: add };
+    if (primary && happMaybe(fb, u)) return { text: ROUTE_TEXT.causeFailedHapp, action: "addPrimary", link: happLink };
+    if (!netOk(w)) return { text: ROUTE_TEXT.causeFailedUnsure(vpn), action: "recheck" };
+    return { text: ROUTE_TEXT.causeFailed(vpn), action: add };
+  }
+  if (!bridgeTries(u)) return null;
   const silent = routeCauseKind(p.reason) === "silent";
-  return { text: silent ? ROUTE_TEXT.causeTryingSilent : ROUTE_TEXT.causeTrying, action: "recheck" };
+  return { text: silent ? ROUTE_TEXT.causeTryingSilent(vpn) : ROUTE_TEXT.causeTrying(vpn), action: "recheck" };
 }
 
 /** Строка под выходом на «Обзоре», пока мост идёт к нему через VPN. */
@@ -385,15 +456,17 @@ export function routeOn(w: RouteWorld): boolean {
 }
 
 /** Старое предупреждение «Включён VPN… выключите VPN или добавьте исключение»
-    спорит с запасным путём: пока он включён или предложен - его нет.
-    Спокойная строка «мост ходит мимо VPN» - неправда, пока путь через VPN.
-    on - вместо предупреждения одна строка: исключения не нужны. */
+    спорит с запасным путём: пока он включён или предложен (и когда подсказку
+    скрыли) - его нет. Спокойная строка «мост ходит мимо VPN» - неправда, пока
+    путь через VPN. on - вместо предупреждения одна строка «исключения не
+    нужны»: только пока запасной путь правда в деле у прокси Claude. */
 export function vpnNoticeQuiet(w: RouteWorld): { warning: boolean; calm: boolean; on: boolean } {
   const m = routeMode(w);
+  const kind = w.fb ? routeLabelAt(w, w.fb.upstream)?.kind : undefined;
   return {
-    warning: m === "loading" || m === "on" || m === "via" || routeOffer(w) !== null,
+    warning: m === "loading" || m === "on" || m === "via" || routeOffer({ ...w, offerOff: null }) !== null,
     calm: m === "loading" || m === "via",
-    on: routeOn(w),
+    on: routeOn(w) && (kind === "via" || kind === "trying"),
   };
 }
 
@@ -433,6 +506,8 @@ export function routeCheck(w: RouteWorld, i: number, vpnActive: boolean): RouteC
   }
   if (!routeOn(w)) return null;
   const label = routeLabelAt(w, i);
+  const cause = routeCauseAt(w, i);
+  const add = { text: T.addProxy, kind: "add" as const };
   switch (label?.kind) {
     case "via":
       return { bad: false, summary: T.stepVia(vpn) };
@@ -441,38 +516,36 @@ export function routeCheck(w: RouteWorld, i: number, vpnActive: boolean): RouteC
     case "failed":
       return {
         bad: true,
-        summary: T.stepFailed,
-        cause: T.causeFailedShort,
-        detail: fb.happ ? `${T.causeFailed} ${T.causeHapp}` : T.causeFailed,
-        does: { text: T.addProxy, kind: "add" },
+        summary: label.text,
+        cause: T.causeFailedShort(vpn),
+        detail: cause?.text,
+        // Интернет под вопросом - сначала проверить ещё раз, а не искать другой прокси.
+        does: label.action ? add : undefined,
         root: true,
       };
     case "refused":
+      return { bad: true, summary: label.text, cause: T.causeRefusedShort(vpn), detail: cause?.text, does: add, root: true };
+    case "happ": {
+      const maybe = !fb.excluded_in_happ;
       return {
         bad: true,
-        summary: T.refused(vpn),
-        cause: T.causeRefusedShort,
-        detail: T.causeRefused,
-        does: { text: T.addProxy, kind: "add" },
-        root: true,
-      };
-    case "happ":
-      return {
-        bad: true,
-        summary: T.happLabel,
-        cause: T.causeHappShort,
-        detail: T.happText(false),
+        summary: label.text,
+        // «Возможно» - не причина, а догадка: в итоге - что известно точно.
+        cause: maybe ? T.causeFailedShort(vpn) : T.causeHappShort,
+        detail: maybe ? T.causeFailedHapp : T.happText(false),
         does: { text: T.howRemove, kind: "happ" },
         root: true,
       };
+    }
     case "needTun":
+      // Без режима TUN запасной путь не поможет, но прокси не отвечает и без
+      // VPN: итог - «прокси не отвечает», здесь - как это исправить.
       return {
         bad: true,
-        summary: T.needTunLabel(fb.need_tun_app),
+        summary: label.text,
         cause: T.causeNeedTunShort(fb.need_tun_app),
         detail: T.needTun(fb.need_tun_app),
         does: { text: T.howTun, kind: "tun" },
-        root: true,
       };
     default:
       // VPN нет совсем («не найден») или прокси не про VPN: шаг как в 1.1.0,

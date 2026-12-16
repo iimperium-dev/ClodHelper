@@ -402,15 +402,13 @@ export function StepChoose({ install, proxyUrl, picks, onPicks, onBack, onRetryI
         >
           Прокси не прошёл проверку
         </WizardTitle>
-        {/* Запасной путь: включается только этой кнопкой, потом - та же «Проверить снова». */}
-        {fallback && <FallbackOffer offer={fallback} onEnabled={retest} at={blockDelay(0)} className="mt-[22px]" />}
         {/* Та же ширина и интерлиньяж, что у причины выше: у двух абзацев один правый край. */}
-        <p
-          {...rise(blockDelay(fallback ? 1 : 0))}
-          className={cn("wz-in max-w-[62ch] text-[13px] leading-[1.5] text-vb-silver-dim [text-wrap:pretty]", fallback ? "mt-3.5" : "mt-[22px]")}
-        >
+        <p {...rise(blockDelay(0))} className="wz-in mt-[22px] max-w-[62ch] text-[13px] leading-[1.5] text-vb-silver-dim [text-wrap:pretty]">
           Пока прокси не работает, ничего не включаю: иначе Claude и сайты остались бы без связи.
         </p>
+        {/* Запасной путь - после «ничего не включаю»: сначала что случилось, потом выход.
+            Включается только этой кнопкой, потом - та же «Проверить снова». */}
+        {fallback && <FallbackOffer offer={fallback} onEnabled={retest} at={blockDelay(1)} className="mt-4" />}
         <WizardFooter
           left={
             <BackLink onClick={onBack} disabled={rechecking}>

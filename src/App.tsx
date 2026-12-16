@@ -695,7 +695,9 @@ function App() {
           )}
           <div className="flex min-h-0 flex-1">
             {view !== null && <Sidebar view={view} onNavigate={navigate} />}
-            <main className="min-h-0 flex-1 overflow-y-auto">
+            {/* Фокус сюда ставит только программа (focusMain: кнопка, где он был,
+                исчезла) - это не элемент управления, рамки вокруг страницы нет. */}
+            <main className="min-h-0 flex-1 overflow-y-auto focus-visible:outline-none">
               <div
                 key={view ?? "loading"}
                 className="view-enter min-h-full"

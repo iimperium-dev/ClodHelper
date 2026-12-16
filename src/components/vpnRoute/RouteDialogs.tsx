@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "framer-motion";
-import { Loader2 } from "lucide-react";
+import { Loader2, Route } from "lucide-react";
 import { Button } from "../Button";
 import { useDialogFocus } from "../../lib/useDialogFocus";
 import { useStatus } from "../../lib/status";
@@ -13,6 +13,7 @@ import { focusMain, useRouteEase, useRouteExit } from "../../lib/useVpnRoute";
   Окна запасного пути: «Режим TUN» (как включить его в VPN) и «Прокси в
   исключениях Happ» (как убрать старое правило). Одно место на всё окно
   программы, открываются откуда угодно: openTunHelp(), openHappHelp().
+  Рамка, шапка и шаги - как у соседнего окна «Исключения VPN» (VpnHelp).
 */
 
 const TUN_EVENT = "clod:route-tun";
@@ -57,11 +58,15 @@ export function RouteDialogsHost({ onAddProxy }: { onAddProxy: () => void }) {
   );
 }
 
-/** Общая рамка окна: как «Исключения VPN» (VpnHelp). */
+/** Кнопка, откуда открыли окно, исчезла (подпись сменилась): фокус - на страницу. */
+const keepFocus = () => window.setTimeout(() => document.activeElement === document.body && focusMain(), 80);
+
+/** Общая рамка окна: как «Исключения VPN» (VpnHelp) - плитка с иконкой, заголовок и вводный текст рядом. */
 function Shell({
   open,
   onClose,
   label,
+  intro,
   testId,
   initialRef,
   children,
@@ -70,9 +75,10 @@ function Shell({
   open: boolean;
   onClose: () => void;
   label: string;
+  intro: ReactNode;
   testId: string;
   initialRef: React.RefObject<HTMLButtonElement | null>;
-  children: ReactNode;
+  children?: ReactNode;
   footer: ReactNode;
 }) {
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -101,15 +107,23 @@ function Shell({
             aria-modal="true"
             aria-labelledby={titleId}
             data-testid={testId}
-            className="flex max-h-full w-full max-w-[420px] flex-col overflow-hidden rounded-2xl border border-vb-border bg-vb-surface shadow-[0_24px_64px_rgba(0,0,0,0.6)]"
+            className="flex max-h-full w-full max-w-[440px] flex-col overflow-hidden rounded-2xl border border-vb-border bg-vb-surface shadow-[0_24px_64px_rgba(0,0,0,0.6)]"
           >
-            <div className="min-h-0 overflow-y-auto px-6 pb-2 pt-6">
-              <h2 id={titleId} className="text-[16px] font-semibold tracking-[-0.01em] text-vb-fg">
-                {label}
-              </h2>
+            <div className="min-h-0 overflow-y-auto px-6 pt-5">
+              <div className="flex items-start gap-3.5">
+                <span className="grid h-10 w-10 shrink-0 place-items-center rounded-xl border border-vb-border bg-vb-surface-2">
+                  <Route aria-hidden className="h-5 w-5 text-vb-silver" />
+                </span>
+                <div className="min-w-0">
+                  <h2 id={titleId} className="text-[16px] font-semibold tracking-[-0.01em] text-vb-fg">
+                    {label}
+                  </h2>
+                  <div className="mt-1 space-y-1 text-[12.5px] leading-snug text-vb-silver">{intro}</div>
+                </div>
+              </div>
               {children}
             </div>
-            <div className="flex flex-wrap justify-end gap-2 px-6 pb-5 pt-4">{footer}</div>
+            <div className="flex flex-wrap justify-end gap-2 px-6 pb-5 pt-3.5">{footer}</div>
           </motion.div>
         </motion.div>
       )}
@@ -118,20 +132,34 @@ function Shell({
   );
 }
 
+/** Шаг как в «Исключения VPN»: первая фраза - заголовком, остальное - пояснением. */
 function Steps({ items }: { items: string[] }) {
   return (
-    <ol className="mt-4 space-y-3">
-      {items.map((t, i) => (
-        <li key={i} className="flex gap-3">
-          <span
-            aria-hidden
-            className="mt-px grid h-5 w-5 shrink-0 place-items-center rounded-full bg-vb-surface-2 font-mono text-[11px] text-vb-silver"
-          >
-            {i + 1}
-          </span>
-          <p className="min-w-0 flex-1 text-[13px] leading-snug text-vb-silver">{t}</p>
-        </li>
-      ))}
+    <ol className="mt-3.5 space-y-2.5">
+      {items.map((t, i) => {
+        const m = /^(.+?\.)\s+(.+)$/.exec(t);
+        const title = m ? m[1] : t;
+        const rest = m ? m[2] : null;
+        return (
+          <li key={i} className="flex gap-3">
+            <span
+              aria-hidden
+              className="mt-px grid h-5 w-5 shrink-0 place-items-center rounded-full bg-vb-surface-2 font-mono text-[11px] text-vb-silver"
+            >
+              {i + 1}
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="text-[13px] font-medium text-vb-fg">{title}</div>
+              {rest && (
+                <>
+                  {" "}
+                  <div className="mt-0.5 text-[12px] leading-snug text-vb-silver-dim">{rest}</div>
+                </>
+              )}
+            </div>
+          </li>
+        );
+      })}
     </ol>
   );
 }
@@ -163,16 +191,20 @@ function TunHelp({
     }
     if (active && !was.current) {
       onClose();
-      window.setTimeout(() => document.activeElement === document.body && focusMain(), 80);
+      keepFocus();
     }
     was.current = active;
   }, [open, active, onClose]);
   const T = ROUTE_TEXT;
+  const intro = name ? T.tunNamed(name) : T.tunUnknown;
   return (
     <Shell
       open={open}
       onClose={onClose}
       label={T.tunTitle(name)}
+      intro={intro.map((t) => (
+        <p key={t}>{t}</p>
+      ))}
       testId="tun-help"
       initialRef={okRef}
       footer={
@@ -186,22 +218,11 @@ function TunHelp({
         </>
       }
     >
-      {name ? (
+      {name && (
         <>
-          {T.tunNamed(name).map((t) => (
-            <p key={t} className="mt-2 text-[13px] leading-snug text-vb-silver-dim">
-              {t}
-            </p>
-          ))}
           <Steps items={[T.tunStep1(name), `${T.tunStep2(name)} ${T.tunAdmin}`, T.tunStep3(name)]} />
-          <p className="mt-4 text-[12px] leading-snug text-vb-silver-dim">{T.tunWayOut}</p>
+          <p className="mt-2.5 text-[12px] leading-snug text-vb-silver-dim">{T.tunWayOut}</p>
         </>
-      ) : (
-        T.tunUnknown.map((t) => (
-          <p key={t} className="mt-2 text-[13px] leading-snug text-vb-silver-dim">
-            {t}
-          </p>
-        ))
       )}
     </Shell>
   );
@@ -227,6 +248,8 @@ function HappHelp({ open, onClose }: { open: boolean; onClose: () => void }) {
     try {
       await happForget();
       onClose();
+      // «Как убрать», откуда открыли окно, пропадёт вместе с подписью.
+      keepFocus();
       void refresh().catch(() => {});
     } catch {
       setError(ROUTE_TEXT.happError);
@@ -239,7 +262,8 @@ function HappHelp({ open, onClose }: { open: boolean; onClose: () => void }) {
     <Shell
       open={open}
       onClose={onClose}
-      label={T.happTitle}
+      label={T.happTitle(maybe)}
+      intro={<p>{T.happText(maybe)}</p>}
       testId="happ-help"
       initialRef={okRef}
       footer={
@@ -255,7 +279,6 @@ function HappHelp({ open, onClose }: { open: boolean; onClose: () => void }) {
         </>
       }
     >
-      <p className="mt-2 text-[13px] leading-snug text-vb-silver-dim">{T.happText(maybe)}</p>
       <Steps items={[...T.happSteps]} />
       {error && (
         <p role="alert" className="mt-3 text-[12px] leading-snug text-vb-loss">

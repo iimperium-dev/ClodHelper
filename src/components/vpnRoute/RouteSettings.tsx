@@ -31,6 +31,7 @@ export function RouteSettings() {
   const explainId = useId();
   const errorId = useId();
   const toggleId = useId();
+  const notesId = useId();
 
   // Пришли по «Открыть настройку»: раздел открыт, фокус на строке.
   const visible = routeVisible(w);
@@ -46,9 +47,16 @@ export function RouteSettings() {
     reveal();
     // «Настройки» уже открыты (например, «Проверка по шагам» поверх них):
     // окно закроется и вернёт фокус - раздел открываем после этого.
-    const later = () => window.setTimeout(reveal, 120);
+    let timer: number | undefined;
+    const later = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(reveal, 120);
+    };
     window.addEventListener(ROUTE_OPEN_EVENT, later);
-    return () => window.removeEventListener(ROUTE_OPEN_EVENT, later);
+    return () => {
+      window.removeEventListener(ROUTE_OPEN_EVENT, later);
+      window.clearTimeout(timer);
+    };
   }, [visible]);
   useEffect(() => {
     routeFold.open = open;
@@ -73,6 +81,8 @@ export function RouteSettings() {
   const fb = snap.fb;
   const notes = routeNotes(w);
   const loading = mode === "loading";
+  // Переключатель описан пояснением, заметками (что мешает) и ошибкой.
+  const describedBy = [explainId, ...notes.map((n) => `${notesId}-${n.kind}`), snap.error ? errorId : null].filter(Boolean).join(" ");
   return (
     <section ref={ref} className="mt-6 scroll-mt-4" aria-labelledby={titleId} data-testid="route-settings">
       <h2 id={titleId} className="mb-1.5 px-1 text-[11px] font-medium text-vb-silver-faint">
@@ -118,15 +128,20 @@ export function RouteSettings() {
             >
               <div className="px-4 pb-3">
                 <div className="space-y-2 border-t border-vb-border/60 pt-3 text-[12px] leading-snug text-vb-silver-dim">
-                  <p id={explainId} className="text-pretty text-vb-silver">
-                    {T.explain}
+                  {/* «Если прокси не отвечает напрямую» - уже в строке выше: здесь «Тогда…».
+                      Читалке экрана - фраза целиком (ею описан переключатель). */}
+                  <p className="text-pretty text-vb-silver">
+                    <span aria-hidden>{T.explainThen}</span>
+                    <span id={explainId} className="sr-only">
+                      {T.explain}
+                    </span>
                   </p>
                   <RouteChain className="py-0.5" />
                   <p className="text-pretty">{T.where}</p>
                   <p className="text-pretty">{T.noVpn}</p>
                 </div>
                 {notes.map((n) => (
-                  <Note key={n.kind} note={n} tunName={fb?.need_tun_app ?? null} />
+                  <Note key={n.kind} id={`${notesId}-${n.kind}`} note={n} tunName={fb?.need_tun_app ?? null} />
                 ))}
                 <div className="mt-3 flex items-center gap-3 border-t border-vb-border/60 pt-2">
                   <label htmlFor={toggleId} className="min-w-0 flex-1 cursor-pointer text-[13px] text-vb-fg">
@@ -137,7 +152,7 @@ export function RouteSettings() {
                     size="sm"
                     checked={fb?.enabled ?? false}
                     disabled={loading || !fb}
-                    describedBy={snap.error ? `${explainId} ${errorId}` : explainId}
+                    describedBy={describedBy}
                     onChange={(on) => setRouteEnabled(on)}
                   />
                 </div>
@@ -156,9 +171,9 @@ export function RouteSettings() {
   );
 }
 
-function Note({ note, tunName }: { note: RouteNote; tunName: string | null }) {
+function Note({ id, note, tunName }: { id: string; note: RouteNote; tunName: string | null }) {
   return (
-    <p data-testid={`route-note-${note.kind}`} className="mt-2 text-pretty text-[12px] leading-snug text-vb-silver-faint">
+    <p id={id} data-testid={`route-note-${note.kind}`} className="mt-2 text-pretty text-[12px] leading-snug text-vb-silver-faint">
       {note.text}
       {note.link && (
         <>
@@ -185,6 +200,7 @@ export function RouteOnProxies() {
   const snap = useRouteSnap();
   const id = useId();
   const errorId = useId();
+  const titleId = useId();
   const mode = routeMode(w);
   const [seen, setSeen] = useState(false);
   const on = mode === "on" || mode === "via" || mode === "waiting" || mode === "paused";
@@ -194,12 +210,16 @@ export function RouteOnProxies() {
   if (mode === "none" || mode === "loading" || !(on || seen) || !snap.fb) return null;
   const T = ROUTE_TEXT;
   return (
-    <section className="mt-4" data-testid="route-proxies">
+    // Своя группа с подписью, как «Основной» и «Другие прокси» выше: не третий прокси списка.
+    <section className="mt-4" aria-labelledby={titleId} data-testid="route-proxies">
+      <h2 id={titleId} className="mb-1.5 px-1 text-[11px] font-medium text-vb-silver-faint">
+        {T.proxiesRow}
+      </h2>
       <div className="surface-card flex items-center gap-3 px-4 py-3">
         <span className="min-w-0 flex-1">
           <span className="flex items-center gap-1.5">
             <label htmlFor={id} className="cursor-pointer text-[13px] text-vb-fg">
-              {T.proxiesRow}
+              {T.toggle}
             </label>
             <RouteTip now={mode === "via" ? T.tipNow(vpnName(snap.fb)) : null} />
           </span>

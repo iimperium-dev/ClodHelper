@@ -66,7 +66,7 @@ import { useRouteWorld } from "../lib/useVpnRoute";
 import { RouteOfferNotice } from "../components/vpnRoute/RouteOffer";
 import { RouteLine } from "../components/vpnRoute/RouteLine";
 import { RouteTip } from "../components/vpnRoute/RouteTip";
-import { openHappHelp } from "../components/vpnRoute/RouteDialogs";
+import { openHappHelp, openTunHelp } from "../components/vpnRoute/RouteDialogs";
 
 interface Props {
   /** Переход в раздел «Прокси» (клик по строке пула). */
@@ -678,7 +678,9 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps, onOpenRouteSet
               Выход - по-прежнему этот прокси. */}
           {exitVia && (
             <p data-testid="route-exit" className="-mt-2.5 pb-3 pl-9 pr-4 text-[11px] leading-snug text-vb-silver-faint">
-              <span>{exitVia}</span> <RouteTip className="align-[-3px]" now={ROUTE_TEXT.tipNow(vpnName(route.fb))} />
+              <span>{exitVia}</span>
+              {"\u00A0"}
+              <RouteTip className="align-[-1px]" now={ROUTE_TEXT.tipNow(vpnName(route.fb))} />
             </p>
           )}
           {/* Проверка приватности - вердикт по пунктам */}
@@ -735,11 +737,17 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps, onOpenRouteSet
                 const busyHere = causeBusy === p.url;
                 return (
                   <li key={p.url || i} data-testid="proxy-issue">
+                    {/* Подпись запасного пути - часть строки: общая подсветка, нажатие по ней
+                        раскрывает строку. Подписи нет - обёртки как будто нет (как в 1.1.0). */}
+                    <div className={routeLabel ? "transition-colors hover:bg-white/[0.02]" : "contents"}>
                     <button
                       type="button"
                       onClick={() => setOpenIssue(open ? null : p.url)}
                       aria-expanded={open}
-                      className="group flex w-full items-start gap-3 px-4 py-2 text-left transition-colors hover:bg-white/[0.02]"
+                      className={cn(
+                        "group flex w-full items-start gap-3 px-4 py-2 text-left transition-colors",
+                        !routeLabel && "hover:bg-white/[0.02]",
+                      )}
                     >
                       <span
                         className={cn(
@@ -795,7 +803,24 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps, onOpenRouteSet
                         )}
                       </span>
                     </button>
-                    {routeLabel && <RouteLine label={routeLabel} onAdd={addPrimary} className="-mt-1 pb-2 pl-[34px] pr-4" />}
+                    {/* Раскрыли, а причина ниже говорит то же: подпись уходит, остаётся причина. */}
+                    <AnimatePresence initial={false}>
+                      {routeLabel && !(open && routeCause) && (
+                        <motion.div
+                          key="route-label"
+                          initial={{ opacity: 0, height: 0, marginTop: 0 }}
+                          animate={{ opacity: 1, height: "auto", marginTop: -4 }}
+                          exit={{ opacity: 0, height: 0, marginTop: 0 }}
+                          transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                          onClick={() => setOpenIssue(open ? null : p.url)}
+                          className="cursor-pointer overflow-hidden"
+                        >
+                          {/* Рядом уже есть цветная строка влияния - подпись тише. */}
+                          <RouteLine label={routeLabel} onAdd={addPrimary} quiet={!!impact} className="pb-2 pl-[34px] pr-4" />
+                        </motion.div>
+                      )}
+                    </AnimatePresence>
+                    </div>
                     <AnimatePresence initial={false}>
                       {open && (
                         <motion.div
@@ -819,13 +844,15 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps, onOpenRouteSet
                                 {busyHere && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                                 {ACTION_LABEL[cause.action]}
                               </Button>
-                              {routeCause?.happ && (
+                              {routeCause?.link && (
                                 <button
                                   type="button"
-                                  onClick={openHappHelp}
-                                  className="rounded-md px-1.5 py-1 text-[12px] text-vb-silver-faint transition-colors hover:text-vb-silver"
+                                  onClick={() =>
+                                    routeCause.link?.does === "happ" ? openHappHelp() : openTunHelp(routeCause.link?.app ?? null)
+                                  }
+                                  className="rounded px-1.5 py-1 text-[12px] text-vb-silver underline decoration-vb-silver-faint/60 underline-offset-2 transition-colors hover:text-vb-fg"
                                 >
-                                  {ROUTE_TEXT.howRemove}
+                                  {routeCause.link.text}
                                 </button>
                               )}
                               {/* Знаю, почему не работает (например, не оплачен) - не напоминать,

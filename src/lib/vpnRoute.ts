@@ -24,6 +24,9 @@ export interface RouteSnap {
   error: string | null;
   /** Хост прокси, у которого подсказку «Есть запасной путь» скрыли. */
   offerOff: string | null;
+  /** Мост с запасным путём уже отвечал, пока программа запущена: если он на
+      миг не ответит (занят, перезапускается), раздел в «Настройках» не пропадёт. */
+  seen: boolean;
 }
 
 const GET_MS = 12_000;
@@ -49,7 +52,7 @@ function storedOffer(): string | null {
   }
 }
 
-let snap: RouteSnap = { fb: null, state: "loading", error: null, offerOff: storedOffer() };
+let snap: RouteSnap = { fb: null, state: "loading", error: null, offerOff: storedOffer(), seen: false };
 /** Последнее, что подтвердила программа: сюда возвращаемся, если сохранить не вышло. */
 let real: VpnFallback | null = null;
 let seq = 0;
@@ -75,7 +78,8 @@ export const isFallback = (r: unknown): r is VpnFallback => !!r && typeof r === 
 
 function confirm(r: VpnFallback) {
   real = r;
-  if (JSON.stringify(r) !== JSON.stringify(snap.fb) || snap.state !== "ready") publish({ fb: r, state: "ready" });
+  const seen = snap.seen || (r.platform && r.supported);
+  if (JSON.stringify(r) !== JSON.stringify(snap.fb) || snap.state !== "ready" || seen !== snap.seen) publish({ fb: r, state: "ready", seen });
 }
 
 /** Прочитать настройку. Незавершённое сохранение ответ не затирает. */
@@ -158,6 +162,9 @@ export function setOfferOff(host: string | null) {
     /* запомним хотя бы до перезапуска */
   }
 }
+
+/** Снимок сейчас, без подписки («Проверка по шагам»: свежий ответ не успел). */
+export const routeSnapNow = (): RouteSnap => snap;
 
 /** Снимок настройки; перерисовка - только когда он сменился. */
 export function useRouteSnap(): RouteSnap {

@@ -72,7 +72,7 @@ const fold = (page: Page) => settings(page).getByRole("button", { name: /^Есл
 const summary = (page: Page) => page.getByTestId("route-summary");
 const settingsSwitch = (page: Page) => settings(page).getByRole("switch", { name: "Включить запасной путь" });
 const proxiesRow = (page: Page) => page.getByTestId("route-proxies");
-const proxiesSwitch = (page: Page) => proxiesRow(page).getByRole("switch", { name: "Запасной путь к прокси" });
+const proxiesSwitch = (page: Page) => proxiesRow(page).getByRole("switch", { name: "Включить запасной путь" });
 const tip = (page: Page) => page.getByTestId("route-tip");
 const offer = (page: Page) => page.getByTestId("route-offer");
 const tunHelp = (page: Page) => page.getByTestId("tun-help");
@@ -127,6 +127,10 @@ const LABELS = [
   { fb: "needtun", kind: "needTun", text: "В Happ нужен режим TUN", action: "Как включить", tip: false },
   { fb: "notun", kind: "noTun", text: "VPN в режиме TUN не найден", action: "Подробнее", tip: false },
   { fb: "happex", kind: "happ", text: "В Happ прокси в исключениях", action: "Как убрать", tip: false },
+  // Не вышло и через Happ, а правило Happ могло остаться: «Как убрать» на виду.
+  { fb: "maybe", kind: "happ", text: "Возможно, в Happ прокси в исключениях", action: "Как убрать", tip: false },
+  // Есть ли интернет, ещё не знаем: «Добавить прокси» не предлагаем.
+  { fb: "failed&fbnet=unknown", kind: "failed", text: "Через Happ тоже не отвечает", action: null, tip: true },
 ] as const;
 
 const SIZES = [
@@ -163,41 +167,67 @@ for (const size of SIZES) {
 const CAUSES = [
   {
     fb: "trying",
-    text: "Прокси принимает соединение, но молчит. Пробую дойти до него через VPN.",
+    text: "Прокси принимает соединение, но молчит. Пробую дойти до него через Happ.",
     button: "Проверить снова",
-    happ: false,
+    link: null,
   },
   {
     fb: "failed",
-    text:
-      "Прокси не отвечает ни напрямую, ни через VPN. Похоже, сервер не работает. Уточните у продавца или добавьте другой прокси. " +
-      "Если в Happ прокси стоит в исключениях, уберите его оттуда.",
+    text: "Прокси не отвечает ни напрямую, ни через Happ. Похоже, сервер не работает. Уточните у продавца или добавьте другой прокси.",
     button: "Добавить прокси",
-    happ: true,
+    link: null,
+  },
+  {
+    fb: "maybe",
+    text:
+      "Прокси не отвечает ни напрямую, ни через Happ. Возможно, он в исключениях Happ: тогда уберите его оттуда. " +
+      "Если нет, уточните у продавца или добавьте другой прокси.",
+    button: "Добавить прокси",
+    link: "Как убрать",
   },
   {
     fb: "failedvpn",
     text: "Прокси не отвечает ни напрямую, ни через VPN. Похоже, сервер не работает. Уточните у продавца или добавьте другой прокси.",
     button: "Добавить прокси",
-    happ: false,
+    link: null,
+  },
+  {
+    // Интернет ещё не проверен: о «сервер не работает» молчим.
+    fb: "failed&fbnet=unknown",
+    text: "Прокси не отвечает ни напрямую, ни через Happ. Проверьте ещё раз через минуту.",
+    button: "Проверить снова",
+    link: null,
   },
   {
     fb: "refused",
-    text: "Через VPN прокси не пускает: похоже, он пускает только с вашего адреса. Уточните у продавца или добавьте другой прокси.",
+    text: "Через Happ прокси отказывает: похоже, он принимает подключения только с вашего адреса. Уточните у продавца или добавьте другой прокси.",
     button: "Добавить прокси",
-    happ: false,
+    link: null,
   },
   {
     fb: "offline",
     text: "Похоже, пропал интернет. Когда он вернётся, программа сама подключится к прокси.",
     button: "Проверить снова",
-    happ: false,
+    link: null,
   },
   {
     fb: "captive",
     text: "Похоже, сеть просит войти через браузер, как в кафе или гостинице. Откройте любой сайт и войдите.",
     button: "Проверить снова",
-    happ: false,
+    link: null,
+  },
+  // Подпись говорит, что мешает, - причина ниже с ней согласна (а не «уточните у продавца»).
+  {
+    fb: "happex",
+    text: "Напрямую прокси не отвечает, а через Happ к нему не дойти: он в исключениях Happ. Уберите его оттуда.",
+    button: "Проверить снова",
+    link: "Как убрать",
+  },
+  {
+    fb: "needtun",
+    text: "Напрямую прокси не отвечает, а через Happ программа к нему не пойдёт: Happ работает без режима TUN.",
+    button: "Проверить снова",
+    link: "Как включить",
   },
 ] as const;
 
@@ -209,7 +239,19 @@ for (const c of CAUSES) {
     // Кнопки - под самой причиной (у подписи может быть своя «Добавить прокси»).
     const advice = issue(page).getByTestId("proxy-cause").locator("..");
     await expect(advice.getByRole("button", { name: c.button, exact: true })).toBeVisible();
-    await expect(advice.getByRole("button", { name: "Как убрать", exact: true })).toHaveCount(c.happ ? 1 : 0);
+    for (const l of ["Как убрать", "Как включить"]) {
+      await expect(advice.getByRole("button", { name: l, exact: true })).toHaveCount(c.link === l ? 1 : 0);
+    }
+    // Раскрыли - подпись ушла: то же самое и та же кнопка дважды не нужны.
+    await expect(issue(page).getByTestId("route-label")).toHaveCount(0);
+    if (c.link) {
+      await advice.getByRole("button", { name: c.link, exact: true }).click();
+      await expect(page.getByTestId(c.link === "Как убрать" ? "happ-help" : "tun-help")).toBeVisible();
+      await page.keyboard.press("Escape");
+    }
+    if (c.fb !== "failed" && c.fb !== "failedvpn" && c.fb !== "refused") {
+      await expect(issue(page).getByTestId("proxy-cause")).not.toContainText(/сервер не работает/);
+    }
     if (c.fb === "offline" || c.fb === "captive") {
       // Нет интернета или нужен вход в сеть: о «сервер не работает» молчим, подписи нет.
       await expect(page.getByText(/сервер не работает|продавц/)).toHaveCount(0);
@@ -222,7 +264,10 @@ for (const c of CAUSES) {
     await page.keyboard.press("Enter");
     await expect(poolRow(page, 0)).toHaveAttribute("aria-expanded", "true");
     await expect(poolRow(page, 0)).toContainText(c.text);
-    await expect(poolRow(page, 0).getByRole("button", { name: "Как убрать", exact: true })).toHaveCount(c.happ ? 1 : 0);
+    // Ссылка одна: у подписи или под причиной.
+    for (const l of ["Как убрать", "Как включить"]) {
+      await expect(poolRow(page, 0).getByRole("button", { name: l, exact: true })).toHaveCount(c.link === l ? 1 : 0);
+    }
     expect(errors).toEqual([]);
   });
 }
@@ -305,7 +350,8 @@ test("мост перешёл на VPN и вернулся: подпись и с
   await expect(label(page)).toHaveAttribute("data-kind", "trying", { timeout: 10_000 });
   await page.evaluate(() => (window as unknown as W).__fbVia());
   await expect(page.getByTestId("route-exit")).toBeVisible({ timeout: 20_000 });
-  await expect(page.getByTestId("route-live")).toHaveText("До прокси через Happ");
+  // Озвучка: что за строка, без имени и адреса прокси.
+  await expect(page.getByTestId("route-live")).toHaveText("Запасной путь: до прокси через Happ");
   await expect(label(page)).toHaveCount(0);
   await tab(page, "Прокси");
   await expect(poolRow(page, 0).getByTestId("route-label")).toHaveAttribute("data-kind", "via");
@@ -351,7 +397,8 @@ test("раздел раскрыт: пояснение, схема, что куд
   await expect(fold(page)).toHaveAttribute("aria-expanded", "true");
   const body = settings(page);
   const parts = [
-    body.getByText("Если прокси не отвечает напрямую, программа подключится к нему через VPN, который вы включили.", { exact: true }),
+    // «Если прокси не отвечает напрямую» - уже в строке раздела: тело начинается с «Тогда…».
+    body.getByText("Тогда программа подключится к нему через VPN, который вы включили.", { exact: true }),
     body.getByRole("img", { name: "Вы - VPN - прокси - Claude" }),
     body.getByText("VPN только помогает дойти до прокси. Приложения, как и раньше, выходят в интернет через прокси.", { exact: true }),
     body.getByText("Если VPN отключится, программа снова пойдёт к прокси напрямую.", { exact: true }),
@@ -368,7 +415,8 @@ test("раздел раскрыт: пояснение, схема, что куд
   const described = await settingsSwitch(page).evaluate((s) =>
     (s.getAttribute("aria-describedby") ?? "").split(" ").map((id) => document.getElementById(id)?.textContent ?? "").join(" "),
   );
-  expect(described).toContain("через VPN, который вы включили");
+  // Читалка слышит фразу целиком.
+  expect(described).toContain("Если прокси не отвечает напрямую, программа подключится к нему через VPN, который вы включили.");
   await expect(body.locator('[data-testid^="route-note-"]')).toHaveCount(0);
   await expect(settingsSwitch(page)).toHaveAttribute("aria-checked", "false");
   // Раздел целиком в окне.
@@ -383,6 +431,9 @@ for (const [fb, text] of [
   ["via2", "Включён, до прокси через Happ"],
   ["work", "Включён, но сейчас на паузе"],
   ["stopped", "Включится, когда мост заработает"],
+  // Включён, а работать не может: видно и в свёрнутом виде.
+  ["needtun", "Включён, но в Happ нужен режим TUN"],
+  ["happex", "Включён, но прокси в исключениях Happ"],
 ] as const) {
   test(`свёрнутая строка: ${fb} - «${text}»`, async ({ page }) => {
     const errors = await open(page, `fb=${fb}`);
@@ -421,7 +472,7 @@ for (const c of [
   },
   { fb: "work", kind: "work", text: "Сейчас включён рабочий VPN. Через него программа к прокси не пойдёт.", link: null, opens: null },
   { fb: "happex", kind: "happ", text: "В Happ прокси в исключениях.", link: "Как убрать", opens: "happ-help" },
-  { fb: "failed", kind: "happ", text: "Возможно, в Happ прокси в исключениях.", link: "Как убрать", opens: "happ-help" },
+  { fb: "maybe", kind: "happ", text: "Возможно, в Happ прокси в исключениях.", link: "Как убрать", opens: "happ-help" },
 ] as const) {
   test(`раздел раскрыт, ${c.fb}: тихая строка «${c.text}»`, async ({ page }) => {
     const errors = await open(page, `fb=${c.fb}`);
@@ -475,11 +526,23 @@ test("переключатель: побеждает последнее нажа
   const errors = await open(page, "fb=off");
   await tab(page, "Настройки");
   await fold(page).click();
+  // Каждая смена переключателя - с отметкой времени: ловим и короткий откат от первого ответа.
+  await settingsSwitch(page).evaluate((el) => {
+    const log: [number, string | null][] = [];
+    (window as unknown as { __flips: typeof log }).__flips = log;
+    new MutationObserver(() => log.push([performance.now(), el.getAttribute("aria-checked")])).observe(el, {
+      attributes: true,
+      attributeFilter: ["aria-checked"],
+    });
+  });
   // Вкл, выкл, вкл, выкл - быстрее, чем стенд сохраняет (0,25 с).
   for (let i = 0; i < 4; i++) await settingsSwitch(page).click({ delay: 0 });
+  const lastClick = await page.evaluate(() => performance.now());
   await expect(settingsSwitch(page)).toHaveAttribute("aria-checked", "false");
   await expect.poll(async () => (await fbSets(page)).at(-1), { timeout: 5000 }).toBe(false);
   await page.waitForTimeout(1000);
+  const after = await page.evaluate((t) => (window as unknown as { __flips: [number, string | null][] }).__flips.filter(([at]) => at > t), lastClick);
+  expect(after.map(([, v]) => v).filter((v) => v !== "false")).toEqual([]);
   await expect(settingsSwitch(page)).toHaveAttribute("aria-checked", "false");
   await expect(summary(page)).toHaveText("Выключен");
   expect((await fbState(page))!.enabled).toBe(false);
@@ -617,6 +680,23 @@ test("«Как включить»: окно «Режим TUN в Happ» с чес
   expect(errors).toEqual([]);
 });
 
+test("окно «Режим TUN» не уходит, пока VPN без режима TUN пропал и вернулся (перезапуск)", async ({ page }) => {
+  const errors = await open(page, "fb=needtun");
+  await labelAction(page).click();
+  await expect(tunHelp(page)).toBeVisible();
+  // Полное обновление статуса - как при возврате к окну.
+  const kick = () => page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  const setVpn = (v: unknown) => page.evaluate((x) => ((window as unknown as { __R: { vpn_status: unknown } }).__R.vpn_status = x), v);
+  await setVpn({ active: false, name: null, sota: false });
+  await kick();
+  await page.waitForTimeout(1500);
+  await setVpn({ active: false, name: null, sota: false, need_tun: true, need_tun_app: "Happ" });
+  await kick();
+  await page.waitForTimeout(1500);
+  await expect(tunHelp(page)).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
 test("окно «Режим TUN»: «Добавить прокси» ведёт к форме нового основного", async ({ page }) => {
   const errors = await open(page, "fb=needtun");
   await tab(page, "Прокси");
@@ -635,11 +715,13 @@ test("VPN в режиме TUN не найден: «Подробнее» - окн
   for (const t of [
     "Программа не нашла VPN в режиме TUN.",
     "Если VPN включён, включите в нём режим TUN. Без него программа не может дойти через VPN до прокси.",
+    "Запасному пути нужен VPN на этом компьютере: VPN на роутере или телефоне ему не поможет.",
     "Если VPN нет, запасной путь не поможет. Добавьте другой прокси.",
-    "VPN на роутере или телефоне программе не поможет: ей нужен VPN на этом компьютере.",
   ]) {
     await expect(d.getByText(t, { exact: true })).toBeVisible();
   }
+  // Последним человек читает выход: другой прокси.
+  await expect(d.locator("p").last()).toHaveText("Если VPN нет, запасной путь не поможет. Добавьте другой прокси.");
   await expect(d.locator("ol")).toHaveCount(0);
   await d.getByRole("button", { name: "Понятно" }).click();
   await expect(d).toHaveCount(0);
@@ -665,6 +747,8 @@ test("исключения Happ: «Как убрать» - окно; «Убра�
   await d.getByRole("button", { name: "Убрал" }).click();
   await expect(d).toHaveCount(0);
   expect(await page.evaluate(() => (window as unknown as W).__fbForget)).toBe(1);
+  // «Как убрать», откуда открыли окно, пропал вместе с подписью: фокус не теряется.
+  await expect.poll(() => page.evaluate(() => document.activeElement?.tagName)).not.toBe("BODY");
   expect((await fbState(page))!.excluded_in_happ).toBe(false);
   await expect(label(page)).toHaveAttribute("data-kind", "trying", { timeout: 15_000 });
   // В «Настройках» строки про исключения больше нет.
@@ -676,10 +760,13 @@ test("исключения Happ: «Как убрать» - окно; «Убра�
 });
 
 test("исключения Happ, только «возможно»: окно говорит «Возможно, раньше…», «Понятно» ничего не забывает", async ({ page }) => {
-  const errors = await open(page, "fb=failed");
+  const errors = await open(page, "fb=maybe");
   await issue(page).getByRole("button").first().click();
+  await expect(issue(page).getByTestId("route-label")).toHaveCount(0);
   await issue(page).getByRole("button", { name: "Как убрать", exact: true }).click();
   const d = happHelp(page);
+  // Заголовок тоже не утверждает того, чего программа не знает.
+  await expect(d.getByRole("heading", { name: "Возможно, прокси в исключениях Happ" })).toBeVisible();
   await expect(d).toContainText("Возможно, раньше программа добавила прокси в исключения Happ. Пока он там, Happ не поможет дойти до прокси.");
   await d.getByRole("button", { name: "Понятно" }).click();
   await expect(d).toHaveCount(0);
@@ -698,6 +785,40 @@ test("исключения Happ: забыть не вышло - фраза в о
   expect((await fbState(page))!.excluded_in_happ).toBe(true);
   await expect(label(page)).toHaveAttribute("data-kind", "happ");
   expect(errors.filter((e) => !/Не получилось записать правила моста/.test(e))).toEqual([]);
+});
+
+test("мост запущен, но на миг не ответил: раздел в «Настройках» не пропадает", async ({ page }) => {
+  const errors = await open(page, "fb=on");
+  await tab(page, "Настройки");
+  await expect(summary(page)).toHaveText("Включён", { timeout: 10_000 });
+  await fold(page).click();
+  await page.evaluate(() => {
+    const w = window as unknown as W & { __R: Record<string, unknown> };
+    // structuredClone бросит: мост не отвечает; программа без /healthz не знает про запасной путь.
+    w.__R.bridge_health = { broken() {} };
+    Object.assign(w.__fb!, { supported: false, bridge: false, active: false });
+    w.__emit("vpn-fallback", { ...w.__fb });
+  });
+  for (let i = 0; i < 4; i++) {
+    await page.waitForTimeout(2500);
+    await expect(settings(page)).toBeVisible();
+  }
+  await expect(settingsSwitch(page)).toHaveAttribute("aria-checked", "true");
+  expect(errors).toEqual([]);
+});
+
+test("запасной прокси без трафика молчит: «Пробую…» у него нет, мост к нему не ходит", async ({ page }) => {
+  const errors = await open(page, "fb=via&fbspare");
+  await tab(page, "Прокси");
+  await expect(poolRow(page, 0).getByTestId("route-label")).toHaveAttribute("data-kind", "via", { timeout: 10_000 });
+  await expect(poolRow(page, 1)).toBeVisible();
+  await page.waitForTimeout(800);
+  await expect(poolRow(page, 1).getByTestId("route-label")).toHaveCount(0);
+  await poolRow(page, 1).focus();
+  await page.keyboard.press("Enter");
+  await expect(poolRow(page, 1)).toHaveAttribute("aria-expanded", "true");
+  await expect(poolRow(page, 1)).not.toContainText("Пробую");
+  expect(errors).toEqual([]);
 });
 
 /* ───────────────────────── «Есть запасной путь» ───────────────────────── */
@@ -805,7 +926,7 @@ test("Mac: функция не спрятана - раздел, подписи �
   await expect(tunHelp(page)).not.toContainText("Windows");
   await tunHelp(page).getByRole("button", { name: "Понятно" }).click();
   await tab(page, "Настройки");
-  await expect(summary(page)).toHaveText("Включён");
+  await expect(summary(page)).toHaveText("Включён, но в Happ нужен режим TUN");
   await open(page, "fb=via", { win: false });
   await tab(page, "Прокси");
   await expect(poolRow(page, 0).getByTestId("route-label")).toHaveAttribute("data-kind", "via", { timeout: 10_000 });
@@ -885,19 +1006,39 @@ test("проверка: через VPN прокси не пускает - шаг
   const vpn = d.locator('[data-step="vpn"]');
   await expect(vpn).toHaveAttribute("data-state", "bad");
   await expect(vpn).toContainText("Через Happ прокси не пускает");
-  await expect(vpn).toContainText("Через VPN прокси не пускает: похоже, он пускает только с вашего адреса.");
+  await expect(vpn).toContainText("Через Happ прокси отказывает: похоже, он принимает подключения только с вашего адреса.");
   await expect(vpn.getByRole("button", { name: "Добавить прокси" })).toBeVisible();
+  // Шаг прокси - коротко и без своей кнопки: причину и выход говорит шаг VPN.
+  const proxy = d.locator('[data-step="proxy"]');
+  await proxy.locator("[aria-expanded]").first().click();
+  await expect(proxy).toContainText("Напрямую прокси не отвечает.");
+  await expect(proxy).not.toContainText("отказывает");
+  await expect(proxy.getByRole("button", { name: "Добавить прокси" })).toHaveCount(0);
   await expect(d.getByText(/исключения VPN|выключите VPN/i)).toHaveCount(0);
   expect(await d.textContent()).not.toMatch(IP);
   expect(errors).toEqual([]);
 });
 
-test("проверка: сеть просит войти - про вход в сеть, без «сервер не работает» и «выключите VPN»", async ({ page }) => {
-  const { d, errors } = await checks(page, "fb=captive");
-  await expect(d.locator('[data-step="proxy"]')).toContainText(
-    "Похоже, сеть просит войти через браузер, как в кафе или гостинице. Откройте любой сайт и войдите.",
-  );
-  await expect(d.getByText(/сервер не работает|исключения VPN|выключите VPN/i)).toHaveCount(0);
+test("проверка: шаг «Интернет» прошёл, а запасной путь думает, что сети нет - не спорим, без «сервер не работает»", async ({ page }) => {
+  for (const fb of ["captive", "offline"]) {
+    const { d, errors } = await checks(page, `fb=${fb}`);
+    await expect(d.locator('[data-step="net"]')).toHaveAttribute("data-state", "ok");
+    await expect(d.getByText(/пропал интернет|просит войти|сервер не работает|исключения VPN|выключите VPN/i)).toHaveCount(0);
+    await expect(d.locator('[data-step="vpn"]')).toContainText("Прокси не отвечает ни напрямую, ни через Happ. Проверьте ещё раз через минуту.");
+    expect(errors).toEqual([]);
+  }
+});
+
+test("проверка: настройка запасного пути ответила позже 6 с - берём известную, без «выключите VPN»", async ({ page }) => {
+  test.setTimeout(90_000);
+  const errors = await open(page, "fb=trying&fbslow=7000", { width: 760, height: 600 });
+  // Программа уже знает настройку (подпись есть), а свежий ответ в проверку не успеет.
+  await expect(label(page)).toHaveAttribute("data-kind", "trying", { timeout: 20_000 });
+  await page.getByRole("button", { name: "Claude не работает?" }).click();
+  const d = page.getByRole("dialog", { name: "Проверка по шагам" });
+  await expect(d.getByRole("button", { name: "Проверить ещё раз" })).toBeEnabled({ timeout: 40_000 });
+  await expect(d.locator('[data-step="vpn"]')).toContainText("Пробую дойти до прокси через Happ…");
+  await expect(d.getByText(/исключения VPN|выключите/i)).toHaveCount(0);
   expect(errors).toEqual([]);
 });
 

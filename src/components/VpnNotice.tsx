@@ -29,8 +29,9 @@ export function VpnNotice({ problems, hosts, className }: { problems: boolean; h
   // Мимо VPN ходим - или не пускает, но прокси отвечают и через него.
   const calm = !quiet.calm && bypass !== null && (bypass.ok === true || (bypass.ok === false && !problems));
   const tunnel = !quiet.warning && !quiet.calm && vpn.active && problems && !calm;
-  // Запасной путь включён, а прокси не отвечают: вместо совета про исключения -
-  // одна строка, что они не нужны (что с прокси - в строках прокси ниже).
+  // Запасной путь в деле (прокси Claude идёт через VPN или программа пробует):
+  // вместо совета про исключения - одна строка, что они не нужны. Не вышло и
+  // так, нет интернета, исключение в Happ - строки нет: что с прокси, видно ниже.
   const routeOn = quiet.on && vpn.active && problems && !calm;
   // SOTA виноват, только когда настройки прокси правда пропали.
   const sotaWiped = vpn.sota && env !== null && !env.points_to_bridge;
@@ -56,8 +57,8 @@ export function VpnNotice({ problems, hosts, className }: { problems: boolean; h
 
   if (routeOn && !sotaWiped) {
     return (
-      <p data-testid="vpn-route-on" className={cn("flex items-center gap-2 px-1 text-[12px] text-vb-silver-dim", className)}>
-        <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-vb-silver-faint" />
+      <p data-testid="vpn-route-on" className={cn("flex items-start gap-2 px-1 text-[12px] leading-snug text-vb-silver-dim", className)}>
+        <ShieldCheck className="mt-[2px] h-3.5 w-3.5 shrink-0 text-vb-silver-faint" />
         {ROUTE_TEXT.helpOn}
       </p>
     );

@@ -43,11 +43,14 @@ const TONE: Record<ConnectionEventKind, Tone> = {
     а потому, что VPN не пускает к нему напрямую (подменяет адреса, держит всё у себя). */
 const VPN_HOLDS = new Set(["vpn_blocks_direct", "fake_ip", "cgnat"]);
 
+/** Имя прокси без подписи - это его адрес (host:port или IP): в строках запасного пути его не пишем. */
+const isAddress = (s: string) => /:\d+$/.test(s) || /^\d{1,3}(\.\d{1,3}){3}$/.test(s) || /^\[?[0-9a-f]*:[0-9a-f:.]*\]?$/i.test(s);
+
 /** «Прокси Финляндия перестал отвечать»: имя - из данных события, если оно есть. */
 export function eventText(e: ConnectionEvent): string {
   const name = e.proxy ? ` ${e.proxy}` : "";
-  // Запасной путь к прокси: имя в кавычках («До прокси «Финляндия» через Happ»).
-  const quoted = e.proxy ? ` «${e.proxy}»` : "";
+  // Запасной путь к прокси: имя в кавычках («До прокси «Финляндия» через Happ»), адрес - нет.
+  const quoted = e.proxy && !isAddress(e.proxy) ? ` «${e.proxy}»` : "";
   const vpn = e.vpn?.trim() || "VPN";
   switch (e.kind) {
     case "net_down":

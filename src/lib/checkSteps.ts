@@ -22,7 +22,7 @@ import { pauseResumePhrase } from "./pause";
 import { loadCutOff, pauseStepNote } from "./pauseImpact";
 import { restoreStateNow } from "./restore";
 import { poolOnly, proxyStatesOf, routeLiveOf, type ProxyState } from "./status";
-import { isFallback } from "./vpnRoute";
+import { isFallback, routeSnapNow } from "./vpnRoute";
 import { ROUTE_TEXT, routeCauseAt, routeCheck, routeOn, type RouteCheck, type RouteWorld } from "./vpnRouteUi";
 import type { BridgeHealth } from "./types";
 
@@ -122,6 +122,8 @@ interface Ctx {
   world: RouteWorld | null;
   /** Прокси Claude - индекс в мосте. */
   exitIndex: number | null;
+  /** Шаг «Интернет» прошёл: интернет точно есть. */
+  netOk: boolean;
 }
 
 async function stepNet(): Promise<Outcome> {
@@ -209,13 +211,29 @@ async function stepProxy(ctx: Ctx): Promise<Outcome> {
   ctx.exit = via;
   const idx = states.indexOf(carrier);
   ctx.exitIndex = idx;
-  if (isFallback(fb)) {
+  // Настройка не успела прийти (команда занята): берём ту, что программа уже знает.
+  const snap = routeSnapNow();
+  const known = fb ?? (snap.state === "ready" ? snap.fb : null);
+  if (isFallback(known)) {
     // Путь к прокси - по свежему ответу моста: пока шла проверка, он мог смениться.
     const h = await soon(bridgeHealth(), FB_MS);
-    ctx.world = { fb, fbState: "ready", offerOff: null, route: routeLiveOf(h ?? ctx.health), running: true, proxies: states };
+    // Шаг «Интернет» прошёл - интернет есть. Проверка запасного пути решила,
+    // что сети нет (её адрес бывает закрыт): две проверки спорят, про интернет
+    // молчим. Она ещё не проверяла - теперь известно, что сеть есть.
+    const internet = !ctx.netOk ? known.internet : known.internet === null || known.internet === "ok" ? "ok" : null;
+    ctx.world = {
+      fb: { ...known, internet },
+      fbState: "ready",
+      offerOff: null,
+      route: routeLiveOf(h ?? ctx.health),
+      running: true,
+      proxies: states,
+    };
   }
   // Мост пробует дойти до прокси через VPN, не вышло и так, нет интернета.
   const routeCause = ctx.world ? routeCauseAt(ctx.world, idx) : null;
+  // Причину объясняет шаг VPN («Через Happ тоже не отвечает»): здесь - коротко, без повтора.
+  const routeRoot = !!routeCause && !!ctx.world && routeCheck(ctx.world, idx, true)?.root === true;
   if (carrier.state === "down" && carrier.coveredBy === undefined) {
     ctx.proxyBad = true;
     // Маленький запрос прошёл, большой встал: дело в сети до сервера, а не в
@@ -240,9 +258,11 @@ async function stepProxy(ctx: Ctx): Promise<Outcome> {
     const c = causeOf(carrier, { canAddSpare: false });
     // Голое «Прокси не отвечает» ничего не объясняет - говорим, что делать.
     const bare = c.generic || /^Прокси не отвечает.?$/.test(c.text);
-    let text = routeCause
-      ? routeCause.text
-      : bare
+    let text = routeRoot
+      ? ROUTE_TEXT.stepProxyDirect
+      : routeCause
+        ? routeCause.text
+        : bare
         ? "Прокси выключен, сменил адрес или закончилась оплата. Проверьте у продавца или добавьте другой прокси. Если сервер новый и на нём всё работает, ваш интернет-провайдер может не пускать к его адресу: проверьте через мобильный интернет или возьмите сервер в другой стране."
         : c.text;
     const spares = states.filter((s) => s.backupOf === idx);
@@ -254,14 +274,17 @@ async function stepProxy(ctx: Ctx): Promise<Outcome> {
     // Запасной путь: пробует через VPN или нет интернета - ждать, а не искать
     // другой прокси; не вышло и так - добавить прокси.
     const add: StepAction = { kind: "addProxy", label: ROUTE_TEXT.addProxy, primary: true };
-    const act = routeCause ? (routeCause.action === "addPrimary" ? add : undefined) : open;
+    // VPN без режима TUN: причина - здесь, и выход («Как включить») - тоже здесь.
+    const tun: StepAction | undefined =
+      routeCause?.link?.does === "tun" ? { kind: "tunHelp", label: routeCause.link.text, vpn: routeCause.link.app ?? null } : undefined;
+    const act = routeRoot ? undefined : routeCause ? (routeCause.action === "addPrimary" ? add : tun) : open;
     return bad("Не отвечает", "прокси не отвечает", text, act, "proxy");
   }
   if (carrier.state === "down") return done("Основной не отвечает, Claude идёт через запасной");
   if (carrier.state === "unstable") {
     ctx.proxyBad = true;
     ctx.unreachable = true;
-    const text = routeCause?.text ?? causeOf(carrier, { canAddSpare: false }).text;
+    const text = routeRoot ? ROUTE_TEXT.stepProxyDirect : (routeCause?.text ?? causeOf(carrier, { canAddSpare: false }).text);
     return bad("Отвечает с перебоями", "прокси работает с перебоями", text, routeCause ? undefined : open);
   }
   return done(carrier.ms != null ? `Отвечает за ${carrier.ms} мс` : "Отвечает");
@@ -465,10 +488,15 @@ export async function runChecks(
     poolCount: 0,
     world: null,
     exitIndex: null,
+    netOk: false,
   };
   const out = {} as Record<StepId, StepView>;
   const runners: Record<StepId, () => Promise<Outcome>> = {
-    net: stepNet,
+    net: async () => {
+      const r = await stepNet();
+      ctx.netOk = r.state === "ok";
+      return r;
+    },
     bridge: () => stepBridge(ctx),
     proxy: () => stepProxy(ctx),
     country: () => stepCountry(ctx),

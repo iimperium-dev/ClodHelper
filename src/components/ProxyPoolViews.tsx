@@ -8,9 +8,9 @@ import { cn } from "../lib/cn";
 import { ConfirmRow, InPlaceConfirm } from "./ConfirmStrip";
 import { causeLabel, causeOf, isAuthReason } from "../lib/proxyCause";
 import type { ProxyState } from "../lib/status";
-import { ROUTE_TEXT, type RouteCause, type RouteLabel } from "../lib/vpnRouteUi";
+import type { RouteCause, RouteLabel } from "../lib/vpnRouteUi";
 import { RouteLine } from "./vpnRoute/RouteLine";
-import { openHappHelp } from "./vpnRoute/RouteDialogs";
+import { openHappHelp, openTunHelp } from "./vpnRoute/RouteDialogs";
 
 /* ───────────────────────── Модель строки ───────────────────────── */
 
@@ -146,16 +146,19 @@ function Problem({ row, a }: { row: PoolRow; a: PoolActions }) {
           Заменить пароль
         </button>
       )}
-      {row.open && row.routeCause?.happ && (
+      {/* Та же ссылка уже есть у подписи над причиной - второй раз не нужна. */}
+      {row.open && row.routeCause?.link && row.route?.action?.does !== row.routeCause.link.does && (
         <button
           type="button"
           onClick={(e) => {
             e.stopPropagation();
-            openHappHelp();
+            const link = row.routeCause?.link;
+            if (link?.does === "happ") openHappHelp();
+            else openTunHelp(link?.app ?? null);
           }}
           className="mt-1 text-[11px] text-vb-silver underline decoration-vb-silver-faint/60 underline-offset-2 transition-colors hover:text-vb-fg"
         >
-          {ROUTE_TEXT.howRemove}
+          {row.routeCause.link.text}
         </button>
       )}
     </>
@@ -566,7 +569,12 @@ function RowA({ row, a }: { row: PoolRow; a: PoolActions }) {
               a.toggle(row.url);
             }
           }}
-          className="group flex cursor-pointer items-center gap-3 px-4 py-3 outline-none transition-colors hover:bg-vb-surface-2/40 focus-visible:bg-vb-surface-2/40"
+          className={cn(
+            "group flex cursor-pointer items-center gap-3 px-4 py-3 outline-none transition-colors hover:bg-vb-surface-2/40 focus-visible:bg-vb-surface-2/40",
+            // Подпись запасного пути - на всю ширину строки, под именем и цифрами:
+            // в колонке рядом с цифрами она ломалась на три-четыре строки.
+            row.route && "flex-wrap gap-y-0",
+          )}
         >
           <span title={statusTitle(row)}>
             <StatusDot row={row} />
@@ -583,8 +591,7 @@ function RowA({ row, a }: { row: PoolRow; a: PoolActions }) {
               )}
             </div>
             {row.muted && row.live === "down" && <MutedLine onUnmute={() => a.unmute(row.url)} />}
-            {row.route && <RouteLine label={row.route} onAdd={a.addPrimary} className="mt-1" />}
-            <Problem row={row} a={a} />
+            {!row.route && <Problem row={row} a={a} />}
           </div>
           {/* Цифры ↔ кнопки: один и тот же слот, сменяются при наведении */}
           <div className="relative flex h-9 w-[132px] shrink-0 items-center justify-end">
@@ -658,6 +665,14 @@ function RowA({ row, a }: { row: PoolRow; a: PoolActions }) {
             </div>
           </div>
           <ChevronDown aria-hidden className={cn("h-3.5 w-3.5 shrink-0 text-vb-silver-faint transition-transform duration-200", row.open && "rotate-180")} />
+          {row.route && (
+            // Своей строкой во всю ширину, от края имени (точка 8 + отступ 12).
+            // Цвет беды уже у точки и цифр справа - подпись тихая.
+            <div className="min-w-0 basis-full pl-5">
+              <RouteLine label={row.route} onAdd={a.addPrimary} quiet className="mt-1" />
+              <Problem row={row} a={a} />
+            </div>
+          )}
         </div>
       </InPlaceConfirm>
       <Backups row={row} a={a} />

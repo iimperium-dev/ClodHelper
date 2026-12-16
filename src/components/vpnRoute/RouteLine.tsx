@@ -7,9 +7,9 @@ import { RouteTip } from "./RouteTip";
 
 /*
   Подпись у прокси про запасной путь: «до прокси через Happ», «Пробую дойти…»,
-  «Через Happ тоже не отвечает · Добавить прокси». Одной строкой; переносится
-  как обычный текст, вместе с «i». В узкой колонке (окно 600 px с открытой
-  панелью) кнопка уходит на свою строку, без висящей точки.
+  «Через VPN тоже не отвечает · Добавить прокси». Одной строкой; переносится
+  как обычный текст, «i» не отрывается от последнего слова. В узкой колонке
+  кнопка уходит на свою строку, без висящей точки.
 */
 
 const LINK =
@@ -18,11 +18,14 @@ const LINK =
 export function RouteLine({
   label,
   onAdd,
+  quiet,
   className,
 }: {
   label: RouteLabel;
   /** «Добавить прокси»: на «Обзоре» - переход в «Прокси», на «Прокси» - форма. */
   onAdd?: () => void;
+  /** Без янтарного цвета: рядом уже есть цветная строка (точка, влияние). */
+  quiet?: boolean;
   className?: string;
 }) {
   const { fb } = useRouteSnap();
@@ -34,19 +37,17 @@ export function RouteLine({
     else openTunHelp(null);
   };
   const vpn = vpnName(fb);
+  const tone = label.tone === "warn" && !quiet ? "text-vb-warn/90" : label.tone === "warn" ? "text-vb-silver-dim" : "text-vb-silver-faint";
   return (
     <div className={cn("@container", className)}>
-      <p
-        data-testid="route-label"
-        data-kind={label.kind}
-        className={cn("text-pretty text-[11px] leading-snug", label.tone === "warn" ? "text-vb-warn/90" : "text-vb-silver-faint")}
-      >
+      <p data-testid="route-label" data-kind={label.kind} className={cn("text-pretty text-[11px] leading-snug", tone)}>
         <span>{label.text}</span>
         {label.tip && (
           <>
-            {" "}
+            {/* Неразрывный пробел: «i» не уходит на строку без слова. */}
+            {" "}
             <RouteTip
-              className="align-[-3px]"
+              className="align-[-1px]"
               now={label.kind === "via" ? ROUTE_TEXT.tipNow(vpn) : null}
               extra={label.kind === "failed" && fb?.happ ? ROUTE_TEXT.causeHapp : null}
             />

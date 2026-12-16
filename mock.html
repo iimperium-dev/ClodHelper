@@ -202,13 +202,13 @@
   без строки (или без моста): плашка «Снять настройку» (apps_store_orphans_clear, окно прав).
   window.__storeProbed - вызовы apps_store_probe.
   Запасной путь к прокси (1.1.0): без ?fb всё как раньше (vpn_fallback_get не отвечает - функции нет).
-  ?fb=off|on|via|via2|trying|failed|failedvpn|offline|captive|refused|needtun|notun|happex|work|offer|stopped|
+  ?fb=off|on|via|via2|trying|failed|maybe|failedvpn|offline|captive|refused|needtun|notun|happex|work|offer|stopped|
   oldbridge|linux - настройка и то, что видит мост (vpn_route в bridge_health, route у каждого прокси моста,
   via_vpn в проверке). off - выключено, всё работает (экраны как без ?fb, кроме раздела в «Настройках»);
   on - включено, VPN нет, всё работает; via - мост идёт к основному через Happ; via2 - основной напрямую,
   а ко второму прокси мост идёт через Happ; trying - напрямую основной молчит, мост пробует через Happ;
-  failed - и через Happ не отвечает (правило Happ могло остаться: happ_rule_maybe); failedvpn - то же, VPN
-  без имени; offline / captive - и так, и так не отвечает, а интернета нет / сеть просит войти; refused -
+  failed - и через Happ не отвечает (интернет есть); maybe - то же, но правило Happ могло остаться
+  с прежних версий (happ_rule_maybe); failedvpn - то же, VPN без имени; offline / captive - и так, и так не отвечает, а интернета нет / сеть просит войти; refused -
   через VPN прокси не пускает; needtun - Happ работает без режима TUN; notun - VPN в режиме TUN не найден;
   happex - прокси в исключениях Happ (excluded_in_happ); work - рабочий VPN, пауза; offer - выключено, а
   основной отвечает только через Happ; stopped - включено, мост стоит; oldbridge - мост без запасного пути
@@ -218,6 +218,8 @@
   &fbcause=stall|denied|auth|5xx - у основного другая беда (замирает, 403, пароль, ошибка прокси): VPN тут
   не поможет, подписи нет, совет 1.1.0. У прокси Claude логин без шифрования (plain_auth), как у http-прокси
   стенда: строки про это нет нигде (решение владельца).
+  &fbnet=unknown - программа ещё не знает, есть ли интернет (internet: null): про «сервер не работает» молчим.
+  &fbspare - второй прокси пула молчит, а мост к нему не ходит (трафика нет): «Пробую…» у него нет, совет 1.1.0.
   ?fbsetfail - vpn_fallback_set падает; ?fbslow[=мс] - vpn_fallback_get отвечает через 1,5 с (или через мс);
   ?fbforgetfail - vpn_fallback_happ_forget падает.
   window.__fb - состояние настройки; window.__fbSets - вызовы vpn_fallback_set; window.__fbForget -
@@ -686,12 +688,13 @@
   const fbMode = params.get("fb");
   if (fbMode) {
     const SILENT = "Порт открыт, но прокси молчит: сервер завис или ваш провайдер не пропускает к нему данные";
-    const happVpn = ["via", "via2", "trying", "failed", "offline", "captive", "refused", "happex", "offer"].includes(fbMode);
+    const happVpn = ["via", "via2", "trying", "failed", "maybe", "offline", "captive", "refused", "happex", "offer"].includes(fbMode);
     const genericVpn = fbMode === "failedvpn";
     const tunnel = happVpn || genericVpn;
     const vpnName = happVpn ? "Happ" : null;
-    const primaryDown = ["trying", "failed", "failedvpn", "offline", "captive", "refused", "needtun", "notun", "happex", "offer"].includes(fbMode);
-    const viaFailed = ["failed", "failedvpn", "offline", "captive", "refused"].includes(fbMode);
+    const primaryDown = ["trying", "failed", "maybe", "failedvpn", "offline", "captive", "refused", "needtun", "notun", "happex", "offer"].includes(fbMode);
+    // Как в мосте: отказ через VPN - это и via_failed, и via_refused.
+    const viaFailed = ["failed", "maybe", "failedvpn", "offline", "captive", "refused"].includes(fbMode);
     // Мост без vpn_route в /healthz: стоит (stopped) или старый (oldbridge). На Linux мост его
     // отдаёт (так стенд проверяет, что программа прячет функцию по platform), а supported - нет.
     const noRoute = ["stopped", "oldbridge"].includes(fbMode);
@@ -709,14 +712,16 @@
       happ: happVpn,
       excluded_in_happ: fbMode === "happex",
       happ_hosts: fbMode === "happex" ? 1 : 0,
-      happ_rule_maybe: fbMode === "failed",
+      happ_rule_maybe: fbMode === "maybe",
       need_tun: fbMode === "needtun",
       need_tun_app: fbMode === "needtun" ? "Happ" : null,
       work_vpn: fbMode === "work",
       paused: fbMode === "work" ? "work_vpn" : null,
       // Как в программе: http или socks5 с логином. Строки про это в окне нет (решение владельца).
       plain_auth: /^(http|socks5h?):\/\/[^/]*@/i.test(R.proxies_ping[0].url),
-      internet: fbMode === "offline" ? "offline" : fbMode === "captive" ? "captive" : null,
+      // Как в программе: состояние интернета есть, только когда не вышло ни так, ни так.
+      internet:
+        fbMode === "offline" ? "offline" : fbMode === "captive" ? "captive" : viaFailed && params.get("fbnet") !== "unknown" ? "ok" : null,
     };
     fb.active = fb.enabled && fb.supported && !fb.paused;
     window.__fb = fb;
@@ -729,7 +734,7 @@
       switch_id: fbMode === "via" ? 1 : 0,
       since_sec: fbMode === "via" ? 240 : null,
       restored: false,
-      via_failed: viaFailed && fbMode !== "refused",
+      via_failed: viaFailed,
       via_refused: fbMode === "refused",
       direct_unknown: null,
       direct: primaryDown || fbMode === "via" ? step(false, "silent") : null,
@@ -737,7 +742,7 @@
       excluded_in_happ: fbMode === "happex",
     };
     // via2: мост ходит и ко второму прокси пула (адрес - тот же, что у проверки стенда).
-    if (fbMode === "via2" && health.upstreams.length < 2) {
+    if ((fbMode === "via2" || params.has("fbspare")) && health.upstreams.length < 2) {
       health.upstreams.push({ url: R.proxies_ping[1].url, healthy: true, ok: 300, fail: 2, fail_streak: 0, latency_ms: 131 });
     }
     if (fb.bridge) {
@@ -755,6 +760,8 @@
     R.proxies_ping = R.proxies_ping.map((x, i) =>
       i === 1 && fbMode === "via2"
         ? { ...x, alive: true, via_vpn: true }
+        : i === 1 && params.has("fbspare")
+        ? { ...x, alive: false, ms: null, error: SILENT }
         : i !== 0
         ? x
         : fbMode === "via"
