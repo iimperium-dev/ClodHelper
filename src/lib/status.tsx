@@ -104,6 +104,9 @@ export interface ProxyState {
       например, не оплатил). Проверки идут как раньше, но «Обзор», сайдбар
       и мигание орба его не считают. Заработает - метка снимется сама. */
   muted?: boolean;
+  /** Проверка программы: напрямую прокси не ответил, а через VPN ответил
+      (ProxyPing.via_vpn). Есть только когда так и есть. */
+  viaVpn?: boolean;
 }
 
 /** Прокси пула (без резервов) - с исходными индексами. */
@@ -141,7 +144,7 @@ export function proxyStatesOf(
     const p = poolPing[i];
     const q = quality[i];
     const url = p?.url ?? health?.upstreams[i]?.url ?? "";
-    const base = { url, host: p?.host || hostOf(url), ms: p?.ms, backupOf: parentOf(i) };
+    const base = { url, host: p?.host || hostOf(url), ms: p?.ms, backupOf: parentOf(i), ...(p?.via_vpn ? { viaVpn: true } : {}) };
     // Мост прямо сейчас ходит через этот прокси без сбоев - он работает,
     // что бы ни показала наша отдельная проверка (её тестовые адреса бывают
     // недоступны из страны пользователя или через конкретный прокси).
@@ -188,6 +191,57 @@ export function proxyStatesOf(
     if (j >= 0) s.coveredBy = j;
   });
   return states;
+}
+
+/** Как мост идёт к одному прокси (запасной путь, мост 1.20+). */
+export interface RouteUp {
+  path: "direct" | "vpn";
+  /** Через VPN тоже не вышло. */
+  viaFailed: boolean;
+  /** Через VPN прокси отказал сам (пускает только с домашнего адреса). */
+  viaRefused: boolean;
+  /** Прокси в правиле Happ «напрямую»: через Happ к нему не пройти. */
+  excludedInHapp: boolean;
+  /** Мосту прокси не ответил: не жив или несколько отказов подряд. */
+  failing: boolean;
+  /** Прямой путь проверяли, и он не прошёл. */
+  directDown: boolean;
+}
+
+/** Запасной путь к прокси, каким его видит мост. Меняется, только когда
+    меняется сам путь, а не счётчики /healthz. */
+export interface RouteLive {
+  /** null - мост не ответил; false - мост или система без запасного пути. */
+  bridge: boolean | null;
+  /** Мост применяет настройку. */
+  enabled: boolean;
+  /** Мост видит VPN, который забирает весь трафик. */
+  tunnel: boolean;
+  /** По индексу прокси в мосте (как health.upstreams). */
+  ups: RouteUp[];
+}
+
+const NO_ROUTE: RouteLive = { bridge: null, enabled: false, tunnel: false, ups: [] };
+
+/** Сколько отказов подряд - уже не случайность (как у подсказки в 1.0). */
+const ROUTE_FAIL_STREAK = 3;
+
+export function routeLiveOf(h: BridgeHealth | null): RouteLive {
+  if (!h) return NO_ROUTE;
+  const vr = h.vpn_route;
+  return {
+    bridge: vr !== undefined && vr !== null,
+    enabled: vr?.enabled === true,
+    tunnel: !!vr?.tunnel,
+    ups: h.upstreams.map((u) => ({
+      path: u.route?.path === "vpn" ? "vpn" : "direct",
+      viaFailed: u.route?.via_failed === true,
+      viaRefused: u.route?.via_refused === true,
+      excludedInHapp: u.route?.excluded_in_happ === true,
+      failing: !u.healthy || (u.fail_streak ?? 0) >= ROUTE_FAIL_STREAK,
+      directDown: u.route?.direct?.ok === false,
+    })),
+  };
 }
 
 export interface TrafficSample {
@@ -241,6 +295,8 @@ interface StatusContextValue {
   poolDownSince: number | null;
   /** VPN рядом с мостом (null - ещё не проверяли). */
   vpn: VpnStatus | null;
+  /** Запасной путь к прокси по ответу моста: меняется, только когда меняется путь. */
+  route: RouteLive;
   /** Скрыть или вернуть предупреждение о неработающем прокси (по URL). */
   setAlertMuted: (url: string, mute: boolean) => Promise<void>;
 }
@@ -722,6 +778,13 @@ export function StatusProvider({ children }: { children: ReactNode }) {
     prevProxies.current = next;
     return next;
   }, [poolPing, health, quality, mutedUrls]);
+  // Путь к прокси: новый объект, только когда он правда сменился.
+  const prevRoute = useRef<RouteLive>(NO_ROUTE);
+  const route = useMemo(() => {
+    const next = routeLiveOf(health);
+    if (!sameData(next, prevRoute.current)) prevRoute.current = next;
+    return prevRoute.current;
+  }, [health]);
   const orb = orbStateOf(status, proxies);
   const orbPulse = orbPulseOf(orb, proxies);
   // Отсчёт «прокси не работает уже N минут» - для баннера по ситуации.
@@ -758,12 +821,13 @@ export function StatusProvider({ children }: { children: ReactNode }) {
       sitesBroken,
       poolDownSince,
       vpn,
+      route,
       setAlertMuted,
     }),
     [
       status, health, healthErr, task, env, exeLegacy, versions, quality, proxies, orb, orbPulse, pause,
       history, poolPing, refresh, refreshPoolPing, setEnvByAction, bridgeFile, setBridgeFile, pac, setPac,
-      sitesBroken, poolDownSince, vpn, setAlertMuted,
+      sitesBroken, poolDownSince, vpn, route, setAlertMuted,
     ],
   );
 

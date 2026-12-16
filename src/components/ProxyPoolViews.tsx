@@ -8,6 +8,9 @@ import { cn } from "../lib/cn";
 import { ConfirmRow, InPlaceConfirm } from "./ConfirmStrip";
 import { causeLabel, causeOf, isAuthReason } from "../lib/proxyCause";
 import type { ProxyState } from "../lib/status";
+import { ROUTE_TEXT, type RouteCause, type RouteLabel } from "../lib/vpnRouteUi";
+import { RouteLine } from "./vpnRoute/RouteLine";
+import { openHappHelp } from "./vpnRoute/RouteDialogs";
 
 /* ───────────────────────── Модель строки ───────────────────────── */
 
@@ -41,6 +44,9 @@ export interface PoolRow {
   shop?: { until: string | null; expired: boolean };
   /** Предупреждение о поломке скрыто (на «Обзоре» кнопкой «Скрыть»). */
   muted?: boolean;
+  /** Запасной путь к прокси: подпись второй строкой и причина в раскрытой строке. */
+  route?: RouteLabel;
+  routeCause?: RouteCause;
 }
 
 export interface PoolActions {
@@ -66,6 +72,8 @@ export interface PoolActions {
   backupsPanel: (row: PoolRow) => ReactNode;
   /** Снова предупреждать о поломке прокси. */
   unmute: (url: string) => void;
+  /** «Добавить прокси» из подписи запасного пути: форма, новый - основным. */
+  addPrimary?: () => void;
 }
 
 /* ───────────────────────── Общие кусочки ───────────────────────── */
@@ -118,9 +126,10 @@ function Problem({ row, a }: { row: PoolRow; a: PoolActions }) {
   // Свёрнуто причина видна справа, вместо цифр; раскрыто - здесь, одной
   // понятной фразой с советом.
   if (!row.open || !(row.live === "down" || row.live === "unstable") || !row.reason) return null;
-  const auth = isAuthReason(row.reason);
+  // Запасной путь знает больше (пробует через VPN, не вышло и так): его фраза.
+  const auth = !row.routeCause && isAuthReason(row.reason);
   const text =
-    causeOf({ state: row.live, reason: row.reason } as ProxyState, { canAddSpare: false }).text +
+    (row.routeCause?.text ?? causeOf({ state: row.live, reason: row.reason } as ProxyState, { canAddSpare: false }).text) +
     (row.coverHost ? ` Пока работает резерв ${row.coverHost}.` : "");
   return (
     <>
@@ -135,6 +144,18 @@ function Problem({ row, a }: { row: PoolRow; a: PoolActions }) {
           className="mt-1 text-[11px] text-vb-silver underline decoration-vb-silver-faint/60 underline-offset-2 transition-colors hover:text-vb-fg"
         >
           Заменить пароль
+        </button>
+      )}
+      {row.open && row.routeCause?.happ && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            openHappHelp();
+          }}
+          className="mt-1 text-[11px] text-vb-silver underline decoration-vb-silver-faint/60 underline-offset-2 transition-colors hover:text-vb-fg"
+        >
+          {ROUTE_TEXT.howRemove}
         </button>
       )}
     </>
@@ -562,6 +583,7 @@ function RowA({ row, a }: { row: PoolRow; a: PoolActions }) {
               )}
             </div>
             {row.muted && row.live === "down" && <MutedLine onUnmute={() => a.unmute(row.url)} />}
+            {row.route && <RouteLine label={row.route} onAdd={a.addPrimary} className="mt-1" />}
             <Problem row={row} a={a} />
           </div>
           {/* Цифры ↔ кнопки: один и тот же слот, сменяются при наведении */}

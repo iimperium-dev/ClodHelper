@@ -7,6 +7,8 @@ import { Button } from "./Button";
 import { vpnHappAdd } from "../lib/api";
 import { useStatus } from "../lib/status";
 import { useDialogFocus } from "../lib/useDialogFocus";
+import { ROUTE_TEXT, routeMode } from "../lib/vpnRouteUi";
+import { useRouteWorld } from "../lib/useVpnRoute";
 
 /*
   VPN не пускает мост к прокси мимо себя. Окно открывается кликом по
@@ -57,6 +59,10 @@ function VpnHelp({ open, onClose }: { open: boolean; onClose: () => void }) {
   const okRef = useRef<HTMLButtonElement>(null);
   useDialogFocus(open, dialogRef, okRef, onClose);
   const name = vpn?.name ?? null;
+  // Запасной путь включён: программа сама идёт к прокси через VPN. Правило
+  // Happ «к прокси напрямую» ему только помешает - кнопки нет.
+  const mode = routeMode(useRouteWorld());
+  const routeOn = mode === "on" || mode === "via";
 
   return createPortal(
     <AnimatePresence>
@@ -98,6 +104,12 @@ function VpnHelp({ open, onClose }: { open: boolean; onClose: () => void }) {
                 </div>
               </div>
 
+              {routeOn && (
+                <p data-testid="vpn-help-route" className="mt-3 text-[12.5px] leading-snug text-vb-silver">
+                  {ROUTE_TEXT.helpOn}
+                </p>
+              )}
+
               <ol className="mt-5 space-y-4">
                 <Step n={1} title="Откройте настройки VPN">
                   Раздел может называться «Исключения», «Маршрутизация», «Раздельное туннелирование» или «Обход».
@@ -110,7 +122,7 @@ function VpnHelp({ open, onClose }: { open: boolean; onClose: () => void }) {
                 </Step>
               </ol>
 
-              <HappBlock sure={name === "Happ"} hosts={hosts} />
+              {!routeOn && <HappBlock sure={name === "Happ"} hosts={hosts} />}
             </div>
 
             <div className="flex justify-end px-6 pb-5 pt-4">

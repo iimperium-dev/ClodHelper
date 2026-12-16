@@ -5,6 +5,7 @@ import { Button } from "./Button";
 import { ConfirmRow, InPlaceConfirm } from "./ConfirmStrip";
 import { Toggle } from "./Toggle";
 import { useStatus } from "../lib/status";
+import { reloadRoute } from "../lib/vpnRoute";
 import { revealInFolder, settingsExport, settingsImport, settingsImportPreview } from "../lib/api";
 import { cn } from "../lib/cn";
 import type {
@@ -296,6 +297,8 @@ export function SettingsTransfer() {
       setPanel("idle");
       // Статус обновится сам; если не вышло - загрузка от этого не «не получилась».
       void refresh().catch(() => {});
+      // В файле могла быть и настройка запасного пути.
+      reloadRoute();
     } catch (e) {
       setConfirm(false);
       fail(e);

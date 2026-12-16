@@ -6,6 +6,10 @@ import { WizardShell } from "./components/WizardShell";
 import { LoadingScreen, PageBoundary, useCalmLoading } from "./components/LoadingScreen";
 import { UpdateDialogHost } from "./components/UpdateDialogHost";
 import { VpnHelpHost } from "./components/VpnHelp";
+import { RouteWatch } from "./components/vpnRoute/RouteWatch";
+import { RouteDialogsHost } from "./components/vpnRoute/RouteDialogs";
+import { openRouteNext } from "./lib/vpnRoute";
+import { setProxyIntent } from "./lib/proxyCause";
 import { CheckStepsHost } from "./components/CheckSteps";
 import {
   Apps,
@@ -203,6 +207,17 @@ function App() {
     // Пока открыт мастер (или раздел не выбран) - просьбу из трея не берём вовсе.
     () => viewNow.current !== null && viewNow.current !== "wizard",
   );
+  // Запасной путь: «Добавить прокси» в окне «Режим TUN» - форма в «Прокси», сразу основным.
+  const addPrimaryProxy = () => {
+    setProxyIntent({ kind: "add", primary: true });
+    if (viewNow.current === "proxies") setProxiesKey((k) => k + 1);
+    else navigate("proxies");
+  };
+  // «Есть запасной путь · Открыть настройку»: раздел открыт, фокус на нём.
+  const openRouteSettings = () => {
+    openRouteNext();
+    navigate("settings");
+  };
   // «Настроить» на «Обзоре»: открыть «Приложения» и показать строку этого приложения.
   const [appsFocus, setAppsFocus] = useState<{ id: string; n: number } | null>(null);
   const openApps = (id?: string) => {
@@ -689,7 +704,12 @@ function App() {
                 <PageBoundary>
                   <Suspense fallback={<LoadingScreen label="Загружаю…" />}>
                     {view === "overview" ? (
-                      <Overview onOpenProxies={() => navigate("proxies")} onNavigate={navigate} onOpenApps={openApps} />
+                      <Overview
+                        onOpenProxies={() => navigate("proxies")}
+                        onNavigate={navigate}
+                        onOpenApps={openApps}
+                        onOpenRouteSettings={openRouteSettings}
+                      />
                     ) : view === "proxies" ? (
                       <Proxies key={proxiesKey} />
                     ) : view === "apps" ? (
@@ -741,6 +761,13 @@ function App() {
         <PageBoundary silent>
           <VpnHelpHost />
           <CheckStepsHost onNavigate={navigate} />
+        </PageBoundary>
+      )}
+      {/* Запасной путь к прокси: настройка, окна «Режим TUN» и «Исключения Happ». */}
+      {!isWizard && (
+        <PageBoundary silent>
+          <RouteWatch />
+          <RouteDialogsHost onAddProxy={addPrimaryProxy} />
         </PageBoundary>
       )}
     </StatusProvider>

@@ -36,6 +36,7 @@ import { cn } from "../lib/cn";
 import { isMac } from "../lib/platform";
 import { useStatus, type ProxyState } from "../lib/status";
 import { CODE_MODES, applyCodeMode, codeModeDone, codeModeOf, type CodeMode } from "../lib/codeMode";
+import { reloadRoute } from "../lib/vpnRoute";
 
 
 /** Сервис защиты от утечек (брандмауэр: pf на macOS, Windows) по id приложения. */
@@ -493,6 +494,8 @@ export function AppSettingsModal({
       void run(
         async () => {
           how = await proxyAssignmentsSet(next);
+          // Claude мог уйти на другой прокси: запасной путь смотрит на него.
+          reloadRoute();
           setAssign(next);
           setDraft(null);
           // Программа из магазина: проверить новый прокси (если ещё не

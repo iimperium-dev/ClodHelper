@@ -61,6 +61,12 @@ import { fadeInUp, staggerContainer } from "../lib/motion";
 import { cn } from "../lib/cn";
 import { isMac } from "../lib/platform";
 import { AV_HINT } from "../lib/winSecurity";
+import { ROUTE_TEXT, routeCauseAt, routeExitLine, routeLabelAt, vpnName } from "../lib/vpnRouteUi";
+import { useRouteWorld } from "../lib/useVpnRoute";
+import { RouteOfferNotice } from "../components/vpnRoute/RouteOffer";
+import { RouteLine } from "../components/vpnRoute/RouteLine";
+import { RouteTip } from "../components/vpnRoute/RouteTip";
+import { openHappHelp } from "../components/vpnRoute/RouteDialogs";
 
 interface Props {
   /** Переход в раздел «Прокси» (клик по строке пула). */
@@ -69,6 +75,8 @@ interface Props {
   onNavigate: (view: "apps" | "sites") => void;
   /** Переход в раздел «Приложения» (клик по ряду «Приложения сейчас»). */
   onOpenApps: (appId?: string) => void;
+  /** «Настройки», раздел «Запасной путь к прокси» (подсказка «Есть запасной путь»). */
+  onOpenRouteSettings?: () => void;
 }
 
 /** Названия сервисов назначений - как в «Прокси». */
@@ -184,7 +192,7 @@ function errorGroups(
   поверхностью с hairline-разделителями (вместо трёх отдельных карточек).
   Описания «для чайника» живут в «?»-подсказках, не в инлайн-тексте.
 */
-export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
+export function Overview({ onOpenProxies, onNavigate, onOpenApps, onOpenRouteSettings }: Props) {
   const {
     status,
     health,
@@ -205,6 +213,8 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
   // Программа отключена («Вернуть как было»): мосту и не нужно запускаться
   // самому, «Мост не запустится сам · Исправить» тут лишнее. Пока не знаем - молчим.
   const switchedOff = useSwitchedOff();
+  // Запасной путь к прокси: подписи у прокси, строка под выходом, причины.
+  const route = useRouteWorld();
   const taskMissing = task !== null && !task.registered && switchedOff?.off === false;
 
   const [busy, setBusy] = useState<"start" | "stop" | "restart" | "extend" | "test" | null>(null);
@@ -453,6 +463,12 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
   const exitMs = proxies.find((p) => p.host === exitIp)?.ms ?? undefined;
   const exitState = testResult && !testResult.ok ? "down" : (exitProxy?.state ?? "unknown");
   const spare = allMode ? 0 : poolIdx.filter((i) => i !== exitIndex && isUsable(proxies[i].state)).length;
+  const exitVia = routeExitLine(route, exitIndex);
+  /** «Добавить прокси» из подписи запасного пути: форма в «Прокси», сразу основным. */
+  const addPrimary = () => {
+    setProxyIntent({ kind: "add", primary: true });
+    onOpenProxies();
+  };
 
   return (
     <motion.div
@@ -600,6 +616,9 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
       {/* Антивирус удалил мост: восстановлен сам / инструкция */}
       <BridgeFileNotice className="mt-4" />
 
+      {/* Запасной путь выключен, а прокси отвечает только через VPN */}
+      {running && onOpenRouteSettings && <RouteOfferNotice onOpenSettings={onOpenRouteSettings} />}
+
       {/* VPN рядом: подсказка, только когда есть что чинить */}
       {running && (
         <VpnNotice
@@ -655,6 +674,13 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
               Проверить
             </Button>
           </div>
+          {/* Мост идёт к прокси выхода через VPN: своей тихой строкой под адресом.
+              Выход - по-прежнему этот прокси. */}
+          {exitVia && (
+            <p data-testid="route-exit" className="-mt-2.5 pb-3 pl-9 pr-4 text-[11px] leading-snug text-vb-silver-faint">
+              <span>{exitVia}</span> <RouteTip className="align-[-3px]" now={ROUTE_TEXT.tipNow(vpnName(route.fb))} />
+            </p>
+          )}
           {/* Проверка приватности - вердикт по пунктам */}
           <AnimatePresence>
             {report && (
@@ -702,7 +728,10 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
                   : impactOf(p, i, exitIndex, allMode, pins, proxies);
                 const hurts = impact?.hurts ?? false;
                 const open = openIssue === p.url;
-                const cause = causeOf(p, { inRussia: ru, canAddSpare: poolSize < 5, ...stallContext(proxies, i, { exit: exitIndex, pinned: pinnedTo(pins, i).length > 0 }) });
+                // Запасной путь знает больше: пробует через VPN, не вышло и так, нет интернета.
+                const routeCause = ru ? null : routeCauseAt(route, i);
+                const routeLabel = ru ? null : routeLabelAt(route, i);
+                const cause = routeCause ?? causeOf(p, { inRussia: ru, canAddSpare: poolSize < 5, ...stallContext(proxies, i, { exit: exitIndex, pinned: pinnedTo(pins, i).length > 0 }) });
                 const busyHere = causeBusy === p.url;
                 return (
                   <li key={p.url || i} data-testid="proxy-issue">
@@ -766,6 +795,7 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
                         )}
                       </span>
                     </button>
+                    {routeLabel && <RouteLine label={routeLabel} onAdd={addPrimary} className="-mt-1 pb-2 pl-[34px] pr-4" />}
                     <AnimatePresence initial={false}>
                       {open && (
                         <motion.div
@@ -789,6 +819,15 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
                                 {busyHere && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                                 {ACTION_LABEL[cause.action]}
                               </Button>
+                              {routeCause?.happ && (
+                                <button
+                                  type="button"
+                                  onClick={openHappHelp}
+                                  className="rounded-md px-1.5 py-1 text-[12px] text-vb-silver-faint transition-colors hover:text-vb-silver"
+                                >
+                                  {ROUTE_TEXT.howRemove}
+                                </button>
+                              )}
                               {/* Знаю, почему не работает (например, не оплачен) - не напоминать,
                                   пока он снова не заработает. Проверки идут как раньше. */}
                               {p.state === "down" && !ru && (

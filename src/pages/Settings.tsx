@@ -10,6 +10,7 @@ import { Button } from "../components/Button";
 import { UpdateBanner } from "../components/UpdateBanner";
 import { SettingsTransfer } from "../components/SettingsTransfer";
 import { RestoreCard } from "../components/RestoreCard";
+import { RouteSettings } from "../components/vpnRoute/RouteSettings";
 import { useSwitchedOff } from "../lib/restore";
 import { useStatus } from "../lib/status";
 import { autostartGet, autostartSet, bridgeTaskRegister, openLoginItems, openWindowsSecurity } from "../lib/api";
@@ -229,6 +230,11 @@ export function Settings() {
           </button>
         </div>
       </motion.section>
+
+      {/* ── Запасной путь к прокси: через VPN, если напрямую прокси не отвечает ── */}
+      <motion.div variants={fadeInUp}>
+        <RouteSettings />
+      </motion.div>
 
       {/* ── Перенос на другой компьютер: редкое действие, внизу ── */}
       <motion.div variants={fadeInUp}>

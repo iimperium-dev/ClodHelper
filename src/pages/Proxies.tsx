@@ -22,6 +22,9 @@ import {
   sitesGet,
 } from "../lib/api";
 import { takeProxyIntent } from "../lib/proxyCause";
+import { routeCauseAt, routeLabelAt } from "../lib/vpnRouteUi";
+import { useRouteWorld } from "../lib/useVpnRoute";
+import { RouteOnProxies } from "../components/vpnRoute/RouteSettings";
 import type { ParsedProxy } from "../lib/proxyParse";
 import { backupsOf, withBackups } from "../lib/wizardProxy";
 import { ProxyInputField, useProxyInput } from "../components/ProxyInput";
@@ -126,6 +129,8 @@ function onlyFirstNote(
 */
 export function Proxies() {
   const { proxies, refresh, refreshPoolPing, bridgeFile, setAlertMuted } = useStatus();
+  // Запасной путь к прокси: подписи и причины у строк.
+  const route = useRouteWorld();
 
   const [pool, setPool] = useState<string[] | null>(null);
   // Пул не прочитался: вместо «Прокси ещё не добавлены» - ошибка и «Повторить».
@@ -479,6 +484,7 @@ export function Proxies() {
     const pinnedHere = SERVICES.filter((s) => assignments[s.id] === i).map((s) => s.name);
     const myBackups = backups[url] ?? [];
     const cover = st?.coveredBy !== undefined ? proxies[st.coveredBy] : undefined;
+    const at = proxies.findIndex((p) => p.url === url);
     const next = i === 0 ? pool![1] : undefined;
     const confirm =
       confirmDel !== i
@@ -512,11 +518,19 @@ export function Proxies() {
       confirm,
       shop: shopMeta[url] ? { until: expiryShort(shopMeta[url].expires_at), expired: isExpired(shopMeta[url]) } : undefined,
       muted: st?.muted,
+      route: at >= 0 ? (routeLabelAt(route, at) ?? undefined) : undefined,
+      routeCause: at >= 0 ? (routeCauseAt(route, at) ?? undefined) : undefined,
     };
   });
 
   const poolActions: PoolActions = {
     unmute: (url) => void setAlertMuted(url, false).catch((e) => setError(String(e))),
+    addPrimary: () => {
+      setAdding(true);
+      setAddFirst(true);
+      // Прокручивается область страницы, а не окно: форма - вверху.
+      document.querySelector("main")?.scrollTo({ top: 0, behavior: "smooth" });
+    },
     busy,
     toggle: toggleExpanded,
     speed: (url) => void speedCheck(url),
@@ -724,6 +738,9 @@ export function Proxies() {
           <ProxyPoolView rows={rows} a={poolActions} />
         )}
       </motion.section>
+
+      {/* Запасной путь включён: переключатель и пояснение - здесь же */}
+      {pool !== null && pool.length > 0 && <RouteOnProxies />}
 
     </motion.div>
   );

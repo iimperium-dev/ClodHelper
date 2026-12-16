@@ -5,6 +5,8 @@ import { openVpnHelp } from "./VpnHelp";
 import { setGlobalProxyEnv } from "../lib/api";
 import { useStatus } from "../lib/status";
 import { cn } from "../lib/cn";
+import { vpnNoticeQuiet } from "../lib/vpnRouteUi";
+import { useRouteWorld } from "../lib/useVpnRoute";
 
 /*
   VPN рядом с мостом. Мост ходит к прокси мимо VPN (мост 1.17+): получилось -
@@ -18,12 +20,15 @@ export function VpnNotice({ problems, hosts, className }: { problems: boolean; h
   const [copied, setCopied] = useState(false);
   const [fixing, setFixing] = useState(false);
   const [fixError, setFixError] = useState<string | null>(null);
+  // Запасной путь включён или предложен: «выключите VPN» ему противоречит;
+  // идём к прокси через VPN - «мост ходит мимо него» уже неправда.
+  const quiet = vpnNoticeQuiet(useRouteWorld());
   if (!vpn) return null;
   const bypass = vpn.active ? (health?.vpn_bypass ?? null) : null;
   const vpnName = vpn.name ? `VPN ${vpn.name}` : "VPN";
   // Мимо VPN ходим - или не пускает, но прокси отвечают и через него.
-  const calm = bypass !== null && (bypass.ok === true || (bypass.ok === false && !problems));
-  const tunnel = vpn.active && problems && !calm;
+  const calm = !quiet.calm && bypass !== null && (bypass.ok === true || (bypass.ok === false && !problems));
+  const tunnel = !quiet.warning && !quiet.calm && vpn.active && problems && !calm;
   // SOTA виноват, только когда настройки прокси правда пропали.
   const sotaWiped = vpn.sota && env !== null && !env.points_to_bridge;
   if (!tunnel && !sotaWiped && !calm) return null;

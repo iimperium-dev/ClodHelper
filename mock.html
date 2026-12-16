@@ -198,6 +198,18 @@
   window.__storeAdded - AppID, добавленные поиском. ?waorphan[=nobridge] - наша настройка WhatsApp осталась
   без строки (или без моста): плашка «Снять настройку» (apps_store_orphans_clear, окно прав).
   window.__storeProbed - вызовы apps_store_probe.
+  Запасной путь к прокси (1.1.0): без ?fb всё как раньше (vpn_fallback_get не отвечает - функции нет).
+  ?fb=off|on|via|trying|failed|failedvpn|offline|captive|refused|needtun|notun|happex|work|offer|stopped|linux -
+  настройка и то, что видит мост (vpn_route в bridge_health, route у первого прокси, via_vpn в проверке).
+  via - мост идёт к основному через Happ; trying - напрямую основной молчит, мост пробует через Happ;
+  failed - и через Happ не отвечает (правило Happ могло остаться); failedvpn - то же, VPN без имени;
+  offline / captive - и так, и так не отвечает, а интернета нет / сеть просит войти; refused - через VPN
+  прокси не пускает; needtun - Happ работает без режима TUN; notun - VPN в режиме TUN не найден;
+  happex - прокси в исключениях Happ; work - рабочий VPN, пауза; offer - выключено, а основной отвечает
+  только через Happ; stopped - включено, мост стоит; linux - системы нет (раздела нет).
+  ?fbsetfail - vpn_fallback_set падает; ?fbslow - vpn_fallback_get отвечает через 1,5 с.
+  window.__fb - состояние настройки; window.__fbSets - вызовы vpn_fallback_set; window.__fbForget -
+  вызовы vpn_fallback_happ_forget; window.__fbVia() - мост перешёл к основному через VPN.
   Используется тестами tests/ui (Playwright).
 -->
 <script>
@@ -653,6 +665,88 @@
   if (appsMode === "upgraded") {
     R.apps_traffic = R.apps_traffic.map((t) => (t.id === "telegram" ? { ...t, via_bridge: 0, direct: 0, other_proxy: "127.0.0.1:1442" } : t));
     R.telegram_status = { ...R.telegram_status, via_bridge: 0, direct: 0 };
+  }
+  // ?fb - запасной путь к прокси (см. шапку). Без него стенд прежний.
+  const fbMode = params.get("fb");
+  if (fbMode) {
+    const SILENT = "Порт открыт, но прокси молчит: сервер завис или ваш провайдер не пропускает к нему данные";
+    const happVpn = ["via", "trying", "failed", "offline", "captive", "refused", "happex", "offer"].includes(fbMode);
+    const genericVpn = fbMode === "failedvpn";
+    const tunnel = happVpn || genericVpn;
+    const vpnName = happVpn ? "Happ" : null;
+    const primaryDown = ["trying", "failed", "failedvpn", "offline", "captive", "refused", "needtun", "notun", "happex", "offer"].includes(fbMode);
+    const viaFailed = ["failed", "failedvpn", "offline", "captive", "refused"].includes(fbMode);
+    const fb = {
+      enabled: !["off", "offer", "linux"].includes(fbMode),
+      chosen: fbMode !== "off",
+      supported: !["stopped", "linux"].includes(fbMode),
+      platform: fbMode !== "linux",
+      bridge: !["stopped", "linux"].includes(fbMode),
+      active: false,
+      upstream: 0,
+      tunnel,
+      vpn_name: vpnName,
+      happ: happVpn,
+      excluded_in_happ: fbMode === "happex",
+      happ_hosts: fbMode === "happex" ? 1 : 0,
+      happ_rule_maybe: fbMode === "failed",
+      need_tun: fbMode === "needtun",
+      need_tun_app: fbMode === "needtun" ? "Happ" : null,
+      work_vpn: fbMode === "work",
+      paused: fbMode === "work" ? "work_vpn" : null,
+      plain_auth: false,
+      internet: fbMode === "offline" ? "offline" : fbMode === "captive" ? "captive" : null,
+    };
+    fb.active = fb.enabled && fb.supported && !fb.paused;
+    window.__fb = fb;
+    window.__fbSets = [];
+    window.__fbForget = 0;
+    const step = (ok, stage) => ({ ok, age_sec: 4, stage });
+    const route = {
+      path: fbMode === "via" ? "vpn" : "direct",
+      switched: fbMode === "via",
+      switch_id: fbMode === "via" ? 1 : 0,
+      since_sec: fbMode === "via" ? 240 : null,
+      restored: false,
+      via_failed: viaFailed && fbMode !== "refused",
+      via_refused: fbMode === "refused",
+      direct_unknown: null,
+      direct: primaryDown || fbMode === "via" ? step(false, "silent") : null,
+      vpn: fbMode === "via" ? step(true, "ok") : viaFailed ? step(false, "silent") : null,
+      excluded_in_happ: fbMode === "happex",
+    };
+    if (fb.supported) {
+      health.vpn_route = { enabled: fb.enabled, tunnel: tunnel ? vpnName || "VPN" : null, tunnels: tunnel ? 1 : 0, events: [], stats: {} };
+      health.upstreams = health.upstreams.map((u, i) => ({ ...u, route: i === 0 ? route : { ...route, path: "direct", switched: false, via_failed: false, via_refused: false, direct: null, vpn: null, excluded_in_happ: false } }));
+    }
+    if (primaryDown) Object.assign(health.upstreams[0], { healthy: false, fail_streak: 9, fail: 60 });
+    if (fbMode === "stopped") R.shim_status = { ...R.shim_status, running: false };
+    R.proxies_ping = R.proxies_ping.map((x, i) =>
+      i !== 0
+        ? x
+        : fbMode === "via"
+          ? { ...x, alive: true, via_vpn: true }
+          : fbMode === "offer"
+            ? { ...x, alive: true, via_vpn: true }
+            : primaryDown
+              ? { ...x, alive: false, error: ["needtun", "notun"].includes(fbMode) ? "Прокси не отвечает - порт закрыт, сервер выключен или провайдер не пускает к нему" : SILENT }
+              : x,
+    );
+    if (!params.has("vpn")) {
+      R.vpn_status = fbMode === "needtun"
+        ? { active: false, name: null, sota: false, need_tun: true, need_tun_app: "Happ" }
+        : fbMode === "work"
+          ? { active: true, name: null, sota: false, work: true }
+          : tunnel
+            ? { active: true, name: vpnName, sota: false }
+            : R.vpn_status;
+    }
+    // Мост перешёл к основному через VPN (как после включения настройки).
+    window.__fbVia = () => {
+      Object.assign(health.upstreams[0], { healthy: true, fail_streak: 0 });
+      if (health.upstreams[0].route) Object.assign(health.upstreams[0].route, { path: "vpn", switched: true, switch_id: 1, via_failed: false, vpn: step(true, "ok") });
+      R.proxies_ping = R.proxies_ping.map((x, i) => (i === 0 ? { url: x.url, host: x.host, port: x.port, ms: 74, alive: true, via_vpn: true } : x));
+    };
   }
   // Тесты подменяют ответы: page.addInitScript(() => { window.__mockOverrides = {...} }).
   Object.assign(R, window.__mockOverrides || {});
@@ -1352,6 +1446,36 @@
       if (cmd === "notices_mark_read") {
         for (const i of R.notices_list) if (!args.ids.length || args.ids.includes(i.id)) i.read = true;
         return structuredClone(R.notices_list);
+      }
+      // Запасной путь к прокси (?fb): настройка и забытое правило Happ.
+      if (cmd === "vpn_fallback_get" && window.__fb) {
+        if (params.has("fbslow")) await wait(1500);
+        return structuredClone(window.__fb);
+      }
+      if (cmd === "vpn_fallback_set" && window.__fb) {
+        window.__fbSets.push(args.enabled);
+        await wait(250);
+        if (params.has("fbsetfail")) throw "Не получилось записать правила моста";
+        const fb = window.__fb;
+        if (!fb.platform) throw "Запасной путь на этой системе не поддерживается";
+        fb.enabled = !!args.enabled;
+        fb.chosen = true;
+        fb.active = fb.enabled && fb.supported && !fb.paused;
+        if (health.vpn_route) health.vpn_route.enabled = fb.enabled;
+        window.__emit("vpn-fallback", structuredClone(fb));
+        return structuredClone(fb);
+      }
+      if (cmd === "vpn_fallback_happ_forget" && window.__fb) {
+        window.__fbForget++;
+        await wait(200);
+        Object.assign(window.__fb, { excluded_in_happ: false, happ_rule_maybe: false, happ_hosts: 0 });
+        for (const u of health.upstreams) if (u.route) u.route.excluded_in_happ = false;
+        window.__emit("vpn-fallback", structuredClone(window.__fb));
+        return structuredClone(window.__fb);
+      }
+      if (cmd === "vpn_happ_added") {
+        window.__happAdded = args.hosts;
+        return window.__fb ? structuredClone(window.__fb) : null;
       }
       // «Добавить исключения в Happ»: запоминаем адреса вместо открытия Happ.
       if (cmd === "vpn_happ_add") {
