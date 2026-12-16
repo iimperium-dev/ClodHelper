@@ -41,9 +41,26 @@ pub struct ProxyPing {
     /// по просьбе человека). Мост такой прокси считает живым: его подключения
     /// открываются, - поэтому окно здесь верит проверке, а не мосту.
     pub stalled: bool,
+    /// Прокси отвечает только через VPN: мимо VPN не ответил, через VPN - да
+    /// (проверка программы или путь, который выбрал мост). Окно предлагает
+    /// запасной путь, а не «выключите VPN».
+    pub via_vpn: bool,
     /// Каким путём шла проверка (для отчёта поддержки, в UI не уходит).
     #[serde(skip)]
     pub path: crate::diagnostics::CheckPath,
+}
+
+/// Прокси ответил только через VPN (по пути проверки).
+pub(crate) fn answers_only_via_vpn(path: crate::diagnostics::CheckPath, ok: bool) -> bool {
+    use crate::diagnostics::CheckPath;
+    path == CheckPath::BypassRefused || (path == CheckPath::BridgeVpn && ok)
+}
+
+/// То же для итога проверки: ещё и когда проверка шла сразу обычным путём,
+/// потому что недавно мимо VPN не пустило (те же 10 минут, что у моста 1.0).
+pub(crate) fn ping_via_vpn(path: crate::diagnostics::CheckPath, ok: bool) -> bool {
+    answers_only_via_vpn(path, ok)
+        || (ok && path == crate::diagnostics::CheckPath::Plain && crate::net_bypass::prefer_plain_left().is_some())
 }
 
 /// Прокси ответил 403 вместо сайта: не оплачен или пускает только с
@@ -70,9 +87,13 @@ async fn probe_through(url: &str) -> Result<(), String> {
 }
 
 /// То же и каким путём шла проверка (для отчёта поддержки).
-async fn probe_through_path(url: &str) -> (Result<(), String>, crate::diagnostics::CheckPath) {
+pub(crate) async fn probe_through_path(url: &str) -> (Result<(), String>, crate::diagnostics::CheckPath) {
     use crate::diagnostics::CheckPath;
     let url = remote_dns(url);
+    let (host, port) = proxy_host_port(&url);
+    // Как идти: решено вне async-потока (на Mac route() - netstat, с запасным
+    // путём - ещё /healthz моста).
+    let plan = crate::net_bypass::plan(&host, port).await;
     let builder = || -> Result<reqwest::ClientBuilder, String> {
         let proxy = reqwest::Proxy::all(&url).map_err(|e| format!("Неверный адрес прокси: {e}"))?;
         Ok(reqwest::Client::builder()
@@ -88,26 +109,82 @@ async fn probe_through_path(url: &str) -> (Result<(), String>, crate::diagnostic
         Ok(b) => b,
         Err(e) => return (Err(e), CheckPath::Plain),
     };
+    let text = |r: Result<(), ProbeErr>| r.map_err(|e| e.text);
     // VPN включён - проверяем мимо него, как ходит мост. Мимо не пустил -
     // ещё раз обычным путём.
-    let (b, bound) = crate::net_bypass::apply(first, &proxy_host(&url));
+    let (b, bound) = crate::net_bypass::apply(first, &plan);
     let r = match client(b) {
         Ok(c) => probe_with(c).await,
-        Err(e) => Err(e),
+        Err(e) => Err(ProbeErr::other(e)),
     };
+    // Мост идёт к прокси через VPN - проверка шла так же.
+    if plan.via_vpn {
+        return (text(r), CheckPath::BridgeVpn);
+    }
+    // Мост решил идти напрямую, и прокси ответил сам (логин, отказ): дело не
+    // в VPN, обычным путём ответ будет тот же.
+    if bound && plan.decides && r.as_ref().is_err_and(|e| e.answered()) {
+        return (text(r), CheckPath::Bypass);
+    }
     if bound && r.is_err() {
         let plain = match builder().and_then(client) {
             Ok(c) => probe_with(c).await,
-            Err(e) => Err(e),
+            Err(e) => Err(ProbeErr::other(e)),
         };
         if plain.is_ok() {
             crate::net_bypass::note_blocked();
-            return (plain, CheckPath::BypassRefused);
+            return (Ok(()), CheckPath::BypassRefused);
         }
         // Не прошло ни так, ни так: дело не в VPN.
-        return (plain, CheckPath::BothFailed);
+        return (text(plain), CheckPath::BothFailed);
     }
-    (r, if bound { CheckPath::Bypass } else { CheckPath::Plain })
+    (text(r), if bound { CheckPath::Bypass } else { CheckPath::Plain })
+}
+
+/// Хост и порт прокси из адреса.
+fn proxy_host_port(url: &str) -> (String, Option<u16>) {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let rest = rest.rsplit_once('@').map_or(rest, |(_, r)| r);
+    let hostport = rest.split('/').next().unwrap_or(rest);
+    let port = hostport.rsplit_once(':').and_then(|(_, p)| p.parse().ok());
+    (proxy_host(url), port)
+}
+
+/// Почему проверка не прошла: вид (решения) и текст (человеку).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ProbeErr {
+    pub kind: ProbeKind,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProbeKind {
+    /// Порт открыт, данных нет.
+    Silent,
+    /// Не подключились или соединение закрылось.
+    Closed,
+    /// Прокси отказал сам (403 и другие коды вместо ответа сайта).
+    Refused,
+    /// Прокси не принял логин или пароль.
+    Auth,
+    /// Прокси не открыл соединение с сайтом (CONNECT) или ответил ошибкой 5xx.
+    Tunnel,
+    Other,
+}
+
+impl ProbeErr {
+    fn new(kind: ProbeKind, text: impl Into<String>) -> Self {
+        ProbeErr { kind, text: text.into() }
+    }
+
+    fn other(text: impl Into<String>) -> Self {
+        ProbeErr::new(ProbeKind::Other, text)
+    }
+
+    /// Ответил сам прокси: значит, до него дошли.
+    fn answered(&self) -> bool {
+        matches!(self.kind, ProbeKind::Refused | ProbeKind::Auth | ProbeKind::Tunnel)
+    }
 }
 
 /// Хост прокси из адреса (для решения, обходить ли VPN).
@@ -147,39 +224,47 @@ fn is_tunnel_refused(e: &reqwest::Error) -> bool {
     format!("{e:?}").to_lowercase().contains("tunnelunsuccessful")
 }
 
-async fn probe_with(client: reqwest::Client) -> Result<(), String> {
-    let mut last = String::new();
+async fn probe_with(client: reqwest::Client) -> Result<(), ProbeErr> {
+    let mut last = ProbeErr::other("");
     // Отказ самого прокси (403 и т.п.): важнее, чем «не подключился» к другой цели.
     let mut refused: Option<u16> = None;
     for target in PROBE_TARGETS {
         match client.get(*target).send().await {
             // Цели отвечают 204: работает, только если ответил сам сайт.
             Ok(r) if r.status().is_success() => return Ok(()),
-            Ok(r) if r.status().as_u16() == 407 => return Err(refusal_text(407)),
-            Ok(r) if r.status().is_server_error() => last = format!("Прокси ответил ошибкой {}", r.status().as_u16()),
+            Ok(r) if r.status().as_u16() == 407 => return Err(ProbeErr::new(ProbeKind::Auth, refusal_text(407))),
+            Ok(r) if r.status().is_server_error() => {
+                last = ProbeErr::new(ProbeKind::Tunnel, format!("Прокси ответил ошибкой {}", r.status().as_u16()))
+            }
             Ok(r) => {
                 refused.get_or_insert(r.status().as_u16());
             }
-            Err(e) if is_bad_auth(&e) => return Err(refusal_text(407)),
+            Err(e) if is_bad_auth(&e) => return Err(ProbeErr::new(ProbeKind::Auth, refusal_text(407))),
             // Молчит - другие цели не помогут, а ожидание умножится. Так бывает,
             // если сервер завис, или провайдер не пропускает к нему данные.
-            Err(e) if e.is_timeout() => return Err("Порт открыт, но прокси молчит: сервер завис или ваш провайдер не пропускает к нему данные".into()),
+            Err(e) if e.is_timeout() => {
+                return Err(ProbeErr::new(
+                    ProbeKind::Silent,
+                    "Порт открыт, но прокси молчит: сервер завис или ваш провайдер не пропускает к нему данные",
+                ))
+            }
             Err(e) if is_tunnel_refused(&e) => {
-                if last.is_empty() {
-                    last = "Прокси не открыл соединение с сайтом".into();
+                if last.text.is_empty() {
+                    last = ProbeErr::new(ProbeKind::Tunnel, "Прокси не открыл соединение с сайтом");
                 }
             }
             // Ответ самого прокси (ошибка 5xx) говорит больше, чем «не подключился».
             Err(e) if e.is_connect() => {
-                if !last.starts_with("Прокси") {
-                    last = "Не удалось подключиться к прокси".into();
+                if last.kind != ProbeKind::Tunnel {
+                    last = ProbeErr::new(ProbeKind::Closed, "Не удалось подключиться к прокси");
                 }
             }
-            Err(e) => last = format!("Ошибка: {e}"),
+            Err(e) => last = ProbeErr::other(format!("Ошибка: {e}")),
         }
     }
     match refused {
-        Some(code) => Err(refusal_text(code)),
+        Some(407) => Err(ProbeErr::new(ProbeKind::Auth, refusal_text(407))),
+        Some(code) => Err(ProbeErr::new(ProbeKind::Refused, refusal_text(code))),
         None => Err(last),
     }
 }
@@ -255,21 +340,29 @@ fn stall_verdict(flows: &[Flow]) -> Option<bool> {
     }
 }
 
+/// План пути для загрузок через прокси (тем же путём, что мост).
+async fn plan_for(url: &str) -> crate::net_bypass::PathPlan {
+    let (host, port) = proxy_host_port(url);
+    crate::net_bypass::plan(&host, port).await
+}
+
 /// Клиент через прокси мимо VPN, если пинг не выяснил, что VPN туда не
-/// пускает. На каждую загрузку свой: общий свёл бы их в одно соединение.
-fn bypass_client(url: &str) -> Result<reqwest::Client, String> {
+/// пускает (или мост идёт напрямую). На каждую загрузку свой: общий свёл
+/// бы их в одно соединение.
+fn bypass_client(url: &str, plan: &crate::net_bypass::PathPlan) -> Result<reqwest::Client, String> {
     let proxy = reqwest::Proxy::all(url).map_err(|e| format!("Неверный адрес прокси: {e}"))?;
     let b = reqwest::Client::builder().proxy(proxy).connect_timeout(std::time::Duration::from_secs(6));
-    let (b, _) = crate::net_bypass::apply(b, &proxy_host(url));
+    let (b, _) = crate::net_bypass::apply(b, plan);
     b.build().map_err(|e| format!("Внутренняя ошибка: {e}"))
 }
 
 /// Замирает ли соединение через прокси: загрузки с разных серверов разом.
 async fn stall_through(url: &str, targets: &[&str], idle: std::time::Duration) -> Option<bool> {
     let url = remote_dns(url);
+    let plan = plan_for(&url).await;
     let mut set = tokio::task::JoinSet::new();
     for target in targets {
-        let client = bypass_client(&url).ok()?;
+        let client = bypass_client(&url, &plan).ok()?;
         let target = target.to_string();
         set.spawn(async move { stall_fetch(client, &target, idle).await });
     }
@@ -605,12 +698,13 @@ fn slow_count(conns: &[(u64, f64)]) -> usize {
 /// скорость. Время считаем от ответа сервера: подключение - это пинг.
 async fn speed_through(url: &str, targets: &[&str]) -> Result<ProxySpeed, String> {
     let url = remote_dns(url);
+    let plan = plan_for(&url).await;
     let mut last = "Не удалось начать замер".to_string();
     for target in targets {
         let meter = Arc::new(Mutex::new(SpeedMeter::default()));
         let mut set = tokio::task::JoinSet::new();
         for _ in 0..SPEED_CONNS {
-            set.spawn(download(bypass_client(&url)?, target.to_string(), meter.clone()));
+            set.spawn(download(bypass_client(&url, &plan)?, target.to_string(), meter.clone()));
         }
         let (mut done, mut dropped, mut bytes) = (Vec::new(), 0, 0);
         while let Some(r) = set.join_next().await {
@@ -807,6 +901,45 @@ mod tests {
         let err = probe_through(&format!("http://u:p@127.0.0.1:{port}")).await.unwrap_err();
         assert_eq!(err, "Прокси отказал в доступе (403)");
         assert!(err.starts_with(REFUSED));
+    }
+
+    /// Вид ошибки - для решений (без разбора текста): ответил ли сам прокси.
+    #[tokio::test]
+    async fn probe_errors_have_kinds() {
+        let client = |port: u16| {
+            reqwest::Client::builder()
+                .proxy(reqwest::Proxy::all(format!("http://u:p@127.0.0.1:{port}")).unwrap())
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(3))
+                .build()
+                .unwrap()
+        };
+        let port = proxy_answering(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+        let e = probe_with(client(port)).await.unwrap_err();
+        assert_eq!(e.kind, ProbeKind::Refused);
+        assert!(e.answered());
+        let port = proxy_answering(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n");
+        assert_eq!(probe_with(client(port)).await.unwrap_err().kind, ProbeKind::Auth);
+        // Порт закрыт: до прокси не дошли.
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let e = probe_with(client(free)).await.unwrap_err();
+        assert_eq!(e.kind, ProbeKind::Closed, "{e:?}");
+        assert!(!e.answered());
+    }
+
+    /// Только через VPN: мимо не пустил, а обычным путём ответил - или мост
+    /// идёт через VPN и проверка прошла.
+    #[test]
+    fn via_vpn_needs_proof() {
+        use crate::diagnostics::CheckPath;
+        assert!(answers_only_via_vpn(CheckPath::BypassRefused, true));
+        assert!(answers_only_via_vpn(CheckPath::BridgeVpn, true));
+        assert!(!answers_only_via_vpn(CheckPath::BridgeVpn, false));
+        for p in [CheckPath::Plain, CheckPath::Bypass, CheckPath::BothFailed] {
+            assert!(!answers_only_via_vpn(p, true) && !answers_only_via_vpn(p, false));
+        }
+        assert_eq!(proxy_host_port("http://u:p@h.example:8080"), ("h.example".to_string(), Some(8080)));
+        assert_eq!(proxy_host_port("socks5h://[::1]:1080").1, Some(1080));
     }
 
     /// 407 - неверный логин или пароль.
@@ -1226,8 +1359,29 @@ pub async fn vpn_status() -> crate::vpn::VpnStatus {
     tokio::task::spawn_blocking(crate::vpn::status).await.unwrap_or_default()
 }
 
+/// Хосты из правила Happ, которые через Happ всё же проходят: забыть (только
+/// пока весь трафик забирает Happ) и переписать правила моста.
+fn forget_stale_happ_hosts(stale: &[String]) {
+    if !crate::vpn_fallback::is_happ(&crate::vpn::status()) {
+        return;
+    }
+    let keys: Vec<String> = stale.iter().map(|h| crate::vpn_fallback::host_key(h)).collect();
+    let left: Vec<String> = settings::load()
+        .happ_direct_hosts
+        .into_iter()
+        .filter(|h| !keys.contains(&crate::vpn_fallback::host_key(h)))
+        .collect();
+    tracing::info!("правило Happ «напрямую»: прокси идут через Happ - забываю {}", keys.len());
+    if settings::set_happ_direct_hosts(left).is_ok() {
+        if let Err(e) = crate::bridge_rules::refresh() {
+            tracing::warn!("правила моста: {e}");
+        }
+    }
+}
+
 /// «Добавить исключения в Happ»: открыть Happ ссылкой с правилом «к прокси -
 /// напрямую». Из Rust, а не из окна: окну разрешены только веб-ссылки.
+/// Хосты запоминаются только после подтверждения человека (vpn_happ_added).
 #[tauri::command(async)]
 pub fn vpn_happ_add(app: AppHandle, hosts: Vec<String>) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
@@ -1395,6 +1549,7 @@ pub async fn proxies_ping(deep: Option<bool>) -> Vec<ProxyPing> {
                             error: Some(e),
                             backup_of,
                             stalled: false,
+                            via_vpn: false,
                             path: crate::diagnostics::CheckPath::Plain,
                         }
                     }
@@ -1436,7 +1591,8 @@ pub async fn proxies_ping(deep: Option<bool>) -> Vec<ProxyPing> {
                         (Err(e), p) => (Some(false), Some(e), p, false),
                     }
                 };
-                ProxyPing { url, host, port, ms, alive, error, backup_of, stalled, path }
+                let via_vpn = ping_via_vpn(path, alive == Some(true));
+                ProxyPing { url, host, port, ms, alive, error, backup_of, stalled, via_vpn, path }
             })
         })
         .collect();
@@ -1465,6 +1621,17 @@ pub async fn proxies_ping(deep: Option<bool>) -> Vec<ProxyPing> {
         .collect();
     let tunnel = tokio::task::spawn_blocking(|| crate::net_bypass::route().is_some()).await.unwrap_or(false);
     crate::diagnostics::note_pool_ping(&items, tunnel);
+    // Правило Happ «напрямую» больше не действует: мимо VPN прокси не ответил,
+    // а обычным путём (через Happ) ответил - Happ ведёт его через себя.
+    let stale: Vec<String> = out
+        .iter()
+        .filter(|p| p.path == crate::diagnostics::CheckPath::BypassRefused)
+        .filter(|p| crate::vpn_fallback::in_happ_rule(&s, &p.host))
+        .map(|p| p.host.clone())
+        .collect();
+    if !stale.is_empty() {
+        tokio::task::spawn_blocking(move || forget_stale_happ_hosts(&stale));
+    }
     // Скрытое предупреждение о прокси, который снова заработал, снимаем:
     // сломается ещё раз - человек увидит это как новую поломку.
     let alive: Vec<String> = out.iter().filter(|p| p.alive == Some(true)).map(|p| p.url.clone()).collect();

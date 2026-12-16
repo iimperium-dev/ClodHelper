@@ -706,11 +706,22 @@ pub async fn test() -> ShimTestResult {
     // пустил бы ipify напрямую, и тест показывал бы IP пользователя, а не
     // прокси. Проверяем ровно то, что видят AI-сервисы.
     // api.ipify.org возвращает чистый IP, малый, без auth, без CORS-капризов.
-    test_via(crate::claude_policy::PROXY_URL, "https://api.ipify.org", TEST_TIMEOUT).await
+    test_via(crate::claude_policy::PROXY_URL, "https://api.ipify.org", test_timeout()).await
 }
 
 /// Сколько ждём ответа на проверке.
 const TEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// С запасным путём к прокси: мост пробует напрямую, потом через VPN (в
+/// худшем случае около 28 с).
+const TEST_TIMEOUT_FALLBACK: Duration = Duration::from_secs(30);
+
+fn test_timeout() -> Duration {
+    if crate::vpn_fallback::enabled() {
+        TEST_TIMEOUT_FALLBACK
+    } else {
+        TEST_TIMEOUT
+    }
+}
 
 /// Проверка, пока программа отключена.
 const TEST_SWITCHED_OFF: &str = "Clod Helper отключён, мост не запущен. Включить снова можно в окне программы";

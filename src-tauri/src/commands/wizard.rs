@@ -25,6 +25,9 @@ use super::*;
 pub struct WizardInstallResult {
     /// Реальная проверка соединения через мост (не «зелёный pill по флагу»).
     pub test: shim::ShimTestResult,
+    /// Проверка не прошла, а прокси отвечает только через VPN: мастер может
+    /// предложить запасной путь к прокси (сам он не включается). None - не нужно.
+    pub fallback_offer: Option<crate::vpn_fallback::WizardOffer>,
 }
 
 /// macOS: «Объекты входа» в Системных настройках - там разрешают автозапуск
@@ -456,8 +459,24 @@ pub async fn wizard_install(
     // 4) Честная проверка: реальный запрос через мост, не зелёный pill.
     tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
     let test = shim::test().await;
+    let fallback_offer = if test.ok { None } else { wizard_fallback_offer(&proxy_url).await };
 
-    Ok(WizardInstallResult { test })
+    Ok(WizardInstallResult { test, fallback_offer })
+}
+
+/// Проверка моста не прошла: отвечает ли прокси только через VPN. Тогда
+/// мастер предлагает запасной путь вместо «прокси не работает».
+async fn wizard_fallback_offer(url: &str) -> Option<crate::vpn_fallback::WizardOffer> {
+    if !crate::vpn_fallback::supported() {
+        return None;
+    }
+    let (probe, path) = super::probe_through_path(url).await;
+    let via = super::ping_via_vpn(path, probe.is_ok());
+    if !via {
+        return None;
+    }
+    let st = crate::vpn_fallback::read().await;
+    crate::vpn_fallback::wizard_offer(&st, via)
 }
 
 // ─── Шаг мастера «Что пустить через прокси»: сайты в браузерах ────
