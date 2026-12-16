@@ -724,6 +724,12 @@ export function StatusProvider({ children }: { children: ReactNode }) {
   // Не ответила (команды нет в старой версии) - паузы нет.
   const refreshRef = useRef(refresh);
   refreshRef.current = refresh;
+  // Программа сама обновила мост после запуска: версии и статус, спрошенные
+  // до замены, устарели (иначе висит «Новый мост - Обновить»).
+  useEffect(() => {
+    const un = listen("bridge-updated", () => void refreshRef.current());
+    return () => void un.then((f) => f());
+  }, []);
   useEffect(() => {
     let alive = true;
     void bridgePauseGet()

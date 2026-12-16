@@ -579,8 +579,13 @@ pub(crate) async fn auto_update_bridge(app: AppHandle) {
         }
         return;
     }
-    match bridge_update(app).await {
-        Ok(_) => tracing::info!("мост обновлён автоматически: {:?} → {:?}", v.installed, v.bundled),
+    match bridge_update(app.clone()).await {
+        Ok(_) => {
+            tracing::info!("мост обновлён автоматически: {:?} → {:?}", v.installed, v.bundled);
+            // Окно могло спросить версии до замены и показывать «Обновить» -
+            // пусть перечитает.
+            let _ = app.emit("bridge-updated", ());
+        }
         Err(e) => tracing::warn!("автообновление моста не удалось: {e}"),
     }
 }
