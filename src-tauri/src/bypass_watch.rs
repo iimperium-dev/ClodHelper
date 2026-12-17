@@ -70,7 +70,7 @@ impl Watch {
 /// Только программы, которые человек выбрал (в списке и включены): о
 /// найденных, но не выбранных, Clod Helper молчит.
 fn watched(p: &AppProfile) -> bool {
-    p.enabled && !p.hidden && !SKIP.contains(&p.id.as_str())
+    p.enabled && !p.hidden && !p.no_proxy && !SKIP.contains(&p.id.as_str())
 }
 
 /// Браузер подключён только для сайтов из списка (или только для AI):

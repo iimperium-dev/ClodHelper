@@ -1705,6 +1705,7 @@ mod tests {
             hidden: false,
             proxy,
             full_proxy: None,
+            no_proxy: false,
         }
     }
 

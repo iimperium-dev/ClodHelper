@@ -221,6 +221,7 @@ fn add_custom_blocking(name: String, exe_path: String) -> Result<Vec<AppProfileS
         hidden: false,
         proxy: None,
         full_proxy: None,
+        no_proxy: false,
     });
     let saved = settings::set_profiles(s.app_profiles)?;
     Ok(apps::statuses(&saved.app_profiles))
@@ -378,6 +379,13 @@ pub async fn apps_remove(id: String) -> Result<Vec<AppProfileStatus>, String> {
     }
     blocking(move || -> Result<Vec<AppProfileStatus>, String> {
         let mut s = settings::load_with_presets();
+        // «Без прокси»: строки больше нет - и её ярлыка тоже.
+        if let Some(p) = s.app_profiles.iter_mut().find(|p| p.id == id && p.no_proxy) {
+            if let Err(e) = crate::direct_launch::remove_shortcut(&p.name) {
+                tracing::warn!("ярлык без прокси не убран: {e}");
+            }
+            p.no_proxy = false;
+        }
         // Встроенный не удаляем (пресеты пересеялись бы при запуске) - прячем
         // и выключаем: он снова только найден, не выбран.
         apps::unchoose(&mut s.app_profiles, &id);
@@ -467,6 +475,12 @@ pub async fn apps_launch(id: String) -> Result<(), String> {
 pub async fn apps_relaunch(id: String) -> Result<(), String> {
     let profile = profile_by_id(id).await?;
     let builtin = profile.builtin;
+    // «Без прокси» через мост не перезапускают - просто открыть.
+    if profile.no_proxy {
+        return tokio::task::spawn_blocking(move || apps::launch(&profile))
+            .await
+            .map_err(|e| format!("Внутренняя ошибка: {e}"))?;
+    }
     let r = tokio::task::spawn_blocking(move || apps::relaunch(&profile))
         .await
         .map_err(|e| format!("Внутренняя ошибка: {e}"))?;
@@ -549,9 +563,47 @@ pub async fn apps_create_shortcut(
     target: ShortcutTarget,
 ) -> Result<String, String> {
     let profile = profile_by_id(id).await?;
-    tokio::task::spawn_blocking(move || apps::create_shortcut(&profile, target))
-        .await
-        .map_err(|e| format!("Внутренняя ошибка: {e}"))?
+    tokio::task::spawn_blocking(move || {
+        if !profile.no_proxy {
+            return apps::create_shortcut(&profile, target);
+        }
+        // «Без прокси»: ярлык без переменных прокси - только на рабочий стол.
+        match target {
+            ShortcutTarget::Desktop => crate::direct_launch::create_shortcut(&profile),
+            ShortcutTarget::StartMenu => Err("Для этой программы есть только ярлык на рабочем столе".into()),
+        }
+    })
+    .await
+    .map_err(|e| format!("Внутренняя ошибка: {e}"))?
+}
+
+/// Режим «Без прокси»: включить - ярлык «<Имя> (без прокси)» на рабочем
+/// столе и «Открыть» без переменных прокси; выключить - ярлык убирается.
+/// Ярлык не создался или не убрался - режим не меняется.
+#[tauri::command]
+pub async fn apps_no_proxy_set(id: String, on: bool) -> Result<Vec<AppProfileStatus>, String> {
+    blocking(move || -> Result<Vec<AppProfileStatus>, String> {
+        let s = settings::load_with_presets();
+        let p = s
+            .app_profiles
+            .iter()
+            .find(|p| p.id == id)
+            .cloned()
+            .ok_or_else(|| "Профиль не найден".to_string())?;
+        if on {
+            crate::direct_launch::create_shortcut(&p)?;
+        } else {
+            crate::direct_launch::remove_shortcut(&p.name)?;
+        }
+        // Пока шёл ярлык, настройки могли поменяться - пишем в свежие.
+        let mut s = settings::load_with_presets();
+        if let Some(row) = s.app_profiles.iter_mut().find(|p| p.id == id) {
+            row.no_proxy = on;
+        }
+        let saved = settings::set_profiles(s.app_profiles)?;
+        Ok(apps::statuses(&saved.app_profiles))
+    })
+    .await?
 }
 
 
