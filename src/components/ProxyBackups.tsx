@@ -12,6 +12,7 @@ import { MutedLine } from "./ProxyPoolViews";
 import type { ProxyCheckResult } from "../lib/types";
 import { CopyIp } from "./CopyIp";
 import { hostOnly, hostPort } from "../lib/proxyGeo";
+import { countryName } from "../lib/shopClaim";
 
 /** Сколько резервов можно привязать к одному прокси (как в Rust). */
 export const MAX_BACKUPS = 5;
@@ -59,7 +60,7 @@ function Country({ g }: { g?: ProxyCheckResult }) {
   return (
     <span className="inline-flex shrink-0 items-center gap-1.5">
       <CountryFlag code={g.country_code} />
-      {g.country_name ?? g.country_code}
+      {(g.country_code ? countryName(g.country_code) : null) ?? g.country_name ?? g.country_code}
     </span>
   );
 }

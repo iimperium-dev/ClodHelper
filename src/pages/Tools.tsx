@@ -1011,8 +1011,9 @@ function ChatsArchiveCard() {
         </span>
         <span className="min-w-0 flex-1">
           <span className="block text-[14px] font-semibold leading-tight text-vb-fg">Архив локальных чатов</span>
-          <span className="mt-0.5 block truncate text-[12px] leading-snug text-vb-silver-faint">
-            Переписка Code и Cowork - ZIP в «Загрузки»
+          {/* Рядом кнопка - места мало: коротко и без многоточия, при нужде в две строки. */}
+          <span className="mt-0.5 line-clamp-2 text-[12px] leading-snug text-vb-silver-faint">
+            Чаты Code и Cowork одним ZIP в «Загрузки»
           </span>
         </span>
         <Button variant="secondary" size="sm" onClick={() => void save()} disabled={phase === "working"}>
@@ -1104,8 +1105,8 @@ function ClodScanCard() {
                 )}
               />
             </span>
-            <span className="mt-0.5 block truncate text-[12px] leading-snug text-vb-silver-faint">
-              Регистрация, телефон и KYC - закладкой в браузере
+            <span className="mt-0.5 line-clamp-2 text-[12px] leading-snug text-vb-silver-faint">
+              Регистрация, телефон и KYC в браузере
             </span>
           </span>
         </button>

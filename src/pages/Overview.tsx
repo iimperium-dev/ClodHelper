@@ -786,7 +786,8 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps, onOpenRouteSet
                             )}
                           />
                         </span>
-                        {name && (
+                        {/* Адрес уже крупно в строке выхода выше - второй раз не пишем. */}
+                        {name && p.host !== exitIp && (
                           <span data-testid="proxy-issue-addr" className="mt-0.5 block truncate font-mono text-[11px] leading-snug text-vb-silver-faint">
                             {p.host}
                           </span>

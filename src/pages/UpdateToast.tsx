@@ -179,7 +179,9 @@ export function UpdateToast() {
               <ToastIcon down={isWarn && !recovered} check={isOk || recovered} />
               <div className="min-w-0 flex-1 pr-6">
                 <div className="text-[11px] font-medium text-vb-silver-faint">Clod Helper</div>
-                <div className="truncate text-[14px] font-semibold text-vb-fg">{title}</div>
+                {/* Заголовок с именем VPN или прокси бывает длинным: две строки, а не многоточие.
+                    С кнопками места по высоте окна нет - там одна строка. */}
+                <div className={cn("text-[14px] font-semibold leading-[1.3] text-vb-fg", hasActions ? "truncate" : "line-clamp-2 [text-wrap:balance]")}>{title}</div>
                 <div
                   className={cn("line-clamp-2 text-[12px] leading-[1.35]", note?.tone === "error" ? "text-vb-loss" : "text-vb-silver-dim")}
                 >

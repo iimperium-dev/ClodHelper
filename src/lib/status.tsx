@@ -59,6 +59,9 @@ const PROCESS_SCAN_EVERY_TICKS = 6;
 const VPN_CHECK_EVERY_TICKS = 2;
 /** Окно оценки стабильности прокси: последние N тиков (~1 мин). */
 const QUALITY_WINDOW = 12;
+/** И не старше минуты: в скрытом окне тики реже, и «сбоит» держалось бы
+    несколько минут после того, как прокси уже пришёл в себя. */
+const QUALITY_MAX_AGE_MS = 60_000;
 /** «Нестабилен»: доля отказов в окне выше порога при ≥2 отказах. */
 const UNSTABLE_FAIL_RATE = 0.1;
 
@@ -371,7 +374,7 @@ export function StatusProvider({ children }: { children: ReactNode }) {
   const [versions, setVersions] = useSameSkippingState<BridgeVersions | null>(null);
   const [quality, setQuality] = useSameSkippingState<UpstreamQuality[]>([]);
   /** Окно дельт ok/fail по каждому прокси + прошлые абсолютные счётчики. */
-  const qualityWindow = useRef<{ ok: number; fail: number }[][]>([]);
+  const qualityWindow = useRef<{ ok: number; fail: number; at: number }[][]>([]);
   const lastCounters = useRef<{ ok: number; fail: number }[] | null>(null);
   const tick = useRef(0);
   /** Пауза, какой её сообщила программа: at - когда включится сам (null - без таймера). */
@@ -502,8 +505,9 @@ export function StatusProvider({ children }: { children: ReactNode }) {
     else {
       h.upstreams.forEach((u, i) => {
         const w = qualityWindow.current[i];
-        w.push({ ok: u.ok - prev[i].ok, fail: u.fail - prev[i].fail });
+        w.push({ ok: u.ok - prev[i].ok, fail: u.fail - prev[i].fail, at: Date.now() });
         if (w.length > QUALITY_WINDOW) w.shift();
+        while (w.length && Date.now() - w[0].at > QUALITY_MAX_AGE_MS) w.shift();
       });
     }
     return h.upstreams.map((u, i) => {

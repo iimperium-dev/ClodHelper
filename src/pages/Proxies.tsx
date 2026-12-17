@@ -38,7 +38,7 @@ import {
   type SpeedEntry,
 } from "../components/ProxyPoolViews";
 import { useStatus } from "../lib/status";
-import { expiryShort, hostPortOf, isExpired, openShopKey, POOL_CHANGED_EVENT, type ShopInfo } from "../lib/shopClaim";
+import { countryName, expiryShort, hostPortOf, isExpired, openShopKey, POOL_CHANGED_EVENT, type ShopInfo } from "../lib/shopClaim";
 import type { AppProfileStatus, ProxyCheckResult, ServiceGroup, SiteEntry } from "../lib/types";
 import { fadeInUp, staggerContainer } from "../lib/motion";
 import { hostOnly, hostPort, loadGeoCache, saveGeoCache } from "../lib/proxyGeo";
@@ -505,7 +505,7 @@ export function Proxies() {
       shown: shownOf(url),
       host,
       countryCode: g?.country_code ?? undefined,
-      countryName: g?.country_name ?? undefined,
+      countryName: (g?.country_code ? countryName(g.country_code) : null) ?? g?.country_name ?? undefined,
       geoBusy: !!geoBusy[key],
       ms: st?.ms,
       live: st?.state ?? "unknown",

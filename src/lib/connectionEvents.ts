@@ -46,11 +46,16 @@ const VPN_HOLDS = new Set(["vpn_blocks_direct", "fake_ip", "cgnat"]);
 /** Имя прокси без подписи - это его адрес (host:port или IP): в строках запасного пути его не пишем. */
 const isAddress = (s: string) => /:\d+$/.test(s) || /^\d{1,3}(\.\d{1,3}){3}$/.test(s) || /^\[?[0-9a-f]*:[0-9a-f:.]*\]?$/i.test(s);
 
-/** «Прокси Финляндия перестал отвечать»: имя - из данных события, если оно есть. */
+/** « «Финляндия»» для подписи, « 1.2.3.4:8000» для адреса, пусто без имени. */
+const proxyName = (p?: string | null) => (p ? (isAddress(p) ? ` ${p}` : ` «${p}»`) : "");
+/** То же для строк запасного пути: адрес в них не пишем, только подпись. */
+const routeName = (p?: string | null) => (p && !isAddress(p) ? ` «${p}»` : "");
+
+/** «Прокси «Финляндия» перестал отвечать»: имя - из данных события, если оно есть. */
 export function eventText(e: ConnectionEvent): string {
-  const name = e.proxy ? ` ${e.proxy}` : "";
-  // Запасной путь к прокси: имя в кавычках («До прокси «Финляндия» через Happ»), адрес - нет.
-  const quoted = e.proxy && !isAddress(e.proxy) ? ` «${e.proxy}»` : "";
+  // Имя прокси - в кавычках («Прокси «Финляндия» перестал отвечать»), адрес - без них.
+  const name = proxyName(e.proxy);
+  const route = routeName(e.proxy);
   const vpn = e.vpn?.trim() || "VPN";
   switch (e.kind) {
     case "net_down":
@@ -77,14 +82,14 @@ export function eventText(e: ConnectionEvent): string {
       return "VPN выключен";
     case "route_vpn":
       return VPN_HOLDS.has(e.stage ?? "")
-        ? `До прокси${quoted} через ${vpn}: напрямую ${vpn} к нему не пускает`
-        : `До прокси${quoted} через ${vpn}: напрямую он не отвечает`;
+        ? `До прокси${route} через ${vpn}: ${vpn} не пускает к нему напрямую`
+        : `До прокси${route} через ${vpn}: напрямую прокси не отвечает`;
     case "route_direct":
-      return `До прокси${quoted} снова напрямую`;
+      return `До прокси${route} снова напрямую`;
     case "route_refused":
-      return `Через ${vpn} прокси${quoted} не пускает`;
+      return `Через ${vpn} прокси${route} не пускает`;
     case "vpn_gone_proxy_down":
-      return `VPN выключен, а напрямую прокси${quoted} не отвечает`;
+      return `VPN выключен, а напрямую прокси${route} не отвечает`;
     default:
       return "Событие связи";
   }
@@ -207,7 +212,15 @@ export function todaySummary(events: ConnectionEvent[], nowMs = Date.now()): str
     if (last && s <= last[1]) last[1] = Math.max(last[1], e);
     else merged.push([s, e]);
   }
-  if (merged.length === 0) return "Сегодня связь не пропадала";
+  if (merged.length === 0) {
+    // Вся связь была, но отдельные прокси сбоили: не делаем вид, что всё было гладко.
+    const proxyFails = pairOutages([...events].sort((a, b) => a.t - b.t), nowSec).filter(
+      (o) => family(o.down.kind) === "proxy" && o.endSec > todaySec,
+    ).length;
+    return proxyFails
+      ? `Связь не пропадала, отдельные прокси сбоили ${proxyFails} ${ruPlural(proxyFails, "раз", "раза", "раз")}`
+      : "Сегодня связь не пропадала";
+  }
   const lost = merged.reduce((sum, [s, e]) => sum + (e - s), 0);
   const head = `Сегодня ${merged.length} ${ruPlural(merged.length, "сбой", "сбоя", "сбоев")}`;
   return lost >= 30 ? `${head}, без связи ${formatDuration(lost)}` : head;
@@ -219,9 +232,10 @@ export function groupEvents(events: ConnectionEvent[], nowMs = Date.now()): Hist
   const asc = [...events].sort((a, b) => a.t - b.t);
   const afterByUp = new Map<ConnectionEvent, string>();
   // Восстановление в тот же день, что и сбой, имя не повторяет: оно видно строкой ниже.
-  const shortUp = new Set<ConnectionEvent>();
+  // Ключ - восстановление, значение - его сбой: если строку сбоя свернули в другую, имя нужно.
+  const shortUp = new Map<ConnectionEvent, ConnectionEvent>();
   for (const o of pairOutages(asc, nowSec)) {
-    if (o.up && o.up.kind === "proxy_up" && o.up.proxy && dayStart(o.up.t * 1000) === dayStart(o.down.t * 1000)) shortUp.add(o.up);
+    if (o.up && o.up.kind === "proxy_up" && o.up.proxy && dayStart(o.up.t * 1000) === dayStart(o.down.t * 1000)) shortUp.set(o.up, o.down);
     if (o.up) afterByUp.set(o.up, `${LOST[o.up.kind] ?? "не было"} ${formatDuration(o.up.t - o.down.t)}`);
   }
   // Сбой всей связи и сбой прокси, случившиеся почти вместе (до 90 с), - одна строка уровня связи
@@ -234,7 +248,7 @@ export function groupEvents(events: ConnectionEvent[], nowMs = Date.now()): Hist
     const near = asc.filter((p) => p.kind === proxyKind && !absorbed.has(p) && Math.abs(p.t - e.t) <= 90);
     near.forEach((p) => absorbed.add(p));
     const names = [...new Set(near.map((p) => p.proxy).filter((n): n is string => !!n))];
-    if (e.kind === "net_down") netText.set(e, names.length === 1 ? `Связи нет: прокси ${names[0]} не отвечает` : "Связи нет: прокси не отвечают");
+    if (e.kind === "net_down") netText.set(e, names.length === 1 ? `Связи нет: прокси${proxyName(names[0])} не отвечает` : "Связи нет: прокси не отвечают");
   }
   // Мост остановился и снова поднялся за пару минут (с перезапуском между) - это одна строка.
   const merged = new Map<ConnectionEvent, string>();
@@ -245,6 +259,34 @@ export function groupEvents(events: ConnectionEvent[], nowMs = Date.now()): Hist
     merged.set(o.up, "Мост перезапустился");
     const d = o.up.t - o.down.t;
     afterByUp.set(o.up, d > 0 ? `не работал ${formatDuration(d)}` : "");
+  }
+  // Запасной путь: выключили VPN - это одно событие, а не четыре строки подряд
+  // («VPN выключен», «прокси перестал отвечать», «снова напрямую», «напрямую не отвечает»).
+  // Включили VPN и сразу пошли через него - тоже одна строка.
+  const sameProxy = (a: ConnectionEvent, b: ConnectionEvent) => (a.proxy ?? "") === (b.proxy ?? "");
+  for (const e of asc) {
+    if (e.kind === "vpn_gone_proxy_down") {
+      asc
+        .filter(
+          (r) =>
+            (r.kind === "route_direct" && sameProxy(r, e) && Math.abs(r.t - e.t) <= 60) ||
+            (r.kind === "proxy_down" && sameProxy(r, e) && Math.abs(r.t - e.t) <= 60) ||
+            (r.kind === "vpn_off" && r.t <= e.t && e.t - r.t <= 90),
+        )
+        .forEach((r) => absorbed.add(r));
+    }
+  }
+  for (const e of asc) {
+    if (e.kind === "route_direct" && e.stage === "vpn_gone" && !absorbed.has(e)) {
+      const off = asc.filter((r) => r.kind === "vpn_off" && !absorbed.has(r) && r.t <= e.t && e.t - r.t <= 90);
+      if (off.length) {
+        off.forEach((r) => absorbed.add(r));
+        merged.set(e, `VPN выключен, до прокси${routeName(e.proxy)} снова напрямую`);
+      }
+    }
+    if (e.kind === "route_vpn") {
+      asc.filter((r) => r.kind === "vpn_on" && !absorbed.has(r) && r.t <= e.t && e.t - r.t <= 90).forEach((r) => absorbed.add(r));
+    }
   }
   const groups: HistoryGroup[] = [];
   for (const e of [...asc].reverse()) {
@@ -258,7 +300,7 @@ export function groupEvents(events: ConnectionEvent[], nowMs = Date.now()): Hist
     g.rows.push({
       key: `${e.t}-${e.kind}-${g.rows.length}`,
       time: fmtTime(e.t),
-      text: merged.get(e) ?? netText.get(e) ?? (shortUp.has(e) ? "Снова отвечает" : eventText(e)),
+      text: merged.get(e) ?? netText.get(e) ?? (shortUp.has(e) && !absorbed.has(shortUp.get(e) as ConnectionEvent) ? "Снова отвечает" : eventText(e)),
       tone: merged.has(e) ? "ok" : (TONE[e.kind] ?? "neutral"),
       after: afterByUp.get(e) || undefined,
     });

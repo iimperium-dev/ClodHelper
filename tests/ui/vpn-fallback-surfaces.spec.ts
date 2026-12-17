@@ -203,12 +203,12 @@ test("журнал: переходы на VPN и обратно - понятны
   const panel = page.getByRole("dialog", { name: "Уведомления" });
   await panel.getByRole("tab", { name: "Связь" }).click();
   for (const t of [
-    "До прокси «Финляндия» через Happ: напрямую он не отвечает",
-    "До прокси «Германия» через Happ: напрямую Happ к нему не пускает",
+    "До прокси «Финляндия» через Happ: напрямую прокси не отвечает",
+    "До прокси «Германия» через Happ: Happ не пускает к нему напрямую",
     "Через Happ прокси «Германия» не пускает",
     "До прокси «Финляндия» снова напрямую",
     "VPN выключен, а напрямую прокси «Финляндия» не отвечает",
-    "До прокси через VPN: напрямую он не отвечает",
+    "До прокси через VPN: напрямую прокси не отвечает",
     "До прокси снова напрямую",
   ]) {
     await expect(panel.getByText(t, { exact: true })).toBeVisible();
@@ -216,6 +216,34 @@ test("журнал: переходы на VPN и обратно - понятны
   await expect(panel.getByText(/proxy\.example\.com/)).toHaveCount(0);
   // Переходы пути - не сбои связи.
   await expect(panel.getByTestId("conn-summary")).toHaveText("Сегодня связь не пропадала");
+  expect(errors).toEqual([]);
+});
+
+test("журнал: выключили VPN - одна строка, а не четыре; включили и пошли через него - тоже одна", async ({ page }) => {
+  const errors = collectErrors(page);
+  const now = Math.floor(Date.now() / 1000);
+  await page.addInitScript((t) => {
+    (window as unknown as { __connOverride: unknown }).__connOverride = [
+      { t: t - 1200, kind: "vpn_on" },
+      { t: t - 1190, kind: "route_vpn", proxy: "GPT", vpn: "Happ", stage: "vpn_blocks_direct" },
+      { t: t - 900, kind: "vpn_off" },
+      { t: t - 880, kind: "proxy_down", proxy: "GPT" },
+      { t: t - 870, kind: "route_direct", proxy: "GPT", vpn: "Happ", stage: "vpn_gone" },
+      { t: t - 869, kind: "vpn_gone_proxy_down", proxy: "GPT" },
+      { t: t - 600, kind: "proxy_up", proxy: "GPT" },
+    ];
+  }, now);
+  await page.goto("/mock.html?still");
+  await page.getByRole("button", { name: /^Уведомления/ }).click({ timeout: 20_000 });
+  const panel = page.getByRole("dialog", { name: "Уведомления" });
+  await panel.getByRole("tab", { name: "Связь" }).click();
+  await expect(panel.getByText("До прокси «GPT» через Happ: Happ не пускает к нему напрямую", { exact: true })).toBeVisible();
+  await expect(panel.getByText("VPN выключен, а напрямую прокси «GPT» не отвечает", { exact: true })).toBeVisible();
+  // Строка сбоя свёрнута - восстановление называет прокси сам.
+  await expect(panel.getByText("Прокси «GPT» снова отвечает")).toBeVisible();
+  await expect(panel.getByText(/^VPN (включён|выключен)$/)).toHaveCount(0);
+  await expect(panel.getByText(/перестал отвечать|снова напрямую/)).toHaveCount(0);
+  await expect(panel.locator("li")).toHaveCount(3);
   expect(errors).toEqual([]);
 });
 

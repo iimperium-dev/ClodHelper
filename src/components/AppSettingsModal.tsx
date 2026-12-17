@@ -37,6 +37,7 @@ import { isMac } from "../lib/platform";
 import { useStatus, type ProxyState } from "../lib/status";
 import { CODE_MODES, applyCodeMode, codeModeDone, codeModeOf, type CodeMode } from "../lib/codeMode";
 import { reloadRoute } from "../lib/vpnRoute";
+import { countryName } from "../lib/shopClaim";
 
 
 /** Сервис защиты от утечек (брандмауэр: pf на macOS, Windows) по id приложения. */
@@ -163,7 +164,7 @@ function ProxyChoice({
               <>
                 <span className="inline-flex shrink-0 items-center gap-1.5">
                   <CountryFlag code={geo.country_code} />
-                  {geo.country_name ?? geo.country_code}
+                  {(geo.country_code ? countryName(geo.country_code) : null) ?? geo.country_name ?? geo.country_code}
                 </span>
                 <span aria-hidden="true">·</span>
               </>

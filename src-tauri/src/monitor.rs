@@ -181,7 +181,7 @@ fn vpn_toast_due(last: &mut Option<(String, bool)>, now: Option<BypassHealth>) -
 fn vpn_toast_text(ok: bool, name: Option<&str>) -> (String, &'static str) {
     let vpn = name.map_or("VPN".to_string(), |n| format!("VPN {n}"));
     if ok {
-        (format!("Заметили {vpn} и обошли его"), "Прокси работают как обычно")
+        (format!("{vpn} не мешает прокси"), "Clod Helper обошёл его, всё работает как обычно")
     } else {
         (format!("{vpn} не пускает мимо себя"), "Нажмите, покажем, что делать")
     }
@@ -1238,7 +1238,7 @@ mod tests {
         assert_eq!(vpn_toast_due(&mut last, st("utun4", Some(false))), Some(false));
         // Другой туннель - тоже.
         assert_eq!(vpn_toast_due(&mut last, st("utun7", Some(false))), Some(false));
-        assert_eq!(vpn_toast_text(true, Some("Happ")).0, "Заметили VPN Happ и обошли его");
+        assert_eq!(vpn_toast_text(true, Some("Happ")).0, "VPN Happ не мешает прокси");
         assert_eq!(vpn_toast_text(false, None).0, "VPN не пускает мимо себя");
     }
     use serde_json::json;
