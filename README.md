@@ -9,14 +9,14 @@
 
 <p>
   <a href="https://github.com/iimperium-dev/ClodHelper/releases/latest"><img src="https://img.shields.io/github/v/release/iimperium-dev/ClodHelper?style=for-the-badge&label=%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F&labelColor=0b0f0d&color=34d399" alt="Последняя версия" /></a>
-  <img src="https://img.shields.io/badge/Windows%20%C2%B7%20macOS-1f2a25?style=for-the-badge&labelColor=0b0f0d" alt="Windows и macOS" />
+  <img src="https://img.shields.io/badge/Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-1f2a25?style=for-the-badge&labelColor=0b0f0d" alt="Windows, macOS и Linux" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/MIT-1f2a25?style=for-the-badge&label=%D0%BB%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F&labelColor=0b0f0d" alt="Лицензия MIT" /></a>
   <a href="https://github.com/iimperium-dev/ClodHelper/actions/workflows/tests.yml"><img src="https://img.shields.io/github/actions/workflow/status/iimperium-dev/ClodHelper/tests.yml?branch=main&style=for-the-badge&label=%D1%82%D0%B5%D1%81%D1%82%D1%8B&labelColor=0b0f0d" alt="Тесты" /></a>
 </p>
 
 [**Скачать**](https://github.com/iimperium-dev/ClodHelper/releases/latest) · [**Сайт и гайд**](https://clodhelper.com/) · [Возможности](#возможности) · [Как это работает](#как-это-работает) · [Установка](#установка) · [Вопросы](#частые-вопросы) · [Помощь](#если-что-то-не-работает)
 
-<sub>Per-app and per-site proxy for Windows and macOS. The interface is in Russian.</sub>
+<sub>Per-app and per-site proxy for Windows, macOS and Linux. The interface is in Russian.</sub>
 
 <br/>
 
@@ -118,10 +118,10 @@ Clod Helper ставит на компьютер небольшой локаль
 
 ## Установка
 
-| | Windows 10 / 11 | macOS 11+ (Apple Silicon и Intel) |
-|---|---|---|
-| **Файл** | `Clod.Helper_*_x64-setup.exe` | `Clod.Helper_*_universal.dmg` |
-| **Скачать** | [Последний выпуск](https://github.com/iimperium-dev/ClodHelper/releases/latest) | [Последний выпуск](https://github.com/iimperium-dev/ClodHelper/releases/latest) |
+| | Windows 10 / 11 | macOS 11+ (Apple Silicon и Intel) | Linux (Ubuntu 22.04+ и похожие, x86_64) |
+|---|---|---|---|
+| **Файл** | `Clod.Helper_*_x64-setup.exe` | `Clod.Helper_*_universal.dmg` | `Clod.Helper_*_amd64.deb` |
+| **Скачать** | [Последний выпуск](https://github.com/iimperium-dev/ClodHelper/releases/latest) | [Последний выпуск](https://github.com/iimperium-dev/ClodHelper/releases/latest) | [Последний выпуск](https://github.com/iimperium-dev/ClodHelper/releases/latest) |
 
 1. Скачайте установщик для своей системы и запустите его.
 2. Откройте Clod Helper и вставьте строку своего прокси.
@@ -134,6 +134,16 @@ Clod Helper ставит на компьютер небольшой локаль
 <br/>
 
 Программа не подписана платным сертификатом Microsoft, поэтому SmartScreen осторожничает. Нажмите **Подробнее**, затем **Выполнить в любом случае**. Если файл не запускается, нажмите по нему правой кнопкой, откройте **Свойства**, поставьте галочку **«Разблокировать»** и нажмите **ОК**.
+
+</details>
+
+<details>
+<summary><b>Как поставить на Linux</b></summary>
+<br/>
+
+В папке со скачанным файлом выполните `sudo apt install ./Clod.Helper_*_amd64.deb`. Можно и двойным щелчком по файлу, если система предложит установку. Потом откройте Clod Helper из меню программ.
+
+Значок программы - в верхней панели. В Ubuntu он виден сразу, в чистом GNOME нужно расширение AppIndicator. Обновления программа ставит сама, система спросит пароль.
 
 </details>
 
@@ -255,13 +265,13 @@ npm run test:ui            # тесты интерфейса (Playwright, сте
 <summary><b>Выпуски и «Что нового»</b></summary>
 <br/>
 
-Выпуск собирает GitHub Actions по тегу `vX.Y.Z` (Windows `.exe` и universal `.dmg`) черновиком. Затем `scripts/publish-release.mjs` подписывает манифест обновлений `latest.json` ключом ed25519 и публикует выпуск.
+Выпуск собирает GitHub Actions по тегу `vX.Y.Z` (Windows `.exe`, universal `.dmg` и Linux `.deb`) черновиком. Затем `scripts/publish-release.mjs` подписывает манифест обновлений `latest.json` ключом ed25519 и публикует выпуск.
 
 Пункты версии лежат в [`src/whats-new.json`](src/whats-new.json): строка для всех систем, объект только для указанных.
 
 ```json
 "0.9.0": { "items": [
-  "Общее для Mac и Windows",
+  "Общее для всех систем",
   { "text": "Только для Windows", "platforms": ["windows"] }
 ] }
 ```
