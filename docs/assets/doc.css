@@ -93,7 +93,8 @@ figure.shot figcaption{padding:11px 16px;border-top:1px solid var(--border);colo
 .call{display:flex;gap:14px;margin:20px 0;padding:16px 18px;border-radius:14px;border:1px solid var(--border2);background:var(--surf);color:var(--silver);font-size:15px;line-height:1.6}
 .call > svg{margin-top:2px;color:var(--dim)}
 .call b{color:var(--fg)}
-.call p{margin:0}
+.call p{margin:0;min-width:0}
+.call code{overflow-wrap:anywhere}
 .call p + p{margin-top:8px}
 .call.ok{border-color:rgba(34,192,132,.35);background:linear-gradient(90deg,rgba(34,192,132,.08),transparent 70%),var(--surf)}
 .call.ok > svg{color:var(--em)}
@@ -212,3 +213,5 @@ figure.shot figcaption{padding:11px 16px;border-top:1px solid var(--border);colo
 
 /* подсказка агенту — блок с текстом для копирования */
 .prompt{margin:16px 0;padding:16px 18px;border-radius:12px;border:1px solid var(--border2);background:#0d100f;font:14px/1.6 var(--mono);color:var(--silver);white-space:pre-wrap;overflow-wrap:anywhere}
+/* Узкий телефон: длинные подписи кнопок переносятся, а не вылезают за край. */
+@media (max-width:480px){.ui{white-space:normal}}
