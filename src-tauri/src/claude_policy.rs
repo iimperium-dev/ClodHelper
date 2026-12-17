@@ -1,7 +1,7 @@
 //! Claude's native fixed proxy policy. This routes cooperating clients; it is
 //! not a network boundary or a claim that all Claude traffic is protected.
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
@@ -10,7 +10,7 @@ use crate::regval::{RegStore, RegValue};
 
 pub const PROXY_URL: &str = "http://127.0.0.1:8890";
 /// macOS: `/Library/Managed Preferences/com.anthropic.claudefordesktop.plist`.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 const POLICY_SCRIPT: &str = include_str!("../resources/claude-proxy-policy.sh");
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -30,6 +30,7 @@ pub struct ClaudePolicyStatus {
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 struct PolicyResult {
     ok: bool,
     status: Option<ClaudePolicyStatus>,
@@ -47,7 +48,7 @@ const OWNER_KEY: &str = r"SOFTWARE\ClodHelper\ClaudeProxyPolicy";
 /// straight from the registry: PowerShell costs seconds on every poll.
 #[cfg(target_os = "windows")]
 pub fn status() -> Result<ClaudePolicyStatus, String> {
-    status_in(&crate::win::HiveStore::machine()).map_err(|e| format!("Политика Claude: {e}"))
+    status_in(&crate::win::HiveStore::machine())
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -59,8 +60,20 @@ fn status_in(store: &dyn RegStore) -> Result<ClaudePolicyStatus, String> {
     )
 }
 
+/// Чужая настройка прокси Claude Desktop - понятные тексты (те же в
+/// resources/claude-proxy-policy.sh для macOS). Их видят «Приложения» и
+/// итог мастера.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const CONFLICT_PAC: &str =
+    "Claude Desktop уже получает прокси из сценария настройки, обычно его ставит компания. Clod Helper эту настройку не трогает.";
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const CONFLICT_CHANGED: &str =
+    "Настройку прокси Claude Desktop поменяла другая программа или администратор. Clod Helper её не трогает.";
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const CONFLICT_FOREIGN: &str = "Claude Desktop уже настроен на другой прокси. Clod Helper эту настройку не трогает.";
+
 /// The same rules as Get-ClaudePolicyStatus in the former
-/// claude-proxy-policy.ps1; messages are identical.
+/// claude-proxy-policy.ps1.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn status_from(fixed: &RegValue, pac: &RegValue, owner: &RegValue) -> Result<ClaudePolicyStatus, String> {
     let original = owned_original(owner)?;
@@ -68,11 +81,11 @@ fn status_from(fixed: &RegValue, pac: &RegValue, owner: &RegValue) -> Result<Cla
     let pac_active = pac.exists();
     let ours = fixed.is_str(PROXY_URL);
     let conflict = if pac_active {
-        Some("У Claude уже задана PAC-политика с приоритетом над фиксированным прокси. Она сохранена без изменений.")
+        Some(CONFLICT_PAC)
     } else if original.as_ref().is_some_and(|o| !ours && fixed != o) {
-        Some("Политика прокси Claude изменена вне Helper. Она сохранена без изменений.")
+        Some(CONFLICT_CHANGED)
     } else if original.is_none() && fixed.exists() && !fixed.is_str("") {
-        Some("У Claude уже задан фиксированный прокси, который не принадлежит Helper. Он сохранён без изменений.")
+        Some(CONFLICT_FOREIGN)
     } else {
         None
     };
@@ -94,11 +107,16 @@ fn owned_original(owner: &RegValue) -> Result<Option<RegValue>, String> {
     let json = match owner {
         RegValue::Absent => return Ok(None),
         RegValue::Other(_) => {
-            return Err("Запись владения политикой Claude имеет неподдерживаемый тип реестра.".into())
+            return Err(
+                "Не получилось прочитать копию прежней настройки Claude Desktop, поэтому Clod Helper ничего не меняет."
+                    .into(),
+            )
         }
         RegValue::Str(s) => s,
     };
-    let damaged = || "Запись владения политикой Claude повреждена; политика не изменена.".to_string();
+    let damaged = || {
+        "Копия прежней настройки Claude Desktop повреждена, поэтому Clod Helper ничего не меняет.".to_string()
+    };
     let state: serde_json::Value = serde_json::from_str(json).map_err(|_| damaged())?;
     let original = RegValue::from_backup(&state["original"]).ok_or_else(damaged)?;
     if state["owner"] != "ClodHelper"
@@ -139,17 +157,20 @@ pub(crate) fn apply(store: &dyn RegStore, operation: &str) -> Result<ClaudePolic
             // Persist the backup before touching policy, so a failed write is recoverable.
             store.write_str(OWNER_KEY, "State", &record)?;
             if store.read(OWNER_KEY, "State") != RegValue::Str(record) {
-                return Err("Не удалось подтвердить резервную копию политики Claude. Политика прокси не изменена.".into());
+                return Err("Не получилось сохранить копию прежней настройки Claude Desktop. Ничего не изменено.".into());
             }
         }
         // Detect an intervening policy writer before replacing the allowed empty value.
         if store.read(POLICY_KEY, FIXED) != current {
-            return Err("Политика прокси Claude изменилась во время настройки. Проверьте её перед повторной попыткой.".into());
+            return Err(
+                "Настройка прокси Claude Desktop поменялась прямо во время подключения. Нажмите «Подключить» ещё раз."
+                    .into(),
+            );
         }
         store.write_str(POLICY_KEY, FIXED, PROXY_URL)?;
         let mut status = status_in(store)?;
         if !status.configured || !status.managed || status.conflict.is_some() {
-            return Err("Не удалось подтвердить применение фиксированного прокси Claude. Резервная копия сохранена.".into());
+            return Err(NOT_CONFIRMED.into());
         }
         status.notice =
             Some("Готово. Перезапустите Claude Desktop (закройте его через значок в трее и откройте снова).".into());
@@ -184,16 +205,26 @@ pub(crate) fn apply(store: &dyn RegStore, operation: &str) -> Result<ClaudePolic
     Ok(status)
 }
 
+/// Подключение не подтвердилось: прежняя настройка цела, можно повторить.
+const NOT_CONFIRMED: &str =
+    "Не получилось убедиться, что Claude Desktop подключился. Прежняя настройка сохранена, можно повторить.";
+
+/// Окно прав закрыли без разрешения (и при подключении, и при отключении).
+#[cfg(target_os = "windows")]
+const CANCELLED: &str = "В окне Windows не дали разрешения, Claude Desktop остался как был.";
+#[cfg(target_os = "macos")]
+const CANCELLED: &str = "Пароль Mac не ввели, Claude Desktop остался как был.";
+
 /// Explicit user action only: this can present a Windows UAC prompt.
 /// Refuses an existing foreign fixed proxy or PAC policy before requesting UAC.
 pub fn enable() -> Result<ClaudePolicyStatus, String> {
     let current = status()?;
     if let Some(conflict) = current.conflict.as_ref() {
-        return Err(format!("Политика Claude: {conflict}"));
+        return Err(conflict.clone());
     }
     // macOS: уже настроенным без службы автовосстановления повторный Enable
     // её доставит (политика при этом не меняется - значение уже наше).
-    if current.configured && current.managed && (current.auto_restore || cfg!(target_os = "windows")) {
+    if current.configured && current.managed && (current.auto_restore || cfg!(not(target_os = "macos"))) {
         return Ok(current);
     }
     mutate("Enable")
@@ -220,7 +251,7 @@ fn mutate(action: &str) -> Result<ClaudePolicyStatus, String> {
             || observed.conflict.is_some()
             || observed.proxy_url.as_deref() != Some(PROXY_URL))
     {
-        return Err("Не удалось подтвердить применение политики прокси Claude".into());
+        return Err(NOT_CONFIRMED.into());
     }
     if action == "Disable" && observed.managed {
         return Err("Не удалось подтвердить восстановление политики Claude".into());
@@ -249,8 +280,48 @@ fn elevate(action: &str) -> Result<ClaudePolicyStatus, String> {
     parse_elevated_result(&outcome)
 }
 
+/// Linux: у бета-версии Claude Desktop для Linux нет штатной политики
+/// прокси. Подключение - это запуск через строгий вход моста (флаг
+/// --proxy-server у «Открыть» и ярлыка) и переменные окружения. Здесь -
+/// только отметка, что человек подключил Claude: интерфейс показывает
+/// честное состояние, а «Вернуть как было» её снимает. Прав не нужно.
+#[cfg(target_os = "linux")]
+fn linux_mark() -> Option<std::path::PathBuf> {
+    Some(crate::settings::data_dir()?.join("claude-proxy-linux"))
+}
+
+#[cfg(target_os = "linux")]
+pub fn status() -> Result<ClaudePolicyStatus, String> {
+    let on = linux_mark().is_some_and(|m| m.exists());
+    Ok(ClaudePolicyStatus {
+        configured: on,
+        managed: on,
+        conflict: None,
+        proxy_url: on.then(|| PROXY_URL.to_string()),
+        pac_configured: false,
+        notice: None,
+        auto_restore: false,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn elevate(action: &str) -> Result<ClaudePolicyStatus, String> {
+    let mark = linux_mark().ok_or("Не нашёл папку настроек Clod Helper")?;
+    if action == "Enable" {
+        if let Some(dir) = mark.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("Не удалось сохранить настройку Claude: {e}"))?;
+        }
+        std::fs::write(&mark, PROXY_URL).map_err(|e| format!("Не удалось сохранить настройку Claude: {e}"))?;
+    } else if let Err(e) = std::fs::remove_file(&mark) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("Не удалось снять настройку Claude: {e}"));
+        }
+    }
+    status()
+}
+
 /// macOS: the shell script reads Managed Preferences without elevation.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 pub fn status() -> Result<ClaudePolicyStatus, String> {
     use std::io::Write;
     let mut child = Command::new("/bin/sh")
@@ -274,13 +345,15 @@ pub fn status() -> Result<ClaudePolicyStatus, String> {
 /// (no root-executed file a user process could swap) and always exits 0, so
 /// its JSON reaches stdout even on failure - osascript drops stdout of a
 /// failing command.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn elevate(action: &str) -> Result<ClaudePolicyStatus, String> {
     use base64::Engine;
     let encoded = base64::engine::general_purpose::STANDARD.encode(POLICY_SCRIPT);
     // Enable кладёт копию скрипта в root-папку - её запускает служба
     // автовосстановления (LaunchDaemon). Пишет root в root-owned каталог:
     // пользовательский процесс подменить копию не может.
+    // Подпись окна пароля - про то, что сейчас правда делается.
+    let mut prompt = "Clod Helper отключает Claude от моста и возвращает прежние настройки.";
     let shell = if action == "Enable" {
         // В том же окне пароля - защита от утечек для Claude (по умолчанию):
         // из России Claude напрямую не работает, прямой выход только выдаёт IP.
@@ -289,6 +362,11 @@ fn elevate(action: &str) -> Result<ClaudePolicyStatus, String> {
             .and_then(|st| crate::leak_guard::with_service(&st, "claude", true).ok())
             .map(|list| format!("{}; ", crate::leak_guard::shell_enable(&list)))
             .unwrap_or_default();
+        prompt = if guard.is_empty() {
+            "Clod Helper подключает Claude через мост."
+        } else {
+            "Clod Helper подключает Claude через мост и включает защиту от утечек."
+        };
         format!(
             "/bin/mkdir -p '{dir}' && /usr/sbin/chown root:wheel '{dir}' && /bin/chmod 755 '{dir}' && \
              /bin/echo {encoded} | /usr/bin/base64 -D > '{dir}/claude-proxy-policy.sh'; \
@@ -298,45 +376,45 @@ fn elevate(action: &str) -> Result<ClaudePolicyStatus, String> {
     } else {
         format!("/bin/echo {encoded} | /usr/bin/base64 -D | /bin/sh -s -- {action}; exit 0")
     };
-    let apple = format!(
-        "do shell script \"{shell}\" with prompt \"Clod Helper подключает Claude через мост и включает защиту от утечек.\" with administrator privileges"
-    );
+    let apple = format!("do shell script \"{shell}\" with prompt \"{prompt}\" with administrator privileges");
     let output = Command::new("/usr/bin/osascript")
         .args(["-e", &apple])
         .output()
         .map_err(|e| format!("Не удалось запросить права администратора: {e}"))?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     if stderr.contains("-128") {
-        return Err("Запрос прав администратора для политики Claude отменён".into());
+        return Err(CANCELLED.into());
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     if !output.status.success() || stdout.trim().is_empty() {
-        return Err(format!(
-            "Не удалось выполнить изменение политики Claude с правами администратора: {}",
-            stderr.trim()
-        ));
+        tracing::warn!("политика Claude, osascript: {}", stderr.trim());
+        return Err(ELEVATED_FAILED.into());
     }
     parse_result(&stdout)
 }
 
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn parse_result(payload: &str) -> Result<ClaudePolicyStatus, String> {
     let result: PolicyResult = serde_json::from_str(payload.trim().trim_start_matches('\u{feff}'))
         .map_err(|e| format!("Некорректный ответ проверки политики Claude: {e}"))?;
     if !result.ok {
-        return Err(format!(
-            "Политика Claude: {}",
-            result.error.unwrap_or_else(|| "неизвестная ошибка".into())
-        ));
+        // Тексты операции уже для человека (см. apply и скрипт macOS).
+        return Err(result.error.unwrap_or_else(|| ELEVATED_FAILED.into()));
     }
     result
         .status
         .ok_or_else(|| "Проверка политики Claude не вернула состояние".into())
 }
 
+/// Процесс с правами администратора не справился: подробности - в журнал.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+const ELEVATED_FAILED: &str =
+    "Системе не удалось сохранить настройку Claude Desktop. Повторите или перезагрузите компьютер.";
+
 #[cfg(target_os = "windows")]
 fn parse_elevated_result(outcome: &crate::elevate::Outcome) -> Result<ClaudePolicyStatus, String> {
     if outcome.cancelled {
-        return Err("Запрос прав администратора для политики Claude отменён".into());
+        return Err(CANCELLED.into());
     }
     // Error details from the operation remain useful even for a nonzero exit.
     if let Some(payload) = outcome.result.as_deref() {
@@ -345,11 +423,8 @@ fn parse_elevated_result(outcome: &crate::elevate::Outcome) -> Result<ClaudePoli
             return Ok(status);
         }
     }
-    Err(if outcome.success {
-        "Изменение политики Claude не вернуло подтверждение; состояние не подтверждено".into()
-    } else {
-        format!("Не удалось выполнить изменение политики Claude с правами администратора ({})", outcome.detail)
-    })
+    tracing::warn!("политика Claude с правами администратора: success={} ({})", outcome.success, outcome.detail);
+    Err(if outcome.success { NOT_CONFIRMED.into() } else { ELEVATED_FAILED.into() })
 }
 
 #[cfg(test)]
@@ -396,14 +471,14 @@ mod tests {
         assert!(st.configured && !st.managed && st.conflict.is_some());
 
         // Чужие прокси и PAC - конфликт; пустая строка - нет.
-        assert!(status_from(&s("http://corp:3128"), &Absent, &Absent).unwrap().conflict.unwrap().contains("не принадлежит Helper"));
+        assert!(status_from(&s("http://corp:3128"), &Absent, &Absent).unwrap().conflict.unwrap().contains("уже настроен на другой прокси"));
         assert!(status_from(&Other("DWord".into()), &Absent, &Absent).unwrap().conflict.is_some());
         assert!(status_from(&s(""), &Absent, &Absent).unwrap().conflict.is_none());
         let pac = status_from(&s(PROXY_URL), &s(""), &owner(absent)).unwrap();
-        assert!(pac.pac_configured && !pac.configured && pac.conflict.unwrap().contains("PAC"));
+        assert!(pac.pac_configured && !pac.configured && pac.conflict.unwrap().contains("сценария настройки"));
 
         // Изменено вне Helper после включения - конфликт; откат к исходному - нет.
-        assert!(status_from(&s("http://other:1"), &Absent, &owner(absent)).unwrap().conflict.unwrap().contains("изменена вне"));
+        assert!(status_from(&s("http://other:1"), &Absent, &owner(absent)).unwrap().conflict.unwrap().contains("поменяла другая программа"));
         assert!(status_from(&Absent, &Absent, &owner(absent)).unwrap().conflict.is_none());
         assert!(status_from(&s(""), &Absent, &owner(empty)).unwrap().conflict.is_none());
 
@@ -417,7 +492,7 @@ mod tests {
         ] {
             assert!(status_from(&Absent, &Absent, &bad).unwrap_err().contains("повреждена"));
         }
-        assert!(status_from(&Absent, &Absent, &Other("DWord".into())).unwrap_err().contains("неподдерживаемый тип"));
+        assert!(status_from(&Absent, &Absent, &Other("DWord".into())).unwrap_err().contains("Не получилось прочитать копию"));
     }
 
     #[test]
@@ -430,10 +505,10 @@ mod tests {
             result: result.map(String::from),
             detail: "код 1".into(),
         };
-        assert!(parse_elevated_result(&out(false, false, None)).unwrap_err().contains("(код 1)"));
+        assert_eq!(parse_elevated_result(&out(false, false, None)).unwrap_err(), ELEVATED_FAILED);
         assert!(parse_elevated_result(&out(true, false, None))
             .unwrap_err()
-            .contains("отменён"));
+            .contains("не дали разрешения"));
         assert!(parse_elevated_result(&out(false, true, None)).is_err());
         assert!(parse_elevated_result(&out(false, false, Some(SUCCESS))).is_err());
         assert!(
@@ -500,9 +575,9 @@ mod tests {
         #[test]
         fn foreign_values_are_never_overwritten() {
             for (setup, pattern) in [
-                (vec![(FIXED, s("http://corp:3128"))], "не принадлежит"),
-                (vec![(PAC, s("http://corp/proxy.pac"))], "PAC-"),
-                (vec![(FIXED, RegValue::Other("REG_DWORD".into()))], "не принадлежит"),
+                (vec![(FIXED, s("http://corp:3128"))], "уже настроен на другой прокси"),
+                (vec![(PAC, s("http://corp/proxy.pac"))], "сценария настройки"),
+                (vec![(FIXED, RegValue::Other("REG_DWORD".into()))], "уже настроен на другой прокси"),
             ] {
                 let r = MemReg::default();
                 for (at, v) in &setup {
@@ -522,7 +597,7 @@ mod tests {
             let r = MemReg::default();
             apply(&r, "Enable").unwrap();
             put(&r, FIXED, s("http://new-owner:8080"));
-            assert!(apply(&r, "Enable").unwrap_err().contains("изменена вне"));
+            assert!(apply(&r, "Enable").unwrap_err().contains("поменяла другая программа"));
             let st = apply(&r, "Disable").unwrap();
             assert_eq!(get(&r, FIXED), s("http://new-owner:8080"), "Disable preserves an external policy edit");
             assert!(!st.managed, "External edit releases Helper ownership");
@@ -581,7 +656,7 @@ mod tests {
 
             let r = MemReg::default();
             *r.drop_write.borrow_mut() = id(OWNER);
-            assert!(apply(&r, "Enable").unwrap_err().contains("подтвердить резервную копию"));
+            assert!(apply(&r, "Enable").unwrap_err().contains("сохранить копию прежней настройки"));
             assert_eq!(get(&r, FIXED), RegValue::Absent, "Unverified backup prevents policy change");
 
             let r = MemReg::default();
@@ -594,7 +669,7 @@ mod tests {
 
             let r = MemReg::default();
             *r.drop_write.borrow_mut() = id(FIXED);
-            assert!(apply(&r, "Enable").unwrap_err().contains("подтвердить применение фиксированного прокси"));
+            assert!(apply(&r, "Enable").unwrap_err().contains("убедиться, что Claude Desktop подключился"));
 
             let r = MemReg::default();
             apply(&r, "Enable").unwrap();

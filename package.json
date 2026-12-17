@@ -1,7 +1,7 @@
 {
   "name": "clod-helper",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -10,6 +10,7 @@
     "tauri": "tauri",
     "bridge:build": "cargo build --release --manifest-path bridge/Cargo.toml && node -e \"require('fs').copyFileSync('bridge/target/release/clod-bridge.exe','src-tauri/resources/clod-bridge.exe')\"",
     "bridge:build:mac": "sh scripts/build-bridge-mac.sh",
+    "bridge:build:linux": "sh scripts/build-bridge-linux.sh",
     "mock": "vite --port 1420 --strictPort --open /mock.html",
     "test:ui": "playwright test",
     "prepare": "node scripts/install-hooks.mjs"

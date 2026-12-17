@@ -27,10 +27,13 @@ import {
   updateToastOpen,
 } from "../lib/api";
 import { formatUptime, useStatus } from "../lib/status";
+import { bridgeStoppedShort, stopBridgeNote, useCutOff } from "../lib/pauseImpact";
+import { Button } from "../components/Button";
 import type { NoticeItem, ShimTestResult } from "../lib/types";
 import { cn } from "../lib/cn";
 import { TrayCause, useTrayProblem } from "../components/TrayCause";
 import { TrayLaunch, useTrayApps } from "../components/TrayLaunch";
+import { useSwitchedOffIdle } from "../lib/restore";
 
 /*
   Трей-попап: компактная живая панель у иконки трея (левый клик) - паттерн
@@ -57,8 +60,18 @@ export function TrayPopup() {
 
   const loading = status === null;
   const running = status?.running ?? false;
+  // Программу отключили («Отключить Clod Helper»): не «Мост остановлен» с
+  // зелёной «Запустить» - она вернула бы только мост в обход мастера.
+  // Включают снова в окне программы (там мастер), как и подсказка значка.
+  const off = useSwitchedOffIdle(status);
   const problem = useTrayProblem();
   const trayApps = useTrayApps();
+  // Кто без моста без связи (Claude, Telegram) - для вопроса перед остановкой и подписи.
+  // Спрашиваем, когда мост стоит или человек тянется к «Остановить»: к вопросу ответ уже есть.
+  const [nearStop, setNearStop] = useState(false);
+  const [confirmStop, setConfirmStop] = useState(false);
+  const cutOff = useCutOff((!loading && !running) || nearStop || confirmStop);
+  const stoppedCut = !loading && !running && busy !== "stop" ? bridgeStoppedShort(cutOff) : null;
   // Мост запустили или остановили (тут же, в окне, сам) - старая ошибка
   // уже не про то, что сейчас.
   useEffect(() => {
@@ -165,12 +178,12 @@ export function TrayPopup() {
   // Орб трея читается с первого взгляда и не мигает: сбой всех прокси - красный,
   // частичный - ровный жёлтый, иначе общий (зелёный, остановлен, загрузка).
   // Заголовок берётся из той же проблемы, так что цвет и слова не расходятся.
-  const trayOrb: OrbState = running && problem ? (problem.level === "all" ? "down" : "warn") : orb;
+  const trayOrb: OrbState = off ? "paused" : running && problem ? (problem.level === "all" ? "down" : "warn") : orb;
   const allDown = running && problem?.level === "all";
 
   // Остановка моста - с вопросом прямо в трее: один случайный клик не должен
   // оставлять Claude без прокси. Отмена: Esc, уход из окна или 6 секунд.
-  const [confirmStop, setConfirmStop] = useState(false);
+  // (confirmStop объявлен выше: от него зависит, спрашивать ли, кто останется без связи.)
   const stopBtn = useRef<HTMLButtonElement | null>(null);
   const stopBox = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
@@ -236,9 +249,10 @@ export function TrayPopup() {
           <StatusOrb state={trayOrb} size={11} />
           <div className="min-w-0 flex-1">
             <div className="truncate text-[14px] font-semibold leading-tight text-vb-fg">
-              {loading ? "Проверяю…" : running ? (problem?.title ?? "Мост активен") : "Мост остановлен"}
+              {loading ? "Проверяю…" : running ? (problem?.title ?? "Мост активен") : off ? "Clod Helper отключён" : "Мост остановлен"}
             </div>
-            <div className="tnum truncate text-[11px] text-vb-silver-faint">
+            {/* Кто без моста без связи - целиком, переносом: обрезанное «Claude и Telegram без…» не читается. */}
+            <div className={cn("tnum text-[11px] text-vb-silver-faint", stoppedCut ? "leading-snug" : "truncate")}>
               {busy === "stop"
                 ? "Останавливаю…"
                 : running
@@ -250,7 +264,7 @@ export function TrayPopup() {
                         <span className={cn("whitespace-nowrap", problem.subName.length <= 15 ? "min-w-0 truncate" : "shrink-0")}>{problem.subTail}</span>
                       </span>
                     ) : problem?.subtitle ?? `работает ${formatUptime(health?.uptime_sec ?? status?.uptime_sec)}`)
-                  : loading ? "" : "приложения без прокси"}
+                  : loading ? "" : (stoppedCut ?? (off ? "Включить снова можно в окне программы" : "приложения без прокси"))}
             </div>
           </div>
           {running ? (
@@ -271,6 +285,10 @@ export function TrayPopup() {
                 ref={stopBtn}
                 type="button"
                 onClick={() => setConfirmStop((v) => !v)}
+                onPointerEnter={() => setNearStop(true)}
+                onPointerLeave={() => setNearStop(false)}
+                onFocus={() => setNearStop(true)}
+                onBlur={() => setNearStop(false)}
                 disabled={busy !== null}
                 aria-expanded={confirmStop}
                 className={cn(
@@ -284,7 +302,7 @@ export function TrayPopup() {
                 {busy === "stop" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Pause className="h-4 w-4" />}
               </button>
             </div>
-          ) : loading ? null : (
+          ) : loading || off ? null : (
             <button
               type="button"
               onClick={() => act("start", shimStart)}
@@ -308,33 +326,38 @@ export function TrayPopup() {
               transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
               className="overflow-hidden"
             >
-              <div ref={stopBox} role="group" aria-label="Остановить мост?" data-testid="tray-stop-confirm" className="mx-4 mb-3 rounded-lg border border-vb-border bg-vb-surface px-3 py-2.5">
-                <p className="text-[12px] leading-snug text-vb-silver">
-                  Остановить мост? Claude и другие приложения останутся без прокси.
-                </p>
-                <div className="mt-2 flex gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (acting.current) return;
-                      setConfirmStop(false);
-                      void act("stop", shimStop);
-                    }}
-                    className="rounded-lg border border-vb-loss/40 bg-vb-loss/10 px-3 py-1.5 text-[12px] font-medium text-vb-loss transition-colors hover:bg-vb-loss/[0.16] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-vb-loss/50 active:scale-[0.97]"
-                  >
-                    Остановить
-                  </button>
-                  <button
-                    type="button"
+              {/* Вид - как вопрос в строке в главном окне (ConfirmRow): вопрос,
+                  под ним что будет, «Отмена» и спокойная кнопка с красным
+                  текстом. В строку статуса он не помещается - трей узкий.
+                  Отступы плотнее обычных: в окне 332x460 вопрос встаёт на
+                  место прежней плашки, и панель не начинает прокручиваться. */}
+              <div ref={stopBox} role="group" aria-label="Остановить мост?" data-testid="tray-stop-confirm" className="mx-4 mb-2 rounded-lg bg-vb-surface-2/50 px-3 py-2">
+                <p className="text-[14px] font-semibold leading-snug text-vb-fg">Остановить мост?</p>{" "}
+                {/* Строка есть всегда: пока узнаём, кто без связи, вопрос не скачет. */}
+                <p className="mt-px text-[12px] leading-snug text-vb-silver-faint">{stopBridgeNote(cutOff) || " "}</p>
+                <div className="mt-2 flex justify-end gap-1.5">
+                  <Button
+                    variant="ghost"
+                    size="sm"
                     autoFocus
                     onClick={() => {
                       setConfirmStop(false);
                       stopBtn.current?.focus();
                     }}
-                    className="rounded-lg border border-vb-border bg-vb-surface-2 px-3 py-1.5 text-[12px] font-medium text-vb-fg transition-colors hover:border-vb-border-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-vb-emerald/50 active:scale-[0.97]"
                   >
                     Отмена
-                  </button>
+                  </Button>
+                  <Button
+                    variant="secondary-danger"
+                    size="sm"
+                    onClick={() => {
+                      if (acting.current) return;
+                      setConfirmStop(false);
+                      void act("stop", shimStop);
+                    }}
+                  >
+                    Остановить
+                  </Button>
                 </div>
               </div>
             </motion.div>
@@ -367,7 +390,8 @@ export function TrayPopup() {
           apps={trayApps.apps}
           icons={trayApps.icons}
           running={loading ? null : running}
-          hidden={allDown}
+          // Отключена - «Сначала запустите мост» было бы неправдой: включают через мастер.
+          hidden={allDown || off}
           onOpenMain={openApp}
         />
 

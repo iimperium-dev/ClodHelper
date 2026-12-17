@@ -192,8 +192,25 @@ pub const SERVICE_GROUPS: &[(&str, &[&str])] = &[
             "openrouter.ai",
             "perplexity.ai",
             "githubcopilot.com",
+            // Cursor (с 30.11.2026 - Grok Build): API, агент и вход - на
+            // *.cursor.sh, кабинет и загрузки - cursor.com. Новые адреса входа
+            // переезжают на x.ai (выше), grok.com и accounts.spacexsi.com.
+            // Магазин расширений и CDN (cursorapi.com, cursor-cdn.com) -
+            // напрямую, как обновления у остальных редакторов.
             "cursor.sh",
             "cursor.com",
+            "grok.com",
+            "accounts.spacexsi.com",
+            // Windsurf (с 02.06.2026 - Devin Desktop): сервер и модели -
+            // codeium.com, codeiumdata.com и windsurf.com, вход и агент - devin.ai.
+            // Из списка адресов в документации Devin Desktop (FAQ, раздел о сети).
+            // В отличие от Cursor, обновления (update.windsurf.com) и скачивания
+            // (windsurf-stable.codeiumdata.com) на тех же доменах и тоже идут
+            // через прокси: узкие адреса не помогут, .codeiumdata.com - и сервер.
+            "windsurf.com",
+            "codeium.com",
+            "codeiumdata.com",
+            "devin.ai",
         ],
     ),
     // Telegram ходит по IP дата-центров через SOCKS-вход моста: тот берёт
@@ -269,14 +286,40 @@ fn block_domains(s: &crate::settings::Settings) -> Vec<&'static str> {
 /// Вызывается при регистрации задачи и при изменениях в UI. Возвращает путь
 /// для аргумента --rules.
 pub fn write_rules_file() -> Result<PathBuf, String> {
-    write_rules_file_if_changed().map(|(p, _)| p)
+    write_rules().map(|w| w.path)
 }
 
-/// То же, но сообщает, изменился ли файл: при старте приложения правила
-/// новой версии (новые домены сервисов) применяются перезапуском моста.
-pub fn write_rules_file_if_changed() -> Result<(PathBuf, bool), String> {
+/// Итог записи rules-файла: прежний текст (None - файла не было) и новый.
+/// По ним bridge_rules решает, хватит ли мосту перечитать файл.
+pub struct RulesWrite {
+    pub path: PathBuf,
+    pub old: Option<String>,
+    pub new: String,
+}
+
+impl RulesWrite {
+    pub fn changed(&self) -> bool {
+        self.old.as_deref() != Some(self.new.as_str())
+    }
+}
+
+/// Одна запись rules-файла за раз. Пишут его из разных потоков (добавление
+/// программы из магазина - в своём потоке): без замка две записи читали бы
+/// один и тот же прежний текст, и решение «хватит ли мосту перечитать файл»
+/// строилось бы не от того текста.
+static RULES_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// То же, что write_rules_file, но с прежним и новым текстом. Тот же текст
+/// не переписывается.
+pub fn write_rules() -> Result<RulesWrite, String> {
+    let _one = RULES_WRITE.lock().unwrap_or_else(|p| p.into_inner());
     let s = crate::settings::load();
-    let json = rules_json(&s);
+    // Запасной путь к прокси зависит от живого VPN (Happ, рабочий VPN). Выключен -
+    // VPN не смотрим вовсе.
+    let ctx = crate::vpn_fallback::rules_ctx(&s);
+    let json = rules_json_with(&s, ctx.as_ref());
+    // Контекст запоминаем, только когда файл правда такой (записан или уже был).
+    let remember = |ctx| crate::vpn_fallback::remember_ctx(ctx);
     let path = shim::install_dir()
         .map(|d| d.join(RULES_FILE))
         .ok_or_else(|| "Не нашёл папку ClaudeDesktopProxy".to_string())?;
@@ -285,38 +328,85 @@ pub fn write_rules_file_if_changed() -> Result<(PathBuf, bool), String> {
             .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
     }
     let text = serde_json::to_string_pretty(&json).map_err(|e| format!("serialize rules: {e}"))?;
-    if std::fs::read_to_string(&path).is_ok_and(|old| old == text) {
-        return Ok((path, false));
+    let old = std::fs::read_to_string(&path).ok();
+    if old.as_deref() == Some(text.as_str()) {
+        remember(ctx);
+        return Ok(RulesWrite { path, old, new: text });
     }
-    // Атомарно (tmp + rename): мост читает этот файл при старте, а супервизор
-    // может перезапустить его в любой момент - полузаписанный JSON для моста
-    // 1.2.0 означает отказ запуска (fail-fast), для старых - потерю правил.
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).map_err(|e| format!("replace {}: {e}", path.display()))?;
-    Ok((path, true))
+    replace_file(&path, &text)?;
+    remember(ctx);
+    Ok(RulesWrite { path, old, new: text })
 }
 
-/// Содержимое rules-файла моста по настройкам.
+/// Атомарно (свой временный файл + rename): мост перечитывает файл на ходу, а
+/// супервизор может перезапустить его в любой момент - полузаписанный JSON
+/// при старте означает отказ запуска (fail-fast), для старых - потерю правил.
+/// Имя временного файла своё у каждой записи; замену повторяем несколько раз:
+/// мост читает файл раз в секунду, антивирус тоже может его держать.
+fn replace_file(path: &std::path::Path, text: &str) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}-{n}.tmp", std::process::id()));
+    std::fs::write(&tmp, text).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    let mut tries = 0;
+    loop {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(_) if tries < 4 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("replace {}: {e}", path.display()));
+            }
+        }
+    }
+}
+
+/// Содержимое rules-файла моста по настройкам (без живого VPN: запасной путь
+/// к прокси - только если он включён, как при VPN без особенностей).
+#[cfg(test)]
 fn rules_json(s: &crate::settings::Settings) -> serde_json::Value {
+    let ctx = crate::vpn_fallback::RulesCtx::default();
+    rules_json_with(s, Some(&ctx))
+}
+
+/// Содержимое rules-файла моста по настройкам и живому VPN (`ctx`, None -
+/// запасной путь выключен). Выключен - полей запасного пути нет, текст
+/// правил тот же, что у 1.0.
+fn rules_json_with(s: &crate::settings::Settings, ctx: Option<&crate::vpn_fallback::RulesCtx>) -> serde_json::Value {
     let mode = crate::settings::route_mode(s);
     // Назначения: группа → индекс прокси; разворачиваем в домен → индекс.
     let assignments = crate::site_rule::assignment_domains(s);
 
     // Все домены сервисов - через прокси и в умном режиме: у моста свой
     // встроенный список AI-доменов, а сюда попадают и новые (телеметрия).
-    let proxy_domains = crate::site_rule::ai_domains();
+    // Плюс домены программ из магазина в списке (WhatsApp): их окно
+    // ходит в общий вход моста.
+    let mut proxy_domains = crate::site_rule::ai_domains();
+    proxy_domains.extend(crate::site_rule::store_domains(s));
     let fallbacks = crate::settings::bridge_fallbacks(s);
     // Мост ≥1.13 перечитывает block_domains на лету; старый поле игнорирует.
     // Мост ≥1.14 ещё и ведёт их в себя через PAC «Сайтов».
     let block = block_domains(s);
-    serde_json::json!({
+    // Для какого списка прокси составлены индексы: мост ≥1.19 на ходу не
+    // применит правила для другого списка (его применит перезапуск).
+    let pool = crate::bridge_rules::pool_digest(&crate::settings::bridge_upstreams(s));
+    let mut rules = serde_json::json!({
         "mode": mode,
         "proxy_domains": proxy_domains,
         "assignments": assignments,
         "fallbacks": fallbacks,
         "block_domains": block,
-    })
+        "pool": pool,
+    });
+    // Мост ≥1.20: запасной путь к прокси через VPN, на лету (старый поля игнорирует).
+    for (k, v) in crate::vpn_fallback::rules_fields(s, ctx) {
+        rules[k] = v;
+    }
+    rules
 }
 
 /// Зарегистрирована ли задача (быстрая проверка для ветвления start/stop).
@@ -773,7 +863,7 @@ pub fn register(proxy_url: &str) -> Result<(), String> {
 #[path = "tasks_xml.rs"]
 mod xml;
 #[cfg(target_os = "windows")]
-pub(crate) use xml::register_task;
+pub(crate) use xml::{register_denied, register_task};
 
 /// Запустить задачу (мост поднимется скрыто). schtasks - десятки
 /// миллисекунд; при отказе - COM Планировщика ради понятного текста ошибки.
@@ -827,7 +917,7 @@ pub fn migrate_from_startup_vbs() {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 pub use launchd::{exit_hint, is_registered, migrate_from_startup_vbs, register, start, status, stop_ignore_errors, unregister};
 
 /// Прокси не осталось: мост без них не запускается, и автозапуск крутил бы
@@ -841,7 +931,7 @@ pub fn unregister() {
 }
 
 /// Автозапуск моста на macOS: LaunchAgent с KeepAlive.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 mod launchd {
     use std::path::PathBuf;
 
@@ -997,10 +1087,173 @@ mod launchd {
     pub fn migrate_from_startup_vbs() {}
 }
 
+#[cfg(target_os = "linux")]
+pub use systemd::{exit_hint, is_registered, migrate_from_startup_vbs, register, start, status, stop_ignore_errors, unregister};
+
+/// Автозапуск моста на Linux: служба `systemd --user` с Restart=always.
+/// Включена в default.target - поднимается при входе пользователя в систему,
+/// упавший мост systemd перезапускает сам через 5 секунд.
+#[cfg(target_os = "linux")]
+mod systemd {
+    use std::path::PathBuf;
+
+    use super::{
+        bridge_supports_pin_listen, bridge_supports_rules, bridge_supports_upstream_file, pin_count, sites_args,
+        upstream_pool, write_rules_file, write_upstream_file, BridgeTaskStatus, PIN_PORT_BASE,
+    };
+    use crate::linux;
+    use crate::shim::{self, LISTEN_PORT};
+
+    pub const UNIT: &str = "clod-bridge.service";
+
+    fn unit_path() -> Option<PathBuf> {
+        linux::user_units_dir().map(|d| d.join(UNIT))
+    }
+
+    /// Есть файл службы (без systemctl: состояние тут не нужно).
+    pub fn is_registered() -> bool {
+        unit_path().is_some_and(|p| p.exists())
+    }
+
+    /// Состояние для интерфейса - в словах Планировщика: Running - мост
+    /// работает, Ready - служба есть, процесса нет.
+    pub fn status() -> BridgeTaskStatus {
+        let registered = is_registered();
+        BridgeTaskStatus {
+            registered,
+            state: registered.then(|| match linux::unit_state(UNIT).as_deref() {
+                Some("active") | Some("reloading") => "Running".into(),
+                Some(_) => "Ready".into(),
+                None => "NotLoaded".into(),
+            }),
+        }
+    }
+
+    /// Записать службу с актуальным пулом и правилами. Работающую службу
+    /// останавливаем: вызывающие сразу делают shim::start/restart (как с
+    /// задачей на Windows), и мост поднимается уже с новыми аргументами.
+    pub fn register(proxy_url: &str) -> Result<(), String> {
+        // Файл моста пропал - вернуть до регистрации: службе нужен файл.
+        crate::bridge_file::ensure(false)?;
+        let exe = shim::bridge_exe_path().ok_or_else(|| "Не нашёл папку ClaudeDesktopProxy".to_string())?;
+        if !exe.exists() {
+            return Err(format!("Не найден {}. Запустите установщик заново.", exe.display()));
+        }
+        if !bridge_supports_rules(&exe) {
+            return Err(format!("Мост {} не запускается. Переустановите Clod Helper.", exe.display()));
+        }
+        let rules_path = write_rules_file()?;
+        let mut args: Vec<String> =
+            vec![exe.to_string_lossy().to_string(), "--listen".into(), format!("127.0.0.1:{LISTEN_PORT}")];
+        let pool = upstream_pool(proxy_url);
+        let pins = pin_count(&pool);
+        let modern = bridge_supports_upstream_file(&exe);
+        if modern {
+            // Пул - файлом 0600: командную строку процесса видит любой
+            // пользователь компьютера, а в адресе прокси лежит пароль.
+            let file = write_upstream_file(&pool)?;
+            args.push("--upstream-file".into());
+            args.push(file.to_string_lossy().to_string());
+        } else {
+            for u in pool {
+                args.push("--upstream".into());
+                args.push(u);
+            }
+        }
+        args.push("--rules".into());
+        args.push(rules_path.to_string_lossy().to_string());
+        args.push("--quiet".into());
+        if bridge_supports_pin_listen(&exe) {
+            for i in 0..pins {
+                args.push("--pin-listen".into());
+                args.push(format!("127.0.0.1:{}={i}", PIN_PORT_BASE + i as u16));
+            }
+        }
+        if let Some((file, listen)) = sites_args(&exe)? {
+            args.push("--sites".into());
+            args.push(file.to_string_lossy().to_string());
+            args.push("--sites-listen".into());
+            args.push(listen);
+        }
+        // Ошибки моста - в свой файл (мост сам ротирует его по 1 МБ), а не
+        // в общий журнал systemd: так их видит диагностика программы.
+        if let (true, Some(log)) = (modern, shim::install_dir().map(|d| d.join("bridge.log"))) {
+            args.push("--log".into());
+            args.push(log.to_string_lossy().to_string());
+        }
+
+        let path = unit_path().ok_or_else(|| "Не нашёл домашнюю папку".to_string())?;
+        let text = linux::service_text(&linux::Service {
+            description: "Clod Helper: локальный мост прокси",
+            exec: &args,
+            restart: true,
+        });
+        // 0600: в старом формате (без файла пула) адреса прокси с паролем
+        // лежат прямо в аргументах.
+        linux::write_private(&path, &text, 0o600)?;
+        let (ok, out) = linux::systemctl_user(&["daemon-reload"]);
+        if !ok {
+            return Err(no_systemd(&out));
+        }
+        let (ok, out) = linux::systemctl_user(&["enable", UNIT]);
+        if !ok {
+            return Err(format!("systemctl --user enable: {}", out.trim()));
+        }
+        let _ = linux::systemctl_user(&["stop", UNIT]);
+        Ok(())
+    }
+
+    /// Понятная причина, если systemd --user недоступен.
+    fn no_systemd(out: &str) -> String {
+        format!(
+            "Не удалось настроить автозапуск моста: службы пользователя (systemd --user) недоступны ({})",
+            out.trim().lines().next().unwrap_or("нет ответа")
+        )
+    }
+
+    pub fn start() -> Result<(), String> {
+        if !is_registered() {
+            return Err("Автозапуск моста не настроен".into());
+        }
+        // Служба могла упасть много раз подряд - сбросить счётчик, иначе
+        // systemd откажется её запускать.
+        let _ = linux::systemctl_user(&["reset-failed", UNIT]);
+        let (ok, out) = linux::systemctl_user(&["start", UNIT]);
+        if ok {
+            Ok(())
+        } else {
+            Err(format!("systemctl --user start: {}", out.trim()))
+        }
+    }
+
+    /// Почему мост не поднялся: код выхода из `systemctl show`.
+    pub fn exit_hint() -> Option<String> {
+        linux::unit_exit_status(UNIT)
+    }
+
+    /// Остановить службу - иначе Restart=always поднял бы убитый мост через 5 секунд.
+    pub fn stop_ignore_errors() {
+        let _ = linux::systemctl_user(&["stop", UNIT]);
+    }
+
+    /// Прокси не осталось: выключить службу, убрать её файл и затереть файл пула.
+    pub fn unregister() {
+        let _ = linux::systemctl_user(&["disable", "--now", UNIT]);
+        if let Some(p) = unit_path() {
+            let _ = std::fs::remove_file(p);
+        }
+        let _ = linux::systemctl_user(&["daemon-reload"]);
+        let _ = write_upstream_file(&[]);
+    }
+
+    /// На Linux легаси-автозапуска (.vbs) не было - мигрировать нечего.
+    pub fn migrate_from_startup_vbs() {}
+}
+
 /// Подсказка из вывода `launchctl print`: «last exit code = 78: …» - с чем
 /// вышел процесс моста (без неё отчёт «процесс моста не появился» ничего не
 /// говорит о причине). 0 и «(never exited)» - не причина.
-#[cfg_attr(target_os = "windows", allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn launchd_exit_hint(print: &str) -> Option<String> {
     let line = print.lines().map(str::trim).find(|l| l.starts_with("last exit code"))?;
     let value = line.split_once('=')?.1.trim();
@@ -1375,11 +1628,59 @@ mod block_tests {
             assert!(!block_domains(&s).contains(&d), "{d}");
         }
     }
+
+    #[test]
+    fn ai_editors_go_with_other_ai() {
+        let (_, other) = SERVICE_GROUPS.iter().find(|(g, _)| *g == "other_ai").unwrap();
+        for d in ["cursor.sh", "cursor.com", "windsurf.com", "codeium.com", "codeiumdata.com", "devin.ai"] {
+            assert!(other.contains(&d), "{d}");
+        }
+        // Каждый адрес - ровно в одной группе: иначе назначение прокси двоится.
+        let all: Vec<&str> = SERVICE_GROUPS.iter().flat_map(|(_, d)| d.iter().copied()).collect();
+        for d in other.iter() {
+            assert_eq!(all.iter().filter(|x| *x == d).count(), 1, "{d}");
+        }
+    }
 }
 
 #[cfg(test)]
 mod route_mode_tests {
     use super::*;
+
+    /// Запасной путь к прокси выключен (по умолчанию) - полей в правилах нет
+    /// вовсе: текст тот же, что у 1.0. Включён - поле есть; список Happ - только
+    /// пока весь трафик забирает Happ; одобренный туннель - только не рабочий
+    /// VPN; под рабочим VPN - пауза (полей нет).
+    #[test]
+    fn vpn_fallback_fields_only_when_on() {
+        use crate::vpn_fallback::{ApprovedTunnel, RulesCtx};
+        let mut s = crate::settings::Settings::default();
+        let plain = rules_json_with(&s, None);
+        assert!(plain.get("vpn_fallback").is_none() && plain.get("vpn_direct_hosts").is_none());
+        assert_eq!(rules_json(&s), plain, "выключен - как без VPN");
+        let plain_text = serde_json::to_string(&plain).unwrap();
+        s.vpn_fallback = Some(false);
+        s.happ_direct_hosts = vec!["5.6.7.8".into()];
+        s.vpn_reset = 4;
+        let tunnel = Some(ApprovedTunnel { name: "utun4".into(), index: 20, gen: 7 });
+        let happ = RulesCtx { happ: true, work: false, tunnel: tunnel.clone() };
+        assert_eq!(rules_json_with(&s, Some(&happ)), plain, "выключен - ни списка Happ, ни туннеля, ни vpn_reset");
+        assert_eq!(serde_json::to_string(&rules_json_with(&s, Some(&happ))).unwrap(), plain_text, "байт в байт");
+        s.vpn_fallback = Some(true);
+        let on = rules_json_with(&s, Some(&happ));
+        if crate::vpn_fallback::supported() {
+            assert_eq!(on["vpn_fallback"], true);
+            assert_eq!(on["vpn_direct_hosts"], serde_json::json!(["5.6.7.8"]));
+            assert_eq!(on["vpn_tunnel"], serde_json::json!({ "name": "utun4", "index": 20, "gen": 7 }));
+            assert_eq!(on["vpn_reset"], 4);
+            let bare = rules_json_with(&s, Some(&RulesCtx::default()));
+            assert!(bare.get("vpn_direct_hosts").is_none() && bare.get("vpn_tunnel").is_none());
+            // Рабочий VPN (даже с тем же именем туннеля): пауза, полей нет.
+            assert_eq!(rules_json_with(&s, Some(&RulesCtx { happ: true, work: true, tunnel: None })), plain);
+        } else {
+            assert_eq!(on, plain, "на системе без поддержки полей нет");
+        }
+    }
 
     #[test]
     fn empty_mode_means_only_services() {
@@ -1393,6 +1694,44 @@ mod route_mode_tests {
         assert_eq!(rules_json(&s)["mode"], "all");
         s.route_mode = Some("что-то странное".into());
         assert_eq!(rules_json(&s)["mode"], "smart");
+    }
+
+    /// Правила помечены списком прокси моста (пул, затем резервы): мост на
+    /// ходу не применит их к другому списку. Пароль на отметку не влияет.
+    #[test]
+    fn rules_carry_proxy_list_digest() {
+        let mut s = crate::settings::Settings::default();
+        s.proxies = vec!["http://user:secret@10.0.0.1:8000".into(), "socks5://10.0.0.2:1080".into()];
+        assert_eq!(rules_json(&s)["pool"], "6a2799f19196b2c4");
+        s.proxies[0] = "http://user:changed@10.0.0.1:8000".into();
+        assert_eq!(rules_json(&s)["pool"], "6a2799f19196b2c4");
+        s.proxies.swap(0, 1);
+        assert_ne!(rules_json(&s)["pool"], "6a2799f19196b2c4");
+    }
+
+    /// Записи из разных потоков не делят временный файл: каждая заменяет
+    /// файл целиком, без ошибок и без остатков рядом.
+    #[test]
+    fn parallel_rules_writes_do_not_share_temp_file() {
+        let dir = std::env::temp_dir().join(format!("clod-rules-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bridge-rules.json");
+        let texts: Vec<String> = (0..8).map(|i| format!("{{\"mode\":\"smart\",\"n\":{i}}}")).collect();
+        std::thread::scope(|s| {
+            for t in &texts {
+                let path = &path;
+                s.spawn(move || {
+                    for _ in 0..20 {
+                        replace_file(path, t).unwrap();
+                    }
+                });
+            }
+        });
+        assert!(texts.contains(&std::fs::read_to_string(&path).unwrap()));
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("bridge-rules.json")], "временные файлы убраны");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

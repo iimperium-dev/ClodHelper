@@ -102,11 +102,12 @@ pub fn main_js_is_patched(text: &str) -> bool {
 /// бандл .app). None - программа не найдена.
 fn app_root() -> Option<PathBuf> {
     let exe = crate::apps::find_antigravity_exe()?;
-    #[cfg(target_os = "windows")]
+    // Linux: как на Windows - папка с файлом программы (/usr/share/antigravity).
+    #[cfg(not(target_os = "macos"))]
     {
         exe.parent().map(|p| p.to_path_buf())
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
         // find_app возвращает путь к .app
         Some(exe)
@@ -119,7 +120,9 @@ pub fn language_server_path() -> Option<PathBuf> {
     let root = app_root()?;
     #[cfg(target_os = "windows")]
     let ls = root.join("resources").join("bin").join("language_server.exe");
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    let ls = root.join("resources").join("bin").join("language_server");
+    #[cfg(target_os = "macos")]
     let ls = root.join("Contents").join("Resources").join("bin").join("language_server");
     ls.is_file().then_some(ls)
 }
@@ -156,9 +159,9 @@ fn binary_targets() -> Vec<PathBuf> {
 /// main.js среды IDE внутри установки (если это сборка IDE).
 fn main_js_target() -> Option<PathBuf> {
     let root = app_root()?;
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "macos"))]
     let p = root.join("resources").join("app").join("out").join("main.js");
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     let p = root
         .join("Contents")
         .join("Resources")
@@ -314,7 +317,7 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
 
 /// macOS: переподписать бинарник и его бандл ad-hoc, снять карантин. На Windows
 /// подпись не трогаем (её там нет у этих файлов).
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn resign_macos(path: &Path) {
     let _ = std::process::Command::new("codesign").args(["-f", "-s", "-"]).arg(path).status();
     // Бандл .app, если файл внутри него.
@@ -340,7 +343,7 @@ fn apply_binary(path: &Path) -> Result<bool, String> {
         return Ok(false);
     }
     atomic_write(path, &data)?;
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     resign_macos(path);
     // После переподписи: она тоже меняет файл.
     remember_binary(path, TargetState::Patched);
@@ -355,7 +358,7 @@ fn restore_binary(path: &Path) -> Result<bool, String> {
     let mut data = std::fs::read(path).map_err(|e| format!("чтение {}: {e}", path.display()))?;
     restore_binary_bytes(&mut data);
     atomic_write(path, &data)?;
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     resign_macos(path);
     remember_binary(path, TargetState::Unpatched);
     Ok(true)
@@ -375,7 +378,7 @@ fn apply_main_js(path: &Path) -> Result<bool, String> {
             std::fs::write(&bak, text.as_bytes()).map_err(|e| format!("копия {}: {e}", bak.display()))?;
             atomic_write(path, new.as_bytes())?;
             clear_ide_caches();
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(target_os = "macos")]
             resign_macos(path);
             Ok(true)
         }
@@ -392,7 +395,7 @@ fn restore_main_js(path: &Path) -> Result<bool, String> {
     atomic_write(path, &orig)?;
     let _ = std::fs::remove_file(&bak);
     clear_ide_caches();
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     resign_macos(path);
     Ok(true)
 }
@@ -405,9 +408,13 @@ fn clear_ide_caches() {
     if let Ok(appdata) = std::env::var("APPDATA") {
         bases.push(PathBuf::from(appdata).join("Antigravity IDE"));
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     if let Some(home) = dirs::home_dir() {
         bases.push(home.join("Library").join("Application Support").join("Antigravity IDE"));
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(config) = dirs::config_dir() {
+        bases.push(config.join("Antigravity IDE"));
     }
     for base in bases {
         let _ = std::fs::remove_dir_all(base.join("CachedData"));

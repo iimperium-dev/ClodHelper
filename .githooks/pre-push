@@ -11,6 +11,13 @@ while read -r local_ref local_sha remote_ref remote_sha; do
   else
     range="$remote_sha..$local_sha"
   fi
+  # История переписана 17.12.2026 (убрана старая реферальная ссылка).
+  # Ветка от старой истории вернула бы её на GitHub - такую не пускаем.
+  if git merge-base --is-ancestor 71a13145a55de7f0eb301452c21c4a2e4c450f16 "$local_sha" 2>/dev/null; then
+    echo "pre-push: $local_ref построена на старой истории (до 17.12.2026). Перенеси её на новый main (git rebase --onto origin/main)." >&2
+    bad=1
+    continue
+  fi
   for c in $(git rev-list $range); do
     if git log -1 --format=%B "$c" | grep -qiE "$pattern"; then
       echo "pre-push: в коммите $(git log -1 --format='%h %s' "$c") есть подпись Claude — убери её перед отправкой." >&2

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
-import { ChevronRight, Loader2, MessageSquareWarning, Stethoscope } from "lucide-react";
+import { ChevronRight, Loader2, MessageSquareWarning, ShieldAlert, Stethoscope } from "lucide-react";
 import { getVersion } from "@tauri-apps/api/app";
 import { Toggle } from "../components/Toggle";
 import { PrivacyCard } from "../components/PrivacyCard";
@@ -9,11 +9,16 @@ import { openCheckSteps } from "../components/CheckSteps";
 import { Button } from "../components/Button";
 import { UpdateBanner } from "../components/UpdateBanner";
 import { SettingsTransfer } from "../components/SettingsTransfer";
+import { RestoreCard } from "../components/RestoreCard";
+import { RouteSettings } from "../components/vpnRoute/RouteSettings";
+import { useSwitchedOff } from "../lib/restore";
 import { useStatus } from "../lib/status";
-import { autostartGet, autostartSet, bridgeTaskRegister } from "../lib/api";
+import { autostartGet, autostartSet, bridgeTaskRegister, openLoginItems, openWindowsSecurity } from "../lib/api";
 import { fadeInUp, staggerContainer } from "../lib/motion";
-import { isMac } from "../lib/platform";
+import { isMac, isLinux, isWindows, osName } from "../lib/platform";
+import { AV_HINT } from "../lib/winSecurity";
 import { cn } from "../lib/cn";
+import { isWinterSeason, setWinterMode, useWinterMode, type WinterMode } from "../lib/season";
 
 /** Подпись группы - как на странице «Прокси». */
 const GROUP = "mb-1.5 px-1 text-[11px] font-medium text-vb-silver-faint";
@@ -27,6 +32,10 @@ const HELP_ROW =
 */
 export function Settings() {
   const { health, task, refresh } = useStatus();
+  // Программа отключена («Вернуть как было»): «нет» у «Мост запускается сам» -
+  // так и задумано, без предупреждения и «Исправить». Пока не знаем - тоже.
+  const switchedOff = useSwitchedOff();
+  const taskWarn = task !== null && !task.registered && switchedOff?.off === false;
 
   const [autostart, setAutostart] = useState<boolean | null>(null);
   /** macOS: объект входа добавлен, но ждёт разрешения в Системных настройках. */
@@ -58,8 +67,10 @@ export function Settings() {
     } catch {
       setAutostartError(
         isMac
-          ? "Не получилось изменить автозапуск. Можно вручную: откройте Системные настройки, затем «Основные», затем «Объекты входа»."
-          : "Не получилось изменить автозапуск: нет прав в Windows. Можно вручную: откройте Пуск, затем «Автозагрузка».",
+          ? "Не получилось изменить автозапуск. Можно вручную: в Системных настройках откройте «Объекты входа»."
+          : isLinux
+            ? "Не получилось изменить автозапуск. Можно вручную: в программе «Автозапуск» или в папке ~/.config/autostart."
+            : "Не получилось изменить автозапуск: нет прав в Windows. Можно вручную: откройте Пуск, затем «Автозагрузка».",
       );
     } finally {
       setAutostartBusy(false);
@@ -106,7 +117,7 @@ export function Settings() {
               <div className="min-w-0">
                 <div className="text-[13px] text-vb-fg">Открывать при входе</div>
                 <div className="text-[12px] text-vb-silver-faint">
-                  Значок в {isMac ? "строке меню" : "трее"}. Мост работает и без этого
+                  Значок в {isMac ? "строке меню" : isLinux ? "верхней панели" : "трее"}. Мост работает и без этого
                 </div>
               </div>
               {autostart === null ? (
@@ -127,18 +138,28 @@ export function Settings() {
                 Разрешите в Системных настройках, раздел «Объекты входа»
               </p>
             )}
+            {isMac && (autostartError || needsApproval) && (
+              <Button size="sm" variant="secondary" className="mt-2" onClick={() => void openLoginItems().catch(() => {})}>
+                Открыть «Объекты входа»
+              </Button>
+            )}
           </div>
           <div className="px-4 py-3">
             <div className="flex items-center justify-between gap-3">
               <div className="min-w-0">
                 <div className="text-[13px] text-vb-fg">Мост запускается сам</div>
-                <div className="text-[12px] text-vb-silver-faint">Вместе с {isMac ? "macOS" : "Windows"}, даже без значка</div>
+                <div className="text-[12px] text-vb-silver-faint">Вместе с {osName}, даже без значка</div>
               </div>
               <span className="flex items-center gap-2">
-                <span className={cn("text-[12px]", task?.registered ? "text-vb-emerald" : "text-vb-warn")}>
+                <span
+                  className={cn(
+                    "text-[12px]",
+                    task?.registered ? "text-vb-emerald" : taskWarn ? "text-vb-warn" : "text-vb-silver-faint",
+                  )}
+                >
                   {task === null ? "-" : task.registered ? "да" : "нет"}
                 </span>
-                {task !== null && !task.registered && (
+                {taskWarn && (
                   <Button variant="secondary" size="sm" onClick={handleTaskRegister} disabled={taskBusy}>
                     {taskBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                     Исправить
@@ -151,7 +172,24 @@ export function Settings() {
                 {taskError}
               </p>
             )}
+            {/* Планировщику мешает антивирус: сразу в «Безопасность Windows», как в мастере. */}
+            {isWindows && taskError && AV_HINT.test(taskError) && (
+              <Button size="sm" variant="secondary" className="mt-2" onClick={() => void openWindowsSecurity().catch(() => {})}>
+                <ShieldAlert className="h-3.5 w-3.5" aria-hidden />
+                Безопасность Windows
+              </Button>
+            )}
           </div>
+        </div>
+      </motion.section>
+
+      {/* ── Оформление: зимняя тема ── */}
+      <motion.section variants={fadeInUp} className="mt-6" aria-labelledby="settings-look">
+        <h2 id="settings-look" className={GROUP}>
+          Оформление
+        </h2>
+        <div className="surface-card px-4 py-3">
+          <WinterSetting />
         </div>
       </motion.section>
 
@@ -195,11 +233,76 @@ export function Settings() {
         </div>
       </motion.section>
 
+      {/* ── Запасной путь к прокси: через VPN, если напрямую прокси не отвечает ── */}
+      <motion.div variants={fadeInUp}>
+        <RouteSettings />
+      </motion.div>
+
       {/* ── Перенос на другой компьютер: редкое действие, внизу ── */}
       <motion.div variants={fadeInUp}>
         <SettingsTransfer />
       </motion.div>
+
+      {/* ── Отключить и вернуть как было: самое редкое, в самом низу ── */}
+      <motion.div variants={fadeInUp}>
+        <RestoreCard onDone={() => void load()} />
+      </motion.div>
       <ReportDialog open={reportOpen} onClose={() => setReportOpen(false)} returnFocusTo={reportBtn} />
     </motion.div>
+  );
+}
+
+const WINTER_OPTS: { id: WinterMode; label: string }[] = [
+  { id: "auto", label: "Авто" },
+  { id: "on", label: "Вкл" },
+  { id: "off", label: "Выкл" },
+];
+
+/** Зимнее оформление: авто по датам, всегда или никогда. */
+function WinterSetting() {
+  const mode = useWinterMode();
+  const sub =
+    mode === "auto"
+      ? isWinterSeason()
+        ? "Тихий снег и ледяные блики. Сейчас включено, выключится само 21 января"
+        : "Тихий снег и ледяные блики с 10 декабря по 20 января"
+      : mode === "on"
+        ? "Тихий снег и ледяные блики в любое время года"
+        : "Обычное оформление круглый год";
+  return (
+    <div className="flex items-center justify-between gap-4">
+      <div className="min-w-0">
+        <div className="text-[13px] text-vb-fg">Зимнее оформление</div>
+        <div className="text-[12px] text-vb-silver-faint">{sub}</div>
+      </div>
+      <div
+        className="flex shrink-0 rounded-lg border border-vb-border bg-vb-surface p-0.5"
+        role="radiogroup"
+        aria-label="Зимнее оформление"
+      >
+        {WINTER_OPTS.map(({ id, label }) => (
+          <button
+            key={id}
+            type="button"
+            role="radio"
+            aria-checked={mode === id}
+            onClick={() => setWinterMode(id)}
+            className={cn(
+              "relative h-7 rounded-md px-2.5 text-[12px] transition-colors",
+              mode === id ? "text-vb-fg" : "text-vb-silver-faint hover:text-vb-silver",
+            )}
+          >
+            {mode === id && (
+              <motion.span
+                layoutId="winter-switch"
+                className="absolute inset-0 rounded-md bg-vb-surface-2"
+                transition={{ type: "spring", bounce: 0, duration: 0.3 }}
+              />
+            )}
+            <span className="relative">{label}</span>
+          </button>
+        ))}
+      </div>
+    </div>
   );
 }

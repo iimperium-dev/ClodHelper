@@ -2,8 +2,8 @@ import { expect, test, type Page } from "@playwright/test";
 
 /*
   Мастер первого запуска и предложение автообновления на стенде mock.html.
-  ?fresh - моста нет, открывается мастер; ?wizfail - проверка соединения
-  падает; ?whatsnew - окно «Что нового»; ?autooffer - установка до функции
+  ?fresh - моста нет, открывается мастер; ?wizfail=bridge - установка падает
+  на мосте; ?whatsnew - окно «Что нового»; ?autooffer - установка до функции
   автообновления (ещё не спрашивали). window.__autoUpdate() - что записано.
 */
 
@@ -22,7 +22,7 @@ async function openWizard(page: Page, query = "") {
 const privacy = (page: Page) => page.evaluate(() => (window as unknown as { __privacy: () => Record<string, boolean> }).__privacy());
 const autoUpdate = (page: Page) => page.evaluate(() => (window as unknown as { __autoUpdate: () => boolean | null }).__autoUpdate());
 
-test("мастер: прокси → настройка → готово, три переключателя включены по умолчанию", async ({ page }) => {
+test("мастер: прокси, выбор, готово - три переключателя в строке «Автообновление и отчёты», включены по умолчанию", async ({ page }) => {
   const errors = collectErrors(page);
   await openWizard(page);
   await expect(page.getByText("Шаг 1 из 3")).toBeVisible();
@@ -32,23 +32,33 @@ test("мастер: прокси → настройка → готово, три
   const input = page.getByLabel("Строка прокси");
   await expect(input).toBeFocused();
   await input.fill("185.68.187.138:8000:user:pass");
-  await expect(page.getByText("Finland")).toBeVisible();
+  await expect(page.getByText("Финляндия")).toBeVisible();
   await expect(next).toBeEnabled();
   // Enter в поле - то же, что «Дальше».
   await input.press("Enter");
 
-  await expect(page.getByRole("heading", { name: "Настраиваю всё сам" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Что пустить через прокси" })).toBeVisible();
   await expect(page.getByText("Шаг 2 из 3")).toBeVisible();
-  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 10_000 });
+  await page.getByRole("button", { name: "Пропустить" }).click();
+  await expect(page.getByRole("heading", { name: "Clod Helper готов" })).toBeVisible({ timeout: 10_000 });
   await expect(page.getByText("Шаг 3 из 3")).toBeVisible();
-  await expect(page.getByText("185.68.187.138")).toBeVisible();
+  // Адрес выхода не показываем.
+  await expect(page.getByText("185.68.187.138")).toHaveCount(0);
 
   // Главная кнопка в фокусе - Enter открывает программу.
   const open = page.getByRole("button", { name: "Открыть Clod Helper" });
   await expect(open).toBeFocused();
 
-  // Автообновление: включено и уже записано при старте установки.
+  // Переключатели спрятаны в одну строку со сводкой: всё включено.
+  const peek = page.getByRole("button", { name: "Автообновление и отчёты" });
+  await expect(peek).toHaveAttribute("aria-expanded", "false");
+  await expect(peek).toHaveAccessibleDescription("обновляется сама, отчёты отправляются");
+  await expect(page.getByRole("switch")).toHaveCount(0);
+  await peek.click();
+  // Открыли - фокус на первом переключателе.
   const sw = page.getByRole("switch", { name: "Обновлять автоматически" });
+  await expect(sw).toBeFocused();
+  // Автообновление: включено и уже записано при старте установки.
   await expect(sw).toHaveAttribute("aria-checked", "true");
   expect(await autoUpdate(page)).toBe(true);
   await sw.click();
@@ -62,6 +72,11 @@ test("мастер: прокси → настройка → готово, три
   await stats.click();
   await expect(stats).toHaveAttribute("aria-checked", "false");
   expect(await privacy(page)).toEqual({ auto_update: false, crash_reports: true, usage_stats: false });
+  // Esc закрывает лист, фокус - обратно на строку, сводка обновилась.
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("switch")).toHaveCount(0);
+  await expect(peek).toBeFocused();
+  await expect(peek).toHaveAccessibleDescription("обновление вручную, отчёты отправляются");
 
   await open.click();
   await expect(page.getByRole("heading", { name: "Вставьте прокси" })).toHaveCount(0);
@@ -70,13 +85,15 @@ test("мастер: прокси → настройка → готово, три
   expect(errors).toEqual([]);
 });
 
-test("мастер: проверка не прошла - причина и «Повторить», назад к прокси", async ({ page }) => {
+// Провал проверки через мост ведёт на «Готово» (см. v110-wizard-finish.spec.ts),
+// здесь - установка, упавшая на мосте: причина видна на шаге выбора.
+test("мастер: установка не прошла - причина и «Повторить», назад к прокси", async ({ page }) => {
   const errors = collectErrors(page);
-  await openWizard(page, "&wizfail");
+  await openWizard(page, "&wizfail=bridge");
   await page.getByLabel("Строка прокси").fill("185.68.187.138:8000:user:pass");
   await page.getByRole("button", { name: "Дальше" }).click();
   await expect(page.getByRole("heading", { name: "Настройка не закончилась" })).toBeVisible({ timeout: 10_000 });
-  await expect(page.getByRole("alert")).toContainText("Прокси не ответил");
+  await expect(page.getByRole("alert")).toContainText("Файл моста занят другой программой");
   await expect(page.getByRole("button", { name: "Повторить" })).toBeVisible();
   await page.getByRole("button", { name: "Другой прокси" }).click();
   await expect(page.getByRole("heading", { name: "Вставьте прокси" })).toBeVisible();
@@ -92,6 +109,10 @@ test("мастер на маленьком окне: кнопка шага вс�
   const next = page.getByRole("button", { name: "Дальше" });
   await expect(next).toBeInViewport();
   await next.click();
+  const skip = page.getByRole("button", { name: "Пропустить" });
+  await expect(skip).toBeInViewport({ timeout: 10_000 });
+  await expect(page.getByRole("button", { name: "Включить" })).toBeInViewport();
+  await skip.click();
   const open = page.getByRole("button", { name: "Открыть Clod Helper" });
   await expect(open).toBeVisible({ timeout: 10_000 });
   await expect(open).toBeInViewport();
@@ -107,7 +128,8 @@ test("мастер без анимаций (prefers-reduced-motion) проход
   await expect(page.getByRole("heading", { name: "Вставьте прокси" })).toBeVisible({ timeout: 20_000 });
   await page.getByLabel("Строка прокси").fill("185.68.187.138:8000:user:pass");
   await page.getByRole("button", { name: "Дальше" }).click();
-  await expect(page.getByRole("heading", { name: "Всё работает" })).toBeVisible({ timeout: 10_000 });
+  await page.getByRole("button", { name: "Пропустить" }).click({ timeout: 15_000 });
+  await expect(page.getByRole("heading", { name: "Clod Helper готов" })).toBeVisible({ timeout: 10_000 });
   expect(errors).toEqual([]);
 });
 

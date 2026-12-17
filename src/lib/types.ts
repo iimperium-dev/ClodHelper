@@ -7,30 +7,48 @@ export interface ProxyCheckResult {
   country_code?: string;
   country_name?: string;
   isp?: string;
+  /**
+   * Почему не прошла: auth - прокси не принял логин или пароль, refused -
+   * на адресе и порту никто не отвечает, timeout - не ответил вовремя,
+   * protocol - на порту другой протокол, denied - прокси ответил 403 (не
+   * оплачен или пускает только с разрешённых IP). Нет - прошла или причина
+   * неизвестна.
+   */
+  cause?: "auth" | "refused" | "timeout" | "protocol" | "denied";
 }
 
-/** Новый мастер: 3 шага (прокси → установка → готово). */
-export type WizardStep = "proxy" | "install" | "apps" | "done";
+/** Мастер: 3 шага - прокси, что пустить через прокси, готово. */
+export type WizardStep = "proxy" | "apps" | "done";
 
-/** Claude Desktop в мастере: подключён, не вышло, не установлен. */
-export type WizardClaude = "ok" | "err" | "absent";
+/**
+ * Сайты claude.ai и chatgpt.com в браузере (wizard_browser).
+ * Мастер браузер сам не включает: только если человек выбрал.
+ */
+export interface WizardBrowser {
+  /** on - уже идут через мост, offer - можно включить, blocked - нельзя (почему - в note). */
+  state: "on" | "offer" | "blocked";
+  /** Режим из «Сайтов»: all - «Во всех браузерах», selected - только в выбранных (спросит права). */
+  mode: "all" | "selected";
+  note?: string | null;
+  /** «Только в выбранных»: браузеры, запомненные до «Вернуть как было» (домены из «Сайтов»). */
+  browsers?: string[];
+}
 
-/** Результат wizard_install: честная проверка + состояние env и Claude Desktop. */
+/** Результат wizard_install: честная проверка через мост. */
 export interface WizardInstallResult {
   test: ShimTestResult;
-  env_on: boolean;
-  claude: WizardClaude;
-  /** Claude Desktop был открыт: прокси подхватится после перезапуска. */
-  claude_running: boolean;
+  /** Проверка не прошла, а прокси отвечает только через VPN: можно предложить
+      запасной путь к прокси (vpnFallbackSet(true)). null - не нужно. */
+  fallback_offer?: VpnFallbackOffer | null;
 }
 
-/** Какие приложения стоят (wizard_apps). */
-export interface WizardApps {
-  claude: boolean;
-  codex: boolean;
+/** Мастеру: предложить запасной путь к прокси. */
+export interface VpnFallbackOffer {
+  /** Имя VPN для текста («через Happ»); null - не узнали. */
+  vpn_name: string | null;
+  /** Прокси без шифрования (http, socks5): логин увидит и владелец VPN. */
+  plain_auth: boolean;
 }
-
-export type WizardAppId = keyof WizardApps;
 
 // ─── Dashboard / Shim ────────────────────────────────────────────
 
@@ -205,7 +223,42 @@ export interface AppProfileStatus {
   installed: boolean;
   location?: string;
   desktop_shortcut: boolean;
+  /** «Без прокси»: открывается без переменных прокси, мимо моста. */
+  no_proxy: boolean;
+  /** Есть ярлык «<имя> (без прокси)» на рабочем столе. */
+  no_proxy_shortcut: boolean;
   process_names: string[];
+  /** Своя программа из магазина Windows: как идёт через прокси. */
+  store?: StoreRow;
+}
+
+/** Строка программы из магазина Windows (mirror store_apps::StoreRow). */
+export interface StoreRow {
+  /** exe - Electron, webview - окно на движке Edge (настройка Windows), env - переменные, none - нельзя. */
+  route: "exe" | "webview" | "env" | "none";
+  state: "ready" | "needs_apply" | "stale" | "conflict" | "unsupported" | "missing";
+  /** env - задана переменная движка, foreign - чужая настройка. */
+  conflict?: "env" | "foreign";
+  /** Звонки могут идти напрямую. */
+  calls_direct: boolean;
+  /** Группа адресов: прокси - назначением, как у сервисов. */
+  group?: string;
+  /** Прокси (номера в пуле), что не пускают программу. */
+  blocked: number[];
+  /** Выбранный сейчас прокси не пускает программу. */
+  forbidden: boolean;
+  /** Наша настройка Windows стоит (снять её - окно прав). */
+  ours: boolean;
+  why?: "container" | "no_method";
+}
+
+/** Наша настройка Windows без своей строки (mirror store_apps::Orphan). */
+export interface StoreOrphan {
+  /** AppID программы. */
+  id: string;
+  name: string;
+  /** Мост на месте (иначе программа без связи). */
+  bridge: boolean;
 }
 
 export type ShortcutTarget = "desktop" | "start_menu";
@@ -257,6 +310,76 @@ export interface BridgeUpstreamHealth {
   fail_streak?: number;
   /** Резервы этого прокси - индексы в списке моста (мост 1.12.0+). */
   backups?: number[];
+  /** Путь к прокси при запасном пути (мост 1.20+); null - система без него. */
+  route?: BridgeUpstreamRoute | null;
+}
+
+/** Шаг пути к прокси: удалось ли и на чём споткнулось. */
+export interface BridgeRouteStep {
+  ok: boolean;
+  age_sec: number;
+  /** ok, tcp, tls, socks, silent, closed, refused, intercepted, vpn_blocks_direct;
+      site (с ok: true) - путь до прокси доказан, молчит сайт или выход прокси. */
+  stage: string;
+}
+
+/** Как мост идёт к прокси (мост 1.20+, upstreams[i].route). */
+export interface BridgeUpstreamRoute {
+  path: "direct" | "vpn";
+  /** Сейчас через VPN из-за сбоя напрямую. */
+  switched: boolean;
+  /** Сколько раз переходил: растёт только с настоящим переходом (и событием
+      в vpn_route.events). Решение, восстановленное после перезапуска моста, - 0. */
+  switch_id: number;
+  since_sec: number | null;
+  /** Путь восстановлен после перезапуска моста. */
+  restored: boolean;
+  /** Через VPN тоже не вышло. */
+  via_failed: boolean;
+  /** Через VPN прокси отказал сам (пускает только с домашнего адреса). */
+  via_refused: boolean;
+  /** Почему напрямую не проверить. fake_ip, cgnat, vpn_blocks_direct - путь
+      через VPN единственный; ipv6, local, dns - второго пути нет вовсе. */
+  direct_unknown: "fake_ip" | "cgnat" | "vpn_blocks_direct" | "ipv6" | "local" | "dns" | null;
+  direct: BridgeRouteStep | null;
+  vpn: BridgeRouteStep | null;
+  /** Прокси в правиле Happ «напрямую»: через Happ к нему не пройти. */
+  excluded_in_happ: boolean;
+}
+
+/** Переход пути (последние 16, vpn_route.events). */
+export interface BridgeRouteEvent {
+  age_sec: number;
+  upstream: number;
+  from: "direct" | "vpn";
+  to: "direct" | "vpn";
+  /** Код причины: на VPN - tcp, tls, socks, silent, closed, intercepted,
+      vpn_blocks_direct, fake_ip, cgnat; обратно - probe, vpn_gone, network,
+      resume, off или сбой через VPN. */
+  stage: string;
+}
+
+/** Запасной путь в /healthz (мост 1.20+); null - система без него. */
+export interface BridgeVpnRoute {
+  enabled: boolean;
+  tunnel: string | null;
+  /** Номер интерфейса туннеля. */
+  tunnel_index?: number | null;
+  /** Поколение туннеля у моста: растёт, когда туннель пропадал, и с каждым
+      запуском моста. Программа одобряет туннель вместе с ним. */
+  tunnel_gen?: number | null;
+  tunnels: number;
+  /** Через туннель сейчас можно идти: он есть и программа его одобрила (не рабочий VPN). */
+  usable?: boolean;
+  events: BridgeRouteEvent[];
+  stats: {
+    switches: number;
+    to_vpn: number;
+    to_direct: number;
+    via_failed: number;
+    tunnel_ok: number;
+    tunnel_fail: number;
+  };
 }
 
 /** Автозапуск приложения при входе в систему. */
@@ -272,6 +395,10 @@ export interface FoundApp {
   path: string;
   /** Иконка (data-URL PNG) сразу с ответом - Windows. */
   icon?: string;
+  /** Программа из магазина: ok - добавится сразу, ask - спросит разрешение Windows, no - пока нельзя. */
+  store?: "ok" | "ask" | "no";
+  /** Почему нельзя: песочница Windows, нет способа, Mac. */
+  why?: "container" | "no_method" | "mac";
 }
 
 /** Живые соединения приложения: через мост / мимо моста. */
@@ -279,7 +406,11 @@ export interface AppTraffic {
   id: string;
   running: boolean;
   via_bridge: number;
+  /** Мимо моста: настоящие утечки, по ним «Частично мимо моста». */
   direct: number;
+  /** Известные прямые соединения, статус не портят: сам WhatsApp к сетям
+      Meta (фото профилей для панелей Windows). */
+  known_direct?: number;
   /** Браузер: включённое расширение, перехватившее прокси. */
   /** Расширение-перехватчик; webrtc_only - прокси не трогает, но снимает
       защиту WebRTC (настоящий IP виден сайтам). */
@@ -336,6 +467,9 @@ export interface BridgeHealth {
   last_errors?: BridgeErrorEntry[];
   /** Обход VPN (мост 1.17+): null - VPN не забирает трафик. */
   vpn_bypass?: BridgeVpnBypass | null;
+  /** Запасной путь к прокси (мост 1.20+). Поля нет - мост старый;
+      null - система без запасного пути. */
+  vpn_route?: BridgeVpnRoute | null;
 }
 
 /** Мост ходит к прокси мимо VPN-туннеля. */
@@ -372,6 +506,45 @@ export interface VpnStatus {
   name: string | null;
   /** Запущен SOTA VPN: он временами стирает настройки прокси. */
   sota: boolean;
+  /** Туннель - рабочий VPN: запасной путь через него не идёт. */
+  work?: boolean;
+  /** Туннеля нет, а VPN-программа работает как системный прокси: нужен режим TUN. */
+  need_tun?: boolean;
+  need_tun_app?: string | null;
+}
+
+/** Запасной путь к прокси через VPN (vpn_fallback_get/set, событие "vpn-fallback"). */
+export interface VpnFallback {
+  enabled: boolean;
+  /** Человек выбирал сам. */
+  chosen: boolean;
+  /** Показывать настройку: система поддерживается и мост умеет. */
+  supported: boolean;
+  platform: boolean;
+  bridge: boolean;
+  /** Установленный мост умеет запасной путь (1.20.0+), даже если сейчас стоит. */
+  bridge_installed?: boolean;
+  /** Мост применяет запасной путь сейчас. */
+  active: boolean;
+  /** Номер прокси Claude в списке моста. */
+  upstream: number;
+  /** Весь трафик забирает VPN. */
+  tunnel: boolean;
+  vpn_name: string | null;
+  happ: boolean;
+  excluded_in_happ: boolean;
+  happ_hosts: number;
+  /** Через Happ тоже не отвечает, а правило «напрямую» могло остаться с 0.9.5-1.0.0. */
+  happ_rule_maybe: boolean;
+  need_tun: boolean;
+  need_tun_app: string | null;
+  work_vpn: boolean;
+  /** Включено, но на паузе: "work_vpn". */
+  paused: "work_vpn" | null;
+  /** У прокси Claude нет шифрования. */
+  plain_auth: boolean;
+  /** Прокси не отвечает ни напрямую, ни через VPN: есть ли интернет. */
+  internet: "ok" | "captive" | "offline" | null;
 }
 
 /** Проверка одного прокси из пула: TCP-пинг и настоящий запрос через него. */
@@ -387,6 +560,11 @@ export interface ProxyPing {
   error?: string | null;
   /** Резерв какого прокси пула (индекс); нет - сам прокси пула. */
   backup_of?: number | null;
+  /** Соединение через прокси замирает на первых килобайтах (полная проверка).
+      Мост такой прокси считает живым - верим проверке. */
+  stalled?: boolean;
+  /** Прокси отвечает только через VPN: предложить запасной путь, а не «выключите VPN». */
+  via_vpn?: boolean;
 }
 
 /** Замер скорости скачивания через прокси. */
@@ -402,7 +580,7 @@ export interface ProxySpeed {
 }
 
 /** Группы сервисов для назначений (mirror tasks::SERVICE_GROUPS). */
-export type ServiceGroup = "anthropic" | "openai" | "google" | "antigravity" | "other_ai" | "telegram";
+export type ServiceGroup = "anthropic" | "openai" | "google" | "antigravity" | "other_ai" | "telegram" | "whatsapp";
 
 /** Внешний IP с подписью (страна, сеть). */
 export interface IpInfo {
@@ -543,7 +721,11 @@ export type ConnectionEventKind =
   | "bridge_up"
   | "bridge_restart"
   | "vpn_on"
-  | "vpn_off";
+  | "vpn_off"
+  | "route_vpn"
+  | "route_direct"
+  | "route_refused"
+  | "vpn_gone_proxy_down";
 
 export interface ConnectionEvent {
   /** Unix-секунды. */
@@ -553,6 +735,10 @@ export interface ConnectionEvent {
   proxy?: string;
   /** Ответ прокси в мс (у proxy_slow). */
   ms?: number;
+  /** Имя VPN (у route_*). */
+  vpn?: string;
+  /** Код причины от моста (у route_*). */
+  stage?: string;
 }
 
 /** Ход установки обновления (событие "update:progress"). */

@@ -14,7 +14,7 @@ pub async fn antigravity_status() -> Result<antigravity::PatchStatus, String> {
 }
 
 /// Включён ли патч в настройках.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn antigravity_patch_get() -> bool {
     settings::antigravity_patch_on(&settings::load())
 }

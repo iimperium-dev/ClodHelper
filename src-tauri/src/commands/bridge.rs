@@ -60,6 +60,10 @@ pub struct BridgeUpstreamHealth {
     /// Отказов подряд (мост 1.5.0+; у старых - 0).
     #[serde(default)]
     pub fail_streak: u64,
+    /// Всё, что мост добавил сверх этих полей (задержка, путь запасного пути
+    /// `route` и другие): окно получает ответ моста целиком.
+    #[serde(flatten)]
+    pub rest: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Одна ошибка из кольцевого буфера моста: секунды-от-старта + текст.
@@ -86,6 +90,41 @@ pub struct BridgeHealth {
     /// Последние ошибки моста (мост 1.1.0+; у старых версий поля нет).
     #[serde(default)]
     pub last_errors: Vec<BridgeErrorEntry>,
+    /// Остальное от моста (vpn_bypass, vpn_route, rules_digest и другие).
+    #[serde(flatten)]
+    pub rest: serde_json::Map<String, serde_json::Value>,
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+
+    /// Ответ моста проходит через программу без потерь: поля, которых нет в
+    /// структуре (запасной путь, обход VPN), окно получает как есть.
+    #[test]
+    fn health_keeps_what_the_bridge_adds() {
+        let raw = serde_json::json!({
+            "status": "ok", "version": "1.20.0", "uptime_sec": 5, "listen": "127.0.0.1:8889", "mode": "smart",
+            "active": 1, "total": 2, "via_upstream": 1, "via_direct": 1, "errors": 0,
+            "upstreams": [{ "url": "http://5.6.7.8:8080", "healthy": true, "ok": 3, "fail": 0, "fail_streak": 0,
+                "latency_ms": 40, "route": { "path": "vpn", "switch_id": 2, "direct": null } }],
+            "last_errors": [],
+            "vpn_bypass": { "tunnel": "wg0", "via": "Wi-Fi", "ok": false },
+            "vpn_route": { "enabled": true, "tunnel": "wg0", "events": [], "stats": { "switches": 2 } },
+            "rules_digest": "abc",
+        });
+        let h: BridgeHealth = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(h.upstreams[0].rest["route"]["path"], "vpn");
+        assert_eq!(serde_json::to_value(&h).unwrap(), raw);
+        // Старый мост без новых полей разбирается как раньше.
+        let old = serde_json::json!({
+            "status": "ok", "version": "1.0.0", "uptime_sec": 5, "listen": "x", "mode": "all",
+            "active": 0, "total": 0, "via_upstream": 0, "via_direct": 0, "errors": 0,
+            "upstreams": [{ "url": "u", "healthy": true, "ok": 0, "fail": 0 }],
+        });
+        let h: BridgeHealth = serde_json::from_value(old).unwrap();
+        assert!(h.rest.is_empty() && h.upstreams[0].rest.is_empty());
+    }
 }
 
 /// Установленный мост - старый python-exe (без /healthz и --rules)?
@@ -213,7 +252,7 @@ pub(crate) async fn install_update(app: AppHandle, info: crate::updater::UpdateI
 }
 
 /// Клик по уведомлению в углу экрана (обновление или рассылка).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_toast_open(app: AppHandle, id: Option<String>) {
     let id = id
         .or_else(|| crate::update_notify::latest().map(|u| crate::notices::update_id(&u.version)))
@@ -306,14 +345,14 @@ fn quiet_view(s: &crate::settings::Settings) -> NoticesQuiet {
 }
 
 /// Колокольчик: действует ли «Не беспокоить».
-#[tauri::command]
+#[tauri::command(async)]
 pub fn notices_quiet_get() -> NoticesQuiet {
     quiet_view(&crate::settings::load())
 }
 
 /// Колокольчик: включить «Не беспокоить» на `hours` часов (0 - навсегда)
 /// или выключить (None).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn notices_quiet_set(hours: Option<u64>) -> Result<NoticesQuiet, String> {
     let until = hours.map(|h| if h == 0 { u64::MAX } else { crate::auto_update::now_secs() + h * 3600 });
     Ok(quiet_view(&crate::settings::set_notices_quiet(until)?))
@@ -336,7 +375,7 @@ pub fn update_toast_close(app: AppHandle) {
 
 /// «Напомнить завтра» в уведомлении об обновлении: до срока о новых версиях
 /// молчим (переживает перезапуск - срок лежит в настройках).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_snooze(app: AppHandle) -> Result<(), String> {
     settings::snooze_update(crate::auto_update::now_secs(), UPDATE_SNOOZE_SECS)?;
     crate::update_notify::close_toast(&app);
@@ -362,32 +401,32 @@ pub async fn tray_pin() -> Result<(), String> {
 }
 
 /// Версия для окна «Что нового», если приложение только что обновилось.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn whats_new_take() -> Result<Option<settings::WhatsNew>, String> {
     settings::take_whats_new(env!("CARGO_PKG_VERSION"))
 }
 
 /// Автообновление: включено ли и надо ли предложить его включить.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn auto_update_get() -> settings::AutoUpdateState {
     settings::auto_update_state(&settings::load())
 }
 
 /// Включить/выключить автообновление. Ответ на предложение - тоже сюда.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn auto_update_set(enabled: bool) -> Result<settings::AutoUpdateState, String> {
     Ok(settings::auto_update_state(&settings::set_auto_update(enabled)?))
 }
 
 /// Приватность: автообновление, отчёты о сбоях, статистика; offer - предложить
 /// автообновление (окно после «Что нового»).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn privacy_get() -> settings::PrivacyState {
     settings::privacy_state(&settings::load())
 }
 
 /// Переключатель приватности: key = "auto_update" | "crash_reports" | "usage_stats".
-#[tauri::command]
+#[tauri::command(async)]
 pub fn privacy_set(key: String, on: bool) -> Result<settings::PrivacyState, String> {
     let s = match key.as_str() {
         "auto_update" => settings::set_auto_update(on)?,
@@ -435,8 +474,9 @@ pub async fn telemetry_report(text: String, contact: Option<String>, nonce: Opti
     crate::telemetry::send_report(text, contact, nonce).await
 }
 
-/// Фирменный звук уведомления.
-#[tauri::command]
+/// Фирменный звук уведомления. На macOS пишет файл звука и запускает
+/// afplay - не в главном потоке.
+#[tauri::command(async)]
 pub fn play_chime() {
     crate::sound::chime();
 }
@@ -468,7 +508,7 @@ pub async fn bridge_file_retry() -> Result<Option<crate::bridge_file::Issue>, St
 
 /// Открыть «Безопасность Windows» → «Защита от вирусов и угроз» (журнал
 /// защиты и исключения - оттуда в один-два клика).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn open_windows_security() -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -498,11 +538,11 @@ pub(crate) async fn auto_update_bridge(app: AppHandle) {
         return;
     }
     // Правила новой версии (например, новые домены Claude) - сразу в мост.
-    let rules_changed = tokio::task::spawn_blocking(crate::tasks::write_rules_file_if_changed)
+    let rules = tokio::task::spawn_blocking(crate::tasks::write_rules)
         .await
         .ok()
         .and_then(|r| r.ok())
-        .is_some_and(|(_, changed)| changed);
+        .filter(|w| w.changed());
     let Ok(v) = bridge_versions(app.clone()).await else { return };
     // Мост уже умеет сайты, но задача зарегистрирована со старыми
     // аргументами (мост поставили поверх раньше, чем появились сайты) -
@@ -521,16 +561,31 @@ pub(crate) async fn auto_update_bridge(app: AppHandle) {
         return;
     }
     if !v.outdated {
-        if rules_changed {
-            match tokio::task::spawn_blocking(crate::shim::restart).await {
-                Ok(Ok(())) => tracing::info!("правила моста обновлены"),
-                other => tracing::warn!("перезапуск моста с новыми правилами не удался: {other:?}"),
+        if let Some(w) = rules {
+            // Мост работает - перечитает правила сам (старый - перезапуск).
+            // Не работает - запуск, как раньше.
+            let applied = tokio::task::spawn_blocking(move || {
+                if crate::shim::port_alive() {
+                    crate::bridge_rules::apply(&w)
+                } else {
+                    crate::shim::restart().map(|_| crate::bridge_rules::Apply::Restart)
+                }
+            })
+            .await;
+            match applied {
+                Ok(Ok(how)) => tracing::info!("правила моста обновлены: {how:?}"),
+                other => tracing::warn!("правила моста не применились: {other:?}"),
             }
         }
         return;
     }
-    match bridge_update(app).await {
-        Ok(_) => tracing::info!("мост обновлён автоматически: {:?} → {:?}", v.installed, v.bundled),
+    match bridge_update(app.clone()).await {
+        Ok(_) => {
+            tracing::info!("мост обновлён автоматически: {:?} → {:?}", v.installed, v.bundled);
+            // Окно могло спросить версии до замены и показывать «Обновить» -
+            // пусть перечитает.
+            let _ = app.emit("bridge-updated", ());
+        }
         Err(e) => tracing::warn!("автообновление моста не удалось: {e}"),
     }
 }
@@ -589,7 +644,7 @@ pub fn claude_chats_export_progress() -> crate::claude_chats_export::Progress {
 }
 
 /// Показать файл в папке (Проводник / Finder) с выделением.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn reveal_in_folder(path: String) -> Result<(), String> {
     if !std::path::Path::new(&path).exists() {
         return Err("Файл не найден - возможно, его переместили".into());
@@ -611,8 +666,9 @@ pub fn reveal_in_folder(path: String) -> Result<(), String> {
             .map(|_| ())
             .map_err(|e| format!("Не удалось открыть папку: {e}"))
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     {
-        Err("Не поддерживается".into())
+        crate::linux::reveal_in_files(std::path::Path::new(&path));
+        Ok(())
     }
 }

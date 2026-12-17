@@ -1,13 +1,14 @@
 import { useEffect, useState } from "react";
 import { appsIcons } from "../lib/api";
 import { cn } from "../lib/cn";
+import { NoIcon } from "./AppTile";
 
 /*
   Маленькая иконка программы перед её названием (браузеры на «Сайтах»).
   Берётся настоящая иконка установленной программы - та же, что в «Пуске»
   или в Dock. Размер - с заглавную букву строки, квадрат со скруглением и
   лёгкой тенью снизу, чтобы иконка не выглядела наклейкой. Пока иконки нет
-  (или её не извлечь) - плитка с первой буквой того же размера.
+  (или её не извлечь) - NoIcon, та же тихая плитка, что в «Приложениях».
 */
 
 const cache = new Map<string, string | null>();
@@ -47,7 +48,8 @@ export function useProgramIcons(paths: (string | undefined)[]): Record<string, s
   return Object.fromEntries(list.map((p) => [p, cache.get(p) ?? null]));
 }
 
-export function ProgramIcon({ name, icon, size = 16, className }: { name: string; icon?: string | null; size?: number; className?: string }) {
+export function ProgramIcon({ icon, size = 16, className }: { name: string; icon?: string | null; size?: number; className?: string }) {
+  if (!icon) return <NoIcon size={size} className={className} />;
   return (
     <span
       aria-hidden
@@ -55,17 +57,10 @@ export function ProgramIcon({ name, icon, size = 16, className }: { name: string
       className={cn(
         "inline-flex shrink-0 items-center justify-center overflow-hidden rounded-[28%]",
         "shadow-[0_1px_1.5px_rgba(0,0,0,0.45),inset_0_0_0_0.5px_rgba(255,255,255,0.08)]",
-        icon ? "bg-transparent" : "bg-gradient-to-b from-white/[0.16] to-white/[0.06] text-vb-silver",
         className,
       )}
     >
-      {icon ? (
-        <img src={icon} alt="" draggable={false} className="h-full w-full select-none object-contain" />
-      ) : (
-        <span className="font-semibold leading-none" style={{ fontSize: size * 0.58 }}>
-          {name.slice(0, 1).toUpperCase()}
-        </span>
-      )}
+      <img src={icon} alt="" draggable={false} className="h-full w-full select-none object-contain" />
     </span>
   );
 }

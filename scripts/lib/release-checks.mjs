@@ -6,7 +6,7 @@ export const WORKFLOW_PATH = ".github/workflows/release.yml";
 /** GitHub заменяет пробелы в именах ассетов точками. */
 export const assetName = (n) => n.replaceAll(" ", ".");
 
-const isInstaller = (n) => /\.(exe|dmg)$/i.test(n);
+const isInstaller = (n) => /\.(exe|dmg|deb)$/i.test(n);
 const SHA = /^[0-9a-f]{64}$/;
 
 /** Текст в формате sha256sum ("<sha>  <имя>") -> Map имя(как у ассета) -> sha. */
@@ -60,10 +60,10 @@ export function verifySums({ built, assets, manifest, sumsTxt }) {
     const name = f.file;
     const want = String(f.sha256 ?? "").toLowerCase();
     if (!SHA.test(want)) throw new Error(`${p}: в манифесте не сумма SHA-256`);
-    // Платформа и тип установщика должны сходиться: windows - .exe, darwin - .dmg.
-    const ext = p.startsWith("windows-") ? /\.exe$/i : p.startsWith("darwin-") ? /\.dmg$/i : null;
-    if (!ext) throw new Error(`${p}: неизвестная платформа в манифесте`);
-    if (!ext.test(String(name))) throw new Error(`${p}: файл ${name} не того типа (нужен ${p.startsWith("windows-") ? ".exe" : ".dmg"})`);
+    // Платформа и тип установщика должны сходиться: windows - .exe, darwin - .dmg, linux - .deb.
+    const kind = p.startsWith("windows-") ? ".exe" : p.startsWith("darwin-") ? ".dmg" : p.startsWith("linux-") ? ".deb" : null;
+    if (!kind) throw new Error(`${p}: неизвестная платформа в манифесте`);
+    if (!String(name).toLowerCase().endsWith(kind)) throw new Error(`${p}: файл ${name} не того типа (нужен ${kind})`);
     const b = built.get(name);
     if (!b) throw new Error(`${p}: файла ${name} нет среди собранных CI (суммы сборки)`);
     const a = assets.get(name);
@@ -92,7 +92,7 @@ export function verifySums({ built, assets, manifest, sumsTxt }) {
 export function sumsArtifacts(list) {
   const out = new Map();
   for (const a of list ?? []) {
-    if (/^build-sums-(windows|macos)$/.test(a.name) && !a.expired) out.set(a.name, a);
+    if (/^build-sums-(windows|macos|linux)$/.test(a.name) && !a.expired) out.set(a.name, a);
   }
   return out;
 }

@@ -287,6 +287,8 @@ pub fn start() -> Result<(), String> {
     MANUALLY_STOPPED.store(false, Ordering::Relaxed);
     // И паузу на время (кнопка, трей, перезапуск при смене настроек, таймер).
     crate::bridge_pause::clear();
+    // И отметку «Отключить и вернуть как было»: программу включили снова.
+    crate::restore::bridge_started();
     // Человек сам запустил мост (или сменил настройки): у watchdog'а
     // сбрасывается пауза, а самовосстановление задачи снова разрешено.
     WATCHDOG_KICK.store(true, Ordering::Relaxed);
@@ -359,7 +361,7 @@ fn start_inner() -> Result<(), String> {
     // Планировщик отказал в доступе (задачу создал другой пользователь или
     // администратор, пересоздать её нельзя) - поднять мост напрямую.
     #[cfg(target_os = "windows")]
-    if task_error.as_deref().is_some_and(|e| e.contains("0x80070005")) {
+    if task_error.as_deref().is_some_and(crate::tasks::register_denied) {
         if let Some(proxy_url) = crate::settings::load().proxy_url {
             match crate::tasks::start_direct(&proxy_url) {
                 Ok(()) if wait_for_bridge_process() => return Ok(()),
@@ -678,6 +680,7 @@ pub fn install_bridge_binary(src: &std::path::Path, dst: &std::path::Path) -> st
         return Err(e);
     }
     crate::macos::set_mode(&tmp, 0o755);
+    #[cfg(target_os = "macos")]
     crate::macos::strip_quarantine(&tmp);
     std::fs::rename(&tmp, dst)
 }
@@ -693,52 +696,58 @@ pub fn install_bridge_binary(src: &std::path::Path, dst: &std::path::Path) -> st
 // ─── Test (ping) ─────────────────────────────────────────────────
 
 /// Проверить что шим реально проксирует трафик: запрос на echo-сервис через
-/// `http://127.0.0.1:8889` → если получили IP - всё работает.
+/// строгий вход моста → если получили IP - всё работает.
 pub async fn test() -> ShimTestResult {
-    let started = std::time::Instant::now();
-    let proxy = match reqwest::Proxy::http(crate::claude_policy::PROXY_URL) {
-        Ok(p) => p,
-        Err(e) => {
-            return ShimTestResult {
-                ok: false,
-                latency_ms: None,
-                error: Some(format!("invalid proxy: {e}")),
-                external_ip: None,
-            };
-        }
-    };
-    let proxy_https = match reqwest::Proxy::https(crate::claude_policy::PROXY_URL) {
-        Ok(p) => p,
-        Err(e) => {
-            return ShimTestResult {
-                ok: false,
-                latency_ms: None,
-                error: Some(format!("invalid proxy: {e}")),
-                external_ip: None,
-            };
-        }
-    };
-    let client = match reqwest::Client::builder()
-        .proxy(proxy)
-        .proxy(proxy_https)
-        .timeout(Duration::from_secs(15))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            return ShimTestResult {
-                ok: false,
-                latency_ms: None,
-                error: Some(format!("client build: {e}")),
-                external_ip: None,
-            };
-        }
-    };
+    // Программа отключена («Вернуть как было») и мост стоит: проверять нечего,
+    // а совет «перезапустите мост» из test_via включил бы её снова.
+    if crate::restore::is_off() && !tokio::task::spawn_blocking(port_alive).await.unwrap_or(false) {
+        return test_fail(None, TEST_SWITCHED_OFF.into());
+    }
     // Через строгий вход 8890 (только upstream): в умном режиме общий вход
     // пустил бы ipify напрямую, и тест показывал бы IP пользователя, а не
     // прокси. Проверяем ровно то, что видят AI-сервисы.
     // api.ipify.org возвращает чистый IP, малый, без auth, без CORS-капризов.
-    match client.get("https://api.ipify.org").send().await {
+    test_via(crate::claude_policy::PROXY_URL, "https://api.ipify.org", test_timeout()).await
+}
+
+/// Сколько ждём ответа на проверке.
+const TEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// С запасным путём к прокси: мост пробует напрямую, потом через VPN (в
+/// худшем случае около 28 с, второй попытки после этого нет) - с запасом,
+/// чтобы человек увидел причину моста, а не «нет ответа».
+const TEST_TIMEOUT_FALLBACK: Duration = Duration::from_secs(35);
+
+fn test_timeout() -> Duration {
+    if crate::vpn_fallback::enabled() {
+        TEST_TIMEOUT_FALLBACK
+    } else {
+        TEST_TIMEOUT
+    }
+}
+
+/// Проверка, пока программа отключена.
+const TEST_SWITCHED_OFF: &str = "Clod Helper отключён, мост не запущен. Включить снова можно в окне программы";
+
+fn test_fail(latency_ms: Option<u64>, error: String) -> ShimTestResult {
+    ShimTestResult { ok: false, latency_ms, error: Some(error), external_ip: None }
+}
+
+/// Запрос `target` через вход моста `bridge`. Текст ошибки - для человека:
+/// его показывают мастер и кнопка «Проверить» на «Обзоре». Сырой текст
+/// ошибки уходит в журнал.
+async fn test_via(bridge: &str, target: &str, timeout: Duration) -> ShimTestResult {
+    let started = std::time::Instant::now();
+    let client = reqwest::Proxy::http(bridge)
+        .and_then(|http| Ok((http, reqwest::Proxy::https(bridge)?)))
+        .and_then(|(http, https)| reqwest::Client::builder().proxy(http).proxy(https).timeout(timeout).build());
+    let client = match client {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("проверка через мост: {e:?}");
+            return test_fail(None, "Проверку не удалось запустить. Перезапустите Clod Helper".into());
+        }
+    };
+    match client.get(target).send().await {
         Ok(resp) => {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
@@ -750,22 +759,56 @@ pub async fn test() -> ShimTestResult {
                     error: None,
                     external_ip: Some(body.trim().to_string()),
                 }
+            } else if status.as_u16() == 407 {
+                test_fail(Some(latency), "Прокси не принял логин или пароль".into())
             } else {
-                ShimTestResult {
-                    ok: false,
-                    latency_ms: Some(latency),
-                    error: Some(format!("HTTP {status}")),
-                    external_ip: None,
-                }
+                // Код - в журнал, человеку - что это значит.
+                tracing::warn!("проверка через мост: сайт проверки ответил кодом {}", status.as_u16());
+                test_fail(
+                    Some(latency),
+                    "Прокси на связи, но сайт проверки не ответил. Обычно это проходит за несколько минут".into(),
+                )
             }
         }
-        Err(e) => ShimTestResult {
-            ok: false,
-            latency_ms: None,
-            error: Some(format!("{e}")),
-            external_ip: None,
-        },
+        Err(e) => {
+            tracing::warn!("проверка через мост не прошла: {e:?}");
+            test_fail(None, test_error_text(&format!("{e:?}"), e.is_timeout(), timeout))
+        }
     }
+}
+
+/// Ошибка запроса через мост - по-человечески. `chain` - отладочный вывод
+/// ошибки reqwest со всеми причинами: отказ на CONNECT reqwest отдаёт только
+/// текстом, без кода ответа.
+fn test_error_text(chain: &str, timeout: bool, limit: Duration) -> String {
+    let t = chain.to_lowercase();
+    if timeout {
+        return format!(
+            "Прокси не ответил за {} секунд. Он перегружен, или ваш провайдер блокирует этот сервер",
+            limit.as_secs()
+        );
+    }
+    // Мост передаёт ответ прокси «нужен пароль» как есть.
+    if t.contains("authorization required") || t.contains("proxyauthrequired") {
+        return "Прокси не принял логин или пароль".into();
+    }
+    // Отказ на CONNECT без кода (reqwest его не отдаёт): 502 моста, когда ни
+    // один прокси не открыл соединение, или ответ 5xx самого прокси, который
+    // жив, но не пускает к сайту проверки. Поэтому без «прокси не отвечает».
+    if t.contains("tunnel error: unsuccessful") || t.contains("tunnelunsuccessful") {
+        return "Мост не смог открыть соединение через прокси".into();
+    }
+    // Сам мост не слушает: не запущен или его закрыл антивирус.
+    if t.contains("refused") || t.contains("10061") || t.contains("os error 111") || t.contains("os error 61") {
+        return "Мост не отвечает. Обычно помогает перезапуск моста".into();
+    }
+    if t.contains("certificate") || t.contains("tls") || t.contains("handshake") {
+        return "Защищённое соединение через прокси не получилось. Так бывает, если прокси вмешивается в трафик".into();
+    }
+    if t.contains("unexpected end of file") || t.contains("unexpectedeof") || t.contains("reset") || t.contains("10054") {
+        return "Соединение через прокси оборвалось. Проверьте адрес и порт прокси".into();
+    }
+    "Запрос через мост не прошёл".into()
 }
 
 #[cfg(test)]
@@ -801,5 +844,66 @@ mod tests {
         assert!(r.due(t0 + Duration::from_secs(10)));
         assert!(r.failed("порт занят", t0), "другая ошибка - снова в журнал");
         assert!(Retry::default().due(t0), "мост жив или «Запустить» - пауза сброшена");
+    }
+
+    /// Подставной мост: на каждое соединение читает запрос и отвечает `reply`
+    /// (None - держит соединение и молчит).
+    fn fake_bridge(reply: Option<&'static [u8]>) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for mut s in l.incoming().flatten() {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                match reply {
+                    Some(r) => drop(s.write_all(r)),
+                    None => held.push(s),
+                }
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// Проверка через мост: человек видит причину по-русски, а не текст reqwest.
+    #[tokio::test]
+    async fn test_errors_are_human() {
+        let t = Duration::from_secs(5);
+        let ok = test_via(&fake_bridge(Some(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n1.2.3.4")), "http://ip.test/", t).await;
+        assert!(ok.ok && ok.external_ip.as_deref() == Some("1.2.3.4"), "{ok:?}");
+
+        // Прокси не принял пароль: мост передаёт 407 - на CONNECT и на обычном запросе.
+        let auth = fake_bridge(Some(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n"));
+        for target in ["https://ip.test/", "http://ip.test/"] {
+            let r = test_via(&auth, target, t).await;
+            assert_eq!(r.error.as_deref(), Some("Прокси не принял логин или пароль"), "{target}");
+        }
+
+        // Ни один прокси не открыл соединение - мост отвечает 502.
+        let bad = fake_bridge(Some(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"));
+        let r = test_via(&bad, "https://ip.test/", t).await;
+        assert_eq!(r.error.as_deref(), Some("Мост не смог открыть соединение через прокси"), "{r:?}");
+        let r = test_via(&bad, "http://ip.test/", t).await;
+        let text = r.error.as_deref().unwrap();
+        assert!(text.starts_with("Прокси на связи, но сайт проверки не ответил"), "{r:?}");
+        assert!(!text.contains("502"), "код - в журнал, не человеку: {r:?}");
+
+        // Мост не слушает порт.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let r = test_via(&format!("http://127.0.0.1:{port}"), "https://ip.test/", t).await;
+        assert!(r.error.as_deref().unwrap().starts_with("Мост не отвечает"), "{r:?}");
+
+        // Молчит дольше срока.
+        let r = test_via(&fake_bridge(None), "https://ip.test/", Duration::from_secs(1)).await;
+        assert!(r.error.as_deref().unwrap().starts_with("Прокси не ответил за"), "{r:?}");
+    }
+
+    #[test]
+    fn unknown_test_error_is_generic() {
+        let t = Duration::from_secs(15);
+        assert_eq!(test_error_text("something odd", false, t), "Запрос через мост не прошёл");
+        assert!(test_error_text("x", true, t).starts_with("Прокси не ответил за 15 секунд"));
+        assert!(test_error_text("InvalidCertificate(UnknownIssuer)", false, t).starts_with("Защищённое соединение"));
     }
 }

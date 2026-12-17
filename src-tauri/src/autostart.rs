@@ -1,6 +1,7 @@
 //! Автозапуск GUI при входе в систему (в трей, `--tray`).
 //!
 //! Windows - tauri-plugin-autostart (ключ Run в реестре), как раньше.
+//! Linux - он же: ярлык `~/.config/autostart/Clod Helper.desktop` (XDG).
 //!
 //! macOS 13+ - SMAppService: агент `ru.iimperium.clodhelper.autostart.plist`
 //! лежит ВНУТРИ бандла (Contents/Library/LaunchAgents), поэтому «Объекты
@@ -17,7 +18,7 @@
 //! LaunchAgent в ~/Library/LaunchAgents; он подхватится при следующем входе.
 
 use serde::Serialize;
-#[cfg(target_os = "windows")]
+#[cfg(not(target_os = "macos"))]
 use tauri::AppHandle;
 
 /// Состояние автозапуска для UI.
@@ -30,6 +31,7 @@ pub struct AutostartState {
 }
 
 /// Флаг агента входа (см. шапку модуля).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const LOGIN_ITEM_FLAG: &str = "--login-item";
 
 /// `clod-helper --login-item`: открыть приложение в трее через LaunchServices
@@ -61,14 +63,14 @@ fn app_bundle_of(exe: &std::path::Path) -> Option<std::path::PathBuf> {
         .map(std::path::Path::to_path_buf)
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(not(target_os = "macos"))]
 pub fn get(app: &AppHandle) -> Result<AutostartState, String> {
     use tauri_plugin_autostart::ManagerExt;
     let enabled = app.autolaunch().is_enabled().map_err(|e| e.to_string())?;
     Ok(AutostartState { enabled, needs_approval: false })
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(not(target_os = "macos"))]
 pub fn set(app: &AppHandle, enabled: bool) -> Result<AutostartState, String> {
     use tauri_plugin_autostart::ManagerExt;
     let al = app.autolaunch();
@@ -76,11 +78,11 @@ pub fn set(app: &AppHandle, enabled: bool) -> Result<AutostartState, String> {
     get(app)
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(not(target_os = "macos"))]
 pub fn migrate_legacy() {}
 
 #[cfg(target_os = "macos")]
-pub use mac::{get, migrate_legacy, set};
+pub use mac::{get, login_items_url, migrate_legacy, set};
 
 #[cfg(target_os = "macos")]
 mod mac {
@@ -103,6 +105,16 @@ mod mac {
 
     fn launch_agent(name: &str) -> Option<PathBuf> {
         macos::launch_agents_dir().map(|d| d.join(name))
+    }
+
+    /// Где в Системных настройках «Объекты входа»: macOS 13+ - раздел
+    /// «Основные», 11-12 - «Пользователи и группы» (тогда и SMAppService нет).
+    pub fn login_items_url() -> &'static str {
+        if AnyClass::get(c"SMAppService").is_some() {
+            "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
+        } else {
+            "x-apple.systempreferences:com.apple.preferences.users"
+        }
     }
 
     /// Агент SMAppService; None - macOS < 13 (класса ещё нет).

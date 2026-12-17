@@ -63,16 +63,16 @@ NOTICE=""
 status_json() {
     fixed=$(fixed_state)
     original=$(owner_original)
-    [ "$original" = corrupt ] && fail "Запись владения политикой Claude повреждена; политика не изменена."
+    [ "$original" = corrupt ] && fail "Копия прежней настройки Claude Desktop повреждена, поэтому Clod Helper ничего не меняет."
     pac=false
     has_key egressProxyPacUrl && pac=true
     conflict=""
     if [ "$pac" = true ]; then
-        conflict="У Claude уже задана PAC-политика с приоритетом над фиксированным прокси. Она сохранена без изменений."
+        conflict="Claude Desktop уже получает прокси из сценария настройки, обычно его ставит компания. Clod Helper эту настройку не трогает."
     elif [ "$original" != none ] && [ "$fixed" != ours ] && [ "$fixed" != "$original" ]; then
-        conflict="Политика прокси Claude изменена вне Helper. Она сохранена без изменений."
+        conflict="Настройку прокси Claude Desktop поменяла другая программа или администратор. Clod Helper её не трогает."
     elif [ "$original" = none ] && [ "$fixed" = foreign ]; then
-        conflict="У Claude уже задан фиксированный прокси, который не принадлежит Helper. Он сохранён без изменений."
+        conflict="Claude Desktop уже настроен на другой прокси. Clod Helper эту настройку не трогает."
     fi
     configured=false; proxy=null
     if [ "$fixed" = ours ] && [ "$pac" = false ]; then configured=true; fi
@@ -167,7 +167,7 @@ case "$ACTION" in
         ;;
     Enable|Disable)
         [ "$(/usr/bin/id -u)" = 0 ] || fail "Для изменения политики Claude требуются права администратора."
-        [ "$(owner_original)" = corrupt ] && fail "Запись владения политикой Claude повреждена; политика не изменена."
+        [ "$(owner_original)" = corrupt ] && fail "Копия прежней настройки Claude Desktop повреждена, поэтому Clod Helper ничего не меняет."
         ;;
     *)
         fail "Неизвестная операция с политикой Claude."
@@ -185,15 +185,15 @@ if [ "$ACTION" = Enable ]; then
         original=$current
         [ "$original" = ours ] && original=absent
         # Сначала резервная копия, потом политика - сбой записи восстановим.
-        /bin/mkdir -p "$OWNER_DIR" && /bin/chmod 755 "$OWNER_DIR" || fail "Не удалось создать папку резервной копии политики Claude."
-        printf 'ClodHelper 1 %s' "$original" > "$OWNER" || fail "Не удалось сохранить резервную копию политики Claude. Политика прокси не изменена."
+        /bin/mkdir -p "$OWNER_DIR" && /bin/chmod 755 "$OWNER_DIR" || fail "Не получилось сохранить копию прежней настройки Claude Desktop. Ничего не изменено."
+        printf 'ClodHelper 1 %s' "$original" > "$OWNER" || fail "Не получилось сохранить копию прежней настройки Claude Desktop. Ничего не изменено."
         /bin/chmod 644 "$OWNER"
-        [ "$(owner_original)" = "$original" ] || fail "Не удалось подтвердить резервную копию политики Claude. Политика прокси не изменена."
+        [ "$(owner_original)" = "$original" ] || fail "Не получилось сохранить копию прежней настройки Claude Desktop. Ничего не изменено."
     fi
-    [ "$(fixed_state)" = "$current" ] || fail "Политика прокси Claude изменилась во время настройки. Проверьте её перед повторной попыткой."
+    [ "$(fixed_state)" = "$current" ] || fail "Настройка прокси Claude Desktop поменялась прямо во время подключения. Нажмите «Подключить» ещё раз."
     write_ours
     if [ "$(fixed_state)" != ours ] || conflict_now; then
-        fail "Не удалось подтвердить применение фиксированного прокси Claude. Резервная копия сохранена."
+        fail "Не получилось убедиться, что Claude Desktop подключился. Прежняя настройка сохранена, можно повторить."
     fi
     if install_daemon; then
         NOTICE="Готово. Перезапустите Claude Desktop (Cmd+Q и открыть снова). Если macOS сотрёт настройку, Clod Helper вернёт её сам."

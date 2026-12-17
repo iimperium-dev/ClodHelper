@@ -29,7 +29,8 @@ test("«Не беспокоить»: на час - видно до скольк�
   await panel.getByRole("button", { name: "Не беспокоить" }).click();
   await expect(panel.getByText("В колокольчике всё сохранится")).toBeVisible();
   await panel.getByRole("group", { name: "Не беспокоить на" }).getByRole("button", { name: "1 час" }).click();
-  await expect(panel.getByText(/^Не беспокоить до \d\d:\d\d/)).toBeVisible();
+  // После 23:00 час заканчивается завтра, тогда перед временем стоит дата.
+  await expect(panel.getByText(/^Не беспокоить до (\d\d\.\d\d, )?\d\d:\d\d/)).toBeVisible();
   // Колокольчик в заголовке перечёркнут, пока режим включён.
   await expect(page.getByTestId("bell-quiet")).toBeVisible();
   expect(await page.evaluate(() => (window as unknown as { __quiet: { until: number } }).__quiet.until)).toBeGreaterThan(Date.now() / 1000 + 3500);

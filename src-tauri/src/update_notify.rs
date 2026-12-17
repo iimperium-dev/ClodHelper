@@ -176,6 +176,12 @@ pub fn show_toast_text(app: &AppHandle, id: &str, title: &str, sub: &str) -> Toa
     show_toast_with(app, id, &[("t", title), ("s", sub)])
 }
 
+/// Срок купленного прокси («proxy-expiring», «proxy-expired»): свой текст и
+/// адрес прокси для кнопки «Продлить» - только host:port, без логина и пароля.
+pub fn show_toast_renew(app: &AppHandle, id: &str, title: &str, sub: &str, addr: &str) -> ToastOutcome {
+    show_toast_with(app, id, &[("t", title), ("s", sub), ("a", addr)])
+}
+
 fn show_toast_with(app: &AppHandle, id: &str, extra: &[(&str, &str)]) -> ToastOutcome {
     // «Не беспокоить» в колокольчике: в углу ничего не всплывает, а сама
     // запись остаётся в колокольчике.
@@ -299,7 +305,8 @@ fn corner(app: &AppHandle) -> (f64, f64) {
     let (ax, ay) = (area.position.x as f64 / scale, area.position.y as f64 / scale);
     let (aw, ah) = (area.size.width as f64 / scale, area.size.height as f64 / scale);
     let x = ax + aw - TOAST_W - MARGIN;
-    let y = if cfg!(target_os = "macos") { ay + MARGIN } else { ay + ah - TOAST_H - MARGIN };
+    // Windows - над панелью задач (снизу), macOS и Linux - под верхней панелью.
+    let y = if cfg!(target_os = "windows") { ay + ah - TOAST_H - MARGIN } else { ay + MARGIN };
     (x, y)
 }
 
@@ -313,8 +320,18 @@ pub fn close_toast(app: &AppHandle) {
     }
 }
 
+/// Событие главному окну «открыть раздел «Прокси»» (src/lib/api.ts, TRAY_PROXY_INTENT).
+const PROXY_INTENT_EVENT: &str = "tray:proxy-intent";
+
+/// Клик по уведомлению о сроке купленного прокси (напоминание и «срок
+/// закончился») ведёт в раздел «Прокси».
+fn opens_proxies(id: &str) -> bool {
+    id == crate::shop::TOAST_EXPIRING || id == crate::shop::TOAST_EXPIRED
+}
+
 /// Клик по уведомлению: главное окно и в нём - окно обновления (для
-/// «update-…») или колокольчик с этой рассылкой. Кликнутое - прочитано.
+/// «update-…»), раздел «Прокси» (срок прокси) или колокольчик с этой
+/// рассылкой. Кликнутое - прочитано.
 pub fn open_from_toast(app: &AppHandle, id: &str) {
     close_toast(app);
     // Приложение открыто мимо прокси: перезапуск через мост, окно не нужно.
@@ -329,6 +346,12 @@ pub fn open_from_toast(app: &AppHandle, id: &str) {
         if id == "vpn-blocked" {
             let _ = app.emit_to("main", "vpn:help", ());
         }
+        return;
+    }
+    // Срок купленного прокси: раздел «Прокси» - там срок и «Продлить». Та же
+    // просьба, что у кнопки «Открыть прокси» в трее (App.tsx, useTrayProxyIntent).
+    if opens_proxies(id) {
+        let _ = app.emit_to("main", PROXY_INTENT_EVENT, serde_json::json!({ "kind": "open" }));
         return;
     }
     // Мост встал/поднялся: своего колокольчика нет - просто главное окно.
@@ -360,9 +383,20 @@ mod tests {
         assert!(is_own("vpn-ok"));
         assert!(is_own("proxy-down"));
         assert!(is_own("proxy-back"));
+        assert!(is_own(crate::shop::TOAST_EXPIRING));
+        assert!(is_own(crate::shop::TOAST_EXPIRED));
         assert!(is_own("bypass-codex,custom-1"));
         assert!(!is_own("update-0.9.5"));
         assert!(!is_own("news-1"));
+    }
+
+    #[test]
+    fn expiry_toasts_open_proxies() {
+        assert!(opens_proxies(crate::shop::TOAST_EXPIRING));
+        assert!(opens_proxies(crate::shop::TOAST_EXPIRED));
+        for other in ["proxy-down", "proxy-back", "proxy-slow", "bridge-down", "vpn-blocked", "update-1.1.0", "news-1"] {
+            assert!(!opens_proxies(other), "{other}");
+        }
     }
 
     #[test]

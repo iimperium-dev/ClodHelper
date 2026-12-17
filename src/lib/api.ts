@@ -34,14 +34,14 @@ import type {
   ProxyPing,
   ReachResult,
   VpnStatus,
+  VpnFallback,
   ProxyUsage,
   ProxySpeed,
   ShimStatus,
   ShimTestResult,
   ShortcutTarget,
   WizardInstallResult,
-  WizardApps,
-  WizardAppId,
+  WizardBrowser,
   SiteEntry,
   SitesStatus,
   SiteRoute,
@@ -53,30 +53,40 @@ import type {
   NoticeItem,
   BannerView,
   SitesScope,
+  StoreOrphan,
 } from "./types";
 
 export async function checkProxy(url: string): Promise<ProxyCheckResult> {
   return invoke<ProxyCheckResult>("check_proxy", { url });
 }
 
-/** Установка нового мастера одним вызовом (прогресс - событие "wizard:step"). */
+/** Установка нового мастера одним вызовом: мост, автозапуск и честная проверка. */
 export async function wizardInstall(proxyUrl: string): Promise<WizardInstallResult> {
   return invoke<WizardInstallResult>("wizard_install", { proxyUrl });
 }
 
-/** Мастер: стоят ли Claude Desktop и Codex (свежая проверка, без кэша). */
-export function wizardApps(): Promise<WizardApps> {
-  return invoke<WizardApps>("wizard_apps");
+/** Мастер: подключить Claude Desktop (без переменных терминала). ok false - не вышло, error - почему. */
+export function wizardConnectClaude(): Promise<{ ok: boolean; running: boolean; error?: string | null }> {
+  return invoke<{ ok: boolean; running: boolean; error?: string | null }>("wizard_connect_claude");
 }
 
-/** Мастер: страница установки приложения (Windows - Microsoft Store, Mac - сайт). */
-export function wizardOpenStore(app: WizardAppId): Promise<void> {
-  return invoke<void>("wizard_open_store", { app });
+/** Сайты claude.ai и chatgpt.com в браузере - через мост, можно включить или нельзя. */
+export function wizardBrowser(): Promise<WizardBrowser> {
+  return invoke<WizardBrowser>("wizard_browser");
 }
 
-/** Мастер: подключить только что поставленный Claude Desktop. ok false - не вышло. */
-export function wizardConnectClaude(): Promise<{ ok: boolean; running: boolean }> {
-  return invoke<{ ok: boolean; running: boolean }>("wizard_connect_claude");
+/**
+ * Включить сайты в браузере. mode - выбор на шаге мастера: all - во всех
+ * браузерах, selected - только в browsers (домены из «Сайтов»); без него -
+ * режим из «Сайтов». Ошибка - текст для человека.
+ */
+export function wizardBrowserEnable(mode?: "all" | "selected", browsers?: string[]): Promise<WizardBrowser> {
+  return invoke<WizardBrowser>("wizard_browser_enable", { mode: mode ?? null, browsers: browsers ?? null });
+}
+
+/** macOS: открыть «Объекты входа» в Системных настройках. */
+export function openLoginItems(): Promise<void> {
+  return invoke<void>("open_login_items");
 }
 
 // ─── Shim control ────────────────────────────────────────────────
@@ -200,6 +210,46 @@ export async function appsAddCustom(
   return invoke<AppProfileStatus[]>("apps_add_custom", { name, exePath });
 }
 
+/**
+ * Добавить найденную программу в список: строка мастера и «Добавить» в «Есть
+ * на компьютере» - один путь. Подключение (окно прокси Telegram, Claude
+ * Desktop, перезапуск через мост) - следом своими командами (lib/addApp.ts).
+ */
+export function appsAddBuiltin(id: string): Promise<AppProfileStatus[]> {
+  return invoke<AppProfileStatus[]>("apps_add_builtin", { id });
+}
+
+/**
+ * Программа из магазина с окном на движке Edge (WhatsApp): одно окно прав
+ * Windows - настройка ведёт её в мост. Отказ - ошибка «Разрешение не дано».
+ */
+export function appsStoreRouteApply(id: string): Promise<AppProfileStatus[]> {
+  return invoke<AppProfileStatus[]>("apps_store_route_apply", { id });
+}
+
+/**
+ * Проверить, какие прокси пускают программу из магазина (после смены прокси
+ * в её настройках). Выбор не меняется - только пометки «не пускает».
+ */
+export function appsStoreProbe(id: string): Promise<AppProfileStatus[]> {
+  return invoke<AppProfileStatus[]>("apps_store_probe", { id });
+}
+
+/** Наши настройки Windows без своей строки в «Приложениях» (или без моста). */
+export function appsStoreOrphans(): Promise<StoreOrphan[]> {
+  return invoke<StoreOrphan[]>("apps_store_orphans");
+}
+
+/** Снять такие настройки: одно окно прав Windows. */
+export function appsStoreOrphansClear(ids: string[]): Promise<StoreOrphan[]> {
+  return invoke<StoreOrphan[]>("apps_store_orphans_clear", { ids });
+}
+
+/** Программы, у которых без моста нет связи (для подписей паузы). */
+export function appsStoreBridgeOnly(): Promise<string[]> {
+  return invoke<string[]>("apps_store_bridge_only");
+}
+
 export async function appsRemove(id: string): Promise<AppProfileStatus[]> {
   return invoke<AppProfileStatus[]>("apps_remove", { id });
 }
@@ -213,6 +263,11 @@ export async function appsCreateShortcut(
   target: ShortcutTarget,
 ): Promise<string> {
   return invoke<string>("apps_create_shortcut", { id, target });
+}
+
+/** Режим «Без прокси»: ярлык на рабочем столе ставится и убирается вместе с ним. */
+export async function appsNoProxySet(id: string, on: boolean): Promise<AppProfileStatus[]> {
+  return invoke<AppProfileStatus[]>("apps_no_proxy_set", { id, on });
 }
 
 // ─── Global proxy env (главный выключатель) ──────────────────────
@@ -291,10 +346,14 @@ export async function proxyAssignmentsGet(): Promise<Record<string, number>> {
   return invoke<Record<string, number>>("proxy_assignments_get");
 }
 
+/** Как мост взял новые правила: перечитал сам (открытые соединения живы),
+    перезапустился или не работает (правила возьмёт его запуск). */
+export type BridgeApply = "nothing" | "reload" | "restart";
+
 export async function proxyAssignmentsSet(
   assignments: Record<string, number>,
-): Promise<void> {
-  return invoke<void>("proxy_assignments_set", { assignments });
+): Promise<BridgeApply> {
+  return invoke<BridgeApply>("proxy_assignments_set", { assignments });
 }
 
 // ─── Сайты через прокси ──────────────────────────────────────────
@@ -382,9 +441,11 @@ export function proxySpeedtest(url: string): Promise<ProxySpeed> {
   return invoke<ProxySpeed>("proxy_speedtest", { url });
 }
 
-/** Лёгкий TCP-пинг всего пула (параллельно). */
-export async function proxiesPing(): Promise<ProxyPing[]> {
-  return invoke<ProxyPing[]>("proxies_ping");
+/** Проверка всего пула (параллельно): пинг и маленький запрос через каждый
+    прокси. deep - ещё и не замирает ли соединение (128 КБ через прокси):
+    только по действию человека, в фоне это лишний трафик. */
+export async function proxiesPing(deep = false): Promise<ProxyPing[]> {
+  return invoke<ProxyPing[]>("proxies_ping", { deep });
 }
 
 /** Заменить прокси на новый (новый логин или пароль) на том же месте. */
@@ -402,9 +463,34 @@ export async function vpnStatus(): Promise<VpnStatus> {
   return invoke<VpnStatus>("vpn_status");
 }
 
-/** Открыть Happ ссылкой с правилом «к этим прокси - напрямую». */
+/** Открыть Happ ссылкой с правилом «к этим прокси - напрямую». Хосты не
+    запоминаются: после подтверждения человека - vpnHappAdded. */
 export async function vpnHappAdd(hosts: string[]): Promise<void> {
   return invoke("vpn_happ_add", { hosts });
+}
+
+/** Человек подтвердил, что правило в Happ добавлено: запомнить хосты.
+    В 1.1.0 окно её не зовёт (кнопки «Добавил» в «Как добавить в Happ» нет):
+    оставлена на потом. Только она ведёт к точному состоянию excluded_in_happ
+    («прокси в исключениях Happ»); без неё есть лишь догадка happ_rule_maybe. */
+export function vpnHappAdded(hosts: string[]): Promise<VpnFallback> {
+  return invoke<VpnFallback>("vpn_happ_added", { hosts });
+}
+
+/** Запасной путь к прокси через VPN: состояние. */
+export function vpnFallbackGet(): Promise<VpnFallback> {
+  return invoke<VpnFallback>("vpn_fallback_get");
+}
+
+/** Включить или выключить запасной путь (мост берёт без перезапуска). */
+export function vpnFallbackSet(enabled: boolean): Promise<VpnFallback> {
+  return invoke<VpnFallback>("vpn_fallback_set", { enabled });
+}
+
+/** Забыть правило Happ «напрямую» и прошлые неудачи через VPN (vpn_reset):
+    мост снова пробует прокси через Happ. */
+export function vpnFallbackHappForget(): Promise<VpnFallback> {
+  return invoke<VpnFallback>("vpn_fallback_happ_forget");
 }
 
 /** «Проверка по шагам»: есть ли выход в интернет напрямую, мимо моста и прокси. */
@@ -818,4 +904,68 @@ export async function shopRenew(url: string): Promise<void> {
  */
 export async function trayPin(): Promise<void> {
   return invoke<void>("tray_pin");
+}
+
+/** macOS: версия Claude Desktop у вас и у Anthropic (через мост). */
+export interface ClaudeUpdateInfo {
+  installed: string | null;
+  latest: string;
+  available: boolean;
+}
+export type ClaudeUpdateStage = "download" | "verify" | "close" | "install" | "launch" | "wait";
+export interface ClaudeUpdateProgress {
+  stage: ClaudeUpdateStage;
+  done: number;
+  total: number;
+}
+export interface ClaudeUpdateResult {
+  version: string;
+  relaunched: boolean;
+  launch_error: string | null;
+}
+/** Что делается в Claude Desktop (по процессам и сети, чаты не читаются). */
+export interface ClaudeActivity {
+  running: boolean;
+  sessions: number;
+  working: number;
+  chat: boolean;
+  busy: boolean;
+  window_s: number;
+}
+export interface ClaudeUpdatePrepared {
+  version: string;
+  activity: ClaudeActivity;
+  /** install - Claude закрыт; countdown - тихо; ask - идёт работа. */
+  next: "install" | "countdown" | "ask";
+}
+export type ClaudeUpdateMode = "closed" | "if_quiet" | "now";
+export async function claudeUpdateCheck(): Promise<ClaudeUpdateInfo> {
+  return invoke<ClaudeUpdateInfo>("claude_update_check");
+}
+/** Скачать и проверить подпись; Claude не трогает. Ход - событие claude-update:progress. */
+export async function claudeUpdatePrepare(): Promise<ClaudeUpdatePrepared> {
+  return invoke<ClaudeUpdatePrepared>("claude_update_prepare");
+}
+export async function claudeUpdateApply(mode: ClaudeUpdateMode): Promise<ClaudeUpdateResult> {
+  return invoke<ClaudeUpdateResult>("claude_update_apply", { mode });
+}
+/** Поставить, когда в Claude 2 минуты тихо или его закроют. */
+export async function claudeUpdateWait(): Promise<ClaudeUpdateResult> {
+  return invoke<ClaudeUpdateResult>("claude_update_wait");
+}
+export async function claudeUpdateCancelWait(): Promise<void> {
+  return invoke<void>("claude_update_cancel_wait");
+}
+/** Windows и Linux: как обновляется Claude Desktop. */
+export type ClaudeUpdateKind = "store" | "installer" | "apt" | "none";
+export async function claudeUpdateKind(): Promise<ClaudeUpdateKind> {
+  return invoke<ClaudeUpdateKind>("claude_update_kind");
+}
+/** Windows: Store - обновления (store) или поиск Claude (installer). */
+export async function claudeUpdateOpenStore(kind: ClaudeUpdateKind): Promise<void> {
+  return invoke<void>("claude_update_open_store", { kind });
+}
+/** Linux: apt через мост, окно пароля. Возвращает новую версию. */
+export async function claudeUpdateApt(): Promise<string> {
+  return invoke<string>("claude_update_apt");
 }

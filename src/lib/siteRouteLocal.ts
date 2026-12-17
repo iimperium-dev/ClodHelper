@@ -11,7 +11,8 @@ interface ListedSite {
 const AI_DOMAINS = [
   "anthropic.com", "claude.ai", "claude.com", "openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com",
   "generativelanguage.googleapis.com", "ai.google.dev", "x.ai", "mistral.ai", "openrouter.ai", "perplexity.ai",
-  "githubcopilot.com", "cursor.sh", "cursor.com",
+  "githubcopilot.com", "cursor.sh", "cursor.com", "grok.com", "accounts.spacexsi.com",
+  "windsurf.com", "codeium.com", "codeiumdata.com", "devin.ai",
   "cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com", "aicode.googleapis.com",
 ];
 

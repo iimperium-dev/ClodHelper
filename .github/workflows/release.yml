@@ -266,11 +266,123 @@ jobs:
             bridge/target/
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
-  # Один job публикует релиз: два параллельных softprops/action-gh-release
-  # гонялись бы за создание одного релиза. Ждёт оба билда; упавший macOS-билд
-  # не блокирует выпуск Windows-версии (публикуется то, что собралось).
+  # Linux: пакет .deb для Ubuntu 22.04+ (x86_64). Сборка на 22.04 - пакет
+  # тогда ставится и на 22.04, и на новее (glibc 2.35).
+  build-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      # Библиотеки для сборки Tauri 2 на Linux (WebKitGTK 4.1, значок в
+      # верхней панели, иконки).
+      - name: System libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev build-essential file
+
+      - name: Rust version
+        id: rustc
+        run: echo "v=$(rustc -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cargo cache
+        id: cargo-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            src-tauri/target/
+            bridge/target/
+          key: cargo-${{ runner.os }}-${{ steps.rustc.outputs.v }}-${{ hashFiles('src-tauri/Cargo.toml', 'bridge/Cargo.toml') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ steps.rustc.outputs.v }}-
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Build bridge
+        run: npm run bridge:build:linux
+
+      # См. сборку Windows: старый установщик из кэша не должен попасть в релиз.
+      - name: Clean old installers
+        run: rm -rf src-tauri/target/release/bundle
+
+      - name: Build Tauri app (.deb)
+        run: npm run tauri build -- --bundles deb
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ""
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+
+      # Имя пакета - как у других ОС: «Clod Helper_<версия>_amd64.deb»
+      # (GitHub заменит пробел на точку), манифест ищет «_<версия>_amd64.deb».
+      - name: Collect artifacts
+        run: |
+          mkdir -p release-assets
+          V=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          for f in src-tauri/target/release/bundle/deb/*_${V}_amd64.deb; do
+            cp "$f" "release-assets/Clod Helper_${V}_amd64.deb"
+          done
+          ls -la release-assets
+          dpkg-deb --info release-assets/*.deb
+          dpkg-deb --contents release-assets/*.deb | grep -E 'clod-helper$|clod-bridge$'
+
+      # Суммы - отдельным артефактом (см. комментарий в сборке Windows).
+      - name: Checksums of built installers
+        run: |
+          mkdir -p build-sums
+          : > build-sums/sums-linux.txt
+          for f in release-assets/*.deb; do
+            h=$(sha256sum "$f" | cut -d' ' -f1)
+            printf '%s  %s\n' "$h" "$(basename "$f")" >> build-sums/sums-linux.txt
+          done
+          test -s build-sums/sums-linux.txt
+          cat build-sums/sums-linux.txt
+
+      - name: Upload artifacts (workflow run)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: clod-helper-linux
+          path: release-assets/*
+
+      - name: Upload installer checksums
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: build-sums-linux
+          path: build-sums/sums-linux.txt
+          if-no-files-found: error
+
+      - name: Drop installers before caching
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        run: rm -rf src-tauri/target/release/bundle
+      - name: Save cargo cache
+        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            src-tauri/target/
+            bridge/target/
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+  # Один job публикует релиз: параллельные softprops/action-gh-release
+  # гонялись бы за создание одного релиза. Ждёт все билды; упавший macOS- или
+  # Linux-билд не блокирует выпуск Windows-версии (публикуется то, что собралось).
   release:
-    needs: [build, build-macos]
+    needs: [build, build-macos, build-linux]
     if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
@@ -284,7 +396,7 @@ jobs:
           merge-multiple: true
 
       # Контрольные суммы: встроенное обновление Clod Helper сверяет скачанный
-      # .dmg с этим файлом (подписи Apple нет — целостность проверяем так).
+      # .dmg (и .deb) с этим файлом (подписи Apple нет - целостность проверяем так).
       - name: Checksums
         run: cd release-assets && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
 
@@ -308,7 +420,7 @@ jobs:
       # комментарий в scripts/release-notes.mjs.
       - name: Release notes
         run: |
-          node src-repo/scripts/release-notes.mjs "$GITHUB_REF_NAME" src-repo/src/whats-new.json > release-notes.md
+          node src-repo/scripts/release-notes.mjs "$GITHUB_REF_NAME" src-repo/src/whats-new.json release-assets > release-notes.md
           cat release-notes.md
 
       # Манифест обновления: программа (≥0.8.9) проверяет обновления по нему —

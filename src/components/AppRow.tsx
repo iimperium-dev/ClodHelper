@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { Button } from "./Button";
 import { AppIcon } from "./AppTile";
+import { InPlaceConfirm } from "./ConfirmStrip";
 import { cn } from "../lib/cn";
 import type { AppProfileStatus } from "../lib/types";
 
@@ -19,6 +20,10 @@ import type { AppProfileStatus } from "../lib/types";
 export interface RowStatus {
   tone: "ok" | "warn" | "muted";
   text: string;
+  /** Длинная, но важная подпись (что идёт мимо прокси) - в две строки, не обрезается. */
+  wrap?: boolean;
+  /** Тихая вторая строка под статусом (оговорка, не тревога). */
+  note?: string;
 }
 
 /** Действие строки (главная кнопка или пункт меню «…»). */
@@ -42,8 +47,8 @@ interface Props {
   onRemove?: () => void;
   /** Открыть настройки приложения (шестерёнка при наведении). */
   onSettings?: () => void;
-  /** Под строкой: подтверждение «Убрать из списка». */
-  below?: ReactNode;
+  /** Вопрос «Убрать?» (ConfirmRow): на это время строка становится им. */
+  confirm?: ReactNode;
 }
 
 /*
@@ -61,7 +66,7 @@ export function AppRow({
   editing,
   onRemove,
   onSettings,
-  below,
+  confirm,
 }: Props) {
   const [hover, setHover] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -100,128 +105,139 @@ export function AppRow({
 
   const kindLabel =
     app.kind === "msix" ? "Microsoft Store" : app.kind === "custom" ? "Своё приложение" : "Приложение";
+  // Встроенных программ без установки в списке нет; своя, чей файл пропал, - так и пишем.
   const sub: RowStatus = !app.installed
-    ? { tone: "muted", text: "Не установлен" }
+    ? { tone: "muted", text: "Файл программы не найден" }
     : (status ?? { tone: "muted", text: kindLabel });
 
   return (
     <motion.div
       layout
       data-app-id={app.id}
-      className="rounded-xl px-4 py-3"
+      className="rounded-xl"
       onMouseEnter={() => setHover(true)}
       onMouseLeave={() => setHover(false)}
     >
-      <div className="flex items-center gap-3">
-        <AnimatePresence initial={false}>
-          {editing && (
-            <motion.button
-              type="button"
-              initial={{ width: 0, opacity: 0, scale: 0.5 }}
-              animate={{ width: 22, opacity: 1, scale: 1 }}
-              exit={{ width: 0, opacity: 0, scale: 0.5 }}
-              transition={{ type: "spring", bounce: 0.3, duration: 0.35 }}
-              onPointerDown={(e) => e.stopPropagation()}
-              onClick={onRemove}
-              aria-label={`Убрать ${app.name}`}
-              className="-mr-1 flex h-[22px] shrink-0 items-center justify-center rounded-full bg-vb-loss text-white"
-            >
-              <Minus className="h-3 w-3" strokeWidth={3} />
-            </motion.button>
-          )}
-        </AnimatePresence>
-        {/* В списке настройки - кнопкой справа; шестерёнка на иконке - только у плиток */}
-        <AppIcon name={app.name} icon={icon} size={32} dim={!app.installed} />
-
-        <div className="min-w-0 flex-1">
-          <div
-            className={cn(
-              "truncate text-[14px] font-semibold",
-              app.installed ? "text-vb-fg" : "text-vb-silver-dim",
-            )}
-          >
-            {app.name}
-          </div>
-          <div
-            className={cn(
-              "mt-px flex items-center gap-1 truncate text-[12px]",
-              sub.tone === "ok" && "text-vb-emerald",
-              sub.tone === "warn" && "text-vb-warn",
-              sub.tone === "muted" && "text-vb-silver-faint",
-            )}
-          >
-            {sub.tone === "ok" && <CheckCircle2 className="h-3 w-3 shrink-0" />}
-            {sub.tone === "warn" && <AlertCircle className="h-3 w-3 shrink-0" />}
-            <span className="truncate">{sub.text}</span>
-          </div>
-        </div>
-
-        {editing ? (
-          <GripVertical className="h-4 w-4 shrink-0 cursor-grab text-vb-silver-faint" aria-hidden />
-        ) : app.installed && (
-          <div className="flex shrink-0 items-center gap-1">
-            {action ? (
-              <Button size="sm" variant="secondary" onClick={() => run(action.run)} disabled={busy}>
-                {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                {action.label}
-              </Button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => run(onLaunch)}
-                disabled={busy}
-                className={cn(
-                  "flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] font-medium text-vb-silver-dim",
-                  "transition-colors duration-150 hover:bg-vb-surface-2 hover:text-vb-silver",
-                  "active:scale-[0.97] disabled:opacity-35",
-                )}
-              >
-                {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
-                Открыть
-              </button>
-            )}
-            {/* Настройки - там же, где раньше было «…»: в покое тихо, при
-                наведении на строку заметно, на самой кнопке - зелёным. */}
-            {onSettings && (
-              <button
-                type="button"
-                onClick={onSettings}
-                aria-label={`Настройки - ${app.name}`}
-                title="Настройки"
-                className={cn(
-                  "group/gear rounded-lg p-1.5 transition-colors duration-150 hover:bg-vb-emerald/10 hover:text-vb-emerald active:scale-[0.95]",
-                  hover ? "text-vb-silver" : "text-vb-silver-faint",
-                )}
-              >
-                <Settings2 className="h-4 w-4 transition-transform duration-300 group-hover/gear:rotate-45" />
-              </button>
-            )}
-          </div>
-        )}
-      </div>
-
-      <AnimatePresence>
-        {flash && (
-          <motion.div
-            initial={{ opacity: 0, height: 0 }}
-            animate={{ opacity: 1, height: "auto" }}
-            exit={{ opacity: 0, height: 0 }}
-            transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-            className="overflow-hidden"
-          >
-            <div
-              className={cn(
-                "flex items-start gap-1.5 pl-11 pt-1.5 text-[12px] leading-snug",
-                flash.ok ? "text-vb-emerald" : "text-vb-loss",
+      <InPlaceConfirm ask={confirm}>
+        <div className="px-4 py-3">
+          <div className="flex items-center gap-3">
+            <AnimatePresence initial={false}>
+              {editing && (
+                <motion.button
+                  type="button"
+                  initial={{ width: 0, opacity: 0, scale: 0.5 }}
+                  animate={{ width: 22, opacity: 1, scale: 1 }}
+                  exit={{ width: 0, opacity: 0, scale: 0.5 }}
+                  transition={{ type: "spring", bounce: 0.3, duration: 0.35 }}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={onRemove}
+                  aria-label={`Убрать ${app.name}`}
+                  // Как «−» у плиток: спокойный серый, без красной заливки.
+                  className="-mr-1 flex h-[22px] shrink-0 items-center justify-center rounded-full bg-vb-silver-dim text-vb-bg shadow"
+                >
+                  <Minus className="h-3 w-3" strokeWidth={3} />
+                </motion.button>
               )}
-            >
-              {flash.ok && <Check className="mt-0.5 h-3 w-3 shrink-0" />}
-              {flash.text}
+            </AnimatePresence>
+            {/* В списке настройки - кнопкой справа; шестерёнка на иконке - только у плиток */}
+            <AppIcon name={app.name} icon={icon} size={32} dim={!app.installed} />
+
+            <div className="min-w-0 flex-1">
+              <div
+                className={cn(
+                  "truncate text-[14px] font-semibold",
+                  app.installed ? "text-vb-fg" : "text-vb-silver-dim",
+                )}
+              >
+                {app.name}
+              </div>
+              <div
+                className={cn(
+                  "mt-px flex gap-1 text-[12px]",
+                  sub.wrap ? "items-start leading-snug" : "items-center truncate",
+                  sub.tone === "ok" && "text-vb-emerald",
+                  sub.tone === "warn" && "text-vb-warn",
+                  sub.tone === "muted" && "text-vb-silver-faint",
+                )}
+              >
+                {sub.tone === "ok" && <CheckCircle2 className={cn("h-3 w-3 shrink-0", sub.wrap && "mt-[3px]")} />}
+                {sub.tone === "warn" && <AlertCircle className={cn("h-3 w-3 shrink-0", sub.wrap && "mt-[3px]")} />}
+                <span className={sub.wrap ? "min-w-0" : "truncate"}>{sub.text}</span>
+              </div>
+              {sub.note && (
+                <div className="mt-px truncate text-[11.5px] text-vb-silver-faint" data-testid="row-note">
+                  {sub.note}
+                </div>
+              )}
             </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-      {below}
+
+            {editing ? (
+              <GripVertical className="h-4 w-4 shrink-0 cursor-grab text-vb-silver-faint" aria-hidden />
+            ) : (app.installed || !app.builtin) && (
+              <div className="flex shrink-0 items-center gap-1">
+                {!app.installed ? null : action ? (
+                  <Button size="sm" variant="secondary" onClick={() => run(action.run)} disabled={busy}>
+                    {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    {action.label}
+                  </Button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => run(onLaunch)}
+                    disabled={busy}
+                    className={cn(
+                      "flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] font-medium text-vb-silver-dim",
+                      "transition-colors duration-150 hover:bg-vb-surface-2 hover:text-vb-silver",
+                      "active:scale-[0.97] disabled:opacity-35",
+                    )}
+                  >
+                    {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+                    Открыть
+                  </button>
+                )}
+                {/* Настройки - там же, где раньше было «…»: в покое тихо, при
+                    наведении на строку заметно, на самой кнопке - зелёным. */}
+                {onSettings && (
+                  <button
+                    type="button"
+                    onClick={onSettings}
+                    aria-label={`Настройки - ${app.name}`}
+                    title="Настройки"
+                    className={cn(
+                      "group/gear rounded-lg p-1.5 transition-colors duration-150 hover:bg-vb-emerald/10 hover:text-vb-emerald active:scale-[0.95]",
+                      hover ? "text-vb-silver" : "text-vb-silver-faint",
+                    )}
+                  >
+                    <Settings2 className="h-4 w-4 transition-transform duration-300 group-hover/gear:rotate-45" />
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          <AnimatePresence>
+            {flash && (
+              <motion.div
+                initial={{ opacity: 0, height: 0 }}
+                animate={{ opacity: 1, height: "auto" }}
+                exit={{ opacity: 0, height: 0 }}
+                transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+                className="overflow-hidden"
+              >
+                <div
+                  className={cn(
+                    "flex items-start gap-1.5 pl-11 pt-1.5 text-[12px] leading-snug",
+                    flash.ok ? "text-vb-emerald" : "text-vb-loss",
+                  )}
+                >
+                  {flash.ok && <Check className="mt-0.5 h-3 w-3 shrink-0" />}
+                  {flash.text}
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </div>
+      </InPlaceConfirm>
     </motion.div>
   );
 }

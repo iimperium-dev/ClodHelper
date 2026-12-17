@@ -40,6 +40,15 @@ pub enum Kind {
     BridgeRestart,
     VpnOn,
     VpnOff,
+    /// Запасной путь: мост пошёл к прокси через VPN.
+    RouteVpn,
+    /// Запасной путь: снова напрямую.
+    RouteDirect,
+    /// Запасной путь: через VPN прокси отказал сам (пускает только с
+    /// домашнего адреса).
+    RouteRefused,
+    /// VPN выключили, а напрямую прокси не отвечает.
+    VpnGoneProxyDown,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -53,6 +62,12 @@ pub struct ConnectionEvent {
     /// Ответ прокси в мс (у proxy_slow).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ms: Option<u32>,
+    /// Имя VPN (у route_*): «Happ».
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn: Option<String>,
+    /// Код причины от моста (у route_*): silent, tls, vpn_gone и другие.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
 }
 
 /// Логин из адреса (без пароля): «http://user:pass@h:1» -> «user».
@@ -195,7 +210,12 @@ pub fn open_state(events: &[ConnectionEvent]) -> OpenState {
             }
             Kind::VpnOn => st.vpn_on = true,
             Kind::VpnOff => st.vpn_on = false,
-            Kind::ProxySlow | Kind::BridgeRestart => {}
+            Kind::ProxySlow
+            | Kind::BridgeRestart
+            | Kind::RouteVpn
+            | Kind::RouteDirect
+            | Kind::RouteRefused
+            | Kind::VpnGoneProxyDown => {}
         }
     }
     st
@@ -203,9 +223,26 @@ pub fn open_state(events: &[ConnectionEvent]) -> OpenState {
 
 /// Записать событие. Не падает: нет папки или диск полон - событие теряется.
 pub fn record(kind: Kind, proxy: Option<&str>, ms: Option<u32>) {
+    record_full(kind, proxy, ms, None, None);
+}
+
+/// Переход запасного пути: имя VPN и код причины от моста.
+pub fn record_route(kind: Kind, proxy: Option<&str>, vpn: Option<&str>, stage: Option<&str>) {
+    record_full(kind, proxy, None, vpn, stage);
+}
+
+fn record_full(kind: Kind, proxy: Option<&str>, ms: Option<u32>, vpn: Option<&str>, stage: Option<&str>) {
     let Some(path) = log_path() else { return };
     let now = crate::auto_update::now_secs();
-    let ev = ConnectionEvent { t: now, kind, proxy: proxy.map(clean_proxy).filter(|p| !p.is_empty()), ms };
+    let short = |v: Option<&str>| v.map(|v| v.chars().take(NAME_MAX).collect::<String>()).filter(|v| !v.is_empty());
+    let ev = ConnectionEvent {
+        t: now,
+        kind,
+        proxy: proxy.map(clean_proxy).filter(|p| !p.is_empty()),
+        ms,
+        vpn: short(vpn),
+        stage: short(stage),
+    };
     let _g = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     match record_at(&path, ev, now) {
         // Колокольчик перечитывает журнал.
@@ -232,7 +269,7 @@ mod tests {
     const NOW: u64 = 10_000_000;
 
     fn ev(t: u64, kind: Kind) -> ConnectionEvent {
-        ConnectionEvent { t, kind, proxy: None, ms: None }
+        ConnectionEvent { t, kind, proxy: None, ms: None, vpn: None, stage: None }
     }
 
     fn temp(name: &str) -> PathBuf {
@@ -285,7 +322,7 @@ mod tests {
         record_at(&path, ev(NOW - KEEP_SECS - 100, Kind::NetDown), NOW - KEEP_SECS - 100).unwrap();
         record_at(
             &path,
-            ConnectionEvent { t: NOW - 50, kind: Kind::ProxySlow, proxy: Some("Немецкий".into()), ms: Some(2300) },
+            ConnectionEvent { t: NOW - 50, kind: Kind::ProxySlow, proxy: Some("Немецкий".into()), ms: Some(2300), vpn: None, stage: None },
             NOW - 50,
         )
         .unwrap();
@@ -306,8 +343,28 @@ mod tests {
     }
 
     #[test]
+    fn route_events_round_trip() {
+        let e = ConnectionEvent {
+            t: NOW,
+            kind: Kind::RouteVpn,
+            proxy: Some("Немецкий".into()),
+            ms: None,
+            vpn: Some("Happ".into()),
+            stage: Some("silent".into()),
+        };
+        let line = serde_json::to_string(&e).unwrap();
+        assert!(line.contains("\"kind\":\"route_vpn\"") && line.contains("\"stage\":\"silent\""), "{line}");
+        assert_eq!(serde_json::from_str::<ConnectionEvent>(&line).unwrap(), e);
+        // Старые строки без новых полей читаются.
+        let old: ConnectionEvent = serde_json::from_str("{\"t\":1,\"kind\":\"vpn_on\"}").unwrap();
+        assert_eq!(old.vpn, None);
+        let k: Kind = serde_json::from_str("\"vpn_gone_proxy_down\"").unwrap();
+        assert_eq!(k, Kind::VpnGoneProxyDown);
+    }
+
+    #[test]
     fn open_state_finds_unclosed_failures() {
-        let p = |t, kind, name: &str| ConnectionEvent { t, kind, proxy: Some(name.into()), ms: None };
+        let p = |t, kind, name: &str| ConnectionEvent { t, kind, proxy: Some(name.into()), ms: None, vpn: None, stage: None };
         let evs = vec![
             ev(1, Kind::NetDown),
             ev(2, Kind::NetUp),
@@ -359,7 +416,7 @@ mod tests {
         assert_eq!(clean_proxy("user:p@h:1"), "h:1");
         // И то, что реально попало в файл.
         let path = temp("nopass");
-        let ev = ConnectionEvent { t: NOW, kind: Kind::ProxyDown, proxy: Some(clean_proxy("http://u:secret@9.9.9.9:80")), ms: None };
+        let ev = ConnectionEvent { t: NOW, kind: Kind::ProxyDown, proxy: Some(clean_proxy("http://u:secret@9.9.9.9:80")), ms: None, vpn: None, stage: None };
         record_at(&path, ev, NOW).unwrap();
         assert!(!std::fs::read_to_string(&path).unwrap().contains("secret"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());

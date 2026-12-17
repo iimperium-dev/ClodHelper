@@ -1,16 +1,39 @@
 import { useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { Minus, Settings } from "lucide-react";
+import { Box, Minus, Settings } from "lucide-react";
 import { cn } from "../lib/cn";
 import type { RowStatus } from "./AppRow";
 
-/** Иконка приложения: настоящая иконка программы, иначе - первая буква имени. */
+/**
+ * Иконки нет (не извлеклась из программы): тихая плитка того же размера,
+ * скруглённая и с тенью, как настоящие иконки, с нейтральным знаком. Не буква
+ * имени и не знак из бокового меню. Одна для всех экранов (ProgramIcon тоже).
+ */
+export function NoIcon({ size, dim, className }: { size: number; dim?: boolean; className?: string }) {
+  return (
+    <span
+      aria-hidden
+      data-no-icon
+      style={{ width: size, height: size }}
+      className={cn(
+        "inline-flex shrink-0 items-center justify-center rounded-[24%] bg-vb-surface-2 text-vb-silver-faint",
+        "shadow-[0_1px_1.5px_rgba(0,0,0,0.45),inset_0_0_0_0.5px_rgba(255,255,255,0.08)]",
+        dim && "opacity-50",
+        className,
+      )}
+    >
+      <Box style={{ width: size * 0.5, height: size * 0.5 }} strokeWidth={1.6} />
+    </span>
+  );
+}
+
+/** Иконка приложения: настоящая иконка программы, иначе - спокойный знак (NoIcon). */
 export function AppIcon({
-  name,
   icon,
   size = 32,
   dim,
 }: {
+  /** Имя программы (иконка без подписи - имя рядом в строке). */
   name: string;
   icon?: string;
   size?: number;
@@ -27,17 +50,7 @@ export function AppIcon({
       />
     );
   }
-  return (
-    <span
-      style={{ width: size, height: size, fontSize: size * 0.42 }}
-      className={cn(
-        "flex shrink-0 items-center justify-center rounded-[22%] bg-vb-surface-2 font-semibold text-vb-silver",
-        dim && "opacity-50",
-      )}
-    >
-      {name.slice(0, 1).toUpperCase()}
-    </span>
-  );
+  return <NoIcon size={size} dim={dim} />;
 }
 
 /**
@@ -125,7 +138,7 @@ export function AppTile({ appId, name, icon, installed, status, editing, onRemov
     <div
       data-app-id={appId}
       className="flex w-[84px] flex-col items-center gap-1.5 rounded-xl pt-2"
-      title={status?.text}
+      title={status ? [status.text, status.note].filter(Boolean).join(". ") : undefined}
       onMouseEnter={() => setHover(true)}
       onMouseLeave={() => setHover(false)}
     >

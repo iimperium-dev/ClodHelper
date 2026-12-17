@@ -18,6 +18,8 @@
 //! CLI совместим со старым мостом: --upstream URL (повторяемый), --listen
 //! HOST:PORT, --quiet. Новое: --rules FILE (JSON: mode/proxy_domains/
 //! direct_domains). Без rules-файла ведёт себя ровно как старый мост (all).
+//! Rules-файл перечитывается на лету (watch_rules): новые правила не
+//! требуют перезапуска, открытые соединения не рвутся.
 //! Дополнительно слушает 127.0.0.1:8890 (--strict-listen): этот вход всегда
 //! отправляет запросы через upstream, независимо от rules, без DIRECT.
 //!
@@ -35,6 +37,7 @@
 
 mod bypass;
 mod bypass_route;
+mod vpn_route;
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -101,8 +104,17 @@ const DEFAULT_PROXY_DOMAINS: &[&str] = &[
     "openrouter.ai",
     "perplexity.ai",
     "githubcopilot.com",
+    // Cursor (Grok Build): API и вход - *.cursor.sh, новые адреса входа -
+    // x.ai, grok.com, accounts.spacexsi.com.
     "cursor.sh",
     "cursor.com",
+    "grok.com",
+    "accounts.spacexsi.com",
+    // Windsurf (Devin Desktop): сервер, модели и вход.
+    "windsurf.com",
+    "codeium.com",
+    "codeiumdata.com",
+    "devin.ai",
 ];
 
 // ─── Конфигурация ────────────────────────────────────────────────
@@ -588,58 +600,681 @@ struct RulesFile {
     /// Резервы прокси: индекс прокси → индексы резервов по порядку.
     fallbacks: Option<std::collections::HashMap<String, Vec<usize>>>,
     /// Домены, которые мост не выпускает никуда (телеметрия Claude: отчёты
-    /// об ошибках с именем компьютера и железом). Перечитываются на лету.
+    /// об ошибках с именем компьютера и железом).
     block_domains: Option<Vec<String>>,
+    /// Для какого списка прокси составлены индексы (pool_digest). На ходу
+    /// правила для другого списка не применяются: «прокси №1» там - другой
+    /// прокси, и закреплённый сервис ушёл бы на чужой IP. Их применит
+    /// перезапуск с новым списком.
+    pool: Option<String>,
+    /// Запасной путь к прокси через VPN (см. vpn_route). Нет поля - выключен.
+    vpn_fallback: Option<bool>,
+    /// Прокси, которые в Happ прописаны «напрямую»: через Happ к ним не
+    /// пройти. Программа пишет список, только пока включён Happ.
+    vpn_direct_hosts: Option<Vec<String>>,
+    /// Туннель, через который программа разрешила запасной путь (это не
+    /// рабочий VPN): `{"name": "happ-tun", "index": 12, "gen": 7}`, как его
+    /// показывает /healthz (vpn_route.tunnel, tunnel_index, tunnel_gen).
+    /// Другой туннель, даже с тем же именем и номером, и тот же после
+    /// перерыва (новое поколение) - для запасного пути «туннеля нет». Нет
+    /// поля - через VPN мост не ходит.
+    vpn_tunnel: Option<TunnelRule>,
+    /// Счётчик «забыть неудачи через VPN» («Убрал» в окне про исключения
+    /// Happ): сменился - мост забывает прошлые неудачи и паузы запасного пути
+    /// и снова пробует через VPN. Без перезапуска, открытые соединения живут.
+    vpn_reset: Option<u64>,
 }
 
-// ─── Блокировка (телеметрия) ─────────────────────────────────────
-
-/// Заблокированные домены - общие для всех входов, меняются на лету.
-static BLOCKED: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
-
-fn blocked_domains() -> Vec<String> {
-    BLOCKED.read().map(|b| b.clone()).unwrap_or_default()
+/// Одобренный туннель в rules-файле. `index` - номер интерфейса; нет его -
+/// сверяем только имя. `gen` - поколение туннеля у этого запуска моста
+/// (bypass::TunnelId::gen): без него одобрения нет. Туннель пропадал (или мост
+/// перезапустился) - поколение новое, нужно новое одобрение: на Mac другой VPN
+/// получает тот же utunN с тем же номером.
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+struct TunnelRule {
+    name: String,
+    #[serde(default)]
+    index: Option<u32>,
+    #[serde(default)]
+    gen: Option<u64>,
 }
 
-fn is_blocked(host: &str) -> bool {
-    BLOCKED.read().map(|b| b.iter().any(|d| host_matches(host, d))).unwrap_or(false)
+/// Запасной путь к прокси в снимке правил: меняется на лету, без перезапуска.
+#[derive(Clone, Default, Debug, PartialEq)]
+struct VpnRules {
+    on: bool,
+    /// Без пробелов, в нижнем регистре, по порядку, без повторов.
+    direct_hosts: Vec<String>,
+    /// Туннель, который одобрила программа (см. RulesFile::vpn_tunnel).
+    tunnel: Option<TunnelRule>,
+    /// См. RulesFile::vpn_reset.
+    reset: u64,
+    /// Поколение: растёт при каждом включении и выключении. Опыт прошлого
+    /// включения новому не мешает.
+    gen: u64,
 }
 
-/// block_domains из rules-файла; None - файл не читается/битый (оставляем прежнее).
-fn load_blocked(path: &str) -> Option<Vec<String>> {
+impl VpnRules {
+    fn of(on: Option<bool>, hosts: Option<Vec<String>>) -> Self {
+        let mut direct_hosts: Vec<String> = hosts
+            .unwrap_or_default()
+            .iter()
+            .map(|h| h.trim().trim_end_matches('.').to_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        direct_hosts.sort();
+        direct_hosts.dedup();
+        VpnRules { on: on.unwrap_or(false), direct_hosts, ..Default::default() }
+    }
+
+    /// Прокси в исключениях Happ: через Happ к нему не пройти.
+    fn excludes(&self, host: &str) -> bool {
+        !self.direct_hosts.is_empty() && self.direct_hosts.iter().any(|h| h.eq_ignore_ascii_case(host))
+    }
+
+    /// Через этот туннель можно идти запасным путём: программа одобрила
+    /// именно его (имя, номер интерфейса и поколение - без перерыва с тех
+    /// пор, как она его проверила).
+    fn approves(&self, t: &bypass::TunnelId) -> bool {
+        self.tunnel
+            .as_ref()
+            .is_some_and(|a| a.name == t.name && a.index.is_none_or(|i| i == t.index) && a.gen == Some(t.gen))
+    }
+}
+
+// ─── Правила (rules-файл) ────────────────────────────────────────
+
+/// Резервы прокси пула: у какого прокси какие резервы по порядку (их задаёт
+/// пользователь явно). Закреплённое за прокси (сервис, сайт, приложение)
+/// уходит на резерв, пока прокси не работает, и возвращается, когда он
+/// оживёт. Нет резервов - строгое закрепление, как раньше: IP не меняется.
+#[derive(Clone, Default, Debug, PartialEq)]
+struct Fallbacks {
+    /// Индекс прокси - его резервы (индексы в пуле).
+    backups: Vec<Vec<usize>>,
+    /// Прокси сам резерв чьего-то: в «Авто» идёт после всех обычных.
+    is_backup: Vec<bool>,
+}
+
+impl Fallbacks {
+    /// Резервы под пул из `n` прокси. Чужие индексы, ссылки на себя и дубли
+    /// отбрасываются; резерв не может иметь своих резервов (цепочка - один
+    /// уровень: так предсказуемо, куда уйдёт трафик).
+    fn new(n: usize, fallbacks: &[(usize, Vec<usize>)]) -> Self {
+        let mut f = Fallbacks { backups: vec![Vec::new(); n], is_backup: vec![false; n] };
+        let backup_set: std::collections::HashSet<usize> = fallbacks
+            .iter()
+            .flat_map(|(p, l)| l.iter().copied().filter(move |i| i != p))
+            .filter(|&i| i < n)
+            .collect();
+        for (parent, list) in fallbacks {
+            if *parent >= n || backup_set.contains(parent) {
+                continue;
+            }
+            let mut chain: Vec<usize> = Vec::new();
+            for &i in list {
+                if i < n && i != *parent && !chain.contains(&i) {
+                    chain.push(i);
+                }
+            }
+            f.backups[*parent] = chain;
+        }
+        for i in backup_set {
+            f.is_backup[i] = true;
+        }
+        f
+    }
+
+    fn backups(&self, i: usize) -> &[usize] {
+        self.backups.get(i).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    fn is_backup(&self, i: usize) -> bool {
+        self.is_backup.get(i).copied().unwrap_or(false)
+    }
+}
+
+/// Правила rules-файла: режим, домены, назначения, резервы, блокировка.
+/// Общие для всех входов и меняются на лету (watch_rules): программа,
+/// добавленная в Clod Helper, не перезапускает мост, и открытые соединения
+/// не рвутся. Что из них брать входу, решает его RoutingPolicy - свойство
+/// сокета, не файла.
+#[derive(Clone)]
+struct Rules {
+    mode: Mode,
+    proxy_domains: Vec<String>,
+    direct_domains: Vec<String>,
+    /// (домен, индекс upstream'а) - привязка сервисов к конкретным прокси.
+    assignments: Vec<(String, usize)>,
+    fallbacks: Fallbacks,
+    /// Домены, которые мост не выпускает никуда, ни через прокси, ни
+    /// напрямую (телеметрия Claude, реклама Google - по тумблерам).
+    blocked: Vec<String>,
+    /// Запасной путь к прокси через VPN.
+    vpn: VpnRules,
+    /// Отпечаток применённого файла (rules_digest в /healthz); None - мост
+    /// без rules-файла.
+    digest: Option<String>,
+}
+
+impl Rules {
+    /// Без rules-файла (или без его полей): как старый мост - режим all и
+    /// встроенный список AI-доменов.
+    fn builtin() -> Self {
+        Rules {
+            mode: Mode::All,
+            proxy_domains: DEFAULT_PROXY_DOMAINS.iter().map(|s| s.to_string()).collect(),
+            direct_domains: Vec::new(),
+            assignments: Vec::new(),
+            fallbacks: Fallbacks::default(),
+            blocked: Vec::new(),
+            vpn: VpnRules::default(),
+            digest: None,
+        }
+    }
+
+    fn blocks(&self, host: &str) -> bool {
+        self.blocked.iter().any(|d| host_matches(host, d))
+    }
+}
+
+/// Текущие правила процесса. Замена - целиком: соединение берёт один снимок
+/// и решает по нему, половины старых и новых правил не бывает.
+struct LiveRules(std::sync::RwLock<Arc<Rules>>);
+
+impl LiveRules {
+    fn new(r: Rules) -> Self {
+        LiveRules(std::sync::RwLock::new(Arc::new(r)))
+    }
+
+    /// Отравленный замок (паника под ним) - всё равно прежние правила, а не
+    /// дефолты: дефолты сняли бы закрепления.
+    fn get(&self) -> Arc<Rules> {
+        match self.0.read() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
+        }
+    }
+
+    fn set(&self, r: Rules) {
+        match self.0.write() {
+            Ok(mut g) => *g = Arc::new(r),
+            Err(p) => *p.into_inner() = Arc::new(r),
+        }
+    }
+}
+
+/// Отпечаток текста rules-файла (FNV-1a, 64 бита, hex) - поле rules_digest
+/// в /healthz. Clod Helper считает его по тексту, который записал, и так
+/// видит, что мост перечитал именно эти правила. Формула общая с программой
+/// (bridge_rules::digest) - менять только вместе.
+fn rules_digest(text: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+/// Список прокси моста: сколько их и отпечаток (pool_digest).
+struct Pool {
+    len: usize,
+    digest: String,
+}
+
+impl Pool {
+    fn of(upstreams: &[String]) -> Self {
+        Pool { len: upstreams.len(), digest: pool_digest(upstreams) }
+    }
+}
+
+/// Прокси без пароля: «схема://логин@адрес:порт». Индексы правил зависят
+/// от порядка прокси и их логинов (один адрес с разными логинами - разные
+/// выходные IP), а пароль в отпечаток не нужен.
+fn pool_key(raw: &str) -> String {
+    let raw = raw.trim();
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return raw.to_string();
+    };
+    match rest.rsplit_once('@') {
+        Some((userinfo, host)) => {
+            let user = userinfo.split_once(':').map_or(userinfo, |(u, _)| u);
+            format!("{scheme}://{user}@{host}")
+        }
+        None => raw.to_string(),
+    }
+}
+
+/// Отпечаток списка прокси - как его считает программа (bridge_rules::pool_digest).
+fn pool_digest(upstreams: &[String]) -> String {
+    rules_digest(&upstreams.iter().map(|u| pool_key(u)).collect::<Vec<_>>().join("\n"))
+}
+
+/// Разобрать текст rules-файла под пул из `pool` прокси.
+fn parse_rules(text: &str, pool: usize) -> Result<Rules, String> {
+    // BOM терпим: Блокнот/PowerShell пишут UTF-8 c BOM, serde_json его не ест.
+    let r: RulesFile = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("не парсится: {e}"))?;
+    let mut rules = Rules::builtin();
+    if let Some(m) = r.mode.as_deref() {
+        rules.mode = if m.eq_ignore_ascii_case("smart") { Mode::Smart } else { Mode::All };
+    }
+    rules.proxy_domains.extend(r.proxy_domains.unwrap_or_default());
+    rules.direct_domains.extend(r.direct_domains.unwrap_or_default());
+    for d in rules.proxy_domains.iter_mut().chain(rules.direct_domains.iter_mut()) {
+        *d = normalize_host(d);
+    }
+    // Нормализация + детерминированный порядок (длина ↓, имя, индекс):
+    // HashMap-порядок случаен, и при дублях-тезках победитель менялся
+    // бы от рестарта к рестарту - а это скачок выходного IP.
+    let mut v: Vec<(String, usize)> = r
+        .assignments
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(k, i)| (k.trim_end_matches('.').to_ascii_lowercase(), i))
+        .collect();
+    v.sort_by(|a, b| {
+        b.0.len()
+            .cmp(&a.0.len())
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    v.dedup_by(|a, b| a.0 == b.0);
+    rules.assignments = v;
+    // Резервы: `"fallbacks": {"0": [2, 3]}` - у прокси №0 резервы №2 и №3.
+    let mut fb: Vec<(usize, Vec<usize>)> = r
+        .fallbacks
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(k, list)| Some((k.trim().parse().ok()?, list)))
+        .collect();
+    fb.sort_by_key(|(k, _)| *k);
+    rules.fallbacks = Fallbacks::new(pool, &fb);
+    rules.blocked = r.block_domains.unwrap_or_default().iter().map(|d| normalize_host(d)).collect();
+    rules.blocked.retain(|d| !d.is_empty());
+    rules.vpn = VpnRules {
+        tunnel: r.vpn_tunnel.filter(|t| !t.name.trim().is_empty()),
+        reset: r.vpn_reset.unwrap_or(0),
+        ..VpnRules::of(r.vpn_fallback, r.vpn_direct_hosts)
+    };
+    rules.digest = Some(rules_digest(text));
+    Ok(rules)
+}
+
+/// Почему мост не применил на ходу новый текст rules-файла. Прежние правила
+/// остаются в обоих случаях.
+#[derive(Debug, PartialEq)]
+enum Reject {
+    /// Ожидаемое состояние: правила применит перезапуск, программа делает
+    /// его следом. В «последние ошибки» не попадает.
+    Later(String),
+    /// Битый файл.
+    Broken(String),
+}
+
+/// Хосты, чей выходной IP не должен двоиться: строгий вход Claude (8890,
+/// STRICT_HOSTS) и SOCKS-вход Telegram (8891) ведут их на один прокси.
+const IDENTITY_HOSTS: [&str; 4] = ["claude.ai", "claude.com", "anthropic.com", "telegram.org"];
+
+/// Правила меняют то, что должно смениться у всех соединений сразу: режим
+/// или прокси Claude и Telegram. На ходу старые соединения остались бы на
+/// прежнем прокси, а новые пошли бы через другой - сервис увидел бы два IP.
+/// Такие правила применяет перезапуск (программа в этих случаях его и делает).
+/// Запасной путь к прокси (vpn) - не из них: старые соединения живут на
+/// своём пути, новые выбирают по новой настройке, прокси и IP те же.
+fn needs_restart(now: &Rules, next: &Rules) -> Option<&'static str> {
+    if now.mode != next.mode {
+        return Some("меняет режим");
+    }
+    if IDENTITY_HOSTS.iter().any(|h| assigned(now, h) != assigned(next, h)) {
+        return Some("меняет прокси Claude или Telegram");
+    }
+    None
+}
+
+/// Применить прочитанный на ходу текст rules-файла. Ok(true) - правила
+/// заменены, Ok(false) - этот текст уже применён. Битый файл (Broken), правила
+/// для другого списка прокси или со сменой режима и прокси Claude и Telegram
+/// (Later) - Err, прежние правила остаются.
+fn reload_rules(text: &str, pool: &Pool, live: &LiveRules) -> Result<bool, Reject> {
+    let now = live.get();
+    if now.digest.as_deref() == Some(rules_digest(text).as_str()) {
+        return Ok(false);
+    }
+    let r: RulesFile = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+        .map_err(|e| Reject::Broken(format!("не парсится: {e}")))?;
+    if r.pool.as_deref().is_some_and(|p| p != pool.digest) {
+        return Err(Reject::Later("составлен для другого списка прокси".into()));
+    }
+    let mut next = parse_rules(text, pool.len).map_err(Reject::Broken)?;
+    if let Some(why) = needs_restart(&now, &next) {
+        return Err(Reject::Later(why.into()));
+    }
+    // Поколение запасного пути - до замены снимка: подтверждённый отпечаток
+    // (rules_digest) значит, что новая настройка уже действует.
+    next.vpn.gen = now.vpn.gen + u64::from(now.vpn.on != next.vpn.on);
+    live.set(next);
+    Ok(true)
+}
+
+/// Как часто смотреть, не поменялся ли rules-файл.
+const RULES_POLL: Duration = Duration::from_secs(1);
+
+/// Что показал один взгляд на rules-файл.
+#[derive(Debug, PartialEq)]
+enum RulesCheck {
+    /// Текст уже применён, или о нём уже сказано в журнале.
+    Same,
+    /// Правила заменены.
+    Applied,
+    /// Отказ на ходу: применит перезапуск.
+    Later(String),
+    /// Битый, пропавший или нечитаемый файл.
+    Broken(String),
+}
+
+/// Один взгляд на rules-файл: прочитать целиком (несколько КБ) и сравнить
+/// отпечаток с применённым. По времени записи и размеру смотреть нельзя: две
+/// записи одного размера в один тик часов файла (на NTFS 1-15 мс, на HFS+ 1 с)
+/// выглядят одинаково. `noted` - о чём уже сказано в журнале (отпечаток
+/// отвергнутого текста или текст ошибки чтения): одно и то же не повторяем
+/// каждую секунду, но файл всё равно читаем снова - временная ошибка чтения
+/// (антивирус, блокировка) не оставляет старые правила до следующей записи.
+fn check_rules(path: &str, pool: &Pool, live: &LiveRules, noted: &mut Option<String>) -> RulesCheck {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
-        Err(_) => return None,
+        Err(e) => {
+            let msg = if e.kind() == std::io::ErrorKind::NotFound {
+                "пропал".to_string()
+            } else {
+                format!("не читается: {e}")
+            };
+            if noted.as_deref() == Some(msg.as_str()) {
+                return RulesCheck::Same;
+            }
+            *noted = Some(msg.clone());
+            return RulesCheck::Broken(msg);
+        }
     };
-    let r: RulesFile = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
-    let mut v: Vec<String> = r.block_domains.unwrap_or_default().iter().map(|d| normalize_host(d)).collect();
-    v.retain(|d| !d.is_empty());
-    Some(v)
-}
-
-fn set_blocked(v: Vec<String>) {
-    if let Ok(mut g) = BLOCKED.write() {
-        *g = v;
+    let digest = rules_digest(&text);
+    if noted.as_deref() == Some(digest.as_str()) {
+        return RulesCheck::Same;
+    }
+    match reload_rules(&text, pool, live) {
+        Ok(applied) => {
+            *noted = None;
+            if applied {
+                RulesCheck::Applied
+            } else {
+                RulesCheck::Same
+            }
+        }
+        Err(r) => {
+            *noted = Some(digest);
+            match r {
+                Reject::Later(why) => RulesCheck::Later(why),
+                Reject::Broken(why) => RulesCheck::Broken(why),
+            }
+        }
     }
 }
 
-/// Перечитывать блок-лист при изменении rules-файла (раз в 2с по mtime):
-/// тумблер в Clod Helper применяется без перезапуска моста.
-async fn watch_blocked(path: String, log: Arc<State>) {
-    let mut seen = file_mtime(&path);
+/// Перечитывать rules-файл (раз в секунду): режим, домены, назначения,
+/// резервы и блок-лист меняются без перезапуска моста - открытые соединения
+/// (стримы Claude Code, звонки) не рвутся. Битый или пропавший файл -
+/// оставляем прежние правила: при старте мост на битом файле не запустился
+/// бы, а на ходу падать нельзя. Первый круг сверяет файл сразу: его могли
+/// переписать, пока мост стартовал.
+async fn watch_rules(path: String, rules: Arc<LiveRules>, pool: Pool, log: Arc<State>) {
+    let mut noted = None;
     loop {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let now = file_mtime(&path);
-        if now == seen {
+        let before = rules.get();
+        match check_rules(&path, &pool, &rules, &mut noted) {
+            RulesCheck::Same => {}
+            RulesCheck::Applied => {
+                let r = rules.get();
+                log.log(&format!(
+                    "правила перечитаны: mode={}, доменов {}, назначений {}, блокировка {}",
+                    r.mode.as_str(),
+                    r.proxy_domains.len(),
+                    r.assignments.len(),
+                    r.blocked.len(),
+                ));
+                vpn_setting_changed(&log, &before, &r);
+            }
+            // Ожидаемое: программа пишет файл и следом перезапускает мост.
+            // Не ошибка - в «Обзор» и диагностику не идёт.
+            RulesCheck::Later(why) => {
+                log.log(&format!("файл правил {path} {why} - применит перезапуск, пока прежние правила"));
+            }
+            RulesCheck::Broken(why) => log.log_err(&format!("файл правил {path} {why} - оставляю прежние правила")),
+        }
+        tokio::time::sleep(RULES_POLL).await;
+    }
+}
+
+// ─── Запасной путь к прокси: фоновый круг ────────────────────────
+
+/// Как часто смотрим, не выключили ли VPN, не сменилась ли сеть и не пора
+/// ли проверить прямой путь.
+const ROUTE_TICK: Duration = Duration::from_secs(10);
+/// Файл решений запасного пути рядом с файлом правил: решение «через VPN»
+/// переживает перезапуск моста (без адресов, только отпечатки).
+const ROUTE_STORE: &str = "bridge-route.json";
+
+/// Настройку запасного пути включили или выключили, или программа попросила
+/// забыть неудачи через VPN (перечитаны правила).
+fn vpn_setting_changed(state: &Arc<State>, before: &Rules, after: &Rules) {
+    if !vpn_route::supported() {
+        return;
+    }
+    if before.vpn.on && after.vpn.on && before.vpn.reset != after.vpn.reset {
+        for u in state.upstreams.iter() {
+            u.route.forget_failures();
+        }
+        state.log_event("запасной путь к прокси: прошлые неудачи через VPN забыты, пробую через VPN снова");
+    }
+    let waiting = || state.upstreams.iter().any(|u| u.route.seed_pending(Instant::now()));
+    if before.vpn.on && after.vpn.on && before.vpn.tunnel != after.vpn.tunnel && after.vpn.tunnel.is_some() && waiting() {
+        // Программа одобрила туннель (после запуска моста или перерыва VPN):
+        // решение прошлого запуска, если оно ждёт, - сразу, без соединения.
+        let st = state.clone();
+        tokio::spawn(async move { restore_routes(&st).await });
+    }
+    if before.vpn.on == after.vpn.on {
+        return;
+    }
+    let word = if after.vpn.on { "включён" } else { "выключен" };
+    state.log_event(&format!("запасной путь к прокси: {word}"));
+    if after.vpn.on {
+        ensure_route_loop(state);
+        return;
+    }
+    // Выключили: новые соединения идут как раньше, открытые живут на своём пути.
+    for (i, u) in state.upstreams.iter().enumerate() {
+        if let Some(ch) = u.route.reset(vpn_route::stage::OFF) {
+            note_switch(state, i, ch);
+        }
+    }
+    save_routes(state);
+}
+
+/// Фоновый круг живёт, только пока настройка включена: с выключенной у
+/// моста нет ни таймеров, ни проверок сверх 1.19.
+fn ensure_route_loop(state: &Arc<State>) {
+    if !state.vpn.looping.swap(true, Ordering::SeqCst) {
+        state.vpn.forget_tick();
+        tokio::spawn(route_loop(state.clone()));
+    }
+}
+
+async fn route_loop(state: Arc<State>) {
+    loop {
+        tokio::time::sleep(ROUTE_TICK).await;
+        let rules = state.rules.get();
+        if !rules.vpn.on {
+            state.vpn.looping.store(false, Ordering::SeqCst);
+            // Включили снова, пока круг решал выйти, - остаёмся.
+            if state.rules.get().vpn.on && !state.vpn.looping.swap(true, Ordering::SeqCst) {
+                continue;
+            }
+            return;
+        }
+        route_tick(&state, &rules, Instant::now(), std::time::SystemTime::now()).await;
+    }
+}
+
+/// Один круг: компьютер проснулся - всё с начала; VPN пропал или сменилась
+/// сеть - учесть; пора - проверить прямой путь. Решения на диск пишет
+/// только круг: соединения файлы не трогают.
+async fn route_tick(state: &Arc<State>, rules: &Rules, now: Instant, wall: std::time::SystemTime) {
+    if !rules.vpn.on || !vpn_route::supported() {
+        return;
+    }
+    route_tick_paths(state, rules, now, wall).await;
+    let tunnel = state.upstreams.iter().any(|u| u.route.on_tunnel());
+    if state.vpn.save_due(now, tunnel) {
+        save_routes(state);
+    }
+}
+
+async fn route_tick_paths(state: &Arc<State>, rules: &Rules, now: Instant, wall: std::time::SystemTime) {
+    if state.vpn.note_tick(now, wall, ROUTE_TICK) {
+        for (i, u) in state.upstreams.iter().enumerate() {
+            if let Some(ch) = u.route.reset(vpn_route::stage::RESUME) {
+                note_switch(state, i, ch);
+            }
+        }
+    }
+    // Помнить нечего и решение прошлого запуска не ждёт своей сети - таблицу
+    // маршрутов не трогаем (на Mac это запуск netstat).
+    let restoring = state.upstreams.iter().any(|u| u.route.seed_pending(now));
+    if !restoring && !state.upstreams.iter().any(|u| u.route.active()) {
+        return;
+    }
+    let on_vpn = state.upstreams.iter().any(|u| u.route.on_tunnel());
+    let key = usable_key(rules, on_vpn).await;
+    for (i, u) in state.upstreams.iter().enumerate() {
+        if let Some(k) = key.as_deref() {
+            u.route.restore(k, now);
+        }
+        if !u.route.active() {
             continue;
         }
-        seen = now;
-        if let Some(v) = load_blocked(&path) {
-            log.log(&format!("блокировка перечитана: {} доменов", v.len()));
-            set_blocked(v);
+        if let Some(ch) = u.route.sync(key.as_deref(), now) {
+            note_switch(state, i, ch);
+        }
+        if let Some(epoch) = u.route.probe_due(now) {
+            let st = state.clone();
+            tokio::spawn(async move { probe_direct(&st, i, epoch).await });
         }
     }
+}
+
+/// Метка сети для запасного пути (как у plan): VPN есть, и программа одобрила
+/// именно этот туннель. Другой туннель (рабочий VPN, даже с тем же именем) -
+/// как «VPN нет»: решение ждёт GONE_GRACE, соединения идут как в 1.0.
+/// `on_vpn` - кто-то идёт через VPN: таблицу смотреть без поблажек (bypass::key).
+async fn usable_key(rules: &Rules, on_vpn: bool) -> Option<String> {
+    let (key, tunnel) = bypass::key(on_vpn).await?;
+    rules.vpn.approves(&tunnel).then(|| format!("{}|{key}", rules.vpn.gen))
+}
+
+/// Решения прошлого запуска - при старте, не дожидаясь первого соединения:
+/// /healthz сразу показывает восстановленный путь (restored), а не «напрямую».
+/// Сеть ещё не та или VPN ещё нет - попробует фоновый круг (seed_pending).
+async fn restore_routes(state: &Arc<State>) {
+    let rules = state.rules.get();
+    if !rules.vpn.on || !vpn_route::supported() {
+        return;
+    }
+    let Some(key) = usable_key(&rules, false).await else { return };
+    // Пока смотрели таблицу, настройку могли выключить или включить заново.
+    if !vpn_live(state, &rules) {
+        return;
+    }
+    let now = Instant::now();
+    for u in state.upstreams.iter() {
+        u.route.restore(&key, now);
+    }
+}
+
+/// Полная проверка прямого пути (TCP, рукопожатие, ответ). Отказ прокси -
+/// не удача: вернёмся, только когда прямой путь правда работает.
+async fn probe_direct(state: &Arc<State>, i: usize, epoch: u64) {
+    let u = &state.upstreams[i];
+    let Ok(Ok(bypass::Found::Paths(p))) = timeout(UPSTREAM_CONNECT_TIMEOUT, bypass::paths(&u.host, u.port)).await
+    else {
+        return;
+    };
+    let res = attempt_path(u, &p, vpn_route::Path::Direct, PROBE_HEAD, true).await;
+    let Some(outcome) = outcome_of(u, &res) else { return };
+    if let Some(ch) = u.route.probe_report(epoch, outcome, Instant::now()) {
+        note_switch(state, i, ch);
+    }
+}
+
+/// Смена пути прокси №i: в журнал событий, в лог (виден и с --quiet) и в
+/// файл решений (его пишет фоновый круг, не соединение). В логе - номер
+/// прокси, а не адрес: эти строки пишутся при каждой смене.
+fn note_switch(state: &State, i: usize, ch: vpn_route::Switch) {
+    use vpn_route::{stage, Path};
+    state.vpn.record(i, ch);
+    let m = format!("№{}", i + 1);
+    let msg = match (ch.to, ch.stage) {
+        (Path::Tunnel, stage::FAKE_IP | stage::CGNAT) => {
+            format!("прокси {m}: его адрес достижим только через VPN, иду к нему через VPN")
+        }
+        (Path::Tunnel, stage::VPN_BLOCKS_DIRECT) => {
+            format!("прокси {m}: VPN не пускает к нему напрямую, иду к нему через VPN")
+        }
+        (Path::Tunnel, why) => format!("прокси {m} не отвечает напрямую ({why}), иду к нему через VPN"),
+        (Path::Direct, stage::PROBE) => format!("прокси {m} снова отвечает напрямую, иду к нему напрямую"),
+        (Path::Direct, stage::VPN_GONE) => format!("прокси {m}: VPN выключен, иду к нему напрямую"),
+        (Path::Direct, stage::NETWORK) => format!("прокси {m}: сменились VPN или сеть, снова пробую напрямую"),
+        (Path::Direct, stage::RESUME) => format!("прокси {m}: компьютер проснулся, снова пробую напрямую"),
+        (Path::Direct, stage::OFF) => format!("прокси {m}: запасной путь выключен, иду к нему напрямую"),
+        (Path::Direct, why) => format!("прокси {m} не отвечает через VPN ({why}), иду к нему напрямую"),
+    };
+    state.log_event(&msg);
+    state.vpn.mark_dirty();
+}
+
+/// Записать решения «через VPN» на диск (если файл решений задан).
+fn save_routes(state: &State) {
+    let routes = state.upstreams.iter().filter_map(|u| u.route.stored(&u.ident)).collect();
+    state.vpn.save(routes);
+}
+
+/// vpn_route в /healthz. Нет поддержки на этой системе - null: программа по
+/// этому полю решает, показывать ли настройку.
+fn vpn_route_json(state: &State, rules: &Rules, tunnel: Option<&(bypass::TunnelId, usize)>, supported: bool) -> serde_json::Value {
+    if !supported {
+        return serde_json::Value::Null;
+    }
+    let (events, stats) = state.vpn.events_json();
+    serde_json::json!({
+        "enabled": rules.vpn.on,
+        // Имя VPN, который забирает весь трафик; null - такого нет.
+        "tunnel": tunnel.map(|t| t.0.name.as_str()),
+        // Номер его интерфейса и поколение: вместе с именем программа
+        // одобряет туннель (rules vpn_tunnel). Поколение растёт, когда туннель
+        // пропадал или сменился, и с каждым запуском моста.
+        "tunnel_index": tunnel.map(|t| t.0.index),
+        "tunnel_gen": tunnel.map(|t| t.0.gen),
+        "tunnels": tunnel.map_or(0, |t| t.1),
+        // Запасной путь сейчас может идти через VPN: настройка включена, туннель
+        // есть, и программа одобрила именно его.
+        "usable": vpn_usable(rules, tunnel),
+        "events": events,
+        "stats": stats,
+    })
+}
+
+/// Настройка включена, туннель есть, и это одобренный программой туннель.
+fn vpn_usable(rules: &Rules, tunnel: Option<&(bypass::TunnelId, usize)>) -> bool {
+    rules.vpn.on && tunnel.is_some_and(|t| rules.vpn.approves(&t.0))
 }
 
 struct Upstream {
@@ -655,6 +1290,10 @@ struct Upstream {
     ewma_ms: AtomicU64,
     /// URL с замаскированным паролем - для логов и /healthz.
     masked: String,
+    /// Отпечаток прокси: схема, логин, адрес и порт (pool_key, без пароля),
+    /// только хэш. Один адрес с разными логинами - разные прокси: по нему, а не
+    /// по masked, записываются решения запасного пути (bridge-route.json).
+    ident: String,
     ok: AtomicU64,
     fail: AtomicU64,
     /// Отказов подряд (сбрасывается первым успехом).
@@ -662,13 +1301,9 @@ struct Upstream {
     /// Отлёжка после фейла коннекта: до этого момента upstream пропускается
     /// (passive failover). None - здоров.
     bad_until: Mutex<Option<Instant>>,
-    /// Резервы этого прокси (индексы в пуле) по порядку - их задаёт
-    /// пользователь явно. Закреплённое за прокси (сервис, сайт, приложение)
-    /// уходит на резерв, пока прокси не работает, и возвращается, когда он
-    /// оживёт. Пусто - строгое закрепление, как раньше: IP не меняется.
-    backups: Vec<usize>,
-    /// Сам резерв чьего-то прокси: в «Авто» идёт после всех обычных.
-    is_backup: bool,
+    /// Каким путём идём к этому прокси с запасным путём: мимо VPN или
+    /// через него. Общий для всех входов.
+    route: vpn_route::Route,
 }
 
 impl Upstream {
@@ -713,12 +1348,9 @@ struct State {
     started: Instant,
     listen: String,
     quiet: bool,
-    mode: Mode,
     routing_policy: RoutingPolicy,
-    proxy_domains: Vec<String>,
-    direct_domains: Vec<String>,
-    /// (домен, индекс upstream'а) - привязка сервисов к конкретным прокси.
-    assignments: Vec<(String, usize)>,
+    /// Правила rules-файла - общие для всех входов, меняются на лету.
+    rules: Arc<LiveRules>,
     /// Сайты пользователя - общие для всех входов, меняются на лету.
     sites: Arc<Sites>,
     /// Хосты для «Подсмотреть» - только у входа сайтов.
@@ -738,17 +1370,61 @@ struct State {
     /// Последняя напечатанная ошибка и сколько раз она повторилась с тех пор:
     /// мёртвый прокси иначе пишет одну и ту же строку на каждый запрос.
     last_logged: Mutex<(String, u64)>,
+    /// Запасной путь к прокси: журнал смен путей, фоновый круг, файл
+    /// решений. Общий для всех входов.
+    vpn: Arc<vpn_route::Shared>,
 }
 
 /// Сколько последних ошибок держим для /healthz.
 const LAST_ERRORS_CAP: usize = 20;
 
 impl State {
+    /// Ещё один вход моста (строгий, SOCKS, закреплённый, сайтов): счётчики
+    /// и ошибки свои, а правила, сайты и прокси - те же объекты, что у этого
+    /// входа. Так перечитанные правила (watch_rules) действуют на всех входах
+    /// сразу. «Подсмотреть» помнит хосты только вход сайтов.
+    fn sibling(&self, listen: String, policy: RoutingPolicy) -> State {
+        State {
+            started: self.started,
+            listen,
+            quiet: self.quiet,
+            routing_policy: policy,
+            rules: self.rules.clone(),
+            sites: self.sites.clone(),
+            seen: (policy == RoutingPolicy::Sites).then(|| Mutex::new(std::collections::HashMap::new())),
+            upstreams: self.upstreams.clone(),
+            total: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            active: AtomicU64::new(0),
+            via_upstream: AtomicU64::new(0),
+            via_direct: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+            last_errors: Mutex::new(std::collections::VecDeque::new()),
+            last_logged: Mutex::new((String::new(), 0)),
+            vpn: self.vpn.clone(),
+        }
+    }
+
     fn strict_ready(&self) -> bool {
+        self.strict_ready_in(&self.rules.get())
+    }
+
+    /// То же по снимку правил, который соединение уже взяло.
+    fn strict_ready_in(&self, rules: &Rules) -> bool {
         self.routing_policy == RoutingPolicy::UpstreamOnly
             // В мосте пока нет TLS до самого прокси. Не посылаем учётные
             // данные открытым текстом на якобы HTTPS endpoint.
-            && matches!(strict_upstream(self), Pin::Pinned(_))
+            && matches!(strict_upstream(self, rules), Pin::Pinned(_))
+    }
+
+    /// Режим этого входа: вход сайтов всегда smart - через прокси только
+    /// AI-домены и сайты пользователя, что бы ни стояло в правилах.
+    fn mode_in(&self, rules: &Rules) -> Mode {
+        if self.routing_policy == RoutingPolicy::Sites {
+            Mode::Smart
+        } else {
+            rules.mode
+        }
     }
 
     fn log(&self, msg: &str) {
@@ -756,6 +1432,13 @@ impl State {
             logfile::maybe_rotate();
             eprintln!("[{}] {msg}", wall_clock());
         }
+    }
+    /// Смена пути к прокси и настройки запасного пути: видны и в quiet-режиме
+    /// (программа запускает мост с --quiet), но это не ошибки - в
+    /// last_errors не идут.
+    fn log_event(&self, msg: &str) {
+        logfile::maybe_rotate();
+        eprintln!("[{}] {msg}", wall_clock());
     }
     /// Ошибки видны и в quiet-режиме + попадают в кольцевой буфер /healthz.
     /// Подряд идущие одинаковые строки схлопываются в «повторилось N раз».
@@ -918,60 +1601,13 @@ fn parse_upstream(raw: &str) -> Result<Upstream, String> {
         user,
         ewma_ms: AtomicU64::new(0),
         masked,
+        ident: rules_digest(&pool_key(raw)),
         ok: AtomicU64::new(0),
         fail: AtomicU64::new(0),
         streak: AtomicU64::new(0),
         bad_until: Mutex::new(None),
-        backups: Vec::new(),
-        is_backup: false,
+        route: vpn_route::Route::default(),
     })
-}
-
-/// Резервы из rules-файла: `"fallbacks": {"0": [2, 3]}` - у прокси №0
-/// резервы №2 и №3. Отсутствие файла/поля - резервов нет. Битый файл сюда
-/// не доходит: load_rules уже отказался запускаться.
-fn load_fallbacks(path: Option<&str>) -> Vec<(usize, Vec<usize>)> {
-    let Some(text) = path.and_then(|p| std::fs::read_to_string(p).ok()) else {
-        return Vec::new();
-    };
-    let Ok(r) = serde_json::from_str::<RulesFile>(text.trim_start_matches('\u{feff}')) else {
-        return Vec::new();
-    };
-    let mut v: Vec<(usize, Vec<usize>)> = r
-        .fallbacks
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|(k, list)| Some((k.trim().parse().ok()?, list)))
-        .collect();
-    v.sort_by_key(|(k, _)| *k);
-    v
-}
-
-/// Привязать резервы к прокси пула. Чужие индексы, ссылки на себя и дубли
-/// отбрасываются; резерв не может иметь своих резервов (цепочка - один
-/// уровень: так предсказуемо, куда уйдёт трафик).
-fn apply_fallbacks(ups: &mut [Upstream], fallbacks: &[(usize, Vec<usize>)]) {
-    let n = ups.len();
-    let backup_set: std::collections::HashSet<usize> = fallbacks
-        .iter()
-        .flat_map(|(p, l)| l.iter().copied().filter(move |i| i != p))
-        .filter(|&i| i < n)
-        .collect();
-    for (parent, list) in fallbacks {
-        if *parent >= n || backup_set.contains(parent) {
-            continue;
-        }
-        let mut chain: Vec<usize> = Vec::new();
-        for &i in list {
-            if i < n && i != *parent && !chain.contains(&i) {
-                chain.push(i);
-            }
-        }
-        ups[*parent].backups = chain;
-    }
-    for i in backup_set {
-        ups[i].is_backup = true;
-    }
 }
 
 /// Запрос фоновой перепроверки упавшего прокси: CONNECT к стабильному хосту.
@@ -987,11 +1623,13 @@ const PROBE_INTERVAL: Duration = Duration::from_secs(15);
 async fn probe_loop(state: Arc<State>) {
     loop {
         tokio::time::sleep(PROBE_INTERVAL).await;
-        for u in state.upstreams.iter() {
+        // Снимок правил на круг: запасной путь включают и выключают на лету.
+        let rules = state.rules.get();
+        for (i, u) in state.upstreams.iter().enumerate() {
             if u.streak.load(Ordering::Relaxed) == 0 {
                 continue;
             }
-            let alive = match attempt_upstream(u, PROBE_HEAD, true).await {
+            let alive = match attempt_upstream(&state, &rules, i, PROBE_HEAD, true).await {
                 Ok(conn) => matches!(conn.reply.as_deref().map(status_code), None | Some(Some(200..=299))),
                 Err(_) => false,
             };
@@ -1005,23 +1643,16 @@ async fn probe_loop(state: Arc<State>) {
     }
 }
 
-fn load_rules(path: Option<&str>) -> (Mode, Vec<String>, Vec<String>, Vec<(String, usize)>) {
-    let mut mode = Mode::All;
-    let mut proxy: Vec<String> = DEFAULT_PROXY_DOMAINS
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    let mut direct: Vec<String> = Vec::new();
-    let mut assignments: Vec<(String, usize)> = Vec::new();
+/// Правила при старте. Отсутствие файла - легальный кейс (правил нет), а
+/// вот битый/нечитаемый файл дефолтами закрывать НЕЛЬЗЯ: дефолты = пустые
+/// assignments, т.е. закреплённый Claude тихо уйдёт в failover на другой
+/// выходной IP. Смена IP опаснее простоя, поэтому: ретраи (запись дашборда
+/// могла совпасть с нашим стартом), затем fail-fast - супервизор перезапустит
+/// с целым файлом. На ходу битый файл не роняет мост (см. watch_rules).
+fn load_rules(path: Option<&str>, pool: usize) -> Rules {
     let Some(p) = path else {
-        return (mode, proxy, direct, assignments);
+        return Rules::builtin();
     };
-
-    // Отсутствие файла - легальный кейс (правил нет). А вот битый/нечитаемый
-    // файл дефолтами закрывать НЕЛЬЗЯ: дефолты = пустые assignments, т.е.
-    // закреплённый Claude тихо уйдёт в failover на другой выходной IP. Смена
-    // IP опаснее простоя, поэтому: ретраи (запись дашборда могла совпасть с
-    // нашим стартом), затем fail-fast - супервизор перезапустит с целым файлом.
     let mut last_err = String::new();
     for attempt in 0..5 {
         if attempt > 0 {
@@ -1030,48 +1661,16 @@ fn load_rules(path: Option<&str>) -> (Mode, Vec<String>, Vec<String>, Vec<(Strin
         let text = match std::fs::read_to_string(p) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return (mode, proxy, direct, assignments);
+                return Rules::builtin();
             }
             Err(e) => {
                 last_err = format!("не читается: {e}");
                 continue;
             }
         };
-        // BOM терпим: Блокнот/PowerShell пишут UTF-8 c BOM, serde_json его не ест.
-        match serde_json::from_str::<RulesFile>(text.trim_start_matches('\u{feff}')) {
-            Ok(r) => {
-                if let Some(m) = r.mode.as_deref() {
-                    mode = if m.eq_ignore_ascii_case("smart") {
-                        Mode::Smart
-                    } else {
-                        Mode::All
-                    };
-                }
-                proxy.extend(r.proxy_domains.unwrap_or_default());
-                direct.extend(r.direct_domains.unwrap_or_default());
-                for d in proxy.iter_mut().chain(direct.iter_mut()) {
-                    *d = normalize_host(d);
-                }
-                // Нормализация + детерминированный порядок (длина ↓, имя, индекс):
-                // HashMap-порядок случаен, и при дублях-тезках победитель менялся
-                // бы от рестарта к рестарту - а это скачок выходного IP.
-                let mut v: Vec<(String, usize)> = r
-                    .assignments
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|(k, i)| (k.trim_end_matches('.').to_ascii_lowercase(), i))
-                    .collect();
-                v.sort_by(|a, b| {
-                    b.0.len()
-                        .cmp(&a.0.len())
-                        .then_with(|| a.0.cmp(&b.0))
-                        .then_with(|| a.1.cmp(&b.1))
-                });
-                v.dedup_by(|a, b| a.0 == b.0);
-                assignments = v;
-                return (mode, proxy, direct, assignments);
-            }
-            Err(e) => last_err = format!("не парсится: {e}"),
+        match parse_rules(&text, pool) {
+            Ok(parsed) => return parsed,
+            Err(e) => last_err = e,
         }
     }
     eprintln!(
@@ -1142,17 +1741,17 @@ fn is_service_ip(host: &str) -> bool {
     })
 }
 
-fn decide(state: &State, host: &str) -> Route {
+fn decide(state: &State, rules: &Rules, host: &str) -> Route {
     if !state.routing_policy.uses_rules() {
         return Route::Upstream;
     }
-    if state.direct_domains.iter().any(|d| host_matches(host, d)) {
+    if rules.direct_domains.iter().any(|d| host_matches(host, d)) {
         return Route::Direct;
     }
-    match state.mode {
+    match state.mode_in(rules) {
         Mode::All => Route::Upstream,
         Mode::Smart => {
-            if state.proxy_domains.iter().any(|d| host_matches(host, d)) || is_service_ip(host) {
+            if rules.proxy_domains.iter().any(|d| host_matches(host, d)) || is_service_ip(host) {
                 Route::Upstream
             } else {
                 Route::Direct
@@ -1192,6 +1791,16 @@ async fn read_head_within<S: AsyncRead + Unpin>(
     stream: &mut S,
     deadline: Duration,
 ) -> Result<Vec<u8>, String> {
+    read_head_tracked(stream, deadline).await.map_err(|(e, _)| e)
+}
+
+/// То же, но ошибка говорит, пришло ли до неё хоть что-то: байты без
+/// конца заголовков - это ответ (не тот), а не молчание.
+async fn read_head_tracked<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    deadline: Duration,
+) -> Result<Vec<u8>, (String, bool)> {
+    let got = std::sync::atomic::AtomicBool::new(false);
     let read_all = async {
         let mut buf = Vec::with_capacity(2048);
         let mut chunk = [0u8; 8192];
@@ -1203,6 +1812,7 @@ async fn read_head_within<S: AsyncRead + Unpin>(
             if n == 0 {
                 return Err("peer closed before full head".to_string());
             }
+            got.store(true, Ordering::Relaxed);
             // Ищем конец только в новом хвосте (+3 байта стыка), а не
             // пересканируем весь буфер на каждом read.
             let from = buf.len().saturating_sub(3);
@@ -1215,9 +1825,11 @@ async fn read_head_within<S: AsyncRead + Unpin>(
             }
         }
     };
-    timeout(deadline, read_all)
-        .await
-        .map_err(|_| "head read timeout".to_string())?
+    match timeout(deadline, read_all).await {
+        Ok(Ok(buf)) => Ok(buf),
+        Ok(Err(e)) => Err((e, got.load(Ordering::Relaxed))),
+        Err(_) => Err(("head read timeout".to_string(), got.load(Ordering::Relaxed))),
+    }
 }
 
 /// Код статуса из первой строки ответа ("HTTP/1.1 200 Connection established").
@@ -1307,27 +1919,36 @@ enum Pin {
     Broken,
 }
 
-/// Назначенный прокси для хоста: самый длинный суффикс-матч из assignments.
-fn preferred_upstream(state: &State, host: &str) -> Pin {
+/// Индекс прокси, назначенного хосту: самый длинный суффикс-матч из
+/// assignments (индекс как в файле, без сверки с пулом).
+fn assigned(rules: &Rules, host: &str) -> Option<usize> {
     let mut best: Option<(usize, usize)> = None; // (длина домена, индекс)
-    for (domain, idx) in &state.assignments {
+    for (domain, idx) in &rules.assignments {
         if host_matches(host, domain) && best.map(|(l, _)| domain.len() > l).unwrap_or(true) {
             best = Some((domain.len(), *idx));
         }
     }
-    match best {
+    best.map(|(_, i)| i)
+}
+
+/// Назначенный прокси для хоста: самый длинный суффикс-матч из assignments.
+fn preferred_upstream(state: &State, rules: &Rules, host: &str) -> Pin {
+    match assigned(rules, host) {
         None => Pin::None,
-        Some((_, i)) if i < state.upstreams.len() => Pin::Pinned(i),
+        Some(i) if i < state.upstreams.len() => Pin::Pinned(i),
         Some(_) => Pin::Broken,
     }
 }
 
+/// Хосты строгого входа Claude: у всех один прокси.
+const STRICT_HOSTS: [&str; 3] = ["claude.ai", "claude.com", "anthropic.com"];
+
 /// The dedicated Claude listener uses one identity for every destination.
 /// Missing assignments pin the primary proxy; conflicting assignments fail closed.
-fn strict_upstream(state: &State) -> Pin {
+fn strict_upstream(state: &State, rules: &Rules) -> Pin {
     let mut selected = None;
-    for host in ["claude.ai", "claude.com", "anthropic.com"] {
-        match preferred_upstream(state, host) {
+    for host in STRICT_HOSTS {
+        match preferred_upstream(state, rules, host) {
             Pin::Broken => return Pin::Broken,
             Pin::Pinned(i) => {
                 if selected.is_some_and(|previous| previous != i) {
@@ -1345,13 +1966,13 @@ fn strict_upstream(state: &State) -> Pin {
     }
 }
 
-fn request_upstream(state: &State, host: &str) -> Pin {
+fn request_upstream(state: &State, rules: &Rules, host: &str) -> Pin {
     match state.routing_policy {
-        RoutingPolicy::UpstreamOnly => strict_upstream(state),
-        RoutingPolicy::Socks => socks_upstream(state),
+        RoutingPolicy::UpstreamOnly => strict_upstream(state, rules),
+        RoutingPolicy::Socks => socks_upstream(state, rules),
         RoutingPolicy::Fixed(i) if i < state.upstreams.len() => Pin::Pinned(i),
         RoutingPolicy::Fixed(_) => Pin::Broken,
-        RoutingPolicy::Rules | RoutingPolicy::Sites => preferred_upstream(state, host),
+        RoutingPolicy::Rules | RoutingPolicy::Sites => preferred_upstream(state, rules, host),
     }
 }
 
@@ -1369,8 +1990,10 @@ fn site_for(state: &State, host: &str) -> Option<(String, Option<usize>)> {
 /// главнее всего; затем сайты пользователя (через прокси, даже если домен в
 /// direct_domains); затем обычные правила режима. Сайт с выбранным прокси -
 /// строгое закрепление, как у сервисов: прокси вне пула = отказ, не failover.
-fn route_plan(state: &State, host: &str) -> (Pin, Route, Option<String>) {
-    let pin = request_upstream(state, host);
+/// `rules` - снимок, который соединение взяло один раз: перечитывание файла
+/// посреди решения не смешает старые и новые правила.
+fn route_plan(state: &State, rules: &Rules, host: &str) -> (Pin, Route, Option<String>) {
+    let pin = request_upstream(state, rules, host);
     if pin != Pin::None {
         return (pin, Route::Upstream, None);
     }
@@ -1384,7 +2007,7 @@ fn route_plan(state: &State, host: &str) -> (Pin, Route, Option<String>) {
             return (pin, Route::Upstream, Some(site));
         }
     }
-    (Pin::None, decide(state, host), None)
+    (Pin::None, decide(state, rules, host), None)
 }
 
 /// Разобрать bridge-sites.json в таблицу. Пустой/отсутствующий файл - пусто.
@@ -1495,8 +2118,8 @@ fn hosts_json(state: &State, since: u64) -> String {
 /// Telegram ходит по IP дата-центров, а не по доменам - назначение берём для
 /// группы целиком (по «telegram.org»), иначе основной прокси. Один прокси на
 /// все соединения: Telegram, как и Claude, не любит скачков IP.
-fn socks_upstream(state: &State) -> Pin {
-    match preferred_upstream(state, "telegram.org") {
+fn socks_upstream(state: &State, rules: &Rules) -> Pin {
+    match preferred_upstream(state, rules, "telegram.org") {
         Pin::None if !state.upstreams.is_empty() => Pin::Pinned(0),
         Pin::None => Pin::Broken,
         pin => pin,
@@ -1515,10 +2138,169 @@ struct UpstreamConn {
     reply: Option<Vec<u8>>,
 }
 
+/// Почему попытка не удалась - для решения о пути (vpn_route).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Fail {
+    /// Путь до прокси не прошёл: стадия (vpn_route::stage).
+    Path(&'static str),
+    /// Прокси уже доказал путь (TLS, вход SOCKS) и потом замолчал или
+    /// закрыл соединение: похоже, беда сайта, а не пути.
+    Site(&'static str),
+    /// Прямой путь закрыла сама система: VPN не пускает мимо себя.
+    Local,
+    /// Прокси отказал сам: другой путь не поможет.
+    Refused,
+    /// Ошибка наша (настройка, запрос): другой путь не поможет.
+    Own,
+}
+
+/// Почему попытка не удалась. Без запасного пути важен только текст.
+struct AttemptErr {
+    msg: String,
+    fail: Fail,
+    /// Запрос мог уйти к сайту. Обычный HTTP после этого другим путём не
+    /// повторяем: он мог дойти, а повтор сделал бы действие дважды.
+    sent: bool,
+    /// Попытка шла запасным путём (attempt_routed).
+    routed: bool,
+    /// Пробовали все пути, которые позволял план (оба или единственный: адрес
+    /// fake-ip, пауза запасного пути): вторая попытка того же прокси только
+    /// удвоила бы ожидание.
+    exhausted: bool,
+}
+
+impl AttemptErr {
+    fn new(fail: Fail, msg: impl Into<String>) -> Self {
+        AttemptErr { msg: msg.into(), fail, sent: false, routed: false, exhausted: false }
+    }
+
+    fn path(stage: &'static str, msg: impl Into<String>) -> Self {
+        Self::new(Fail::Path(stage), msg)
+    }
+
+    fn own(msg: impl Into<String>) -> Self {
+        Self::new(Fail::Own, msg)
+    }
+
+    fn refused(msg: impl Into<String>) -> Self {
+        Self::new(Fail::Refused, msg)
+    }
+
+    fn sent(mut self) -> Self {
+        self.sent = true;
+        self
+    }
+
+    /// Можно ли повторить другим путём: путь не прошёл, и запрос ещё не
+    /// мог дойти до сайта (CONNECT повторять можно всегда).
+    fn other_path_ok(&self, is_connect: bool) -> bool {
+        matches!(self.fail, Fail::Path(_) | Fail::Site(_) | Fail::Local) && (is_connect || !self.sent)
+    }
+
+    fn outcome(&self) -> Option<vpn_route::Outcome> {
+        use vpn_route::Outcome;
+        Some(match self.fail {
+            Fail::Path(s) => Outcome::Blocked(s),
+            Fail::Site(s) => Outcome::Site(s),
+            Fail::Local => Outcome::Local,
+            Fail::Refused => Outcome::Refused,
+            Fail::Own => return None,
+        })
+    }
+
+    /// Не открылось само соединение.
+    fn tcp(&self) -> bool {
+        matches!(self.fail, Fail::Path(vpn_route::stage::TCP) | Fail::Local)
+    }
+}
+
+/// Сколько ждать прокси после TCP.
+#[derive(Clone, Copy)]
+enum Budget {
+    /// Каждый шаг (TLS, ответ на CONNECT) - своё время: как без запасного пути.
+    Each(Duration),
+    /// Все шаги вместе - до срока: так ограничен каждый путь запасного пути.
+    Until(Instant),
+}
+
+impl Budget {
+    fn left(self) -> Duration {
+        match self {
+            Budget::Each(d) => d,
+            Budget::Until(t) => t.saturating_duration_since(Instant::now()),
+        }
+    }
+}
+
+/// TCP мимо VPN с запасным путём - как обычный коннект к прокси: медленный,
+/// но рабочий прямой путь не должен уходить в VPN.
+const DIRECT_CONNECT_TIMEOUT: Duration = UPSTREAM_CONNECT_TIMEOUT;
+/// Весь один путь запасного пути: TCP, TLS, вход, ответ на CONNECT. Ответ
+/// прокси при этом ждём столько же, сколько без запасного пути (медленный
+/// сайт не должен выглядеть молчанием прокси), но не дольше этого срока.
+/// Худший случай попытки - адрес прокси (до 4 с) и два пути по 12 с, 28 с:
+/// второй попытки после неё нет (exhausted). Проверка моста в программе с
+/// включённым запасным путём ждёт дольше (35 с).
+const PATH_TOTAL: Duration = Duration::from_secs(12);
+
 /// Одна попытка: TCP-коннект, отправка первого запроса с auth и - для
 /// CONNECT - ожидание ответа прокси. Ошибка = клиенту ещё ничего не ушло,
-/// попытку можно безопасно повторить.
-async fn attempt_upstream(u: &Upstream, head: &[u8], is_connect: bool) -> Result<UpstreamConn, String> {
+/// попытку можно безопасно повторить. С включённым запасным путём внутри
+/// может быть второй заход к тому же прокси другим путём.
+async fn attempt_upstream(
+    state: &State,
+    rules: &Rules,
+    i: usize,
+    head: &[u8],
+    is_connect: bool,
+) -> Result<UpstreamConn, AttemptErr> {
+    let u = &state.upstreams[i];
+    if rules.vpn.on && vpn_route::supported() && vpn_live(state, rules) {
+        match timeout(UPSTREAM_CONNECT_TIMEOUT, bypass::paths(&u.host, u.port)).await {
+            Err(_) => return Err(AttemptErr::path(vpn_route::stage::TCP, "нет ответа на TCP-коннект")),
+            // Адрес не определился: дальше как без запасного пути, с той же
+            // ошибкой. Второго пути у такого прокси нет - программа не скажет
+            // «пробую через VPN».
+            Ok(Err(_)) => u.route.note(Some(bypass::NOTE_DNS)),
+            // Пока искали адрес, запасной путь выключили: решение не трогаем.
+            Ok(Ok(_)) if !vpn_live(state, rules) => {}
+            Ok(Ok(bypass::Found::Paths(p))) => {
+                u.route.note(None);
+                // Прокси в исключениях Happ: Happ сам ведёт его напрямую,
+                // «через VPN» был бы тот же прямой путь. Выбирать не из чего.
+                // Туннель не тот, что одобрила программа (рабочий VPN, даже с
+                // тем же именем), - для запасного пути VPN нет: как в 1.0.
+                // Одобрение - по живым правилам: снимок соединения мог устареть.
+                if !rules.vpn.excludes(&u.host) && state.rules.get().vpn.approves(&p.tunnel_id) {
+                    return attempt_routed(state, rules, i, &p, head, is_connect).await;
+                }
+                if let Some(ch) = u.route.sync(None, Instant::now()) {
+                    note_switch(state, i, ch);
+                }
+            }
+            Ok(Ok(bypass::Found::None(why))) => {
+                u.route.note(why);
+                if let Some(ch) = u.route.sync(None, Instant::now()) {
+                    note_switch(state, i, ch);
+                }
+            }
+        }
+    }
+    attempt_plain(u, head, is_connect).await
+}
+
+/// Снимок правил соединения ещё держит запасной путь: его не выключили и
+/// не включили заново после того, как снимок взят (долгий круг проверок,
+/// долгое соединение). Иначе устаревший снимок оживил бы решение после
+/// выключения.
+fn vpn_live(state: &State, rules: &Rules) -> bool {
+    let now = state.rules.get();
+    now.vpn.on && now.vpn.gen == rules.vpn.gen
+}
+
+/// Попытка как без запасного пути (как в 1.19): TCP через bypass::connect -
+/// мимо VPN с подстраховкой обычным путём.
+async fn attempt_plain(u: &Upstream, head: &[u8], is_connect: bool) -> Result<UpstreamConn, AttemptErr> {
     let t0 = Instant::now();
     let tcp = timeout(
         UPSTREAM_CONNECT_TIMEOUT,
@@ -1526,47 +2308,210 @@ async fn attempt_upstream(u: &Upstream, head: &[u8], is_connect: bool) -> Result
         bypass::connect(u.host.as_str(), u.port),
     )
     .await
-    .map_err(|_| "нет ответа на TCP-коннект".to_string())?
-    .map_err(|e| format!("коннект: {e}"))?;
+    .map_err(|_| AttemptErr::path(vpn_route::stage::TCP, "нет ответа на TCP-коннект"))?
+    .map_err(|e| AttemptErr::path(vpn_route::stage::TCP, format!("коннект: {e}")))?;
     enable_keepalive(&tcp);
     u.note_latency(t0.elapsed().as_millis() as u64);
-    match u.scheme.as_str() {
-        "socks5" => socks5_upstream(u, tcp, head, is_connect).await,
-        "https" => {
-            let tls = timeout(UPSTREAM_REPLY_TIMEOUT, tls_connect(&u.host, tcp))
-                .await
-                .map_err(|_| "TLS к прокси: нет ответа".to_string())??;
-            http_upstream(u, Box::new(tls), head, is_connect).await
+    handshake(u, tcp, head, is_connect, Budget::Each(UPSTREAM_REPLY_TIMEOUT)).await
+}
+
+/// Попытка с двумя путями: сначала выбранный, и если он не прошёл - один
+/// повтор другим. Прокси и его адрес те же самые: мимо прокси не ходим.
+async fn attempt_routed(
+    state: &State,
+    rules: &Rules,
+    i: usize,
+    p: &bypass::Paths,
+    head: &[u8],
+    is_connect: bool,
+) -> Result<UpstreamConn, AttemptErr> {
+    let u = &state.upstreams[i];
+    let key = format!("{}|{}", rules.vpn.gen, p.key);
+    let (plan, ch) = u.route.plan(&key, p.direct_unknown, Instant::now());
+    if let Some(ch) = ch {
+        note_switch(state, i, ch);
+    }
+    let host = parse_request(head).map(|r| r.host).unwrap_or_default();
+    let first = match routed_try(state, i, p, plan, plan.first, &host, head, is_connect).await {
+        Err(e) if e.other_path_ok(is_connect) => e,
+        Err(e) => return Err(AttemptErr { routed: true, ..e }),
+        Ok(c) => return Ok(c),
+    };
+    let Some(second) = plan.second else {
+        // Другого пути план не даёт: повтор того же пути - лишнее ожидание.
+        return Err(AttemptErr { routed: true, exhausted: true, ..first });
+    };
+    match routed_try(state, i, p, plan, second, &host, head, is_connect).await {
+        Ok(c) => Ok(c),
+        Err(e) => {
+            if first.tcp() && e.tcp() {
+                bypass::note_routed(Some(false));
+            }
+            // Причина - прямого пути, она понятнее. Прямой путь закрыл сам
+            // VPN - тогда пути через VPN.
+            let (direct, tunnel) = if plan.first == vpn_route::Path::Direct { (first, e) } else { (e, first) };
+            let sent = direct.sent || tunnel.sent;
+            let main = if direct.fail == Fail::Local { tunnel } else { direct };
+            Err(AttemptErr { sent, routed: true, exhausted: true, ..main })
         }
-        _ => http_upstream(u, Box::new(tcp), head, is_connect).await,
+    }
+}
+
+/// Один путь запасного пути с отчётом о нём (vpn_route).
+#[allow(clippy::too_many_arguments)]
+async fn routed_try(
+    state: &State,
+    i: usize,
+    p: &bypass::Paths,
+    plan: vpn_route::Plan,
+    path: vpn_route::Path,
+    host: &str,
+    head: &[u8],
+    is_connect: bool,
+) -> Result<UpstreamConn, AttemptErr> {
+    use vpn_route::{Outcome, Path};
+    let u = &state.upstreams[i];
+    let t0 = Instant::now();
+    let res = attempt_path(u, p, path, head, is_connect).await;
+    // Обычный HTTP через HTTP-прокси: запрос ушёл, ответа прокси ещё не
+    // видели - путь не доказан. Ошибка наша - тоже ничего не значит.
+    let Some(outcome) = outcome_of(u, &res) else { return res };
+    if path == Path::Direct || outcome.path_ok() {
+        bypass::note_routed((path == Path::Direct && outcome.path_ok()).then_some(true));
+    }
+    let r = u.route.report(plan.epoch, path, t0, outcome, host, Instant::now());
+    state.vpn.count(path, outcome, &r);
+    if let Some(ch) = r.switch {
+        note_switch(state, i, ch);
+    }
+    if r.refused {
+        state.log_event(&format!("прокси №{} через VPN отказал: похоже, он пускает только с вашего адреса", i + 1));
+    }
+    match (res, outcome) {
+        // Отказ через VPN ничего не доказывает: клиенту - ошибка первого пути.
+        (Ok(c), Outcome::Refused) if path != plan.first => Err(AttemptErr::refused(reply_msg(&c)).sent()),
+        // Редирект вместо ответа прокси - подмена по дороге: путь не прошёл.
+        (Ok(c), Outcome::Blocked(st)) => Err(AttemptErr::path(st, reply_msg(&c)).sent()),
+        (res, _) => res,
+    }
+}
+
+/// Итог попытки для решения о пути. None - ничего не доказывает.
+fn outcome_of(u: &Upstream, res: &Result<UpstreamConn, AttemptErr>) -> Option<vpn_route::Outcome> {
+    use vpn_route::Outcome;
+    match res {
+        Ok(c) => match c.reply.as_deref() {
+            // Обычный HTTP: у SOCKS вход прошёл, у HTTPS-прокси прошёл TLS -
+            // путь доказан. У HTTP-прокси ответа ещё не было.
+            None if u.scheme == "http" => None,
+            None => Some(Outcome::Ok),
+            Some(r) => Some(match status_code(r) {
+                // 5xx - прокси жив, не дошёл до сайта.
+                Some(200..=299 | 500..=599) => Outcome::Ok,
+                // Настоящий прокси на CONNECT редиректом не отвечает: так
+                // подменяет ответ провайдер или страница входа в сеть.
+                Some(300..=399) => Outcome::Blocked(vpn_route::stage::INTERCEPTED),
+                _ => Outcome::Refused,
+            }),
+        },
+        Err(e) => e.outcome(),
+    }
+}
+
+fn reply_msg(c: &UpstreamConn) -> String {
+    let code = c.reply.as_deref().and_then(status_code).map(|c| c.to_string()).unwrap_or_else(|| "?".into());
+    format!("ответил {code} на CONNECT")
+}
+
+/// Попытка строго одним путём.
+async fn attempt_path(
+    u: &Upstream,
+    p: &bypass::Paths,
+    path: vpn_route::Path,
+    head: &[u8],
+    is_connect: bool,
+) -> Result<UpstreamConn, AttemptErr> {
+    use vpn_route::{stage, Path};
+    let t0 = Instant::now();
+    let tcp = match path {
+        Path::Direct => match timeout(DIRECT_CONNECT_TIMEOUT, p.dial_direct()).await {
+            Err(_) => return Err(AttemptErr::path(stage::TCP, "нет ответа на TCP-коннект")),
+            Ok(Err(bypass::DirectErr::Vpn(e))) => return Err(AttemptErr::new(Fail::Local, format!("коннект: {e}"))),
+            Ok(Err(bypass::DirectErr::Net(e))) => return Err(AttemptErr::path(stage::TCP, format!("коннект: {e}"))),
+            Ok(Ok(s)) => s,
+        },
+        Path::Tunnel => timeout(UPSTREAM_CONNECT_TIMEOUT, p.dial_tunnel())
+            .await
+            .map_err(|_| AttemptErr::path(stage::TCP, "нет ответа на TCP-коннект"))?
+            .map_err(|e| AttemptErr::path(stage::TCP, format!("коннект: {e}")))?,
+    };
+    enable_keepalive(&tcp);
+    // «Авто» сортирует прокси по скорости прямого пути: время через VPN её не мерит.
+    if path == Path::Direct {
+        u.note_latency(t0.elapsed().as_millis() as u64);
+    }
+    let until = (Instant::now() + UPSTREAM_REPLY_TIMEOUT).min(t0 + PATH_TOTAL);
+    handshake(u, tcp, head, is_connect, Budget::Until(until)).await
+}
+
+/// Рукопожатие с прокси поверх готового TCP.
+async fn handshake(
+    u: &Upstream,
+    tcp: TcpStream,
+    head: &[u8],
+    is_connect: bool,
+    budget: Budget,
+) -> Result<UpstreamConn, AttemptErr> {
+    match u.scheme.as_str() {
+        "socks5" => socks5_upstream(u, tcp, head, is_connect, budget).await,
+        "https" => {
+            let tls = timeout(budget.left(), tls_connect(&u.host, tcp))
+                .await
+                .map_err(|_| AttemptErr::path(vpn_route::stage::TLS, "TLS к прокси: нет ответа"))??;
+            http_upstream(u, Box::new(tls), head, is_connect, budget, true).await
+        }
+        _ => http_upstream(u, Box::new(tcp), head, is_connect, budget, false).await,
     }
 }
 
 /// HTTP(S)-прокси: первый запрос с Proxy-Authorization; для CONNECT - ждём ответ.
+/// `proven` - путь до прокси уже доказан (TLS прошёл).
 async fn http_upstream(
     u: &Upstream,
     mut stream: BoxStream,
     head: &[u8],
     is_connect: bool,
-) -> Result<UpstreamConn, String> {
+    budget: Budget,
+    proven: bool,
+) -> Result<UpstreamConn, AttemptErr> {
+    use vpn_route::stage;
     let rewritten = rewrite_head(head, u.auth.as_deref(), false, !is_connect);
     stream
         .write_all(&rewritten)
         .await
-        .map_err(|e| format!("запись запроса: {e}"))?;
+        .map_err(|e| AttemptErr::path(stage::CLOSED, format!("запись запроса: {e}")).sent())?;
     if !is_connect {
         // Ответ на обычный HTTP - это ответ origin'а, он может думать долго
         // (стрим LLM): таймаут на него вешать нельзя.
         return Ok(UpstreamConn { stream, reply: None });
     }
-    let reply = read_head_within(&mut stream, UPSTREAM_REPLY_TIMEOUT)
+    let reply = read_head_tracked(&mut stream, budget.left())
         .await
-        .map_err(|e| {
-            if e.contains("timeout") {
+        .map_err(|(e, got)| {
+            let silent = e.contains("timeout");
+            let msg = if silent {
                 "принял соединение, но молчит на CONNECT".to_string()
             } else {
                 format!("ответ на CONNECT: {e}")
-            }
+            };
+            let st = if silent { stage::SILENT } else { stage::CLOSED };
+            let fail = match (got, proven) {
+                // Байты без конца заголовков - прокси ответил, но не то.
+                (true, _) => Fail::Refused,
+                (false, true) => Fail::Site(st),
+                (false, false) => Fail::Path(st),
+            };
+            AttemptErr::new(fail, msg).sent()
         })?;
     Ok(UpstreamConn { stream, reply: Some(reply) })
 }
@@ -1575,7 +2520,7 @@ async fn http_upstream(
 async fn tls_connect(
     host: &str,
     tcp: TcpStream,
-) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>, AttemptErr> {
     use std::sync::OnceLock;
     static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     let config = CONFIG
@@ -1591,12 +2536,13 @@ async fn tls_connect(
             )
         })
         .clone();
+    // Неверное имя - наша настройка, другой путь не поможет.
     let name = rustls::pki_types::ServerName::try_from(host.to_string())
-        .map_err(|_| format!("TLS: неверное имя прокси {host}"))?;
+        .map_err(|_| AttemptErr::own(format!("TLS: неверное имя прокси {host}")))?;
     tokio_rustls::TlsConnector::from(config)
         .connect(name, tcp)
         .await
-        .map_err(|e| format!("TLS к прокси: {e}"))
+        .map_err(|e| AttemptErr::path(vpn_route::stage::TLS, format!("TLS к прокси: {e}")))
 }
 
 /// SOCKS5-прокси (RFC 1928/1929): CONNECT к цели по имени (резолвит прокси -
@@ -1607,9 +2553,16 @@ async fn socks5_upstream(
     mut tcp: TcpStream,
     head: &[u8],
     is_connect: bool,
-) -> Result<UpstreamConn, String> {
-    let req = parse_request(head)?;
-    let io = |e: std::io::Error| format!("SOCKS5: {e}");
+    budget: Budget,
+) -> Result<UpstreamConn, AttemptErr> {
+    use vpn_route::stage;
+    let req = parse_request(head).map_err(AttemptErr::own)?;
+    // Вход прошёл: дальше путь доказан, молчание и обрыв - беда сайта.
+    let passed = std::sync::atomic::AtomicBool::new(false);
+    let io = |e: std::io::Error| {
+        let fail = if passed.load(Ordering::Relaxed) { Fail::Site(stage::CLOSED) } else { Fail::Path(stage::SOCKS) };
+        AttemptErr::new(fail, format!("SOCKS5: {e}"))
+    };
     let hs = async {
         let methods: &[u8] = if u.user.is_some() { &[5, 2, 0, 2] } else { &[5, 1, 0] };
         tcp.write_all(methods).await.map_err(io)?;
@@ -1618,9 +2571,9 @@ async fn socks5_upstream(
         match sel {
             [5, 0] => {}
             [5, 2] => {
-                let (user, pass) = u.user.as_ref().ok_or("SOCKS5: прокси требует логин")?;
+                let (user, pass) = u.user.as_ref().ok_or_else(|| AttemptErr::refused("SOCKS5: прокси требует логин"))?;
                 if user.len() > 255 || pass.len() > 255 {
-                    return Err("SOCKS5: слишком длинный логин или пароль".into());
+                    return Err(AttemptErr::own("SOCKS5: слишком длинный логин или пароль"));
                 }
                 let mut auth = vec![1, user.len() as u8];
                 auth.extend(user.as_bytes());
@@ -1630,14 +2583,15 @@ async fn socks5_upstream(
                 let mut st = [0u8; 2];
                 tcp.read_exact(&mut st).await.map_err(io)?;
                 if st[1] != 0 {
-                    return Err("SOCKS5: прокси отклонил логин/пароль".into());
+                    return Err(AttemptErr::refused("SOCKS5: прокси отклонил логин/пароль"));
                 }
             }
-            _ => return Err("SOCKS5: прокси не принял способ входа".into()),
+            _ => return Err(AttemptErr::refused("SOCKS5: прокси не принял способ входа")),
         }
+        passed.store(true, Ordering::Relaxed);
         let host = req.host.as_bytes();
         if host.len() > 255 {
-            return Err("SOCKS5: слишком длинное имя".into());
+            return Err(AttemptErr::own("SOCKS5: слишком длинное имя"));
         }
         let mut c = vec![5, 1, 0, 3, host.len() as u8];
         c.extend(host);
@@ -1646,7 +2600,7 @@ async fn socks5_upstream(
         let mut rep = [0u8; 4];
         tcp.read_exact(&mut rep).await.map_err(io)?;
         if rep[1] != 0 {
-            return Err(format!("SOCKS5: прокси не открыл соединение (код {})", rep[1]));
+            return Err(AttemptErr::refused(format!("SOCKS5: прокси не открыл соединение (код {})", rep[1])));
         }
         let skip = match rep[3] {
             1 => 4 + 2,
@@ -1656,15 +2610,16 @@ async fn socks5_upstream(
                 tcp.read_exact(&mut l).await.map_err(io)?;
                 l[0] as usize + 2
             }
-            _ => return Err("SOCKS5: неизвестный ответ".into()),
+            _ => return Err(AttemptErr::refused("SOCKS5: неизвестный ответ")),
         };
         let mut rest = vec![0u8; skip];
         tcp.read_exact(&mut rest).await.map_err(io)?;
-        Ok::<(), String>(())
+        Ok::<(), AttemptErr>(())
     };
-    timeout(UPSTREAM_REPLY_TIMEOUT, hs)
-        .await
-        .map_err(|_| "SOCKS5: прокси молчит".to_string())??;
+    timeout(budget.left(), hs).await.map_err(|_| {
+        let fail = if passed.load(Ordering::Relaxed) { Fail::Site(stage::SILENT) } else { Fail::Path(stage::SOCKS) };
+        AttemptErr::new(fail, "SOCKS5: прокси молчит")
+    })??;
 
     let end = find_head_end(head).map(|e| e + 4).unwrap_or(head.len());
     if is_connect {
@@ -1675,7 +2630,7 @@ async fn socks5_upstream(
         let reply = b"HTTP/1.1 200 Connection Established\r\n\r\n".to_vec();
         return Ok(UpstreamConn { stream: Box::new(tcp), reply: Some(reply) });
     }
-    tcp.write_all(&origin_form(head)).await.map_err(io)?;
+    tcp.write_all(&origin_form(head)).await.map_err(|e| io(e).sent())?;
     Ok(UpstreamConn { stream: Box::new(tcp), reply: None })
 }
 
@@ -1702,10 +2657,20 @@ fn origin_form(head: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Вторую попытку того же прокси не делать. Запасной путь: все пути уже
+/// пробовали - лишнего таймаута не будет; обычный HTTP, который мог уйти,
+/// вторым заходом не повторяем (с включённым запасным путём - и когда путь
+/// не выбирался). Выключен - как в 1.19.
+fn no_second_attempt(e: &AttemptErr, rules: &Rules, is_connect: bool) -> bool {
+    let fallback = e.routed || (rules.vpn.on && vpn_route::supported());
+    (e.routed && e.exhausted) || (fallback && e.sent && !is_connect)
+}
+
 /// Попытки к upstream'у №i с учётом статистики. `retry` - повторить один раз
 /// тот же прокси (IP не меняется), прежде чем сдаться.
 async fn try_upstream(
     state: &State,
+    rules: &Rules,
     i: usize,
     pinned: bool,
     retry: bool,
@@ -1716,7 +2681,7 @@ async fn try_upstream(
     let attempts = if retry { UPSTREAM_ATTEMPTS } else { 1 };
     let mut last_err = String::new();
     for attempt in 0..attempts {
-        match attempt_upstream(u, head, is_connect).await {
+        match attempt_upstream(state, rules, i, head, is_connect).await {
             Ok(conn) => {
                 match conn.reply.as_deref().map(status_code) {
                     // 2xx (или plain HTTP) - прокси жив и пустил нас.
@@ -1754,7 +2719,13 @@ async fn try_upstream(
                 }
                 return Some(conn);
             }
-            Err(e) => last_err = e,
+            Err(e) => {
+                let stop = no_second_attempt(&e, rules, is_connect);
+                last_err = e.msg;
+                if stop {
+                    break;
+                }
+            }
         }
     }
     u.mark_fail();
@@ -1777,17 +2748,22 @@ async fn try_upstream(
 /// Без назначения - passive failover: первый проход пропускает остывающих,
 /// второй шанс даётся ТОЛЬКО пропущенным (повторять только что упавших -
 /// удвоение таймаута для клиента без шанса на успех).
+/// `rules` - снимок соединения: резервы и запасной путь из тех же правил,
+/// что и закрепление.
 async fn connect_upstream(
     state: &State,
+    rules: &Rules,
     pinned: Option<usize>,
     head: &[u8],
     is_connect: bool,
 ) -> Option<(UpstreamConn, usize)> {
     let n = state.upstreams.len();
+    let fallbacks = &rules.fallbacks;
     let (order, is_pin): (Vec<usize>, bool) = match pinned {
         // Закреплённый с резервами - цепочка: сам, затем резервы по порядку.
-        Some(p) if p < n && !state.upstreams[p].backups.is_empty() => {
-            return connect_chain(state, p, head, is_connect).await;
+        Some(p) if p < n && !fallbacks.backups(p).is_empty() => {
+            let chain: Vec<usize> = std::iter::once(p).chain(fallbacks.backups(p).iter().copied()).collect();
+            return connect_chain(state, rules, &chain, head, is_connect).await;
         }
         Some(p) if p < n => (vec![p], true),
         Some(_) => return None, // битый индекс - сюда не должен дойти (Pin::Broken отсекается раньше)
@@ -1795,11 +2771,20 @@ async fn connect_upstream(
             // «Авто»: сначала стабильные (меньше отказов подряд), среди них -
             // быстрые (сглаженное время подключения; ещё не мерянные - после).
             let mut idx: Vec<usize> = (0..n).collect();
+            // Запасной путь: прокси, к которому мост сейчас идёт через VPN, -
+            // после тех, что отвечают напрямую (его скорость - прошлая, прямого
+            // пути). Меньше хождения через VPN.
+            let via_vpn = rules.vpn.on && vpn_route::supported();
             idx.sort_by_key(|&i| {
                 let u = &state.upstreams[i];
                 let ms = u.ewma_ms.load(Ordering::Relaxed);
+                let ms = match ms {
+                    0 => u64::MAX / 2,
+                    _ if via_vpn && u.route.on_tunnel() => u64::MAX / 4,
+                    ms => ms,
+                };
                 // Резервы - после всех обычных прокси: они для своих «хозяев».
-                (u.is_backup, u.streak.load(Ordering::Relaxed).min(UNHEALTHY_STREAK), if ms == 0 { u64::MAX / 2 } else { ms }, i)
+                (fallbacks.is_backup(i), u.streak.load(Ordering::Relaxed).min(UNHEALTHY_STREAK), ms, i)
             });
             (idx, false)
         }
@@ -1807,7 +2792,7 @@ async fn connect_upstream(
     let retry = is_pin || n == 1;
     if is_pin {
         // Остывание для закреплённого бессмысленно: альтернативы нет.
-        return try_upstream(state, order[0], true, retry, head, is_connect)
+        return try_upstream(state, rules, order[0], true, retry, head, is_connect)
             .await
             .map(|c| (c, order[0]));
     }
@@ -1817,19 +2802,19 @@ async fn connect_upstream(
             skipped.push(i);
             continue;
         }
-        if let Some(c) = try_upstream(state, i, false, retry, head, is_connect).await {
+        if let Some(c) = try_upstream(state, rules, i, false, retry, head, is_connect).await {
             return Some((c, i));
         }
     }
     for &i in &skipped {
-        if let Some(c) = try_upstream(state, i, false, retry, head, is_connect).await {
+        if let Some(c) = try_upstream(state, rules, i, false, retry, head, is_connect).await {
             return Some((c, i));
         }
     }
     None
 }
 
-/// Закреплённый прокси с резервами: сам, затем резервы по порядку.
+/// Закреплённый прокси с резервами: сам (`chain[0]`), затем резервы по порядку.
 /// Остывающих (недавно упавших) пропускаем - соединение сразу идёт через
 /// живой резерв, без таймаута на мёртвом; фоновая проверка вернёт трафик,
 /// когда прокси оживёт. Остыли все - пробуем всех по порядку. Повтор (тот
@@ -1837,23 +2822,24 @@ async fn connect_upstream(
 /// должно уводить сервис на другой IP.
 async fn connect_chain(
     state: &State,
-    p: usize,
+    rules: &Rules,
+    chain: &[usize],
     head: &[u8],
     is_connect: bool,
 ) -> Option<(UpstreamConn, usize)> {
-    let chain: Vec<usize> = std::iter::once(p).chain(state.upstreams[p].backups.iter().copied()).collect();
+    let p = chain[0];
     let mut skipped: Vec<usize> = Vec::new();
-    for &i in &chain {
+    for &i in chain {
         if state.upstreams[i].cooling() {
             skipped.push(i);
             continue;
         }
-        if let Some(c) = try_upstream(state, i, false, i == p, head, is_connect).await {
+        if let Some(c) = try_upstream(state, rules, i, false, i == p, head, is_connect).await {
             return Some((c, i));
         }
     }
     for &i in &skipped {
-        if let Some(c) = try_upstream(state, i, false, false, head, is_connect).await {
+        if let Some(c) = try_upstream(state, rules, i, false, false, head, is_connect).await {
             return Some((c, i));
         }
     }
@@ -1913,10 +2899,24 @@ where
 fn healthz_json(state: &State) -> String {
     // serde_json вместо ручной сборки: в last_errors живой текст (имена хостов,
     // ошибки ОС) - экранирование должно быть железным.
+    let rules = state.rules.get();
+    let supported = vpn_route::supported();
+    // Туннель - по последней проверке, без новой (healthz не трогает сеть).
+    let tunnel = if supported { bypass::tunnel() } else { None };
+    // Путь каждого прокси - решение моста (оно живёт и без туннеля, пока
+    // VPN ненадолго пропал); исключения Happ - только пока через VPN можно идти.
+    let enabled = supported && rules.vpn.on;
+    let usable = supported && vpn_usable(&rules, tunnel.as_ref());
     let ups: Vec<serde_json::Value> = state
         .upstreams
         .iter()
-        .map(|u| {
+        .enumerate()
+        .map(|(i, u)| {
+            let route = if supported {
+                u.route.json(enabled, usable && rules.vpn.excludes(&u.host))
+            } else {
+                serde_json::Value::Null
+            };
             serde_json::json!({
                 "url": u.masked,
                 "healthy": u.healthy(),
@@ -1925,7 +2925,10 @@ fn healthz_json(state: &State) -> String {
                 "fail": u.fail.load(Ordering::Relaxed),
                 "fail_streak": u.streak.load(Ordering::Relaxed),
                 "latency_ms": u.ewma_ms.load(Ordering::Relaxed),
-                "backups": u.backups,
+                "backups": rules.fallbacks.backups(i),
+                // Запасной путь: путь к прокси сейчас и итоги путей - коды, без
+                // адресов и текста ошибок.
+                "route": route,
             })
         })
         .collect();
@@ -1939,20 +2942,23 @@ fn healthz_json(state: &State) -> String {
         })
         .unwrap_or_default();
     serde_json::json!({
-        "status": if state.routing_policy == RoutingPolicy::UpstreamOnly && !state.strict_ready() { "error" } else { "ok" },
+        "status": if state.routing_policy == RoutingPolicy::UpstreamOnly && !state.strict_ready_in(&rules) { "error" } else { "ok" },
         "service": "clod-bridge",
         "version": env!("CARGO_PKG_VERSION"),
         "uptime_sec": state.started.elapsed().as_secs(),
         "listen": state.listen,
         "port": state.listen.parse::<SocketAddr>().ok().map(|addr| addr.port()),
-        "mode": if state.routing_policy == RoutingPolicy::UpstreamOnly { "all" } else { state.mode.as_str() },
+        "mode": if state.routing_policy == RoutingPolicy::UpstreamOnly { "all" } else { state.mode_in(&rules).as_str() },
         "routing_policy": state.routing_policy.as_str(),
         "direct_allowed": state.routing_policy.uses_rules(),
         "sites": state.sites.get().len(),
-        "strict_ready": state.strict_ready(),
+        "strict_ready": state.strict_ready_in(&rules),
         "strict_upstream_index": if state.routing_policy == RoutingPolicy::UpstreamOnly {
-            match strict_upstream(state) { Pin::Pinned(i) => Some(i), _ => None }
+            match strict_upstream(state, &rules) { Pin::Pinned(i) => Some(i), _ => None }
         } else { None },
+        // Мост перечитывает rules-файл на лету (≥1.19): отпечаток применённого
+        // текста. Нет поля - старый мост, новые правила только перезапуском.
+        "rules_digest": rules.digest,
         "strict_failover_allowed": false,
         "active": state.active.load(Ordering::Relaxed),
         "total": state.total.load(Ordering::Relaxed),
@@ -1962,6 +2968,8 @@ fn healthz_json(state: &State) -> String {
         "errors": state.errors.load(Ordering::Relaxed),
         "upstreams": ups,
         "vpn_bypass": bypass::status_json(),
+        // Есть поле - мост умеет запасной путь (≥1.20); null - не на этой системе.
+        "vpn_route": vpn_route_json(state, &rules, tunnel.as_ref(), supported),
         "last_errors": errors,
     })
     .to_string()
@@ -2012,56 +3020,157 @@ fn pac_fallback(query: &str) -> String {
     }
 }
 
+/// Сети сервисов для PAC: IPv4 - парой «адрес, маска» для isInNet, IPv6 -
+/// строкой «адрес/длина» (так их принимает isInNetEx; расширение сможет брать
+/// их отсюда).
+fn pac_nets() -> (Vec<(String, String)>, Vec<String>) {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for (net, len) in SERVICE_NETS {
+        match net.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V4(ip)) => {
+                let mask = std::net::Ipv4Addr::from(u32::MAX.checked_shl(32 - *len as u32).unwrap_or(0));
+                v4.push((ip.to_string(), mask.to_string()));
+            }
+            Ok(std::net::IpAddr::V6(ip)) => v6.push(format!("{ip}/{len}")),
+            Err(_) => {}
+        }
+    }
+    (v4, v6)
+}
+
+/// Начало FindProxyForURL: имя приводится к виду, в котором его сравнивает
+/// мост (normalize_host). «Claude.AI.» с точкой в конце - тот же сайт, и без
+/// этого он не совпал бы со списком и ушёл напрямую. IPv6 - без скобок.
+const PAC_HOST_NORMALIZE: &str = "host = host.toLowerCase().replace(/^\\[|\\]$/g, \"\").replace(/\\.+$/, \"\");";
+
+/// Свой компьютер и имена без точки - всегда напрямую. 127.* - только адрес
+/// целиком: имя вида «127.example.com» - обычный сайт, его решает список.
+/// Адрес IPv6 - не «имя без точки» ни в каком движке: в Chrome и Firefox
+/// isPlainHostName для адресов и так даёт false, а движки попроще смотрят только
+/// на точки и отпустили бы IPv6 напрямую. Поэтому «::1» - отдельной проверкой.
+const PAC_LOCAL: &str = "if ((isPlainHostName(host) && host.indexOf(\":\") < 0) || host === \"localhost\" || \
+     host === \"::1\" || /^127\\.\\d+\\.\\d+\\.\\d+$/.test(host)) return \"DIRECT\";";
+
+/// Адрес IPv6 в сети вида «2607:6bc0::/48». Своя проверка, а не isInNetEx:
+/// эту функцию знают не все движки PAC. Не адрес - false.
+const PAC_IN6: &str = "function h6(a) {\n  var p = a.split(\"::\");\n  if (p.length > 2) return null;\n  \
+     var g = p[0] ? p[0].split(\":\") : [], t = p.length > 1 && p[1] ? p[1].split(\":\") : [];\n  \
+     for (var z = 8 - g.length - t.length; p.length > 1 && z > 0; z--) g.push(\"0\");\n  g = g.concat(t);\n  \
+     if (g.length !== 8) return null;\n  for (var i = 0; i < 8; i++) {\n    \
+     if (!/^[0-9a-f]{1,4}$/.test(g[i])) return null;\n    g[i] = parseInt(g[i], 16);\n  }\n  return g;\n}\n\
+     function in6(a, c) {\n  var s = c.split(\"/\"), x = h6(a), y = h6(s[0]), b = +s[1];\n  \
+     if (!x || !y || !(b >= 0 && b <= 128)) return false;\n  for (var i = 0; b > 0; i++, b -= 16) {\n    \
+     var k = b >= 16 ? 0 : 16 - b;\n    if ((x[i] >> k) !== (y[i] >> k)) return false;\n  }\n  return true;\n}\n";
+
 /// `fallback` - куда вести сайты не из списка (pac_fallback).
 fn pac_js_with(state: &State, all: bool, fallback: &str) -> String {
     let proxy = format!("PROXY {}", state.listen);
-    let local = "if (isPlainHostName(host) || host === \"localhost\" || /^127\\./.test(host)) return \"DIRECT\";";
+    let (norm, local) = (PAC_HOST_NORMALIZE, PAC_LOCAL);
     if all {
-        return format!("function FindProxyForURL(url, host) {{\n  {local}\n  return \"{proxy}\";\n}}\n");
+        return format!("function FindProxyForURL(url, host) {{\n  {norm}\n  {local}\n  return \"{proxy}\";\n}}\n");
     }
-    let mut domains: Vec<String> = state
+    let rules = state.rules.get();
+    let mut domains: Vec<String> = rules
         .proxy_domains
         .iter()
         .cloned()
-        .chain(state.assignments.iter().map(|(d, _)| d.clone()))
+        .chain(rules.assignments.iter().map(|(d, _)| d.clone()))
         .chain(state.sites.get().iter().map(|(d, _)| d.clone()))
         // Заблокированное (реклама Google, телеметрия) тоже ведём в мост: иначе
         // браузер пошёл бы к ним напрямую, мимо блокировки.
-        .chain(blocked_domains())
+        .chain(rules.blocked.iter().cloned())
         .filter(|d| !d.is_empty())
         .collect();
     domains.sort();
     domains.dedup();
-    // Сети сервисов (Telegram и Anthropic ходят и по IP) - только IPv4:
-    // isInNet с именем хоста резолвил бы DNS на каждом запросе.
-    let nets: Vec<(String, String)> = SERVICE_NETS
-        .iter()
-        .filter_map(|(net, len)| {
-            let ip: std::net::Ipv4Addr = net.parse().ok()?;
-            let mask = std::net::Ipv4Addr::from(u32::MAX.checked_shl(32 - *len as u32).unwrap_or(0));
-            Some((ip.to_string(), mask.to_string()))
-        })
-        .collect();
+    // Сети сервисов (Telegram и Anthropic ходят и по IP) - только для адресов
+    // без имени: isInNet с именем хоста резолвил бы DNS на каждом запросе.
+    // IPv6-сети - своей функцией in6. IPv6 вне этих сетей, кроме «::1», идёт
+    // туда же, куда сайты не из списка (так было и раньше в Chrome и Firefox).
+    let (nets, nets6) = pac_nets();
     format!(
-        "var D = {d};\nvar N = {n};\nfunction FindProxyForURL(url, host) {{\n  host = host.toLowerCase();\n  {local}\n  \
+        "var D = {d};\nvar N = {n};\nvar N6 = {n6};\n{PAC_IN6}function FindProxyForURL(url, host) {{\n  {norm}\n  \
+         if (host.indexOf(\":\") >= 0) {{\n    for (var k = 0; k < N6.length; k++) {{\n      \
+         if (in6(host, N6[k])) return \"{proxy}\";\n    }}\n  }}\n  {local}\n  \
          for (var i = 0; i < D.length; i++) {{\n    if (host === D[i] || dnsDomainIs(host, \".\" + D[i])) return \"{proxy}\";\n  }}\n  \
          if (/^\\d+\\.\\d+\\.\\d+\\.\\d+$/.test(host)) {{\n    for (var j = 0; j < N.length; j++) {{\n      \
          if (isInNet(host, N[j][0], N[j][1])) return \"{proxy}\";\n    }}\n  }}\n  return \"{fallback}\";\n}}\n",
         d = serde_json::to_string(&domains).unwrap_or_else(|_| "[]".into()),
         n = serde_json::to_string(&nets).unwrap_or_else(|_| "[]".into()),
+        n6 = serde_json::to_string(&nets6).unwrap_or_else(|_| "[]".into()),
     )
 }
 
-async fn serve_local(client: &mut TcpStream, path: &str, state: &State) {
+/// Запрос к самому мосту пришёл по адресу этого компьютера, а не по чужому
+/// имени. Защита от перепривязки DNS: имя страницы evil.example вдруг
+/// указывает на 127.0.0.1, и её скрипт шлёт «GET /hosts» с
+/// «Host: evil.example:8887» - без проверки он прочёл бы адреса сайтов,
+/// список из PAC и ошибки моста. Подделать Host браузер странице не даёт,
+/// поэтому сверяем только имя: порт может отличаться при пробросе порта.
+/// Без Host пишут не браузеры (HTTP/1.0, свои проверки) - таких пускаем.
+/// CONNECT и запросы с полным адресом сюда не попадают: там Host - сайт.
+fn local_host_allowed(head: &[u8]) -> bool {
+    let end = find_head_end(head).unwrap_or(head.len());
+    String::from_utf8_lossy(&head[..end])
+        .split('\n')
+        .skip(1)
+        .filter_map(|line| line.trim_end_matches('\r').split_once(':'))
+        .filter(|(name, _)| name.trim().eq_ignore_ascii_case("host"))
+        .all(|(_, value)| is_loopback_authority(value.trim()))
+}
+
+/// Заголовок, которым программа помечает свои запросы к мосту, меняющие
+/// состояние (сброс записи «Подсмотреть»). Простой <img> или форма с чужой
+/// страницы его не пошлют, а fetch с ним требует предварительного запроса,
+/// который мост не одобряет. Проверка Host от этого не спасает: браузер сам
+/// шлёт «Host: 127.0.0.1:8887».
+const APP_HEADER: &str = "x-clod-helper";
+
+fn from_app(head: &[u8]) -> bool {
+    let end = find_head_end(head).unwrap_or(head.len());
+    String::from_utf8_lossy(&head[..end])
+        .split('\n')
+        .skip(1)
+        .filter_map(|line| line.trim_end_matches('\r').split_once(':'))
+        .any(|(name, value)| name.trim().eq_ignore_ascii_case(APP_HEADER) && value.trim() == "1")
+}
+
+/// «127.0.0.1:8887», «localhost», «[::1]:8887» - адрес этого компьютера.
+fn is_loopback_authority(value: &str) -> bool {
+    let value = value.to_ascii_lowercase();
+    let digits = |p: &str| p.bytes().all(|b| b.is_ascii_digit());
+    let host = if let Some(rest) = value.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((h, tail)) if tail.is_empty() || tail.strip_prefix(':').is_some_and(digits) => h,
+            _ => return false,
+        }
+    } else {
+        match value.rsplit_once(':') {
+            Some((h, port)) if digits(port) => h,
+            Some(_) => return false,
+            None => value.as_str(),
+        }
+    };
+    let host = host.trim_end_matches('.');
+    host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// `app` - запрос пришёл от программы (заголовок `APP_HEADER`): только тогда
+/// он может менять состояние моста.
+async fn serve_local(client: &mut TcpStream, path: &str, state: &State, app: bool) {
     let (path, query) = path.split_once('?').unwrap_or((path, ""));
     if path == "/proxy.pac" && state.routing_policy == RoutingPolicy::Sites {
         let all = query.split('&').any(|kv| kv == "all=1");
         let body = pac_js_with(state, all, &pac_fallback(query));
         // no-store: таблица сайтов меняется на лету, а WinINET и браузеры
         // охотно кэшируют PAC (свежесть дополнительно форсирует ?v= в адресе).
+        // nosniff: чужая страница не подключит PAC как <script> и не прочтёт
+        // список сайтов из его переменных. Сам PAC браузеры и Windows читают
+        // как прежде - этот заголовок их не касается.
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nCache-Control: no-store\r\n\
-             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+             X-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len(),
         );
         let _ = client.write_all(resp.as_bytes()).await;
@@ -2070,8 +3179,9 @@ async fn serve_local(client: &mut TcpStream, path: &str, state: &State) {
     let (code, body) = if path == "/hosts" && state.seen.is_some() {
         // «Подсмотреть» начинает запись с чистого листа: тогда first_ms -
         // когда хост появился ПОСЛЕ старта записи, и по нему видно, какие
-        // адреса пришли вместе со страницей сайта, а какие - фон.
-        if query.split('&').any(|kv| kv == "reset=1") {
+        // адреса пришли вместе со страницей сайта, а какие - фон. Сброс -
+        // только по просьбе программы: чужая страница не сотрёт запись.
+        if app && query.split('&').any(|kv| kv == "reset=1") {
             if let Some(Ok(mut map)) = state.seen.as_ref().map(|m| m.lock()) {
                 map.clear();
             }
@@ -2188,7 +3298,16 @@ async fn handle(mut client: TcpStream, state: Arc<State>, sem: Arc<Semaphore>) {
     // Запрос к самому мосту (healthz/stats) - метрики НЕ трогаем: поллинг
     // дашборда раз в 5с иначе рисует тысячи фантомных «соединений» за ночь.
     if let Some(path) = req.local_path {
-        serve_local(&mut client, &path, &state).await;
+        if !local_host_allowed(&head) {
+            // Не log_err: такие запросы шлёт чужая страница, и ими нельзя
+            // засорять «последние ошибки» в программе.
+            state.log("запрос к мосту с чужим Host - отказ");
+            let _ = client
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            return;
+        }
+        serve_local(&mut client, &path, &state, from_app(&head)).await;
         return;
     }
 
@@ -2205,9 +3324,12 @@ async fn handle(mut client: TcpStream, state: Arc<State>, sem: Arc<Semaphore>) {
         }
     };
     req.host = normalize_host(&req.host);
+    // Один снимок правил на всё соединение: блокировка, закрепление и
+    // резервы - из одних правил, даже если файл перечитают посреди решения.
+    let rules = state.rules.get();
 
     // Заблокированное (телеметрия) не уходит никуда - ни через прокси, ни напрямую.
-    if is_blocked(&req.host) {
+    if rules.blocks(&req.host) {
         let _ = client
             .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             .await;
@@ -2218,7 +3340,7 @@ async fn handle(mut client: TcpStream, state: Arc<State>, sem: Arc<Semaphore>) {
     state.active.fetch_add(1, Ordering::Relaxed);
     let _guard = ActiveGuard(&state);
 
-    if state.routing_policy == RoutingPolicy::UpstreamOnly && !state.strict_ready() {
+    if state.routing_policy == RoutingPolicy::UpstreamOnly && !state.strict_ready_in(&rules) {
         state.errors.fetch_add(1, Ordering::Relaxed);
         state.log_err("строгий вход: назначенный прокси вне пула");
         let _ = client
@@ -2236,7 +3358,7 @@ async fn handle(mut client: TcpStream, state: Arc<State>, sem: Arc<Semaphore>) {
     let (pin, route, site) = if client_bypassed(&state, &client).await {
         (Pin::None, Route::Direct, None)
     } else {
-        let plan = route_plan(&state, &req.host);
+        let plan = route_plan(&state, &rules, &req.host);
         if plan.0 != Pin::Broken {
             note_host(&state, &req.host, plan.1 == Route::Upstream, plan.2.clone());
         }
@@ -2293,7 +3415,7 @@ async fn handle(mut client: TcpStream, state: Arc<State>, sem: Arc<Semaphore>) {
                 Pin::Pinned(i) => Some(i),
                 _ => None,
             };
-            match connect_upstream(&state, pinned, &head, req.is_connect).await {
+            match connect_upstream(&state, &rules, pinned, &head, req.is_connect).await {
                 Some((c, _)) => {
                     state.via_upstream.fetch_add(1, Ordering::Relaxed);
                     (c.stream, c.reply)
@@ -2446,11 +3568,13 @@ async fn handle_socks(mut client: TcpStream, state: Arc<State>, sem: Arc<Semapho
     let _guard = ActiveGuard(&state);
 
     let host = normalize_host(&host);
-    if is_blocked(&host) {
+    // Один снимок правил на всё соединение (как в handle).
+    let rules = state.rules.get();
+    if rules.blocks(&host) {
         let _ = socks_reply(&mut client, SOCKS_CONNECTION_REFUSED).await;
         return;
     }
-    let Pin::Pinned(i) = request_upstream(&state, &host) else {
+    let Pin::Pinned(i) = request_upstream(&state, &rules, &host) else {
         state.errors.fetch_add(1, Ordering::Relaxed);
         state.log_err("SOCKS: назначенный Telegram прокси вне пула - отказываю (IP менять нельзя)");
         let _ = socks_reply(&mut client, SOCKS_GENERAL_FAILURE).await;
@@ -2462,7 +3586,7 @@ async fn handle_socks(mut client: TcpStream, state: Arc<State>, sem: Arc<Semapho
         format!("{host}:{port}")
     };
     let head = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
-    let Some((conn, _)) = connect_upstream(&state, Some(i), head.as_bytes(), true).await else {
+    let Some((conn, _)) = connect_upstream(&state, &rules, Some(i), head.as_bytes(), true).await else {
         state.errors.fetch_add(1, Ordering::Relaxed);
         let _ = socks_reply(&mut client, SOCKS_HOST_UNREACHABLE).await;
         return;
@@ -2795,11 +3919,13 @@ async fn main() {
         }
     }
 
-    let (mode, proxy_domains, direct_domains, assignments) = load_rules(args.rules.as_deref());
-    if let Some(p) = args.rules.as_deref() {
-        set_blocked(load_blocked(p).unwrap_or_default());
-    }
-    apply_fallbacks(&mut upstreams, &load_fallbacks(args.rules.as_deref()));
+    // При старте правила применяются всегда (как раньше): задача и файлы
+    // пишутся вместе. Сверка списка прокси - только на ходу (watch_rules).
+    let pool = Pool::of(&args.upstreams);
+    let rules = Arc::new(LiveRules::new(load_rules(args.rules.as_deref(), pool.len)));
+    // Решения запасного пути - в файле рядом с правилами: переживают перезапуск.
+    let store = args.rules.as_deref().and_then(|p| std::path::Path::new(p).parent().map(|d| d.join(ROUTE_STORE)));
+    let vpn = Arc::new(vpn_route::Shared::new(store));
     let sites = Arc::new(Sites::default());
     // Битый файл сайтов при старте - не повод не стартовать (см. watch_sites).
     let sites_err = match args.sites.as_deref().map(load_sites) {
@@ -2816,11 +3942,8 @@ async fn main() {
         started: Instant::now(),
         listen: args.listen.clone(),
         quiet: args.quiet,
-        mode,
         routing_policy: RoutingPolicy::Rules,
-        proxy_domains,
-        direct_domains,
-        assignments,
+        rules: rules.clone(),
         sites: sites.clone(),
         seen: None,
         upstreams: Arc::new(upstreams),
@@ -2832,51 +3955,26 @@ async fn main() {
         errors: AtomicU64::new(0),
         last_errors: Mutex::new(std::collections::VecDeque::new()),
         last_logged: Mutex::new((String::new(), 0)),
+        vpn: vpn.clone(),
     });
 
-    let strict_state = Arc::new(State {
-        started: state.started,
-        listen: args.strict_listen.clone(),
-        quiet: args.quiet,
-        mode,
-        routing_policy: RoutingPolicy::UpstreamOnly,
-        proxy_domains: state.proxy_domains.clone(),
-        direct_domains: state.direct_domains.clone(),
-        assignments: state.assignments.clone(),
-        sites: state.sites.clone(),
-        seen: None,
-        upstreams: state.upstreams.clone(),
-        total: AtomicU64::new(0),
-        bytes: AtomicU64::new(0),
-        active: AtomicU64::new(0),
-        via_upstream: AtomicU64::new(0),
-        via_direct: AtomicU64::new(0),
-        errors: AtomicU64::new(0),
-        last_errors: Mutex::new(std::collections::VecDeque::new()),
-        last_logged: Mutex::new((String::new(), 0)),
-    });
+    // Запасной путь включён: решения прошлого запуска (не старше 10 минут) и
+    // фоновый круг. Выключен - ни круга, ни чтения файла.
+    if rules.get().vpn.on && vpn_route::supported() {
+        let stored = vpn.load();
+        for u in state.upstreams.iter() {
+            u.route.seed(&u.ident, &stored);
+        }
+        state.log_event("запасной путь к прокси: включён");
+        ensure_route_loop(&state);
+        // Восстановить решения сразу (таблица маршрутов - в фоне, старт не ждёт).
+        let st = state.clone();
+        tokio::spawn(async move { restore_routes(&st).await });
+    }
 
-    let socks_state = Arc::new(State {
-        started: state.started,
-        listen: args.socks_listen.clone().unwrap_or_default(),
-        quiet: args.quiet,
-        mode,
-        routing_policy: RoutingPolicy::Socks,
-        proxy_domains: Vec::new(),
-        direct_domains: Vec::new(),
-        assignments: state.assignments.clone(),
-        sites: state.sites.clone(),
-        seen: None,
-        upstreams: state.upstreams.clone(),
-        total: AtomicU64::new(0),
-        bytes: AtomicU64::new(0),
-        active: AtomicU64::new(0),
-        via_upstream: AtomicU64::new(0),
-        via_direct: AtomicU64::new(0),
-        errors: AtomicU64::new(0),
-        last_errors: Mutex::new(std::collections::VecDeque::new()),
-        last_logged: Mutex::new((String::new(), 0)),
-    });
+    // Остальные входы - от общего: правила, сайты и прокси у всех одни.
+    let strict_state = Arc::new(state.sibling(args.strict_listen.clone(), RoutingPolicy::UpstreamOnly));
+    let socks_state = Arc::new(state.sibling(args.socks_listen.clone().unwrap_or_default(), RoutingPolicy::Socks));
 
     // Коллизия строгого порта запрещает запуск Claude, но не должна
     // останавливать сеть остальных приложений на обычном входе.
@@ -2898,7 +3996,7 @@ async fn main() {
             env!("CARGO_PKG_VERSION"),
             args.listen,
             ups.join(", "),
-            state.mode.as_str(),
+            rules.get().mode.as_str(),
         ));
     }
 
@@ -2911,27 +4009,7 @@ async fn main() {
     let strict_sem = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     // Закреплённые входы: у каждого свой upstream и свой пул соединений.
     for (addr, idx) in &args.pin_listen {
-        let pin_state = Arc::new(State {
-            started: state.started,
-            listen: addr.clone(),
-            quiet: args.quiet,
-            mode,
-            routing_policy: RoutingPolicy::Fixed(*idx),
-            proxy_domains: Vec::new(),
-            direct_domains: Vec::new(),
-            assignments: Vec::new(),
-            sites: state.sites.clone(),
-        seen: None,
-        upstreams: state.upstreams.clone(),
-            total: AtomicU64::new(0),
-        bytes: AtomicU64::new(0),
-            active: AtomicU64::new(0),
-            via_upstream: AtomicU64::new(0),
-            via_direct: AtomicU64::new(0),
-            errors: AtomicU64::new(0),
-            last_errors: Mutex::new(std::collections::VecDeque::new()),
-            last_logged: Mutex::new((String::new(), 0)),
-        });
+        let pin_state = Arc::new(state.sibling(addr.clone(), RoutingPolicy::Fixed(*idx)));
         match TcpListener::bind(addr).await {
             Ok(l) => {
                 pin_state.log(&format!("pinned listener on {addr} → upstream #{idx}"));
@@ -2948,31 +4026,11 @@ async fn main() {
         tokio::spawn(watch_sites(path, sites.clone(), state.clone()));
     }
     if let Some(path) = args.rules.clone() {
-        tokio::spawn(watch_blocked(path, state.clone()));
+        tokio::spawn(watch_rules(path, rules.clone(), pool, state.clone()));
     }
     // Вход сайтов (браузер «только сайты»): всегда smart, помнит хосты.
     if let Some(addr) = args.sites_listen.as_deref() {
-        let sites_state = Arc::new(State {
-            started: state.started,
-            listen: addr.to_string(),
-            quiet: args.quiet,
-            mode: Mode::Smart,
-            routing_policy: RoutingPolicy::Sites,
-            proxy_domains: state.proxy_domains.clone(),
-            direct_domains: state.direct_domains.clone(),
-            assignments: state.assignments.clone(),
-            sites: sites.clone(),
-            seen: Some(Mutex::new(std::collections::HashMap::new())),
-            upstreams: state.upstreams.clone(),
-            total: AtomicU64::new(0),
-        bytes: AtomicU64::new(0),
-            active: AtomicU64::new(0),
-            via_upstream: AtomicU64::new(0),
-            via_direct: AtomicU64::new(0),
-            errors: AtomicU64::new(0),
-            last_errors: Mutex::new(std::collections::VecDeque::new()),
-            last_logged: Mutex::new((String::new(), 0)),
-        });
+        let sites_state = Arc::new(state.sibling(addr.to_string(), RoutingPolicy::Sites));
         match TcpListener::bind(addr).await {
             Ok(l) => {
                 sites_state.log(&format!("sites listener on {addr} | сайтов: {}", sites.get().len()));
@@ -3068,6 +4126,12 @@ mod procmap_tests {
 
 #[cfg(test)]
 mod tests {
+    /// Запасной путь к прокси через VPN: тесты на поддельных прокси. Только
+    /// там, где он есть (vpn_route::supported, признак из build.rs).
+    #[cfg(vpn_fallback)]
+    mod vpn_path {
+        include!("vpn_path_tests.rs");
+    }
 
     #[test]
     fn service_ips_go_upstream() {
@@ -3086,23 +4150,42 @@ mod tests {
             started: Instant::now(),
             listen: "127.0.0.1:8890".into(),
             quiet: true,
-            mode: Mode::Smart,
             routing_policy: policy,
-            proxy_domains: vec!["anthropic.com".into()],
-            direct_domains: vec!["127.0.0.1".into(), "example.invalid".into()],
-            assignments: Vec::new(),
+            rules: Arc::new(LiveRules::new(Rules {
+                mode: Mode::Smart,
+                proxy_domains: vec!["anthropic.com".into()],
+                direct_domains: vec!["127.0.0.1".into(), "example.invalid".into()],
+                assignments: Vec::new(),
+                fallbacks: Fallbacks::default(),
+                blocked: Vec::new(),
+                vpn: VpnRules::default(),
+                digest: None,
+            })),
             sites: Arc::default(),
             seen: None,
             upstreams: Arc::new(upstreams),
             total: AtomicU64::new(0),
-        bytes: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
             active: AtomicU64::new(0),
             via_upstream: AtomicU64::new(0),
             via_direct: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             last_errors: Mutex::new(std::collections::VecDeque::new()),
             last_logged: Mutex::new((String::new(), 0)),
+            vpn: Arc::default(),
         }
+    }
+
+    /// Список из `n` прокси (для сверки правил на ходу).
+    fn pool(n: usize) -> Pool {
+        Pool::of(&(1..=n).map(|p| format!("http://127.0.0.1:{p}")).collect::<Vec<_>>())
+    }
+
+    /// Поменять правила входа - так же, как их меняет перечитывание файла.
+    fn edit_rules(state: &State, f: impl FnOnce(&mut Rules)) {
+        let mut r = (*state.rules.get()).clone();
+        f(&mut r);
+        state.rules.set(r);
     }
 
     /// Сколько ждём ответа моста в тестах. С запасом: на Windows коннект к
@@ -3145,7 +4228,7 @@ mod tests {
     fn rules_cannot_downgrade_strict_listener() {
         let mut state = test_state(RoutingPolicy::UpstreamOnly, Vec::new());
         for mode in [Mode::Smart, Mode::All] {
-            state.mode = mode;
+            edit_rules(&state, |r| r.mode = mode);
             for host in [
                 "example.invalid",
                 "unlisted.invalid",
@@ -3153,24 +4236,24 @@ mod tests {
                 "127.0.0.1",
                 "::1",
             ] {
-                assert!(decide(&state, host) == Route::Upstream);
+                assert!(decide(&state, &state.rules.get(), host) == Route::Upstream);
             }
         }
         state.routing_policy = RoutingPolicy::Rules;
-        assert!(decide(&state, "example.invalid") == Route::Direct);
-        state.mode = Mode::Smart;
-        assert!(decide(&state, "unlisted.invalid") == Route::Direct);
-        assert!(decide(&state, "api.anthropic.com") == Route::Upstream);
+        assert!(decide(&state, &state.rules.get(), "example.invalid") == Route::Direct);
+        edit_rules(&state, |r| r.mode = Mode::Smart);
+        assert!(decide(&state, &state.rules.get(), "unlisted.invalid") == Route::Direct);
+        assert!(decide(&state, &state.rules.get(), "api.anthropic.com") == Route::Upstream);
     }
 
     /// Умный режим - теперь режим по умолчанию: даже без доменов из rules
     /// основные адреса Claude Code идут через прокси, а игры - напрямую.
     #[test]
     fn smart_builtin_list_covers_claude_code_core() {
-        let mut state = test_state(RoutingPolicy::Rules, Vec::new());
-        state.mode = Mode::Smart;
-        state.direct_domains.clear();
-        state.proxy_domains = DEFAULT_PROXY_DOMAINS.iter().map(|s| s.to_string()).collect();
+        let state = test_state(RoutingPolicy::Rules, Vec::new());
+        edit_rules(&state, |r| r.mode = Mode::Smart);
+        edit_rules(&state, |r| r.direct_domains.clear());
+        edit_rules(&state, |r| r.proxy_domains = DEFAULT_PROXY_DOMAINS.iter().map(|s| s.to_string()).collect());
         for host in [
             "api.anthropic.com",
             "mcp-proxy.anthropic.com",
@@ -3180,11 +4263,56 @@ mod tests {
             "sso.claude.com",
             "160.79.104.10",
         ] {
-            assert!(decide(&state, host) == Route::Upstream, "{host}");
+            assert!(decide(&state, &state.rules.get(), host) == Route::Upstream, "{host}");
         }
         for host in ["epicgames.com", "fortnite.com", "unrealengine.com"] {
-            assert!(decide(&state, host) == Route::Direct, "{host}");
+            assert!(decide(&state, &state.rules.get(), host) == Route::Direct, "{host}");
         }
+    }
+
+    /// Редакторы с AI: модели и вход Cursor и Windsurf (Devin Desktop) идут
+    /// через прокси и без rules-файла; магазин расширений Cursor - напрямую.
+    #[test]
+    fn smart_builtin_list_covers_ai_editors() {
+        let state = test_state(RoutingPolicy::Rules, Vec::new());
+        edit_rules(&state, |r| r.mode = Mode::Smart);
+        edit_rules(&state, |r| r.direct_domains.clear());
+        edit_rules(&state, |r| r.proxy_domains = DEFAULT_PROXY_DOMAINS.iter().map(|s| s.to_string()).collect());
+        for host in [
+            "api2.cursor.sh",
+            "repo42.cursor.sh",
+            "authenticator.cursor.sh",
+            "accounts.x.ai",
+            "accounts.spacexsi.com",
+            "cli-chat-proxy.grok.com",
+            "server.codeium.com",
+            "windsurf-stable.codeiumdata.com",
+            "windsurf.com",
+            "static.devin.ai",
+        ] {
+            assert!(decide(&state, &state.rules.get(), host) == Route::Upstream, "{host}");
+        }
+        for host in ["marketplace.cursorapi.com", "spacexsi.com"] {
+            assert!(decide(&state, &state.rules.get(), host) == Route::Direct, "{host}");
+        }
+    }
+
+    /// Новые адреса AI-редакторов и имена с точкой в конце работают вместе:
+    /// адреса попадают в список PAC сайтов («Во всех браузерах»), а имя вида
+    /// «API2.Cursor.sh.» мост ведёт через прокси, как и без точки.
+    #[test]
+    fn ai_editor_names_reach_pac_and_survive_trailing_dot() {
+        let state = test_state(RoutingPolicy::Rules, Vec::new());
+        edit_rules(&state, |r| r.direct_domains.clear());
+        edit_rules(&state, |r| r.proxy_domains = DEFAULT_PROXY_DOMAINS.iter().map(|s| s.to_string()).collect());
+        let pac = pac_js_with(&state, false, "DIRECT");
+        for d in ["cursor.sh", "grok.com", "accounts.spacexsi.com", "windsurf.com", "codeium.com", "codeiumdata.com", "devin.ai"] {
+            assert!(pac.contains(&format!("\"{d}\"")), "{d} нет в списке PAC");
+        }
+        for host in ["API2.Cursor.sh.", "windsurf.com.", "Server.Codeium.com.", "static.devin.ai."] {
+            assert!(decide(&state, &state.rules.get(), &normalize_host(host)) == Route::Upstream, "{host}");
+        }
+        assert!(decide(&state, &state.rules.get(), &normalize_host("marketplace.cursorapi.com.")) == Route::Direct);
     }
 
     #[test]
@@ -3197,18 +4325,14 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let mut state = test_state(RoutingPolicy::UpstreamOnly, Vec::new());
+        let state = test_state(RoutingPolicy::UpstreamOnly, Vec::new());
         for rules in [
             r#"{"mode":"all"}"#,
             r#"{"mode":"smart","direct_domains":["example.invalid"],"routing_policy":"rules"}"#,
         ] {
             std::fs::write(&path, rules).unwrap();
-            let (mode, proxy, direct, assignments) = load_rules(path.to_str());
-            state.mode = mode;
-            state.proxy_domains = proxy;
-            state.direct_domains = direct;
-            state.assignments = assignments;
-            assert!(decide(&state, "example.invalid") == Route::Upstream);
+            state.rules.set(load_rules(path.to_str(), 0));
+            assert!(decide(&state, &state.rules.get(), "example.invalid") == Route::Upstream);
         }
         std::fs::remove_file(path).unwrap();
     }
@@ -3261,7 +4385,7 @@ mod tests {
                 stream.read_to_end(&mut request).await.unwrap();
                 request
             });
-            let mut state = test_state(
+            let state = test_state(
                 RoutingPolicy::UpstreamOnly,
                 vec![
                     parse_upstream(&format!("http://{}", other_proxy.local_addr().unwrap()))
@@ -3270,7 +4394,7 @@ mod tests {
                         .unwrap(),
                 ],
             );
-            state.assignments = vec![("claude.ai".into(), 1), ("127.0.0.1".into(), 0)];
+            edit_rules(&state, |r| r.assignments = vec![("claude.ai".into(), 1), ("127.0.0.1".into(), 0)]);
             let state = Arc::new(state);
             let request = if is_connect {
                 format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Authorization: Basic untrusted\r\n\r\ntunnel payload")
@@ -3311,23 +4435,23 @@ mod tests {
                 parse_upstream("http://127.0.0.1:10002").unwrap(),
             ],
         );
-        assert!(strict_upstream(&state) == Pin::Pinned(0));
-        state.assignments = vec![("claude.ai".into(), 1), ("openai.com".into(), 0)];
+        assert!(strict_upstream(&state, &state.rules.get()) == Pin::Pinned(0));
+        edit_rules(&state, |r| r.assignments = vec![("claude.ai".into(), 1), ("openai.com".into(), 0)]);
         for host in [
             "claude.ai",
             "api.openai.com",
             "payment.invalid",
             "example.invalid",
         ] {
-            assert!(request_upstream(&state, host) == Pin::Pinned(1));
+            assert!(request_upstream(&state, &state.rules.get(), host) == Pin::Pinned(1));
         }
         state.routing_policy = RoutingPolicy::Rules;
-        assert!(request_upstream(&state, "api.openai.com") == Pin::Pinned(0));
-        assert!(request_upstream(&state, "payment.invalid") == Pin::None);
+        assert!(request_upstream(&state, &state.rules.get(), "api.openai.com") == Pin::Pinned(0));
+        assert!(request_upstream(&state, &state.rules.get(), "payment.invalid") == Pin::None);
         state.routing_policy = RoutingPolicy::UpstreamOnly;
-        state.assignments.push(("anthropic.com".into(), 0));
+        edit_rules(&state, |r| r.assignments.push(("anthropic.com".into(), 0)));
         assert!(!state.strict_ready());
-        state.assignments = vec![("claude.ai".into(), 99)];
+        edit_rules(&state, |r| r.assignments = vec![("claude.ai".into(), 99)]);
         assert!(!state.strict_ready());
     }
 
@@ -3340,7 +4464,7 @@ mod tests {
         for assigned in [true, false] {
             let alive = parse_upstream(&format!("http://{}", other.local_addr().unwrap())).unwrap();
             let dead = parse_upstream(&format!("http://{dead_addr}")).unwrap();
-            let mut state = test_state(
+            let state = test_state(
                 RoutingPolicy::UpstreamOnly,
                 if assigned {
                     vec![alive, dead]
@@ -3349,7 +4473,7 @@ mod tests {
                 },
             );
             if assigned {
-                state.assignments = vec![("claude.ai".into(), 1)];
+                edit_rules(&state, |r| r.assignments = vec![("claude.ai".into(), 1)]);
             }
             let state = Arc::new(state);
             for request in [
@@ -3653,13 +4777,14 @@ mod tests {
             Some(b"HTTP/1.1 200 Connection Established\r\n\r\ntwo"),
         ])
         .await;
-        let mut ups = vec![
+        let ups = vec![
             parse_upstream(&format!("http://{dead}")).unwrap(),
             parse_upstream(&format!("http://{alive}")).unwrap(),
         ];
-        apply_fallbacks(&mut ups, &[(0, vec![1])]);
-        assert!(ups[1].is_backup && ups[0].backups == vec![1]);
+        let fb = Fallbacks::new(2, &[(0, vec![1])]);
+        assert!(fb.is_backup(1) && fb.backups(0) == [1]);
         let state = Arc::new(test_state(RoutingPolicy::Fixed(0), ups));
+        edit_rules(&state, |r| r.fallbacks = fb);
         let req = "CONNECT claude.ai:443 HTTP/1.1\r\n\r\n";
         let first = String::from_utf8_lossy(&single_request(state.clone(), req.into()).await).to_string();
         assert!(first.starts_with("HTTP/1.1 200") && first.ends_with("one"), "{first}");
@@ -3688,16 +4813,13 @@ mod tests {
 
     #[test]
     fn fallbacks_are_parsed_and_sanitized() {
-        let path = std::env::temp_dir().join(format!("clod-fallbacks-{}.json", std::process::id()));
-        std::fs::write(&path, r#"{"fallbacks":{"0":[2,2,0,9],"2":[1],"1":[3]}}"#).unwrap();
-        let fb = load_fallbacks(path.to_str());
-        std::fs::remove_file(&path).unwrap();
-        let mut ups: Vec<Upstream> = (1..=4).map(|p| parse_upstream(&format!("http://127.0.0.1:{p}")).unwrap()).collect();
-        apply_fallbacks(&mut ups, &fb);
-        assert_eq!(ups[0].backups, vec![2], "дубли, ссылка на себя и чужой индекс отброшены");
-        assert!(ups[2].backups.is_empty(), "резерв не может иметь своих резервов");
-        assert!(ups[1].backups.is_empty(), "№1 сам резерв (у №2) - своих резервов нет");
-        assert!(ups[1].is_backup && ups[2].is_backup && ups[3].is_backup && !ups[0].is_backup);
+        let rules = parse_rules(r#"{"fallbacks":{"0":[2,2,0,9],"2":[1],"1":[3]}}"#, 4).unwrap();
+        let fb = &rules.fallbacks;
+        assert_eq!(fb.backups(0), [2], "дубли, ссылка на себя и чужой индекс отброшены");
+        assert!(fb.backups(2).is_empty(), "резерв не может иметь своих резервов");
+        assert!(fb.backups(1).is_empty(), "№1 сам резерв (у №2) - своих резервов нет");
+        assert!(fb.is_backup(1) && fb.is_backup(2) && fb.is_backup(3) && !fb.is_backup(0));
+        assert!(fb.backups(9).is_empty() && !fb.is_backup(9), "индекс вне пула - пусто");
     }
     #[tokio::test]
     async fn silent_upstream_is_retried_on_the_same_proxy() {
@@ -3849,8 +4971,8 @@ mod tests {
     }
 
     fn socks_state(upstreams: Vec<Upstream>) -> State {
-        let mut st = test_state(RoutingPolicy::Socks, upstreams);
-        st.direct_domains = vec!["149.154.167.51".into()]; // правила SOCKS не касаются
+        let st = test_state(RoutingPolicy::Socks, upstreams);
+        edit_rules(&st, |r| r.direct_domains = vec!["149.154.167.51".into()]); // правила SOCKS не касаются
         st
     }
 
@@ -3877,11 +4999,11 @@ mod tests {
     async fn socks_domain_target_uses_assigned_telegram_proxy() {
         let (addr, accepted) = scripted_proxy(vec![Some(b"HTTP/1.1 200 OK\r\n\r\n")]).await;
         let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut st = socks_state(vec![
+        let st = socks_state(vec![
             parse_upstream(&format!("http://{}", other.local_addr().unwrap())).unwrap(),
             parse_upstream(&format!("http://{addr}")).unwrap(),
         ]);
-        st.assignments = vec![("telegram.org".into(), 1)];
+        edit_rules(&st, |r| r.assignments = vec![("telegram.org".into(), 1)]);
         let state = Arc::new(st);
         let mut script = vec![5, 1, 0, 5, 1, 0, 3, 12];
         script.extend(b"web.telegram");
@@ -3940,7 +5062,7 @@ mod tests {
     async fn pinned_listener_uses_only_its_upstream() {
         let (addr, accepted) = scripted_proxy(vec![Some(b"HTTP/1.1 200 Connection established\r\n\r\n")]).await;
         let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut st = test_state(
+        let st = test_state(
             RoutingPolicy::Fixed(1),
             vec![
                 parse_upstream(&format!("http://{}", other.local_addr().unwrap())).unwrap(),
@@ -3948,8 +5070,8 @@ mod tests {
             ],
         );
         // Ни правила, ни назначения не уводят закреплённый вход с его прокси.
-        st.direct_domains = vec!["2ip.io".into()];
-        st.assignments = vec![("2ip.io".into(), 0)];
+        edit_rules(&st, |r| r.direct_domains = vec!["2ip.io".into()]);
+        edit_rules(&st, |r| r.assignments = vec![("2ip.io".into(), 0)]);
         let response = single_request(Arc::new(st), "CONNECT 2ip.io:443 HTTP/1.1\r\n\r\n".into()).await;
         assert!(response.starts_with(b"HTTP/1.1 200"));
         assert_eq!(accepted.load(Ordering::Relaxed), 1);
@@ -4011,14 +5133,14 @@ mod tests {
     fn site_goes_upstream_even_in_smart_and_over_direct_domains() {
         let st = sites_state(RoutingPolicy::Rules, r#"{"sites":[{"domains":["example.invalid","yt.invalid"]}]}"#);
         // example.invalid в direct_domains, но сайт пользователя главнее.
-        let (pin, route, site) = route_plan(&st, "www.example.invalid");
+        let (pin, route, site) = route_plan(&st, &st.rules.get(), "www.example.invalid");
         assert!(pin == Pin::None && route == Route::Upstream);
         assert_eq!(site.as_deref(), Some("example.invalid"));
-        let (_, route, site) = route_plan(&st, "other.invalid");
+        let (_, route, site) = route_plan(&st, &st.rules.get(), "other.invalid");
         assert!(route == Route::Direct && site.is_none());
         // Строгий и закреплённые входы сайтами не управляются.
         let strict = sites_state(RoutingPolicy::Fixed(1), r#"{"sites":[{"domains":["yt.invalid"],"proxy":0}]}"#);
-        assert!(route_plan(&strict, "yt.invalid").0 == Pin::Pinned(1));
+        assert!(route_plan(&strict, &strict.rules.get(), "yt.invalid").0 == Pin::Pinned(1));
     }
 
     #[test]
@@ -4027,25 +5149,25 @@ mod tests {
             RoutingPolicy::Sites,
             r#"{"sites":[{"domains":["yt.invalid"],"proxy":1},{"domains":["gone.invalid"],"proxy":7}]}"#,
         );
-        assert!(route_plan(&st, "a.yt.invalid").0 == Pin::Pinned(1));
-        assert!(route_plan(&st, "gone.invalid").0 == Pin::Broken, "прокси вне пула - отказ, не failover");
+        assert!(route_plan(&st, &st.rules.get(), "a.yt.invalid").0 == Pin::Pinned(1));
+        assert!(route_plan(&st, &st.rules.get(), "gone.invalid").0 == Pin::Broken, "прокси вне пула - отказ, не failover");
     }
 
     #[test]
     fn service_assignment_beats_site() {
-        let mut st = sites_state(RoutingPolicy::Rules, r#"{"sites":[{"domains":["claude.ai"],"proxy":1}]}"#);
-        st.assignments = vec![("claude.ai".into(), 0)];
-        let (pin, route, site) = route_plan(&st, "claude.ai");
+        let st = sites_state(RoutingPolicy::Rules, r#"{"sites":[{"domains":["claude.ai"],"proxy":1}]}"#);
+        edit_rules(&st, |r| r.assignments = vec![("claude.ai".into(), 0)]);
+        let (pin, route, site) = route_plan(&st, &st.rules.get(), "claude.ai");
         assert!(pin == Pin::Pinned(0) && route == Route::Upstream && site.is_none());
     }
 
     #[test]
     fn sites_listener_is_smart_regardless_of_mode() {
-        let mut st = sites_state(RoutingPolicy::Sites, r#"{"sites":[{"domains":["yt.invalid"]}]}"#);
-        st.mode = Mode::Smart; // так его создаёт main при любом глобальном режиме
-        assert!(route_plan(&st, "unlisted.invalid").1 == Route::Direct);
-        assert!(route_plan(&st, "api.anthropic.com").1 == Route::Upstream);
-        assert!(route_plan(&st, "yt.invalid").1 == Route::Upstream);
+        let st = sites_state(RoutingPolicy::Sites, r#"{"sites":[{"domains":["yt.invalid"]}]}"#);
+        edit_rules(&st, |r| r.mode = Mode::All); // глобальный режим входу сайтов не указ
+        assert!(route_plan(&st, &st.rules.get(), "unlisted.invalid").1 == Route::Direct);
+        assert!(route_plan(&st, &st.rules.get(), "api.anthropic.com").1 == Route::Upstream);
+        assert!(route_plan(&st, &st.rules.get(), "yt.invalid").1 == Route::Upstream);
     }
 
     #[test]
@@ -4090,12 +5212,12 @@ mod tests {
         let mut st = test_state(RoutingPolicy::Sites, Vec::new());
         st.seen = Some(Mutex::new(std::collections::HashMap::new()));
         note_host(&st, "seen.invalid", false, None);
-        let out = single_request(Arc::new(st), "GET /hosts?since=0 HTTP/1.1\r\nHost: x\r\n\r\n".into()).await;
+        let out = single_request(Arc::new(st), "GET /hosts?since=0 HTTP/1.1\r\nHost: 127.0.0.1:8887\r\n\r\n".into()).await;
         let text = String::from_utf8_lossy(&out);
         assert!(text.starts_with("HTTP/1.1 200"), "{text}");
         assert!(text.contains("seen.invalid"));
         let plain = test_state(RoutingPolicy::Rules, Vec::new());
-        let out = single_request(Arc::new(plain), "GET /hosts HTTP/1.1\r\nHost: x\r\n\r\n".into()).await;
+        let out = single_request(Arc::new(plain), "GET /hosts HTTP/1.1\r\nHost: 127.0.0.1:8887\r\n\r\n".into()).await;
         assert!(String::from_utf8_lossy(&out).starts_with("HTTP/1.1 404"));
     }
 
@@ -4106,14 +5228,17 @@ mod tests {
         let rules = dir.join("rules.json");
         std::fs::write(&rules, r#"{"mode":"smart","block_domains":["Blocked-Telemetry.invalid."]}"#).unwrap();
         let p = rules.to_string_lossy().to_string();
-        set_blocked(load_blocked(&p).unwrap());
-        assert!(is_blocked("blocked-telemetry.invalid"));
-        assert!(is_blocked("o1.ingest.blocked-telemetry.invalid"), "поддомены тоже");
-        assert!(!is_blocked("notblocked-telemetry.invalid"));
+        let live = load_rules(Some(p.as_str()), 0);
+        assert!(live.blocks("blocked-telemetry.invalid"));
+        assert!(live.blocks("o1.ingest.blocked-telemetry.invalid"), "поддомены тоже");
+        assert!(!live.blocks("notblocked-telemetry.invalid"));
         // PAC ведёт заблокированное в мост - иначе браузер пошёл бы напрямую.
-        let pac = pac_js(&sites_state(RoutingPolicy::Sites, r#"{"sites":[]}"#), false);
+        let sites = sites_state(RoutingPolicy::Sites, r#"{"sites":[]}"#);
+        sites.rules.set(live.clone());
+        let pac = pac_js(&sites, false);
         assert!(pac.contains("\"blocked-telemetry.invalid\""), "{pac}");
         let st = Arc::new(test_state(RoutingPolicy::Rules, Vec::new()));
+        st.rules.set(live);
         for req in [
             "CONNECT o1.blocked-telemetry.invalid:443 HTTP/1.1\r\nHost: o1.blocked-telemetry.invalid:443\r\n\r\n",
             "POST http://blocked-telemetry.invalid/api HTTP/1.1\r\nHost: blocked-telemetry.invalid\r\nContent-Length: 0\r\n\r\n",
@@ -4123,11 +5248,10 @@ mod tests {
         }
         assert_eq!(st.total.load(Ordering::Relaxed), 0, "в статистику не идёт");
         // Битый файл - блок-лист прежний; без поля - пусто (тумблер выключен).
-        std::fs::write(&rules, "{oops").unwrap();
-        assert!(load_blocked(&p).is_none());
-        std::fs::write(&rules, r#"{"mode":"smart"}"#).unwrap();
-        set_blocked(load_blocked(&p).unwrap());
-        assert!(!is_blocked("blocked-telemetry.invalid"));
+        assert!(reload_rules("{oops", &pool(0), &st.rules).is_err());
+        assert!(st.rules.get().blocks("blocked-telemetry.invalid"));
+        assert!(reload_rules(r#"{"mode":"smart"}"#, &pool(0), &st.rules).unwrap());
+        assert!(!st.rules.get().blocks("blocked-telemetry.invalid"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4208,16 +5332,38 @@ mod tests {
         st.seen = Some(Mutex::new(std::collections::HashMap::new()));
         note_host(&st, "old.invalid", false, None);
         let st = Arc::new(st);
-        let out = single_request(st.clone(), "GET /hosts?reset=1&since=0 HTTP/1.1\r\nHost: x\r\n\r\n".into()).await;
+        let out = single_request(
+            st.clone(),
+            "GET /hosts?reset=1&since=0 HTTP/1.1\r\nHost: 127.0.0.1:8887\r\nX-Clod-Helper: 1\r\n\r\n".into(),
+        )
+        .await;
         assert!(!String::from_utf8_lossy(&out).contains("old.invalid"));
         assert!(st.seen.as_ref().unwrap().lock().unwrap().is_empty());
+    }
+
+    /// Чужая страница (<img src="http://127.0.0.1:8887/hosts?reset=1">) шлёт
+    /// тот же запрос, но без заголовка программы: запись не стирается.
+    #[tokio::test]
+    async fn hosts_reset_needs_the_app_header() {
+        let mut st = test_state(RoutingPolicy::Sites, Vec::new());
+        st.seen = Some(Mutex::new(std::collections::HashMap::new()));
+        note_host(&st, "kept.invalid", false, None);
+        let st = Arc::new(st);
+        for head in [
+            "GET /hosts?reset=1&since=0 HTTP/1.1\r\nHost: 127.0.0.1:8887\r\n\r\n",
+            "GET /hosts?reset=1&since=0 HTTP/1.1\r\nHost: 127.0.0.1:8887\r\nX-Clod-Helper: 0\r\n\r\n",
+        ] {
+            let out = single_request(st.clone(), head.into()).await;
+            assert!(String::from_utf8_lossy(&out).contains("kept.invalid"), "{head}");
+        }
+        assert_eq!(st.seen.as_ref().unwrap().lock().unwrap().len(), 1);
     }
 
     #[test]
     fn pac_lists_exactly_what_goes_through_proxy() {
         let mut st = sites_state(RoutingPolicy::Sites, r#"{"sites":[{"domains":["yt.invalid"]}]}"#);
         st.listen = "127.0.0.1:8887".into();
-        st.assignments = vec![("pinned.invalid".into(), 0)];
+        edit_rules(&st, |r| r.assignments = vec![("pinned.invalid".into(), 0)]);
         let pac = pac_js(&st, false);
         for d in ["\"anthropic.com\"", "\"yt.invalid\"", "\"pinned.invalid\""] {
             assert!(pac.contains(d), "{d} в PAC:\n{pac}");
@@ -4226,6 +5372,12 @@ mod tests {
         assert!(pac.contains("\"PROXY 127.0.0.1:8887\""));
         assert!(!pac.contains("; DIRECT"), "без фолбэка: упавший мост не раскрывает IP");
         assert!(pac.contains("[\"149.154.160.0\",\"255.255.240.0\"]"), "сети Telegram /20");
+        // IPv6-сети - отдельным списком N6 в виде «адрес/длина», а в N
+        // по-прежнему только IPv4: N так же читает расширение браузера.
+        assert!(pac.contains("var N6 = [\"2607:6bc0::/48\",\"2001:b28:f23d::/48\","), "{pac}");
+        assert!(pac.contains(",\"2a0a:f280::/32\"];"), "{pac}");
+        let n_line = pac.lines().find(|l| l.starts_with("var N = ")).unwrap();
+        assert!(!n_line.contains(':'), "в N только IPv4: {n_line}");
         // «Подсмотреть»: весь трафик через вход сайтов, кроме локального.
         let all = pac_js(&st, true);
         assert!(all.contains("return \"PROXY 127.0.0.1:8887\";") && !all.contains("var D"));
@@ -4251,7 +5403,7 @@ mod tests {
     async fn pac_endpoint_uses_fallback() {
         let st = sites_state(RoutingPolicy::Sites, r#"{"sites":[{"domains":["yt.invalid"]}]}"#);
         let out =
-            single_request(Arc::new(st), "GET /proxy.pac?v=3&fb=socks:127.0.0.1:988 HTTP/1.1\r\nHost: x\r\n\r\n".into()).await;
+            single_request(Arc::new(st), "GET /proxy.pac?v=3&fb=socks:127.0.0.1:988 HTTP/1.1\r\nHost: 127.0.0.1:8887\r\n\r\n".into()).await;
         let text = String::from_utf8_lossy(&out);
         assert!(text.contains("return \"SOCKS5 127.0.0.1:988; SOCKS 127.0.0.1:988\";"), "{text}");
     }
@@ -4259,13 +5411,176 @@ mod tests {
     #[tokio::test]
     async fn pac_endpoint_only_on_sites_listener() {
         let st = sites_state(RoutingPolicy::Sites, r#"{"sites":[{"domains":["yt.invalid"]}]}"#);
-        let out = single_request(Arc::new(st), "GET /proxy.pac?v=3 HTTP/1.1\r\nHost: x\r\n\r\n".into()).await;
+        let out = single_request(Arc::new(st), "GET /proxy.pac?v=3 HTTP/1.1\r\nHost: 127.0.0.1:8887\r\n\r\n".into()).await;
         let text = String::from_utf8_lossy(&out);
         assert!(text.starts_with("HTTP/1.1 200"), "{text}");
         assert!(text.contains("application/x-ns-proxy-autoconfig") && text.contains("yt.invalid"));
         let plain = test_state(RoutingPolicy::Rules, Vec::new());
-        let out = single_request(Arc::new(plain), "GET /proxy.pac HTTP/1.1\r\nHost: x\r\n\r\n".into()).await;
+        let out = single_request(Arc::new(plain), "GET /proxy.pac HTTP/1.1\r\nHost: 127.0.0.1:8887\r\n\r\n".into()).await;
         assert!(String::from_utf8_lossy(&out).starts_with("HTTP/1.1 404"));
+    }
+
+    /// PAC в настоящем движке JavaScript решает так же, как мост: имена с
+    /// точкой в конце, IPv6-сети сервисов, «127.*» - только как адрес. Node
+    /// есть у разработчика и в сборке; нет его - проверка пропускается.
+    #[test]
+    fn pac_script_routes_like_bridge_in_js() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        // Стандартные функции PAC, как в браузерах. DNS не нужен: в isInNet
+        // сценарий моста передаёт только адреса. isPlainHostName - как в Chrome
+        // и Firefox: адрес IPv6 (без точек, но с двоеточием) - не имя без домена.
+        const PAC_STD: &str = "function dnsDomainIs(h, d) { return h.length >= d.length && h.substring(h.length - d.length) === d; }\n\
+             function isInNet(ip, net, mask) {\n  \
+             var n = function (a) { return a.split('.').reduce(function (s, x) { return s * 256 + +x; }, 0); };\n  \
+             var m = n(mask);\n  return ((n(ip) & m) >>> 0) === ((n(net) & m) >>> 0);\n}\n";
+        const PLAIN_CHROME: &str = "function isPlainHostName(h) { return h.indexOf('.') < 0 && h.indexOf(':') < 0; }\n";
+        // Движок попроще смотрит только на точки и IPv6 считает именем без домена.
+        const PLAIN_DOTS: &str = "function isPlainHostName(h) { return h.indexOf('.') < 0; }\n";
+        let run = |plain: &str, pac: String, cases: &[(&str, &str)]| -> Option<Vec<String>> {
+            let hosts: Vec<&str> = cases.iter().map(|c| c.0).collect();
+            let script = format!(
+                "{plain}{PAC_STD}{pac}\nconsole.log(JSON.stringify({}.map(function (h) {{ return FindProxyForURL('http://' + h + '/', h); }})));\n",
+                serde_json::to_string(&hosts).unwrap()
+            );
+            let mut node = Command::new("node");
+            node.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            // Без окна консоли: тесты идут, пока человек работает за компьютером.
+            #[cfg(windows)]
+            std::os::windows::process::CommandExt::creation_flags(&mut node, 0x0800_0000);
+            let mut child = node.spawn().ok()?;
+            child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "node: {}", String::from_utf8_lossy(&out.stderr));
+            Some(serde_json::from_slice(&out.stdout).unwrap())
+        };
+        let mut st = sites_state(RoutingPolicy::Sites, r#"{"sites":[{"domains":["yt.invalid"]}]}"#);
+        st.listen = "127.0.0.1:8887".into();
+        let (p, fb) = ("PROXY 127.0.0.1:8887", "SOCKS5 127.0.0.1:988");
+        let cases: &[(&str, &str)] = &[
+            ("api.anthropic.com", p),
+            ("Anthropic.COM.", p),
+            ("api.anthropic.com.", p),
+            ("www.yt.invalid.", p),
+            ("127.yt.invalid", p),
+            ("notanthropic.com", fb),
+            ("example.org.", fb),
+            ("160.79.104.10", p),
+            ("160.79.112.1", fb),
+            ("2607:6bc0::10", p),
+            ("[2607:6bc0::10]", p),
+            ("2001:b28:f23d:f001::a", p),
+            ("2a0a:f280:1::1", p),
+            ("2607:6bc1::1", fb),
+            ("fe80::1", fb),
+            ("::1", "DIRECT"),
+            ("[::1]", "DIRECT"),
+            ("localhost.", "DIRECT"),
+            ("127.0.0.1", "DIRECT"),
+            ("intranet", "DIRECT"),
+        ];
+        // «Подсмотреть»: всё в мост, кроме своего компьютера.
+        let all: &[(&str, &str)] = &[
+            ("example.org", p),
+            ("2607:6bc1::1", p),
+            ("localhost.", "DIRECT"),
+            ("127.0.0.1", "DIRECT"),
+            ("::1", "DIRECT"),
+            ("[::1]", "DIRECT"),
+            ("intranet", "DIRECT"),
+        ];
+        // Решения не зависят от того, как движок понимает isPlainHostName.
+        for plain in [PLAIN_CHROME, PLAIN_DOTS] {
+            for (pac, cases) in [(pac_js_with(&st, false, fb), cases), (pac_js_with(&st, true, fb), all)] {
+                let Some(got) = run(plain, pac, cases) else {
+                    eprintln!("node не найден - проверка PAC в движке JS пропущена");
+                    return;
+                };
+                assert_eq!(got.len(), cases.len());
+                for ((host, want), got) in cases.iter().zip(&got) {
+                    assert_eq!(got, want, "{host} ({plain})");
+                }
+            }
+        }
+    }
+
+    /// Имя с точкой в конце («claude.ai.») - тот же сайт: мост ведёт его
+    /// через прокси, как и без точки, и в CONNECT, и в обычном HTTP.
+    #[tokio::test]
+    async fn trailing_dot_names_follow_the_lists() {
+        for (policy, request) in [
+            (RoutingPolicy::Rules, "CONNECT API.ai.invalid.:443 HTTP/1.1\r\nHost: API.ai.invalid.:443\r\n\r\n"),
+            (RoutingPolicy::Rules, "GET http://ai.invalid./x HTTP/1.1\r\nHost: ai.invalid.\r\n\r\n"),
+            (RoutingPolicy::Sites, "CONNECT www.yt.invalid.:443 HTTP/1.1\r\nHost: www.yt.invalid.:443\r\n\r\n"),
+        ] {
+            let (addr, accepted) =
+                scripted_proxy(vec![Some(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nup")]).await;
+            let st = test_state(policy, vec![parse_upstream(&format!("http://{addr}")).unwrap()]);
+            edit_rules(&st, |r| r.proxy_domains = vec!["ai.invalid".into()]);
+            st.sites.set(parse_sites(r#"{"sites":[{"domains":["yt.invalid"]}]}"#).unwrap());
+            let st = Arc::new(st);
+            let out = single_request(st.clone(), request.into()).await;
+            let text = String::from_utf8_lossy(&out);
+            assert!(text.ends_with("up"), "{request}: {text}");
+            assert_eq!(accepted.load(Ordering::Relaxed), 1, "{request}");
+            assert_eq!(st.via_direct.load(Ordering::Relaxed), 0, "{request}");
+        }
+    }
+
+    #[test]
+    fn loopback_authority_is_strict() {
+        for ok in ["127.0.0.1:8887", "127.0.0.1", "localhost:8890", "LocalHost", "localhost.", "[::1]:8887", "[::1]", "127.0.0.2:8887"] {
+            assert!(is_loopback_authority(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "evil.example:8887",
+            "127.0.0.1.evil.example",
+            "localhost.evil.example:8887",
+            "evil.localhost:8887",
+            "[::1]x",
+            "[::1]:x",
+            "localhost:abc",
+            "0.0.0.0:8887",
+            "192.168.1.5:8887",
+            "::1",
+            "[2607:6bc0::1]:8887",
+        ] {
+            assert!(!is_loopback_authority(bad), "{bad}");
+        }
+        assert!(local_host_allowed(b"GET /healthz HTTP/1.1\r\n\r\n"), "без Host");
+        assert!(local_host_allowed(b"GET /healthz HTTP/1.1\r\nhOsT:  localhost:8887 \r\nX-Host: evil.example\r\n\r\n"));
+        assert!(local_host_allowed(b"POST /x HTTP/1.1\r\nHost: localhost\r\n\r\nHost: evil.example"), "после пустой строки - тело");
+        assert!(!local_host_allowed(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nHost: evil.example\r\n\r\n"));
+    }
+
+    /// Перепривязка DNS: страница чужого сайта, имя которого вдруг указало на
+    /// 127.0.0.1, не читает ни состояние моста, ни адреса сайтов, ни PAC.
+    /// Программа, расширение браузера и Windows (адрес 127.0.0.1) - читают.
+    #[tokio::test]
+    async fn local_endpoints_answer_only_to_loopback_host() {
+        let mut st = sites_state(RoutingPolicy::Sites, r#"{"sites":[{"domains":["yt.invalid"]}]}"#);
+        st.seen = Some(Mutex::new(std::collections::HashMap::new()));
+        note_host(&st, "seen.invalid", false, None);
+        let st = Arc::new(st);
+        for path in ["/healthz", "/hosts?since=0", "/proxy.pac", "/nope"] {
+            for host in ["evil.example:8887", "evil.example", "127.0.0.1.evil.example:8887", "localhost.evil.example", ""] {
+                let out = single_request(st.clone(), format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n")).await;
+                let text = String::from_utf8_lossy(&out);
+                assert!(text.starts_with("HTTP/1.1 403"), "{path} {host}: {text}");
+                assert!(!text.contains("yt.invalid") && !text.contains("seen.invalid") && !text.contains("clod-bridge"));
+            }
+        }
+        for host in ["127.0.0.1:8887", "localhost:8887", "LOCALHOST", "127.0.0.1", "[::1]:8887"] {
+            let out = single_request(st.clone(), format!("GET /hosts?since=0 HTTP/1.1\r\nHost: {host}\r\n\r\n")).await;
+            let text = String::from_utf8_lossy(&out);
+            assert!(text.starts_with("HTTP/1.1 200") && text.contains("seen.invalid"), "{host}: {text}");
+        }
+        let out = single_request(st.clone(), "GET /healthz HTTP/1.0\r\n\r\n".into()).await;
+        assert!(out.starts_with(b"HTTP/1.1 200"), "без Host пишут не браузеры");
+        let pac = single_request(st.clone(), "GET /proxy.pac HTTP/1.1\r\nHost: 127.0.0.1:8887\r\n\r\n".into()).await;
+        let pac = String::from_utf8_lossy(&pac);
+        assert!(pac.starts_with("HTTP/1.1 200") && pac.contains("X-Content-Type-Options: nosniff\r\n"), "{pac}");
     }
 
     #[test]
@@ -4301,5 +5616,317 @@ mod tests {
         drop(client_app);
         drop(server_app);
         let _ = task.await;
+    }
+
+    // ─── Правила на лету ─────────────────────────────────────────
+
+    /// Отпечаток - общий с программой (bridge_rules::digest): FNV-1a, 64 бита.
+    #[test]
+    fn rules_digest_is_fnv1a64() {
+        assert_eq!(rules_digest(""), "cbf29ce484222325");
+        assert_eq!(rules_digest("a"), "af63dc4c8601ec8c");
+        assert_eq!(rules_digest("foobar"), "85944171f73967e8");
+    }
+
+    /// Входы собираются так же, как в main(): от общего через sibling. У всех
+    /// входов (строгий 8890, SOCKS 8891, закреплённые 8892+, сайтов 8889) -
+    /// тот же объект правил, сайтов и прокси, что у общего.
+    #[test]
+    fn every_listener_shares_rules_sites_and_proxies() {
+        let main = test_state(RoutingPolicy::Rules, two_upstreams());
+        for policy in [
+            RoutingPolicy::UpstreamOnly,
+            RoutingPolicy::Socks,
+            RoutingPolicy::Fixed(0),
+            RoutingPolicy::Fixed(1),
+            RoutingPolicy::Sites,
+        ] {
+            let st = main.sibling("127.0.0.1:0".into(), policy);
+            assert!(st.routing_policy == policy);
+            assert!(Arc::ptr_eq(&st.rules, &main.rules), "{}", policy.as_str());
+            assert!(Arc::ptr_eq(&st.sites, &main.sites));
+            assert!(Arc::ptr_eq(&st.upstreams, &main.upstreams));
+            assert_eq!(st.seen.is_some(), policy == RoutingPolicy::Sites, "«Подсмотреть» - только у входа сайтов");
+        }
+    }
+
+    /// Добавили программу (WhatsApp): её домены, прокси, резервы и блокировка
+    /// сразу действуют на всех входах, без перезапуска; Claude остаётся на
+    /// своём прокси. Тот же текст ничего не меняет, битый - оставляет прежние
+    /// правила, смену режима мост на ходу не применяет.
+    #[tokio::test]
+    async fn rules_reload_applies_to_all_listeners() {
+        let before = r#"{"mode":"smart","assignments":{"claude.ai":1}}"#;
+        let after = r#"{"mode":"smart","proxy_domains":["whatsapp.net"],"assignments":{"claude.ai":1,"whatsapp.net":0},"fallbacks":{"0":[1]},"block_domains":["blocked.invalid"]}"#;
+        let main = test_state(RoutingPolicy::Rules, two_upstreams());
+        main.rules.set(parse_rules(before, 2).unwrap());
+        let shared = main.rules.clone();
+        let sites = main.sibling("127.0.0.1:0".into(), RoutingPolicy::Sites);
+        let strict = main.sibling("127.0.0.1:0".into(), RoutingPolicy::UpstreamOnly);
+        let socks = Arc::new(main.sibling("127.0.0.1:0".into(), RoutingPolicy::Socks));
+        let pinned = Arc::new(main.sibling("127.0.0.1:0".into(), RoutingPolicy::Fixed(1)));
+        let media = "media-fra3-1.cdn.whatsapp.net";
+        assert!(route_plan(&main, &main.rules.get(), media) == (Pin::None, Route::Direct, None));
+        assert!(strict_upstream(&strict, &strict.rules.get()) == Pin::Pinned(1));
+
+        assert_eq!(reload_rules(after, &pool(2), &shared), Ok(true));
+        assert!(route_plan(&main, &main.rules.get(), media) == (Pin::Pinned(0), Route::Upstream, None));
+        assert!(route_plan(&sites, &sites.rules.get(), "mmg.whatsapp.net").0 == Pin::Pinned(0));
+        assert!(pac_js(&sites, false).contains("\"whatsapp.net\""));
+        assert!(strict_upstream(&strict, &strict.rules.get()) == Pin::Pinned(1), "Claude на своём прокси");
+        // SOCKS (Telegram на основном прокси) берёт резервы основного из новых правил.
+        assert!(socks_upstream(&socks, &socks.rules.get()) == Pin::Pinned(0));
+        assert_eq!(socks.rules.get().fallbacks.backups(0), [1]);
+        let digest = rules_digest(after);
+        let health: serde_json::Value = serde_json::from_str(&healthz_json(&main)).unwrap();
+        assert_eq!(health["rules_digest"], digest.as_str());
+        assert_eq!(health["upstreams"][0]["backups"], serde_json::json!([1]));
+        // Новая блокировка - на SOCKS и закреплённом входе тоже.
+        let mut script = vec![5, 1, 0, 5, 1, 0, 3, 15];
+        script.extend(b"blocked.invalid");
+        script.extend(443u16.to_be_bytes());
+        let out = socks_session(socks.clone(), script).await;
+        assert_eq!(&out[2..4], &[5, SOCKS_CONNECTION_REFUSED]);
+        let response = single_request(pinned, "CONNECT blocked.invalid:443 HTTP/1.1\r\n\r\n".into()).await;
+        assert!(response.starts_with(b"HTTP/1.1 403"));
+
+        assert_eq!(reload_rules(after, &pool(2), &shared), Ok(false), "тот же текст");
+        assert!(matches!(reload_rules("{oops", &pool(2), &shared), Err(Reject::Broken(_))));
+        assert_eq!(shared.get().digest.as_deref(), Some(digest.as_str()), "битый файл - прежние правила");
+
+        // Режим на ходу не меняется: применит перезапуск.
+        let all = r#"{"mode":"all","proxy_domains":["whatsapp.net"],"assignments":{"claude.ai":1,"whatsapp.net":0}}"#;
+        assert!(matches!(reload_rules(all, &pool(2), &shared), Err(Reject::Later(_))));
+        assert!(route_plan(&main, &main.rules.get(), "example.org").1 == Route::Direct);
+        assert_eq!(shared.get().digest.as_deref(), Some(digest.as_str()));
+        // Убрали программу - её адреса снова напрямую.
+        assert_eq!(reload_rules(before, &pool(2), &shared), Ok(true));
+        assert!(route_plan(&main, &main.rules.get(), media) == (Pin::None, Route::Direct, None));
+    }
+
+    /// На ходу мост не меняет режим и прокси Claude и Telegram: старые
+    /// соединения на прежнем прокси, новые на другом - два IP у одного
+    /// сервиса. Прокси программы из магазина (WhatsApp) меняется на ходу.
+    #[test]
+    fn reload_leaves_mode_and_claude_telegram_proxy_to_restart() {
+        let base = r#"{"mode":"smart","assignments":{"claude.ai":1,"anthropic.com":1,"whatsapp.net":0}}"#;
+        let fresh = || LiveRules::new(parse_rules(base, 2).unwrap());
+        for (text, what) in [
+            (r#"{"mode":"all","assignments":{"claude.ai":1,"anthropic.com":1,"whatsapp.net":0}}"#, "режим"),
+            (r#"{"mode":"smart","assignments":{"claude.ai":0,"anthropic.com":0,"whatsapp.net":0}}"#, "прокси Claude"),
+            (r#"{"mode":"smart","assignments":{"whatsapp.net":0}}"#, "Claude ушёл на основной"),
+            (r#"{"mode":"smart","assignments":{"claude.ai":1,"anthropic.com":1,"claude.com":0,"whatsapp.net":0}}"#, "claude.com"),
+            (r#"{"mode":"smart","assignments":{"claude.ai":1,"anthropic.com":1,"telegram.org":1,"whatsapp.net":0}}"#, "Telegram"),
+        ] {
+            let live = fresh();
+            assert!(matches!(reload_rules(text, &pool(2), &live), Err(Reject::Later(_))), "{what}");
+            assert_eq!(live.get().digest.as_deref(), Some(rules_digest(base).as_str()), "{what}: прежние правила");
+        }
+        let live = fresh();
+        let moved = r#"{"mode":"smart","assignments":{"claude.ai":1,"anthropic.com":1,"whatsapp.net":1},"block_domains":["x.invalid"]}"#;
+        assert_eq!(reload_rules(moved, &pool(2), &live), Ok(true), "WhatsApp на другом прокси - на ходу");
+        // Поддомен с тем же прокси - эффективный прокси Claude не меняется.
+        let same = r#"{"mode":"smart","assignments":{"claude.ai":1,"anthropic.com":1,"api.anthropic.com":1,"whatsapp.net":1}}"#;
+        assert_eq!(reload_rules(same, &pool(2), &live), Ok(true));
+    }
+
+    /// Файл читается целиком каждый раз: перезапись того же размера в тот же
+    /// тик часов файла не теряется (по времени и размеру она невидима).
+    #[test]
+    fn rules_check_sees_same_size_rewrite() {
+        let dir = std::env::temp_dir().join(format!("clod-rules-size-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("bridge-rules.json");
+        let p = path.to_string_lossy().to_string();
+        let a = r#"{"mode":"smart","proxy_domains":["a.invalid"]}"#;
+        let b = r#"{"mode":"smart","proxy_domains":["b.invalid"]}"#;
+        assert_eq!(a.len(), b.len());
+        std::fs::write(&path, a).unwrap();
+        let live = LiveRules::new(load_rules(Some(p.as_str()), 2));
+        let mut noted = None;
+        assert_eq!(check_rules(&p, &pool(2), &live, &mut noted), RulesCheck::Same);
+        let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&path, b).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(stamp).unwrap();
+        let m = std::fs::metadata(&path).unwrap();
+        assert_eq!((m.modified().unwrap(), m.len()), (stamp, a.len() as u64), "для отметки файл тот же");
+        assert_eq!(check_rules(&p, &pool(2), &live, &mut noted), RulesCheck::Applied);
+        assert!(live.get().proxy_domains.iter().any(|d| d == "b.invalid"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Временная ошибка чтения (антивирус, блокировка) не оставляет старые
+    /// правила до следующей записи: файл без изменений читается снова, как
+    /// только откроется. Одна и та же беда в журнал - один раз.
+    #[test]
+    fn rules_check_retries_after_read_error() {
+        let dir = std::env::temp_dir().join(format!("clod-rules-locked-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("bridge-rules.json");
+        let p = path.to_string_lossy().to_string();
+        std::fs::write(&path, r#"{"mode":"smart"}"#).unwrap();
+        let live = LiveRules::new(load_rules(Some(p.as_str()), 2));
+        let mut noted = None;
+        let next = r#"{"mode":"smart","proxy_domains":["whatsapp.net"]}"#;
+        std::fs::write(&path, next).unwrap();
+        let lock = lock_file(&path);
+        if std::fs::read_to_string(&path).is_ok() {
+            // Root на Unix читает и без прав - проверять нечего.
+            drop(lock);
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        assert!(matches!(check_rules(&p, &pool(2), &live, &mut noted), RulesCheck::Broken(_)));
+        assert_eq!(check_rules(&p, &pool(2), &live, &mut noted), RulesCheck::Same, "та же беда - без повтора");
+        assert_eq!(live.get().digest.as_deref(), Some(rules_digest(r#"{"mode":"smart"}"#).as_str()));
+        drop(lock);
+        assert_eq!(check_rules(&p, &pool(2), &live, &mut noted), RulesCheck::Applied, "файл не менялся, но прочитан снова");
+        assert_eq!(live.get().digest.as_deref(), Some(rules_digest(next).as_str()));
+        // Битый текст - одна запись, затем тишина, пока файл тот же.
+        std::fs::write(&path, "{oops").unwrap();
+        assert!(matches!(check_rules(&p, &pool(2), &live, &mut noted), RulesCheck::Broken(_)));
+        assert_eq!(check_rules(&p, &pool(2), &live, &mut noted), RulesCheck::Same);
+        // Правила для другого списка прокси - ожидаемое, не ошибка.
+        std::fs::write(&path, r#"{"mode":"smart","pool":"0123456789abcdef"}"#).unwrap();
+        assert!(matches!(check_rules(&p, &pool(2), &live, &mut noted), RulesCheck::Later(_)));
+        assert_eq!(check_rules(&p, &pool(2), &live, &mut noted), RulesCheck::Same);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Не дать читать файл, пока жив возвращённый замок.
+    #[cfg(windows)]
+    fn lock_file(path: &std::path::Path) -> impl Sized {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Без общего доступа: чужое открытие файла - ошибка «занят другим процессом».
+        std::fs::File::options().read(true).share_mode(0).open(path).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn lock_file(path: &std::path::Path) -> impl Sized {
+        use std::os::unix::fs::PermissionsExt;
+        struct Unlock(std::path::PathBuf);
+        impl Drop for Unlock {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o644));
+            }
+        }
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        Unlock(path.to_path_buf())
+    }
+
+    /// Отпечаток списка прокси - без паролей и общий с программой
+    /// (bridge_rules::pool_digest, те же контрольные значения).
+    #[test]
+    fn pool_digest_skips_passwords() {
+        assert_eq!(pool_key("http://user:secret@10.0.0.1:8000"), "http://user@10.0.0.1:8000");
+        assert_eq!(pool_key(" socks5://10.0.0.2:1080 "), "socks5://10.0.0.2:1080");
+        assert_eq!(pool_key("http://u:p@ss@h.invalid:3"), "http://u@h.invalid:3");
+        assert_eq!(pool_key("http://u@h.invalid:3"), "http://u@h.invalid:3");
+        let list = ["http://user:secret@10.0.0.1:8000".to_string(), "socks5://10.0.0.2:1080".to_string()];
+        assert_eq!(pool_digest(&list), "6a2799f19196b2c4");
+        let other = ["http://user:other@10.0.0.1:8000".to_string(), "socks5://10.0.0.2:1080".to_string()];
+        assert_eq!(pool_digest(&other), pool_digest(&list), "пароль не влияет");
+        let swapped = [list[1].clone(), list[0].clone()];
+        assert_ne!(pool_digest(&swapped), pool_digest(&list), "порядок влияет");
+        assert_eq!(pool(2).digest, "6e17180042b04364");
+    }
+
+    /// Правила, составленные для другого списка прокси (его сменили, мост
+    /// ещё не перезапущен), на ходу не применяются: «прокси №1» в них -
+    /// другой прокси. Для своего списка и без отметки - применяются.
+    #[test]
+    fn reload_refuses_rules_for_another_proxy_list() {
+        let live = LiveRules::new(parse_rules(r#"{"mode":"smart","assignments":{"claude.ai":1}}"#, 2).unwrap());
+        let foreign = r#"{"mode":"smart","assignments":{"claude.ai":0},"pool":"0123456789abcdef"}"#;
+        assert!(matches!(reload_rules(foreign, &pool(2), &live), Err(Reject::Later(_))), "ожидаемое, не ошибка");
+        assert_eq!(live.get().assignments, vec![("claude.ai".to_string(), 1)], "прежние правила");
+        let own = format!(r#"{{"mode":"smart","assignments":{{"claude.ai":1,"whatsapp.net":0}},"pool":"{}"}}"#, pool(2).digest);
+        assert!(reload_rules(&own, &pool(2), &live).unwrap());
+        assert_eq!(live.get().assignments.len(), 2);
+        // При старте отметка не мешает: задача и файлы пишутся вместе.
+        assert_eq!(parse_rules(foreign, 2).unwrap().assignments, vec![("claude.ai".to_string(), 0)]);
+    }
+
+    /// Мост без rules-файла не умеет подтвердить правила: rules_digest пуст,
+    /// и программа применяет их перезапуском, как раньше.
+    #[test]
+    fn healthz_without_rules_file_has_empty_digest() {
+        let st = test_state(RoutingPolicy::Rules, Vec::new());
+        let health: serde_json::Value = serde_json::from_str(&healthz_json(&st)).unwrap();
+        assert!(health.get("rules_digest").is_some_and(serde_json::Value::is_null));
+        assert!(load_rules(None, 0).digest.is_none());
+    }
+
+    /// Перечитывание правил не рвёт открытое соединение: туннель, открытый по
+    /// старым правилам, работает и после того, как новые отправили бы этот
+    /// адрес другим путём (новое соединение туда уже не пускают).
+    #[tokio::test]
+    async fn open_tunnel_survives_rules_reload() {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = origin.local_addr().unwrap();
+        let echo = tokio::spawn(async move {
+            let (mut s, _) = origin.accept().await.unwrap();
+            let mut buf = [0u8; 64];
+            loop {
+                let n = s.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                s.write_all(&buf[..n]).await.unwrap();
+            }
+        });
+        // 127.0.0.1 - в direct_domains: туннель идёт напрямую.
+        let state = Arc::new(test_state(RoutingPolicy::Rules, Vec::new()));
+        let bridge = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = bridge.local_addr().unwrap();
+        tokio::spawn(serve_listener(bridge, state.clone(), Arc::new(Semaphore::new(MAX_CONNECTIONS))));
+        let connect = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(connect.as_bytes()).await.unwrap();
+        let mut reply = [0u8; 39];
+        timeout(IO_WAIT, client.read_exact(&mut reply)).await.unwrap().unwrap();
+        assert!(reply.starts_with(b"HTTP/1.1 200"));
+        let mut buf = [0u8; 3];
+        client.write_all(b"one").await.unwrap();
+        timeout(IO_WAIT, client.read_exact(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(&buf, b"one");
+
+        // Новые правила: этот адрес - через прокси (а его в пуле нет).
+        assert_eq!(reload_rules(r#"{"mode":"smart","proxy_domains":["127.0.0.1"]}"#, &pool(0), &state.rules), Ok(true));
+        client.write_all(b"two").await.unwrap();
+        timeout(IO_WAIT, client.read_exact(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(&buf, b"two", "открытый туннель жив");
+        let fresh = single_request(state.clone(), connect).await;
+        assert!(fresh.starts_with(b"HTTP/1.1 502"), "новое соединение - по новым правилам");
+        drop(client);
+        timeout(IO_WAIT, echo).await.unwrap().unwrap();
+    }
+
+    /// watch_rules подхватывает переписанный файл сам (как его пишет
+    /// программа: временный файл и замена), без перезапуска.
+    #[tokio::test]
+    async fn watch_rules_picks_up_rewritten_file() {
+        let dir = std::env::temp_dir().join(format!("clod-rules-watch-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("bridge-rules.json");
+        let first = r#"{"mode":"smart"}"#;
+        std::fs::write(&path, first).unwrap();
+        let p = path.to_string_lossy().to_string();
+        let live = Arc::new(LiveRules::new(load_rules(Some(p.as_str()), 2)));
+        let log = Arc::new(test_state(RoutingPolicy::Rules, Vec::new()));
+        let watcher = tokio::spawn(watch_rules(p.clone(), live.clone(), pool(2), log));
+        let second = r#"{"mode":"smart","proxy_domains":["whatsapp.net"],"assignments":{"whatsapp.net":1}}"#;
+        let tmp = dir.join("bridge-rules.json.tmp");
+        std::fs::write(&tmp, second).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        let want = rules_digest(second);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while live.get().digest.as_deref() != Some(want.as_str()) {
+            assert!(Instant::now() < deadline, "мост не перечитал правила");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(live.get().assignments, vec![("whatsapp.net".to_string(), 1)]);
+        watcher.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

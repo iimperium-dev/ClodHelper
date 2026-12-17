@@ -19,20 +19,27 @@ import {
   proxySpeedtest,
   shopMetaGet,
   shopRenew,
+  sitesGet,
 } from "../lib/api";
 import { takeProxyIntent } from "../lib/proxyCause";
+import { routeCauseAt, routeLabelAt } from "../lib/vpnRouteUi";
+import { useRouteWorld } from "../lib/useVpnRoute";
+import { RouteOnProxies } from "../components/vpnRoute/RouteSettings";
+import type { ParsedProxy } from "../lib/proxyParse";
+import { backupsOf, withBackups } from "../lib/wizardProxy";
 import { ProxyInputField, useProxyInput } from "../components/ProxyInput";
 import { ProxyBackups } from "../components/ProxyBackups";
 import { BridgeFileNotice } from "../components/BridgeFileNotice";
 import {
   ProxyPoolView,
+  proxyDeleteAsk,
   type PoolActions,
   type PoolRow,
   type SpeedEntry,
 } from "../components/ProxyPoolViews";
 import { useStatus } from "../lib/status";
-import { expiryShort, isExpired, openShopKey, POOL_CHANGED_EVENT, type ShopInfo } from "../lib/shopClaim";
-import type { AppProfileStatus, ProxyCheckResult, ServiceGroup } from "../lib/types";
+import { countryName, expiryShort, hostPortOf, isExpired, openShopKey, POOL_CHANGED_EVENT, type ShopInfo } from "../lib/shopClaim";
+import type { AppProfileStatus, ProxyCheckResult, ServiceGroup, SiteEntry } from "../lib/types";
 import { fadeInUp, staggerContainer } from "../lib/motion";
 import { hostOnly, hostPort, loadGeoCache, saveGeoCache } from "../lib/proxyGeo";
 
@@ -42,7 +49,7 @@ const SERVICES: { id: ServiceGroup; name: string; sub: string }[] = [
   { id: "openai", name: "ChatGPT", sub: "OpenAI · Codex" },
   { id: "google", name: "Gemini", sub: "Google AI" },
   { id: "antigravity", name: "Antigravity", sub: "Среда разработки Google" },
-  { id: "other_ai", name: "Остальные AI", sub: "Copilot · Cursor · Grok…" },
+  { id: "other_ai", name: "Остальные AI", sub: "Cursor · Windsurf · Copilot · Grok" },
   // Telegram ходит через SOCKS-вход моста (macOS и Windows).
   { id: "telegram", name: "Telegram", sub: "Через мост · «Авто» = основной прокси" },
 ];
@@ -81,6 +88,40 @@ function saveSpeedCache(cache: Record<string, SpeedEntry>) {
   }
 }
 
+/**
+ * Вставили список в «Новый прокси»: какие ещё прокси из него можно добавить
+ * в пул вместе с первым. Тот же отбор, что у запасных в мастере (без логина
+ * и пароля, сомнительные и повторы - нет), плюс без тех, что уже в пуле, и
+ * не больше свободных мест (первый тоже займёт место, если его ещё нет).
+ * overflow - подходящих больше, чем мест. inPool - сколько подошли, но уже в пуле.
+ */
+function moreFromList(
+  first: ParsedProxy,
+  rest: ParsedProxy[],
+  pool: string[],
+): { urls: string[]; overflow: boolean; inPool: number } {
+  const fit = backupsOf(first, rest);
+  const fresh = fit.filter((p) => !pool.some((u) => hostPortOf(u) === hostPortOf(p.url)));
+  const room = Math.max(0, MAX_POOL - pool.length - (pool.includes(first.url) ? 0 : 1));
+  return { urls: fresh.slice(0, room).map((p) => p.url), overflow: fresh.length > room, inPool: fit.length - fresh.length };
+}
+
+/**
+ * Вставили список, а добавится только первый: почему. null - сказать нечего
+ * (не список, есть галочка «Добавить ещё» или первый сам уже в пуле - тогда
+ * честная ошибка по «Добавить»).
+ */
+function onlyFirstNote(
+  more: { urls: string[]; overflow: boolean; inPool: number },
+  listed: number,
+  firstKnown: boolean,
+): string | null {
+  if (!listed || more.urls.length || firstKnown) return null;
+  if (more.overflow) return `Добавлю только первый: всего в программе до ${MAX_POOL} прокси`;
+  if (more.inPool === listed) return "Добавлю только первый: остальные уже в пуле";
+  return "Добавлю только первый: остальные из списка не подошли";
+}
+
 /*
   Прокси: пул до 5 адресов с тэгами, живым пингом и постоянным гео (флаг +
   страна из кэша), умное добавление любого формата с эскалацией, назначения
@@ -88,6 +129,8 @@ function saveSpeedCache(cache: Record<string, SpeedEntry>) {
 */
 export function Proxies() {
   const { proxies, refresh, refreshPoolPing, bridgeFile, setAlertMuted } = useStatus();
+  // Запасной путь к прокси: подписи и причины у строк.
+  const route = useRouteWorld();
 
   const [pool, setPool] = useState<string[] | null>(null);
   // Пул не прочитался: вместо «Прокси ещё не добавлены» - ошибка и «Повторить».
@@ -102,7 +145,24 @@ export function Proxies() {
   // Пришли с «Обзора» с готовым действием: заменить пароль или добавить прокси.
   const [intent] = useState(takeProxyIntent);
   const [adding, setAdding] = useState(intent?.kind === "add");
+  // Соединение через основной замирает, а мост с него не уходит: новый
+  // прокси встаёт основным, а не в конец.
+  const [addFirst, setAddFirst] = useState(intent?.kind === "add" && intent.primary === true);
+  useEffect(() => {
+    if (!adding) setAddFirst(false);
+  }, [adding]);
   const addInput = useProxyInput();
+  // Вставили список: остальные из него - тоже в пул (по умолчанию да, как в мастере).
+  const [addMore, setAddMore] = useState(true);
+  const addParsed = addInput.shopKey ? null : addInput.parsed;
+  const firstKnown = !!addParsed && !!pool?.includes(addParsed.url);
+  // «Станет основным», а первый уже в пуле: добавить нельзя (ошибка по
+  // «Добавить»), галочку «Добавить ещё» не предлагаем.
+  const more =
+    addParsed && pool && !(addFirst && firstKnown)
+      ? moreFromList(addParsed, addInput.rest, pool)
+      : { urls: [], overflow: false, inPool: 0 };
+  const onlyFirst = addParsed && pool ? onlyFirstNote(more, addInput.more, firstKnown) : null;
   // Замена прокси (новый логин или пароль): URL заменяемого.
   const [replacing, setReplacing] = useState<string | null>(intent?.kind === "replace" ? intent.url : null);
   const replaceInput = useProxyInput();
@@ -116,6 +176,8 @@ export function Proxies() {
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   // Закреплённые за прокси приложения - для предупреждения о резервах.
   const [apps, setApps] = useState<AppProfileStatus[]>([]);
+  // Сайты со своим прокси: удаление прокси переводит их на «Авто» - скажем в вопросе.
+  const [sites, setSites] = useState<SiteEntry[]>([]);
 
   const [geo, setGeo] = useState<Record<string, ProxyCheckResult>>(loadGeoCache);
   const [geoBusy, setGeoBusy] = useState<Record<string, boolean>>({});
@@ -169,6 +231,7 @@ export function Proxies() {
       proxyBackupsGet().then((b) => setBackups(b ?? {})).catch(() => {}),
       appsList().then(setApps).catch(() => {}),
       shopMetaGet().then((m) => setShopMeta(m ?? {})).catch(() => {}),
+      sitesGet().then(setSites).catch(() => {}),
     ]);
   }, []);
 
@@ -184,15 +247,16 @@ export function Proxies() {
   }, [load]);
 
   // Гео автоматом для записей без кэша - флаг виден всегда, не только
-  // после ручной проверки.
+  // после ручной проверки. deep - нажали «Проверить снова»: ещё и не
+  // замирает ли соединение (это трафик, поэтому не автоматом).
   const geoCheck = useCallback(
-    async (url: string) => {
+    async (url: string, deep = false) => {
       const key = hostPort(url);
       setGeoBusy((b) => ({ ...b, [key]: true }));
       try {
         // Заодно - настоящая проверка всего пула: состояние (точка, пинг,
         // «не работает») обновляется вместе с гео, а не через 5 минут.
-        const [r] = await Promise.all([checkProxy(url), refreshPoolPing()]);
+        const [r] = await Promise.all([checkProxy(url), refreshPoolPing(deep)]);
         if (!r) return; // нет ответа - не роняем страницу, просто без флага
         // Прокси не ответил - страна от этого не поменялась: флаг из кэша
         // оставляем, а «не работает» покажет состояние прокси.
@@ -238,10 +302,16 @@ export function Proxies() {
 
   const applyPool = async (next: string[], busyKey: string): Promise<boolean> => {
     setBusy(busyKey);
-    setConfirmDel(null);
+    // Вопрос «Удалить?» стоит со спиннером, пока удаление идёт; любое другое
+    // действие снимает его сразу.
+    if (!busyKey.startsWith("del:")) setConfirmDel(null);
     setError(null);
     try {
-      setPool(await proxiesSet(next));
+      const saved = await proxiesSet(next);
+      // Вместе с новым пулом: иначе вопрос на миг встал бы на соседнюю
+      // строку (номер удалённого прокси теперь у неё).
+      setConfirmDel(null);
+      setPool(saved);
       await refresh();
       await refreshPoolPing();
       // Бэкенд перемапил индексы назначений по URL - перечитываем их состояние.
@@ -249,8 +319,11 @@ export function Proxies() {
       setLabels(await proxyLabelsGet().catch(() => ({})));
       // Резервы едут за своим прокси, удалённый уносит свои - перечитываем.
       setBackups((await proxyBackupsGet().catch(() => null)) ?? {});
+      // Прокси сайтов перемаплены так же.
+      setSites(await sitesGet().catch(() => []));
       return true;
     } catch (e) {
+      setConfirmDel(null);
       setError(String(e));
       return false;
     } finally {
@@ -262,21 +335,35 @@ export function Proxies() {
     // Ключ из магазина - то же окно покупки, что по ссылке со страницы оплаты.
     if (addInput.shopKey) {
       openShopKey(addInput.shopKey);
-      addInput.reset();
-      setAdding(false);
+      closeAdd();
       return;
     }
     const parsed = addInput.parsed;
     if (!parsed || !pool) return;
-    if (pool.includes(parsed.url)) {
+    const extra = addMore ? more.urls : [];
+    // Первый уже в пуле: из списка - только остальные (вставили письмо продавца заново).
+    const known = pool.includes(parsed.url);
+    // Форма обещает «Станет основным» про этот прокси - молча дописать одни
+    // остальные нельзя: основной бы не сменился.
+    if (known && addFirst) {
+      setError("Этот прокси уже в пуле. Вставьте другой - он станет основным");
+      return;
+    }
+    if (known && !extra.length) {
       setError("Этот прокси уже в пуле");
       return;
     }
+    const next = known ? pool : addFirst ? [parsed.url, ...pool] : [...pool, parsed.url];
     // Ввод чистим только при успехе - иначе пользователь перенабирает строку.
-    if (await applyPool([...pool, parsed.url], "add")) {
-      addInput.reset();
-      setAdding(false);
+    if (await applyPool(withBackups(next, extra), "add")) {
+      closeAdd();
     }
+  };
+
+  const closeAdd = () => {
+    setAdding(false);
+    addInput.reset();
+    setAddMore(true);
   };
 
   /** Заменить прокси на тот же с новым логином или паролем: имя, резервы и
@@ -329,7 +416,14 @@ export function Proxies() {
     const names = SERVICES.filter((s) => s.id !== "telegram" && assignments[s.id] === i).map((s) => s.name);
     // Claude без назначения в «весь трафик» и Claude Desktop - на основном.
     if (i === 0 && assignments.anthropic === undefined) names.push("Claude");
-    for (const a of apps) if (!a.hidden && a.proxy === i) names.push(a.name);
+    for (const a of apps) {
+      if (a.hidden) continue;
+      // Программа из магазина со своей группой (WhatsApp) - по назначению
+      // группы, нет назначения - основной.
+      const group = a.store?.group;
+      const proxy = group ? (assignments[group] ?? 0) : a.proxy;
+      if (proxy === i) names.push(a.name);
+    }
     return [...new Set(names)];
   };
 
@@ -342,11 +436,14 @@ export function Proxies() {
     });
 
   // Вопрос висит, пока не ответили: клик мимо или Esc - отмена (ConfirmStrip).
-  const askDelete = (i: number) => setConfirmDel(i);
+  const askDelete = (i: number) => {
+    setConfirmDel(i);
+    // Сайты могли поменять на своей странице - для честного «перейдёт на «Авто»».
+    void sitesGet().then(setSites).catch(() => {});
+  };
 
   const handleRemove = async (i: number) => {
     if (!pool || pool.length === 0) return;
-    setConfirmDel(null);
     await applyPool(pool.filter((_, k) => k !== i), `del:${i}`);
   };
 
@@ -374,6 +471,10 @@ export function Proxies() {
 
   const stateFor = (url: string) => proxies.find((p) => p.url === url);
 
+  /** IP прокси для строки - с портом, если тот же IP в пуле не один. */
+  const shownOf = (url: string) =>
+    (pool ?? []).filter((u) => hostOnly(u) === hostOnly(url)).length > 1 ? hostPort(url) : hostOnly(url);
+
   // Модель строк пула - общая для всех трёх вариантов вида.
   const rows: PoolRow[] = (pool ?? []).map((url, i) => {
     const st = stateFor(url);
@@ -383,23 +484,28 @@ export function Proxies() {
     const pinnedHere = SERVICES.filter((s) => assignments[s.id] === i).map((s) => s.name);
     const myBackups = backups[url] ?? [];
     const cover = st?.coveredBy !== undefined ? proxies[st.coveredBy] : undefined;
+    const at = proxies.findIndex((p) => p.url === url);
+    const next = i === 0 ? pool![1] : undefined;
     const confirm =
       confirmDel !== i
         ? undefined
-        : pool!.length === 1
-          ? "Последний прокси - мост остановится, Claude останется без сети"
-          : `Удалить прокси?${pinnedHere.length ? ` ${pinnedHere.join(", ")} перейдут на «Авто».` : ""}${
-              myBackups.length ? ` Резервы (${myBackups.length}) удалятся вместе с ним.` : ""
-            }`;
+        : proxyDeleteAsk({
+            self: { tag: labels[url], shown: shownOf(url) },
+            next: next ? { tag: labels[next], shown: shownOf(next) } : undefined,
+            last: pool!.length === 1,
+            primary: i === 0,
+            pinned: [...pinnedHere, ...sites.filter((s) => s.proxy === i).map((s) => s.name)],
+            backups: myBackups.length,
+          });
     return {
       url,
       i,
       primary: i === 0,
       tag: labels[url] || undefined,
-      shown: pool!.filter((u) => hostOnly(u) === host).length > 1 ? key : host,
+      shown: shownOf(url),
       host,
       countryCode: g?.country_code ?? undefined,
-      countryName: g?.country_name ?? undefined,
+      countryName: (g?.country_code ? countryName(g.country_code) : null) ?? g?.country_name ?? undefined,
       geoBusy: !!geoBusy[key],
       ms: st?.ms,
       live: st?.state ?? "unknown",
@@ -412,15 +518,23 @@ export function Proxies() {
       confirm,
       shop: shopMeta[url] ? { until: expiryShort(shopMeta[url].expires_at), expired: isExpired(shopMeta[url]) } : undefined,
       muted: st?.muted,
+      route: at >= 0 ? (routeLabelAt(route, at) ?? undefined) : undefined,
+      routeCause: at >= 0 ? (routeCauseAt(route, at) ?? undefined) : undefined,
     };
   });
 
   const poolActions: PoolActions = {
     unmute: (url) => void setAlertMuted(url, false).catch((e) => setError(String(e))),
+    addPrimary: () => {
+      setAdding(true);
+      setAddFirst(true);
+      // Прокручивается область страницы, а не окно: форма - вверху.
+      document.querySelector("main")?.scrollTo({ top: 0, behavior: "smooth" });
+    },
     busy,
     toggle: toggleExpanded,
     speed: (url) => void speedCheck(url),
-    recheck: (url) => void geoCheck(url),
+    recheck: (url) => void geoCheck(url, true),
     askDelete,
     remove: (i) => void handleRemove(i),
     cancelDelete: () => setConfirmDel(null),
@@ -445,7 +559,7 @@ export function Proxies() {
         states={proxies}
         geo={geo}
         geoBusy={geoBusy}
-        onRecheck={(u) => void geoCheck(u)}
+        onRecheck={(u) => void geoCheck(u, true)}
         onGeo={rememberGeo}
         users={usersOf(row.i)}
         existing={[...(pool ?? []), ...Object.values(backups).flat()]}
@@ -491,19 +605,41 @@ export function Proxies() {
             className="overflow-hidden"
           >
             <div className="surface-card mt-4 p-4">
-              <div className="mb-3 text-[13px] font-semibold text-vb-fg">Новый прокси</div>
-              <ProxyInputField input={addInput} autoFocus shopKeys onEnter={() => void handleAdd()} />
+              <div className={addFirst ? "text-[13px] font-semibold text-vb-fg" : "mb-3 text-[13px] font-semibold text-vb-fg"}>
+                Новый прокси
+              </div>
+              {addFirst && (
+                <p className="mb-3 mt-0.5 text-[12px] text-vb-silver-faint">
+                  Станет основным: через него пойдёт всё, у чего нет своего прокси.
+                </p>
+              )}
+              <ProxyInputField input={addInput} autoFocus shopKeys listHint={false} onEnter={() => void handleAdd()} />
+
+              {/* Вставили список: остальные - тоже в пул, как запасные в мастере. */}
+              {more.urls.length > 0 ? (
+                <label className="mt-3 flex cursor-pointer items-start gap-2.5 rounded-lg px-1 py-1 text-[13px] text-vb-silver">
+                  <input
+                    type="checkbox"
+                    checked={addMore}
+                    onChange={(e) => setAddMore(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--color-vb-emerald)]"
+                  />
+                  <span className="min-w-0">
+                    {more.urls.length === 1 ? "Добавить ещё один из списка" : `Добавить ещё ${more.urls.length} из списка`}
+                    <span className="block truncate font-mono text-[12px] leading-snug text-vb-silver-dim">
+                      {more.urls.map(hostPortOf).join(", ")}
+                    </span>
+                    {more.overflow && (
+                      <span className="block text-[12px] leading-snug text-vb-silver-dim">Всего в программе до {MAX_POOL} прокси</span>
+                    )}
+                  </span>
+                </label>
+              ) : (
+                onlyFirst && <p className="mt-2 text-[12px] text-vb-silver-dim">{onlyFirst}</p>
+              )}
 
               <div className="mt-4 flex items-center justify-end gap-2">
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => {
-                    setAdding(false);
-                    addInput.reset();
-                  }}
-                  disabled={busy === "add"}
-                >
+                <Button variant="ghost" size="sm" onClick={closeAdd} disabled={busy === "add"}>
                   Отмена
                 </Button>
                 <Button
@@ -537,7 +673,7 @@ export function Proxies() {
                 Для <span className="font-mono">{hostOnly(replacing)}</span>. Вставьте строку прокси от продавца целиком.
                 Имя, резервы и закреплённые программы останутся.
               </p>
-              <ProxyInputField input={replaceInput} autoFocus onEnter={() => void handleReplace()} />
+              <ProxyInputField input={replaceInput} autoFocus listHint={false} onEnter={() => void handleReplace()} />
               <div className="mt-4 flex items-center justify-end gap-2">
                 <Button
                   variant="ghost"
@@ -602,6 +738,9 @@ export function Proxies() {
           <ProxyPoolView rows={rows} a={poolActions} />
         )}
       </motion.section>
+
+      {/* Запасной путь включён: переключатель и пояснение - здесь же */}
+      {pool !== null && pool.length > 0 && <RouteOnProxies />}
 
     </motion.div>
   );

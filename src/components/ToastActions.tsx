@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import { Check, Loader2 } from "lucide-react";
-import { shimTest, updateSnooze } from "../lib/api";
+import { shimTest, shopRenew, updateSnooze } from "../lib/api";
 import { cn } from "../lib/cn";
 
 /* Кнопки уведомления в углу. Клик по кнопке не доходит до карточки. */
@@ -169,6 +169,53 @@ export function ProxyDownActions({
           </motion.p>
         )}
       </AnimatePresence>
+    </div>
+  );
+}
+
+/** «Продлить» и «Открыть»: срок купленного прокси. Продлевают в кабинете покупателя на сайте. */
+export function RenewActions({
+  addr,
+  onOpen,
+  onDone,
+  onNote,
+  onBusy,
+}: {
+  /** host:port прокси без логина и пароля: по нему Rust найдёт ключ покупки. Пусто - без «Продлить». */
+  addr: string;
+  onOpen: () => void;
+  /** Кабинет открылся в браузере: уведомление уходит. */
+  onDone: () => void;
+  onNote: (n: ToastNote) => void;
+  onBusy: (busy: boolean) => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const renew = async () => {
+    if (busy) return;
+    setBusy(true);
+    onBusy(true);
+    onNote(null);
+    try {
+      await shopRenew(addr);
+      onDone();
+    } catch {
+      // Браузер не открылся: окно остаётся, кнопки на месте, причина видна.
+      onNote({ text: "Не получилось открыть сайт. Попробуйте ещё раз.", tone: "error" });
+    } finally {
+      setBusy(false);
+      onBusy(false);
+    }
+  };
+  return (
+    <div className="mt-3 flex items-center gap-2">
+      {addr && (
+        <button type="button" onClick={stop(() => void renew())} disabled={busy} className={PRIMARY}>
+          Продлить
+        </button>
+      )}
+      <button type="button" onClick={stop(onOpen)} aria-label="Открыть Clod Helper" className={SECONDARY}>
+        Открыть
+      </button>
     </div>
   );
 }

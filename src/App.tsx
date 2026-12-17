@@ -1,10 +1,15 @@
 import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { Titlebar } from "./components/Titlebar";
 import { Sidebar, NAV_ORDER } from "./components/Sidebar";
+import { WinterLayer } from "./components/WinterLayer";
 import { WizardShell } from "./components/WizardShell";
 import { LoadingScreen, PageBoundary, useCalmLoading } from "./components/LoadingScreen";
 import { UpdateDialogHost } from "./components/UpdateDialogHost";
 import { VpnHelpHost } from "./components/VpnHelp";
+import { RouteWatch } from "./components/vpnRoute/RouteWatch";
+import { RouteDialogsHost } from "./components/vpnRoute/RouteDialogs";
+import { openRouteNext } from "./lib/vpnRoute";
+import { setProxyIntent } from "./lib/proxyCause";
 import { CheckStepsHost } from "./components/CheckSteps";
 import {
   Apps,
@@ -12,9 +17,8 @@ import {
   Proxies,
   Settings,
   Sites,
-  StepApps,
+  StepChoose,
   StepDone,
-  StepInstall,
   StepProxy,
   Tools,
   loadPage,
@@ -27,6 +31,11 @@ import { WhatsNewModal } from "./components/WhatsNewModal";
 import { AutoUpdateOffer } from "./components/AutoUpdateOffer";
 import { ShopClaimDialog, type ShopClaimState } from "./components/ShopClaimDialog";
 import { SHOP_KEY_EVENT } from "./lib/shopClaim";
+import { addBackups } from "./lib/wizardProxy";
+import { useWizardInstall } from "./lib/wizardInstall";
+import { NO_PICKS, type Outcome, type Picks } from "./lib/wizardChoices";
+import type { ChipGeo } from "./wizard/ui";
+import { REWIZARD_EVENT, askShowRestore, openRewizard, useSwitchedOff } from "./lib/restore";
 import { useTrayProxyIntent } from "./lib/trayIntent";
 import { listen } from "@tauri-apps/api/event";
 import { openPrivacyNext } from "./components/PrivacyCard";
@@ -45,9 +54,8 @@ import {
   shopClaim,
   shopLinkTake,
   whatsNewTake,
-  wizardApps,
 } from "./lib/api";
-import type { AppView, PrivacyKey, WizardApps, WizardInstallResult, WizardStep } from "./lib/types";
+import type { AppView, PrivacyKey, WizardStep } from "./lib/types";
 
 /*
   Главное окно. Трей-попап, уведомление и заставка обновления - свои
@@ -199,6 +207,17 @@ function App() {
     // Пока открыт мастер (или раздел не выбран) - просьбу из трея не берём вовсе.
     () => viewNow.current !== null && viewNow.current !== "wizard",
   );
+  // Запасной путь: «Добавить прокси» в окне «Режим TUN» - форма в «Прокси», сразу основным.
+  const addPrimaryProxy = () => {
+    setProxyIntent({ kind: "add", primary: true });
+    if (viewNow.current === "proxies") setProxiesKey((k) => k + 1);
+    else navigate("proxies");
+  };
+  // «Есть запасной путь · Открыть настройку»: раздел открыт, фокус на нём.
+  const openRouteSettings = () => {
+    openRouteNext();
+    navigate("settings");
+  };
   // «Настроить» на «Обзоре»: открыть «Приложения» и показать строку этого приложения.
   const [appsFocus, setAppsFocus] = useState<{ id: string; n: number } | null>(null);
   const openApps = (id?: string) => {
@@ -214,23 +233,56 @@ function App() {
     showView(next);
   };
 
-  // ─── Wizard state: 3 шага (прокси → установка → готово) ──────
+  // ─── Wizard state: 3 шага: прокси, что пустить через прокси, готово ──
   const [step, setStep] = useState<WizardStep>("proxy");
   // Автообновление в мастере: включено по умолчанию, пишется в настройки
-  // при старте установки и при каждом переключении на шаге «Готово».
+  // при показе «Готово» и при каждом переключении на нём.
   const [wizPrivacy, setWizPrivacy] = useState<Record<PrivacyKey, boolean>>({
     auto_update: true,
     crash_reports: true,
     usage_stats: true,
   });
   const [wizProxyUrl, setWizProxyUrl] = useState<string | null>(null);
-  const [wizResult, setWizResult] = useState<WizardInstallResult | null>(null);
-  // Claude Desktop и Codex: чего нет - шаг «Приложения» предложит поставить.
-  // Проверяется при входе в мастер (сколько шагов в шапке) и ещё раз после
-  // установки моста (человек мог поставить что-то, пока вводил прокси).
-  const [wizApps, setWizApps] = useState<WizardApps | null>(null);
-  const needApps = !!wizApps && (!wizApps.claude || !wizApps.codex);
-  const wizSteps: WizardStep[] = needApps ? ["proxy", "install", "apps", "done"] : ["proxy", "install", "done"];
+  // Страна и задержка из проверки на шаге прокси: фишка в строке шага 2-3.
+  const [wizChip, setWizChip] = useState<ChipGeo | null>(null);
+  // «Проверить снова» на «Готово»: итог последней такой проверки (null - не проверяли).
+  const [wizDoneTest, setWizDoneTest] = useState<boolean | null>(null);
+  // Остальные прокси из вставленного в мастер списка: в пул после установки.
+  const [wizBackups, setWizBackups] = useState<string[]>([]);
+  // Какие запасные дописал прошлый проход мастера: после «Другой прокси»
+  // лишние из них уходят из пула. Мастер закончили или открыли заново - забыто.
+  const wizAdded = useRef<string[]>([]);
+  // Мост ставится фоном с «Дальше» на шаге прокси (lib/wizardInstall).
+  const wizInstall = useWizardInstall();
+  const resetInstall = wizInstall.reset;
+  const startInstall = wizInstall.start;
+  // Выбор на шаге «Что пустить через прокси» (по умолчанию ничего) и что вышло.
+  const [wizPicks, setWizPicks] = useState<Picks>(NO_PICKS);
+  const [wizOutcomes, setWizOutcomes] = useState<Outcome[]>([]);
+  // Шаг «Прокси» открыт кнопкой «Назад» или «Другой прокси»: в поле прежняя строка.
+  const [wizBack, setWizBack] = useState(false);
+  const toWizProxy = useCallback(
+    (back: boolean) => {
+      if (!back) {
+        wizAdded.current = [];
+        setWizPicks(NO_PICKS);
+        resetInstall();
+      }
+      setWizBack(back);
+      setStep("proxy");
+    },
+    [resetInstall],
+  );
+  const installWith = useCallback(
+    (url: string, backups: string[]) =>
+      // Запасные - в пул до «готово»: мост перезапускается с новым списком.
+      startInstall(url, () =>
+        addBackups(backups, wizAdded.current).then((added) => {
+          wizAdded.current = added;
+        }),
+      ),
+    [startInstall],
+  );
   // Мастер пропущен кнопкой «Сначала очистка»: программа открыта без прокси,
   // сверху полоса «Прокси ещё не добавлен» с возвратом в мастер.
   const [noProxy, setNoProxy] = useState(false);
@@ -276,6 +328,31 @@ function App() {
     };
   }, [loadClaim]);
 
+  // ─── «Отключить и вернуть как было» ──────────────────────────
+  // Отключено - полоса сверху; «Включить снова» - мастер с прежним прокси
+  // в поле (установка запустит мост и снимет отметку). Что пустить через
+  // прокси, человек выбирает на втором шаге: само ничего не включается.
+  const switchedOff = useSwitchedOff();
+  // Мастер открыт «Включить снова»: куда вернуть «Отмена» на шаге прокси.
+  // До установки ничего не менялось - программа так и остаётся отключённой.
+  const [wizCancelTo, setWizCancelTo] = useState<AppView | null>(null);
+  useEffect(() => {
+    const onRewizard = () => {
+      const from = viewNow.current;
+      void settingsGet()
+        .catch(() => null)
+        .then((s) => {
+          setWizProxyUrl(s?.proxy_url ?? null);
+          setWizFill((n) => n + 1);
+          toWizProxy(false);
+          setWizCancelTo(from && from !== "wizard" ? from : "overview");
+          showView("wizard");
+        });
+    };
+    window.addEventListener(REWIZARD_EVENT, onRewizard);
+    return () => window.removeEventListener(REWIZARD_EVENT, onRewizard);
+  }, [showView, toWizProxy]);
+
   // «Показано» ставится, только когда человек правда мог это увидеть: окно
   // видимо и в фокусе (не --tray и не тихий перезапуск после установки),
   // и ещё секунду после этого. Идемпотентно.
@@ -312,21 +389,10 @@ function App() {
       await privacyNoticeSeen().catch(() => {});
     })();
   }, []);
-  const wizDone = view === "wizard" && step === "done" && wizResult !== null;
+  const wizDone = view === "wizard" && step === "done" && wizInstall.state.kind === "ok";
   useOnceShown(wizDone, markWizard);
 
   // Вернулись в мастер, а человек уже отвечал (плашка, настройки): берём его выбор.
-  useEffect(() => {
-    if (view !== "wizard") return;
-    void wizardApps()
-      .then(setWizApps)
-      .catch(() => {});
-  }, [view]);
-  const onWizClaude = useCallback((claude: WizardInstallResult["claude"], running: boolean) => {
-    setWizResult((r) => (r ? { ...r, claude, claude_running: running } : r));
-  }, []);
-  const toWizDone = useCallback(() => setStep("done"), []);
-
   useEffect(() => {
     if (view !== "wizard") return;
     wizMarked.current = false;
@@ -398,9 +464,10 @@ function App() {
       onClose={closeShop}
       onWizardFill={(url) => {
         closeShop();
+        setWizCancelTo(null);
         setWizProxyUrl(url);
         setWizFill((n) => n + 1);
-        setStep("proxy");
+        toWizProxy(false);
         showView("wizard");
       }}
       onOpenProxies={
@@ -445,56 +512,91 @@ function App() {
     );
   } else if (view === "wizard") {
     // ─── Wizard (первый запуск): 3 шага, без легаси-режимов ──────
+    // Прокси прошёл проверку через мост: по установке или, на «Готово», по «Проверить снова».
+    const wizTestOk = wizDoneTest ?? !(wizInstall.state.kind === "ok" && !wizInstall.state.result.test.ok);
     content = (
       <>
         <div className="flex h-screen w-screen flex-col overflow-hidden">
-          <Titlebar bell={false} />
+          <Titlebar
+            bell={false}
+            title={
+              <>
+                Настройка <span className="font-medium text-vb-fg">Clod Helper</span>
+              </>
+            }
+          />
           <div className="min-h-0 flex-1">
-            <WizardShell step={step} steps={wizSteps}>
+            {/* Проверка через мост не прошла - фишку со страной и задержкой не показываем. */}
+            <WizardShell step={step} chip={wizTestOk ? wizChip : null}>
               <PageBoundary>
               <Suspense fallback={<LoadingScreen label="Загружаю…" />}>
                 {step === "proxy" && (
                   <StepProxy
                     key={wizFill}
                     initialUrl={wizProxyUrl}
+                    restore={wizBack}
                     onSkipToTools={() => {
-                      setNoProxy(true);
+                      // Мастер открыт из отключённой программы: прокси есть,
+                      // сверху остаётся полоса «отключён», а не «прокси нет».
+                      if (!switchedOff?.off) setNoProxy(true);
+                      setWizCancelTo(null);
                       prevIndex.current = NAV_ORDER.indexOf("tools");
                       showView("tools");
                     }}
-                    onNext={(url) => {
+                    onCancel={
+                      wizCancelTo && switchedOff?.off
+                        ? () => {
+                            // Ничего не вызываем: система и настройки остались как были.
+                            const to = wizCancelTo;
+                            setWizCancelTo(null);
+                            prevIndex.current = NAV_ORDER.indexOf(to);
+                            showView(to);
+                          }
+                        : undefined
+                    }
+                    onNext={(url, backups, chip) => {
                       setWizProxyUrl(url);
-                      setStep("install");
+                      setWizChip(chip ?? null);
+                      setWizDoneTest(null);
+                      setWizBackups(backups);
+                      installWith(url, backups);
+                      setStep("apps");
                     }}
                   />
                 )}
-                {step === "install" && wizProxyUrl && (
-                  <StepInstall
+                {step === "apps" && wizProxyUrl && (
+                  <StepChoose
+                    install={wizInstall}
                     proxyUrl={wizProxyUrl}
-                    onBack={() => setStep("proxy")}
-                    onDone={(r) => {
-                      setWizResult(r);
-                      void wizardApps()
-                        .catch(() => wizApps)
-                        .then((now) => {
-                          if (now) setWizApps(now);
-                          setStep(now && (!now.claude || !now.codex) ? "apps" : "done");
-                        });
+                    picks={wizPicks}
+                    onPicks={setWizPicks}
+                    onBack={() => toWizProxy(true)}
+                    onRetryInstall={() => installWith(wizProxyUrl, wizBackups)}
+                    onDone={(outcomes) => {
+                      setWizOutcomes(outcomes);
+                      setWizDoneTest(null);
+                      setStep("done");
                     }}
                   />
                 )}
-                {step === "apps" && wizResult && wizApps && (
-                  <StepApps initial={wizApps} onClaude={onWizClaude} onDone={toWizDone} />
-                )}
-                {step === "done" && wizResult && (
+                {step === "done" && wizInstall.state.kind === "ok" && (
                   <StepDone
-                    result={wizResult}
+                    result={wizInstall.state.result}
+                    outcomes={wizOutcomes}
+                    proxyUrl={wizProxyUrl}
+                    // Страна видна в фишке, только если фишка есть и в ней есть страна (бывает одна задержка).
+                    chipShown={!!wizChip?.country_code && wizTestOk}
+                    onTest={setWizDoneTest}
+                    onBack={() => toWizProxy(true)}
                     privacy={wizPrivacy}
                     onPrivacy={(key, on) => {
                       setWizPrivacy((p) => ({ ...p, [key]: on }));
                       void privacySet(key, on).catch(() => {});
                     }}
                     onFinish={(to) => {
+                      wizAdded.current = [];
+                      setWizBack(false);
+                      setWizCancelTo(null);
                       markWizard();
                       setNoProxy(false);
                       setOfferAuto(false);
@@ -514,7 +616,8 @@ function App() {
     // ─── App shell: titlebar + sidebar + контент ─────────────────
     content = (
       <>
-        <div className="flex h-screen w-screen flex-col overflow-hidden">
+        <WinterLayer />
+        <div className="relative z-[1] flex h-screen w-screen flex-col overflow-hidden">
           <Titlebar />
           {noProxy && (
             <div className="flex items-center gap-3 border-b border-vb-warn/25 bg-vb-warn/[0.07] px-5 py-2.5">
@@ -525,12 +628,43 @@ function App() {
               <Button
                 size="sm"
                 onClick={() => {
-                  setStep("proxy");
+                  toWizProxy(false);
+                  setWizCancelTo(null);
                   showView("wizard");
                 }}
               >
                 Добавить прокси
               </Button>
+            </div>
+          )}
+          {switchedOff?.off && !noProxy && (
+            <div
+              role="region"
+              aria-label="Clod Helper отключён"
+              className="flex items-center gap-3 border-b border-vb-border/60 bg-vb-surface px-5 py-2"
+            >
+              <Info className="h-4 w-4 shrink-0 text-vb-silver-dim" aria-hidden />
+              <span className="min-w-0 flex-1 text-[12px] text-vb-silver">
+                {switchedOff.left.length
+                  ? "Clod Helper отключён, но не всё снято"
+                  : "Clod Helper отключён и ничего не меняет в системе"}
+              </span>
+              {switchedOff.left.length ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    askShowRestore();
+                    navigate("settings");
+                  }}
+                >
+                  Подробнее
+                </Button>
+              ) : (
+                <Button variant="secondary" size="sm" onClick={openRewizard}>
+                  Включить снова
+                </Button>
+              )}
             </div>
           )}
           {noticeBanner && (
@@ -561,7 +695,9 @@ function App() {
           )}
           <div className="flex min-h-0 flex-1">
             {view !== null && <Sidebar view={view} onNavigate={navigate} />}
-            <main className="min-h-0 flex-1 overflow-y-auto">
+            {/* Фокус сюда ставит только программа (focusMain: кнопка, где он был,
+                исчезла) - это не элемент управления, рамки вокруг страницы нет. */}
+            <main className="min-h-0 flex-1 overflow-y-auto focus-visible:outline-none">
               <div
                 key={view ?? "loading"}
                 className="view-enter min-h-full"
@@ -570,7 +706,12 @@ function App() {
                 <PageBoundary>
                   <Suspense fallback={<LoadingScreen label="Загружаю…" />}>
                     {view === "overview" ? (
-                      <Overview onOpenProxies={() => navigate("proxies")} onNavigate={navigate} onOpenApps={openApps} />
+                      <Overview
+                        onOpenProxies={() => navigate("proxies")}
+                        onNavigate={navigate}
+                        onOpenApps={openApps}
+                        onOpenRouteSettings={openRouteSettings}
+                      />
                     ) : view === "proxies" ? (
                       <Proxies key={proxiesKey} />
                     ) : view === "apps" ? (
@@ -622,6 +763,13 @@ function App() {
         <PageBoundary silent>
           <VpnHelpHost />
           <CheckStepsHost onNavigate={navigate} />
+        </PageBoundary>
+      )}
+      {/* Запасной путь к прокси: настройка, окна «Режим TUN» и «Исключения Happ». */}
+      {!isWizard && (
+        <PageBoundary silent>
+          <RouteWatch />
+          <RouteDialogsHost onAddProxy={addPrimaryProxy} />
         </PageBoundary>
       )}
     </StatusProvider>

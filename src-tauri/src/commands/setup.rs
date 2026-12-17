@@ -48,6 +48,16 @@ pub async fn claude_proxy_status() -> Result<crate::claude_proxy::ClaudeProxySta
 
 #[tauri::command]
 pub async fn claude_proxy_enable(app: AppHandle) -> Result<crate::claude_proxy::ClaudeProxyStatus, String> {
+    enable_claude(app, true).await
+}
+
+/// Подключить Claude Desktop к мосту. `with_env` - заодно включить
+/// переменные прокси для терминала, если их нет («Приложения»). Мастер
+/// включает только выбранное человеком, поэтому зовёт без них.
+pub(crate) async fn enable_claude(
+    app: AppHandle,
+    with_env: bool,
+) -> Result<crate::claude_proxy::ClaudeProxyStatus, String> {
     let policy = tokio::task::spawn_blocking(crate::claude_policy::status)
         .await.map_err(|e| e.to_string())??;
     if let Some(conflict) = policy.conflict {
@@ -61,16 +71,16 @@ pub async fn claude_proxy_enable(app: AppHandle) -> Result<crate::claude_proxy::
     }
     crate::claude_proxy::check_bridge().await?;
     let policy = tokio::task::spawn_blocking(|| {
-        // macOS: лаунчер для ярлыка; на Windows ярлык запускает сам Clod Helper.
-        #[cfg(not(target_os = "windows"))]
+        // macOS: лаунчер для ярлыка; на Windows и Linux ярлык запускает сам Clod Helper.
+        #[cfg(target_os = "macos")]
         crate::claude_desktop::install_launcher()?;
         crate::claude_policy::enable()
     }).await.map_err(|e| e.to_string())??;
     // Claude Code вне приложения (Терминал, VS Code) настройку Claude Desktop
     // не видит - ему нужны системные переменные прокси. Включаем вместе с
     // Claude; чужой прокси не трогаем. Через прокси идёт только AI (умный режим).
-    let _ = tokio::task::spawn_blocking(|| {
-        if !crate::env_proxy::read().present {
+    let _ = tokio::task::spawn_blocking(move || {
+        if with_env && !crate::env_proxy::read().present {
             crate::env_proxy::set(&format!("http://127.0.0.1:{}", crate::shim::LISTEN_PORT))?;
         }
         Ok::<(), String>(())
@@ -124,9 +134,10 @@ pub(crate) fn resolve_resource(app: &AppHandle, name: &str) -> Result<std::path:
 /// сбои без скриншотов. Размер ограничен: при 512 КБ файл начинается заново.
 #[tauri::command]
 pub fn ui_log(level: String, message: String) {
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     let dir = dirs::home_dir().map(|h| h.join("Library/Logs/ClodHelper"));
-    #[cfg(target_os = "windows")]
+    // Windows: %LOCALAPPDATA%\ClodHelper, Linux: ~/.local/share/ClodHelper.
+    #[cfg(not(target_os = "macos"))]
     let dir = dirs::data_local_dir().map(|d| d.join("ClodHelper"));
     let Some(dir) = dir else { return };
     let _ = std::fs::create_dir_all(&dir);

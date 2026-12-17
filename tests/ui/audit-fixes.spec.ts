@@ -75,7 +75,8 @@ test("2.1 пока мост на паузе, приложения не «чер�
 test("2.2 пауза кончилась, мост не включился: заголовок, жёлтая подпись, «Запустить»", async ({ page }) => {
   await open(page, "paused=15&pauseover=1");
   await expect(page.getByRole("heading", { name: "Пауза кончилась" })).toBeVisible({ timeout: 20_000 });
-  const sub = page.getByText("Приложения идут без прокси - запустите мост");
+  // На стенде защита от утечек закрывает Claude: без моста он без связи.
+  const sub = page.getByText("Claude без связи - запустите мост");
   await expect(sub).toBeVisible();
   await expect(sub).toHaveClass(/text-vb-warn/);
   await expect(page.getByRole("button", { name: "Запустить" })).toBeVisible();
@@ -86,7 +87,8 @@ test("2.3-2.4 кнопка паузы и «+15 мин» называются п�
   await expect(page.getByRole("button", { name: "Поставить мост на паузу" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Перезапустить мост" })).toBeVisible();
   await page.getByRole("button", { name: "Поставить мост на паузу" }).click();
-  await expect(page.getByText("Приложения пойдут напрямую, без прокси")).toBeVisible();
+  // На стенде защита закрывает Claude, Telegram идёт через мост.
+  await expect(page.getByText("Claude и Telegram на паузе работать не будут")).toBeVisible();
   await page.getByRole("menuitem", { name: "На 15 минут" }).click();
   const plus = page.getByRole("button", { name: "+15 мин - продлить паузу" });
   await expect(plus).toBeVisible({ timeout: 5000 });
@@ -216,7 +218,7 @@ test("5.1 «Заменить всё» на 640x480: полоса подтвер�
   await page.getByRole("button", { name: "Заменить всё", exact: true }).click();
   const strip = page.getByRole("group", { name: "Подтверждение" });
   await expect(strip).toBeVisible();
-  await expect(strip.getByRole("button", { name: "Да, заменить" })).toBeInViewport({ timeout: 4000 });
+  await expect(strip.getByRole("button", { name: "Заменить", exact: true })).toBeInViewport({ timeout: 4000 });
 });
 
 test("5.2 после замены: копия, «Показать копию», как вернуть", async ({ page }) => {
@@ -224,7 +226,7 @@ test("5.2 после замены: копия, «Показать копию», 
   await page.getByRole("button", { name: "Загрузить из файла" }).click();
   await page.getByRole("radio", { name: /Заменить всё/ }).click();
   await page.getByRole("button", { name: "Заменить всё", exact: true }).click();
-  await page.getByRole("button", { name: "Да, заменить" }).click();
+  await page.getByRole("group", { name: "Подтверждение" }).getByRole("button", { name: "Заменить", exact: true }).click();
   await expect(page.getByText("Прежние настройки сохранены в копию")).toBeVisible();
   await expect(page.getByText("Чтобы вернуть, загрузите копию с заменой")).toBeVisible();
   await page.getByRole("button", { name: "Показать копию" }).click();

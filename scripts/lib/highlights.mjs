@@ -1,7 +1,9 @@
 // Пункты «Что нового» по ОС для манифеста обновления (make-manifest.mjs).
 //
 // Пункт src/whats-new.json - строка (для всех ОС) или
-// { "text": "…", "platforms": ["mac"] | ["windows"] }.
+// { "text": "…", "platforms": ["mac"] | ["windows"] | ["linux"] } (без platforms -
+// для всех ОС; title, details, image - карточка в окне «Что нового», здесь
+// нужен только text).
 
 /** «0.9.10» → [0, 9, 10]; не версия - null. */
 export function parseVer(v) {
@@ -14,10 +16,10 @@ export function cmpVer(a, b) {
   return 0;
 }
 
-/** Пункты версии для ОС ("windows" | "mac"): строки - всем, объекты - своим. */
+/** Пункты версии для ОС ("windows" | "mac" | "linux"): строки - всем, объекты - своим. */
 export function itemsFor(notes, version, os) {
   return (notes[version]?.items ?? [])
-    .filter((i) => typeof i === "string" || (i.platforms ?? []).includes(os))
+    .filter((i) => typeof i === "string" || !i.platforms || i.platforms.includes(os))
     .map((i) => (typeof i === "string" ? i : i.text));
 }
 

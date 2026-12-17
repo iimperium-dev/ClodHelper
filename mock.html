@@ -10,21 +10,64 @@
 <!--
   Стенд интерфейса без Tauri: подставной бэкенд с реалистичными данными.
   npm run mock → http://localhost:1420/mock.html (в vite build не входит).
-  ?still - без анимаций (для снимков), ?platform=win - интерфейс Windows,
+  ?still - без анимаций (для снимков), ?platform=win - интерфейс Windows
+  (?platform=linux - Linux: данные как у Mac, браузер называет себя Linux),
   ?fresh - первый запуск: моста ещё нет, открывается мастер (?wizfail -
-  установка падает на проверке, ?wizslow - фазы идут медленно, ?wizhold - после
-  всех фаз шаг ждёт window.__wizRelease(), чтобы тест успел прочитать строки).
-  Мастер и приложения: ?noclaude / ?nocodex - их нет, шаг «Приложения» предложит
-  поставить; window.__install("claude"|"codex") - установка закончилась (?autoinstall -
-  сама через 2 с после «Установить»); window.__opened - открытые магазины;
-  ?claudeerr - Claude Desktop не подключился; ?claudeopen - был открыт (кнопка «Перезапустить»).
+  проверка через мост не прошла, как в жизни: установка доходит до конца, шаг выбора
+  ничего не включает и показывает причину, proxies_ping видит первый прокси выключенным,
+  &wizfail=auth - с отказом в пароле (407); window.__wizHeal = true - «Проверить снова»
+  пройдёт; ?wizfail=denied - установка падает на запуске моста (антивирус, кнопка
+  «Безопасность Windows»), ?wizfail=sac - мост не пускает Smart App Control;
+  ?wizfail=vpn - напрямую прокси не отвечает, а через Happ отвечает: мастер предлагает запасной путь
+  (&wizvpn=none - VPN без имени, &fbnoheal - и с ним проверка не проходит, &fbsetfail - включить не вышло);
+  ?wizhold - в конце установка ждёт window.__wizRelease(), чтобы тест успел прочитать строки).
+  Мастер, шаг «Что пустить через прокси» (с ?fresh): строки - из apps_list, apps_traffic, claude_proxy_status,
+  global_proxy_env, telegram_status и wizard_browser. С ?fresh политики Claude Desktop и переменных
+  прокси ещё нет, Claude Desktop, Codex и Telegram открыты (?noapps - ничего не открыто).
+  ?wizfound=none - программ нет (Claude Desktop, Telegram и редакторов нет на компьютере: остаются терминал
+  и браузеры), ?wizfound=all - стоит всё, что мастер умеет (ещё Cursor и Devin Desktop),
+  ?noclaude / ?nocodex - нет Claude Desktop / Codex; ?wizenv=foreign - в системе свои переменные прокси
+  (строка терминала без переключателя); ?wizclaude=early - Claude Desktop уже настроен, но открыт
+  до настройки и идёт напрямую (строка предлагает перезапуск).
+  ?wizenablefail=claude|terminal|browser|telegram|vscode|codex|... (можно через запятую) - включение этой
+  строки не выходит (тексты как у программы), window.__enableHeal = true - «Повторить» пройдёт.
+  С ?fresh найденные программы ещё не выбраны (hidden), своей программы (Chrome) нет, Claude Desktop, Codex
+  и Telegram открыты напрямую; моста и задачи автозапуска нет, пока wizard_install не прошёл шаги «bridge» и
+  «task» (как в жизни: после мастера мост работает, «Мост не запустится сам» быть не должно).
+  Выбор программ (1.1.0): Clod Helper сам ничего в «Приложения» не добавляет. По умолчанию всё на стенде
+  выбрано (строки видны). ?apps=none - ничего не выбрано (новый человек после мастера, всё пропустил):
+  пустой список и «Есть на компьютере»; ?apps=some - выбраны Claude Desktop, VS Code и Chrome, остальное
+  найдено; ?apps=upgraded - обновился с 1.0.0: Telegram, который 1.0.0 добавила сама, ушёл в «Есть на
+  компьютере» (и ходит через свой прокси - на «Обзоре» о нём ни слова), Claude Desktop, Codex и Chrome
+  остались; ?apps=many - найдено много (ещё Cursor и Devin Desktop), выбран только Claude Desktop;
+  ?apps=claude - выбран только Claude Desktop (подключён), остальное найдено и идёт напрямую;
+  в ?apps=none переменных прокси нет (Claude Code и терминал - «Выключено», как после мастера с «Пропустить»).
+  ?noicon - у Antigravity нет иконки (спокойный знак вместо буквы). apps_relaunch переводит программу на
+  мост (соединения через мост, напрямую - ни одного). apps_add_builtin - «Добавить» и
+  строка мастера: window.__appsAdded - все добавленные, __appsOn - включённые (кроме Claude Desktop и
+  Telegram: их подключают своими командами); ?addfail=<id> - добавить не вышло.
+  window.__claudeConnects, __envSets, __appsOn, __telegramSetups, __browserEnables (режимы),
+  __browserPicks (браузеры «только в выбранных»), __relaunched - что включалось.
+  Браузер: wizard_browser по умолчанию «можно включить»; ?wizbrowser=on - уже идут через мост,
+  =selected - в «Сайтах» выбран режим «только в выбранных» (он и по умолчанию на шаге, отмечены все
+  найденные браузеры), =saved - то же, и до отключения был выбран Edge (отмечен только он),
+  =foreign - в системе чужой прокси (строка без переключателя), =empty - как =selected (запомненных нет,
+  браузеры выбирают на шаге), =err - включить не вышло, =cancel - отказ в окне прав, =gone - пока выбирали,
+  появился чужой прокси, =fail - команды нет; ?wizbrowserslow - wizard_browser отвечает через 1,5 с (macOS
+  опрашивает каждую сеть). С ?fresh в «Сайтах» есть Chrome и Edge (выбор «Только в выбранных»).
+  Как в программе, отключённая программа (?off) строке браузера не мешает: мастер запускает мост раньше,
+  чем включает выбранное.
+  ?claudeerr - Claude Desktop не подключился (=long - самая длинная причина, =bare - причины нет).
+  window.__winSecurity - вызовы open_windows_security; ?loginapproval (macOS) - автозапуск ждёт
+  разрешения в «Объектах входа», window.__loginItems - вызовы open_login_items.
   ?whatsnew - окно «Что нового» после обновления; ?autooffer - затем
   предложение включить автообновление (установка до этой функции).
   ?noticebanner - обычная установка, автообновление уже отвечено, переключатели ещё не показывали
   (плашка про отчёты; ?newinstall - без «С этой версии»); window.__noticeSeen() - флаг privacy_notice_seen.
   ?statsoff - ответ уже был; ?privacyfail - privacy_get падает, пока window.__privacyFailOff не true.
-  ?reportlimit (429) и ?reportbusy (503) - ошибка отправки; ?reportslow - отправка 9 секунд; __reportNonces.
-  ?reportfail - отправка отчёта падает; window.__privacy(), __reports, __uiErrors - для тестов.
+  ?reportlimit (429) и ?reportbusy (503) - ошибка отправки; ?reportslow - отправка 11 секунд (строку про
+  запасной путь видно с 8-й по 11-ю секунду, тест успевает её застать); __reportNonces.
+  ?reportfail - отправка отчёта падает; ?previewslow - telemetry_report_preview отвечает за 800 мс (обычно за 20 мс: как настоящий вызов, уже не в том же щелчке); window.__privacy(), __reports, __uiErrors - для тестов.
   ?idle - через мост ничего не включено (строка «Через прокси сейчас ничего не идёт» на Обзоре);
   ?idle&noclaude - то же, и Claude Desktop не установлен; «Включить Claude Desktop» убирает строку.
   ?claudedirect - Claude Desktop открыт без прокси («Открыть» предлагает перезапуск); ?relaunchfail - перезапуск не вышел.
@@ -50,7 +93,8 @@
   программы); ?live=same - один и тот же снимок; ?livems=1000 - другой период.
   window.__healthEvents - сколько событий отправлено. ?slowboot - settings_get отвечает 1,5 с
   (заставка «Проверяю…» при запуске).
-  ?notask - задача автозапуска моста пропала (?taskfail - «Исправить» падает); ?checkfail - проверка
+  ?notask - задача автозапуска моста пропала (?taskfail - «Исправить» падает, ?taskfail=denied - отказ
+  Планировщика в правах, как у бэкенда); ?checkfail - проверка
   приватности падает, связь есть; ?testfail - тест соединения не прошёл; ?removefail - «Убрать из
   списка» падает. Остановка моста идёт 0,7 с (видно спиннер).
   Трей (?view=tray): ?down=all - трей пишет «Прокси не отвечает», ?cause=auth|silent|... и ?down=1 - перебои
@@ -63,6 +107,9 @@
   Трей, причина: ?rupin - Claude закреплён за вторым прокси (не за первым), и он в России: карточка «в России» должна быть.
   Трей, быстрый запуск: ряд значков берётся из apps_list (по умолчанию 6 приложений, в ряду 3 + «Ещё 3»);
   клик - apps_launch (window.__launched), ?claudedirect - вопрос «Перезапустить». Окно трея 332x460.
+  ?aitools - в «Приложениях» ещё Cursor и Devin Desktop (бывший Windsurf), папка AI.
+  ?gone - VS Code и Antigravity не установлены, но сохранены в настройках (включены, свой прокси): как бэкенд,
+  стенд не отдаёт их в apps_list, строк нет нигде; ?gone=claude - и Claude Desktop не установлен (и его строки нет).
   ?longnames - имена «Telegram Desktop» и «Yandex Browser»; ?launchslow - запуск идёт 0,7 с; window.__mockApps - список
   apps_list (можно дописать); window.__emit("tauri://focus"|"tauri://blur") - окно трея показали / спрятали.
   Уведомление в углу (?view=toast&n=...): n=update-0.9.5 - обновление с кнопками «Обновить» и «Напомнить завтра» (update_snooze пишет в
@@ -70,6 +117,8 @@
   «Проверить» (настоящий запрос через мост, shim_test, 0,8 с; по умолчанию не прошёл, &testok - прошёл); n=proxy-back&t=...&s=... - «Прокси снова работает»
   без кнопок. n=proxy-slow / n=bridge-down - знак внимания (жёлтая полоска); n=bridge-up - галочка (как proxy-back). Текст у них в t/s.
   window.__toastOpened - id, с которыми просили открыть главное окно (update_toast_open).
+  n=proxy-expiring&t=...&s=...&a=host:port - срок купленного прокси скоро закончится; n=proxy-expired&... - срок вышел (знак внимания).
+  У обоих «Продлить» (shop_renew с host:port пишет в window.__renewed; ?renewfail - браузер не открылся) и «Открыть».
   История связи (колокольчик, вкладка «Связь», команда connection_events): по умолчанию события за сегодня, вчера и
   позавчера (по часам от текущего дня; будущие отбрасываются); ?events=empty - журнал пуст, ?events=fail - команда
   падает, ?events=slow - ответ через 1,5 с, ?events=ongoing - связи нет уже 12 минут (net_down без пары, сбой идёт сейчас).
@@ -78,6 +127,9 @@
   События: net_down/net_up (ни один прокси не работает), bridge_down/bridge_up (мост), proxy_down/proxy_up (один прокси, только лента). window.__connCalls - вызовов команды. window.__emit("notices:open", "proxy-down") открывает вкладку «Связь».
   Мастер, «Готово»: блок «Программа остаётся у часов» (Windows - с кнопкой «Закрепить значок»; на Mac без ?platform=win - про строку меню).
   tray_pin отвечает через 0,4 с, пишет window.__trayPinned = true; ?pinfail - tray_pin падает (?pinfail=human - с понятным текстом из Rust), ?pinmissing - команды нет (как в сборке без неё).
+  Мастер, «Вставьте прокси»: ?pcheck=auth|refused|denied|timeout|protocol|other - быстрая проверка прокси не прошла по этой причине;
+  ?pcheck=socks - это SOCKS5: по http:// не отвечает, по socks5:// - да; ?pcheck=socksauth - SOCKS5 не принял пароль.
+  window.__checked - адреса проверок, window.__wizInstalls - с какими адресами запускали установку мастера.
   ?longapp - у браузера в списке очень длинное имя.
   ?trafficfail - «Обзор»: соединения приложений не читаются (window.__trafficFailOff = true - снова
   читаются); ?noapps - ни одно приложение не запущено; ?poolfail - «Прокси»: список не читается
@@ -87,12 +139,31 @@
   running=false и таймер, по истечении стенд сам включает мост и шлёт событие bridge-pause;
   window.__pauseFinish() - время паузы вышло прямо сейчас (для тестов); window.__bridgeUpQuiet() - мост поднят без события; window.__pauseCalls - аргументы bridge_pause;
   ?nopause - команд паузы нет (старая программа), «Остановить» откатывается на shim_stop; ?pauseover=1 - с ?paused: мост не поднимется сам (срок вышел).
+  Кто без моста без связи (подписи паузы): по умолчанию политика Claude стоит и защита от утечек закрывает Claude;
+  ?guard=off - защиты нет, ?guard=tg - только Telegram, ?guard=all - Claude и Telegram; ?nopolicy - политика Claude не настроена;
+  ?guard=leaky - защита Claude стоит, но живая проверка видит, что она не держит (verified=false);
+  Telegram по умолчанию идёт через мост (telegram_status: via_bridge 4, при стоящем мосте 0), ?tg=other и ?tg=blocked - не через мост;
+  ?cutfail - claude_proxy_status и leak_guard_status падают (подписи прежние); window.__cutCalls - вызовы этих двух команд.
   «Проверка по шагам» («Claude не работает?» на «Обзоре», «Найти причину» в «Настройках»):
   ?nonet - нет выхода в интернет (internet_check), ?claudeblock - сайт Claude через прокси не открывается (при ?ru он тоже отказывает, как в жизни)
   (claude_reach); вместе с ними работают ?ru (прокси в России), ?down=all, ?cause=..., ?vpn=wg, ?paused=15.
   ?netcmdfail, ?reachcmdfail, ?pingfail - сами команды internet_check, claude_reach, proxies_ping отвечают ошибкой
   (как в программе, где их ещё нет): шаг «Не удалось проверить», остальные идут дальше; ?startfail - shim_start падает.
   ?vpn=wg&bypass=ok|blocked - мост ходит к прокси мимо VPN (ok) или VPN его не пускает (blocked).
+  ?stall - соединение через основной прокси замирает: находит только полная проверка (proxies_ping
+  с deep: «Проверить», «Проверить снова», «Проверка по шагам»), дальше итог помнится; ?stall=all - замирают
+  все прокси пула, и это уже известно; window.__pingDeep - флаги deep всех вызовов proxies_ping.
+  window.__stallRecheck() - тихая перепроверка (в программе раз в 15 минут) сняла пометку «замирает»:
+  событие proxies:stall, дальше proxies_ping отдаёт прокси рабочими.
+  ?auto - Claude ни за чем не закреплён («Авто», как по умолчанию в программе).
+  ?pinghold - обычная (не полная) проверка пула ждёт window.__pingRelease(): так видно, что полная,
+  запрошенная во время обычной, идёт следом за ней.
+  ?pinglatch - первая обычная проверка пула отвечает тем, что было в момент вызова, но только после
+  window.__pingUnlatch() (функция появляется, когда ответ готов): так проверка, начатая до события
+  proxies:stall, приходит уже после него со старой пометкой «замирает».
+  ?reachproxy - к сайту Claude не пустил сам прокси (claude_reach).
+  ?cause=stall|denied - второй прокси замирает / отказал в доступе (403);
+  ?pin2 - Claude закреплён за вторым прокси (тогда причина видна и на шаге прокси «Проверки по шагам»).
   Перенос настроек («Настройки»): окна выбора файла подменены (plugin:dialog|save и |open для
   .clodhelper); settings_export / settings_import_preview / settings_import отвечают из подставного
   файла (3 прокси, 4 сайта, 6 приложений, компьютер DESKTOP-4K7M2); загрузка реально добавляет
@@ -103,19 +174,106 @@
   window.__dialogs - сколько раз открывали окна выбора файла. ?transfercmdmissing - команд переноса
   в программе нет (ответ «Command settings_export not found»); ?importslow - загрузка идёт 1,5 с; ?importleak - загрузка падает с текстом,
   где адрес прокси с логином и паролем (окно такой текст не показывает).
+  «Отключить и вернуть как было» («Настройки»): restore_run снимает всё (мост стоит, задачи нет, полоса
+  «Clod Helper отключён» сверху); ?restorecancel - отказ в окне разрешения (ничего не снято);
+  ?restorefail - защита от утечек не снялась, отключение остановлено; ?restorepartial - переменные
+  прокси не сняты, мост оставлен, отключение остановлено; ?restoreleft - отключено, но задача автозапуска
+  моста осталась; ?restoreslow - команда идёт 1,5 с; ?off - программа уже отключена; ?offleft - уже
+  отключена, но задача осталась (полоса «не всё снято»); ?restorebrowsers - сняты и политики браузеров.
+  Ярлыки «<приложение> (proxy)» на стенде есть всегда.
+  window.__restoreRuns - вызовы restore_run. Запуск моста (shim_start, мастер) снимает отметку.
+  Программы из магазина Windows (1.1.0f): с ?platform=win поиск «Своя программа» находит WhatsApp (спросит
+  разрешение Windows; находится и по «вацап», «ватсап», «вотсап»), Калькулятор и Камеру (тихие строки
+  «пока нельзя»: только на запрос от трёх букв с начала имени, внизу, не больше двух) и Slack (магазинная
+  программа на Electron, добавляется сразу). Без ?platform=win (Mac) WhatsApp находится тихой строкой
+  «Пока нельзя пустить через прокси». Клик по WhatsApp в поиске сразу спрашивает разрешение Windows (окно
+  прав - 0,6 с): отказ - ничего не добавлено, согласие - строка готова, а раз он открыт без прокси -
+  сразу вопрос «Перезапустить WhatsApp?».
+  ?wa=ask|ready|direct|closed|conflict|envconflict|forbidden (с ?platform=win) - WhatsApp уже в списке
+  (custom-2): ждёт разрешения и открыт напрямую / настроен и идёт через мост / настроен, но открыт до
+  настройки («Открыт до настройки - идёт мимо моста» и «Перезапустить» с вопросом) / настроен и закрыт /
+  чужая настройка / переменная движка Windows / первый прокси не пускает WhatsApp (403
+  PROXY_TARGET_FORBIDDEN): «Выбрать другой» открывает настройки. ?wa=known - через мост, а сам WhatsApp
+  ходит к Meta напрямую (known_direct 2: фото профилей для панелей Windows) - строка всё равно зелёная;
+  ?wa=leak - окно чата частично напрямую (direct 1): «Открыт до настройки - идёт мимо моста» и «Перезапустить».
+  ?storeforbidden - так же не пускает первый прокси у WhatsApp, добавленного поиском. ?storefail - отказ в
+  окне прав («Разрешение не дано»); ?storeconflict - у WhatsApp, добавляемого поиском, чужая настройка;
+  ?storehold - окно прав ждёт window.__storeRelease(). window.__storeApplied - вызовы apps_store_route_apply,
+  window.__storeAdded - AppID, добавленные поиском. ?waorphan[=nobridge] - наша настройка WhatsApp осталась
+  без строки (или без моста): плашка «Снять настройку» (apps_store_orphans_clear, окно прав).
+  window.__storeProbed - вызовы apps_store_probe.
+  Запасной путь к прокси (1.1.0): без ?fb всё как раньше (vpn_fallback_get не отвечает - функции нет).
+  ?fb=off|on|via|via2|trying|failed|maybe|failedvpn|offline|captive|refused|needtun|notun|happex|work|offer|stopped|
+  stoppedold|oldbridge|linux|site|directok|ipv6|fakeip - настройка и то, что видит мост (vpn_route в bridge_health,
+  route у каждого прокси моста, via_vpn в проверке). Ответ моста - как у моста 1.20: tunnel_index, tunnel_gen, usable
+  (туннель есть и программа его одобрила: включено и не рабочий VPN), switch_id растёт только с событием в
+  vpn_route.events, stats. off - выключено, всё работает (экраны как без ?fb, кроме раздела в «Настройках»);
+  on - включено, VPN нет, всё работает; via - мост идёт к основному через Happ; via2 - основной напрямую,
+  а ко второму прокси мост идёт через Happ; trying - напрямую основной молчит, мост пробует через Happ;
+  failed - и через Happ не отвечает (интернет есть); maybe - то же, но правило Happ могло остаться
+  с прежних версий (happ_rule_maybe); failedvpn - то же, VPN без имени; offline / captive - и так, и так не отвечает, а интернета нет / сеть просит войти; refused -
+  через VPN прокси не пускает; needtun - Happ работает без режима TUN; notun - VPN в режиме TUN не найден;
+  happex - точное состояние «прокси в исключениях Happ» (excluded_in_happ): в 1.1.0 его не бывает, к нему
+  ведёт только vpn_happ_added (кнопки в окне нет, команда оставлена на потом); work - рабочий VPN, пауза;
+  offer - выключено, а основной отвечает только через Happ; stopped - включено, мост стоит (установлен мост
+  1.20+, bridge_installed); stoppedold - то же, а установлен старый мост: раздела нет; oldbridge - мост без
+  запасного пути (в /healthz нет vpn_route): раздела нет; linux - системы нет: раздела нет, даже если настройка
+  включена и мост отдаёт vpn_route (программа решает по platform). site - путь через Happ доказан, а прокси
+  молчит (stage site): подпись пути, совет 1.1.0, без «Пробую…»; directok - прямой путь доказан (direct.ok,
+  stage site), прокси молчит: подписи нет, совет 1.1.0; ipv6 - второго пути нет (direct_unknown ipv6): подписи
+  нет, совет 1.1.0; fakeip - напрямую нельзя (fake_ip), а через Happ тоже не отвечает: «тоже не отвечает» и
+  «Добавить прокси».
+  Mac - те же сценарии без ?platform=win (в окне «Режим TUN» - пароль администратора).
+  &fbcause=stall|denied|auth|5xx - у основного другая беда (замирает, 403, пароль, ошибка прокси): VPN тут
+  не поможет, подписи нет, совет 1.1.0. У прокси Claude логин без шифрования (plain_auth), как у http-прокси
+  стенда: строки про это нет нигде (решение владельца).
+  &fbnet=unknown - программа ещё не знает, есть ли интернет (internet: null): про «сервер не работает» молчим.
+  &fbspare - второй прокси пула молчит, а мост к нему не ходит (трафика нет): «Пробую…» у него нет, совет 1.1.0.
+  ?fbsetfail - vpn_fallback_set падает; ?fbslow[=мс] - vpn_fallback_get отвечает через 1,5 с (или через мс);
+  ?fbforgetfail - vpn_fallback_happ_forget падает. После «Убрал» мост через fbreset мс (по умолчанию 1500,
+  never - не сам, только window.__fbReset()) забывает прошлые неудачи через VPN; window.__fbViaFail() - через
+  VPN снова не вышло (via_failed, свежий vpn.ok=false, программа опять подозревает правило Happ);
+  window.__fbViaFail(1) - то же у второго прокси пула (с &fbspare), догадку у основного это не возвращает.
+  window.__fb - состояние настройки; window.__fbSets - вызовы vpn_fallback_set; window.__fbForget -
+  вызовы vpn_fallback_happ_forget; window.__fbVia() - мост перешёл к основному через VPN;
+  window.__fbDirect() - мост вернулся к основному напрямую; vpn_happ_added пишет хосты в window.__happAdded
+  и отвечает состоянием (happ_hosts, excluded_in_happ), как программа.
+  Уведомление о переходе (решение владельца: только при переходе на VPN):
+  ?view=toast&n=vpn-route&t=До прокси через Happ&s=Приложения по-прежнему выходят через прокси.
   Используется тестами tests/ui (Playwright).
 -->
 <script>
   const params = new URLSearchParams(location.search);
   const win = params.get("platform") === "win";
+  // ?claudeerr: почему Claude Desktop не подключился (тексты как у бэкенда).
+  const CLAUDE_DENIED = win
+    ? "В окне Windows не дали разрешения, Claude Desktop остался как был"
+    : "Пароль Mac не ввели, Claude Desktop остался как был";
+  // ?claudeerr=long - самая длинная причина, что даёт программа (claude_error_text, до 68 знаков).
+  const CLAUDE_LONG = "Claude Desktop не подключился. Если повторится, сообщите о проблеме";
+  // «Готово», строка браузера (wizard_browser): ?wizbrowser=on|foreign|selected|empty|err|cancel|gone|fail.
+  const wizBrowser = (() => {
+    const kind = params.get("wizbrowser") ?? "";
+    const foreign = "В системе уже есть другой прокси, браузер не трогаю. Включить можно в «Сайтах»";
+    const selected = kind === "selected" || kind === "cancel" || kind === "empty" || kind === "saved";
+    // =saved - запомненный до «Вернуть как было» браузер (Edge), его шаг отметит сам.
+    const browsers = kind === "saved" ? [win ? "Microsoft\\Edge" : "com.microsoft.Edge"] : [];
+    const now =
+      kind === "on" ? { state: "on", mode: "all", note: null, browsers: [] }
+      : kind === "foreign" ? { state: "blocked", mode: "all", note: foreign, browsers: [] }
+      : { state: "offer", mode: selected ? "selected" : "all", note: null, browsers };
+    return { kind, foreign, now };
+  })();
   if (!win) {
-    Object.defineProperty(navigator, "userAgent", {
-      get: () => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141 Safari/537.36",
-    });
+    const ua = params.get("platform") === "linux"
+      ? "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141 Safari/537.36"
+      : "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141 Safari/537.36";
+    Object.defineProperty(navigator, "userAgent", { get: () => ua });
   }
   const app = (id, name, kind, builtin, location, extra = {}) => ({
     id, name, kind, enabled: false, builtin, hidden: false, proxy: null,
-    full_proxy: kind === "custom", installed: true, location, desktop_shortcut: false, process_names: [], ...extra,
+    full_proxy: kind === "custom", installed: true, location, desktop_shortcut: false, no_proxy: false, no_proxy_shortcut: false,
+    process_names: [], ...extra,
   });
   // ?longapp - у браузера в списке очень длинное имя (проверка обрезки на «Обзоре»).
   const CHROME_NAME = params.has("longapp") ? "Google Chrome Beta Developer Edition для тестирования расширений" : "Google Chrome";
@@ -139,6 +297,60 @@
       ];
   // ?longnames - два приложения с именами не из таблицы коротких: «Telegram Desktop», «Yandex Browser».
   if (params.has("longnames")) { apps[1].name = "Telegram Desktop"; apps[2].name = "Yandex Browser"; }
+  // ?aitools - стоят ещё Cursor и Windsurf (после переименования - Devin Desktop): встроенные строки.
+  // ?wizfound=all (мастер) - то же: стоит всё, что мастер умеет.
+  // ?apps=many - то же: много найденных программ.
+  const appsMode = params.get("apps");
+  if (params.has("aitools") || params.get("wizfound") === "all" || appsMode === "many") {
+    apps.splice(4, 0, ...(win
+      ? [
+          app("cursor", "Cursor", "exe_flag", true, "C:\\Users\\u\\AppData\\Local\\Programs\\cursor\\Cursor.exe"),
+          app("windsurf", "Devin Desktop", "exe_flag", true, "C:\\Users\\u\\AppData\\Local\\Programs\\Devin\\Devin.exe"),
+        ]
+      : [
+          app("cursor", "Cursor", "exe_flag", true, "/Applications/Cursor.app"),
+          app("windsurf", "Devin Desktop", "exe_flag", true, "/Applications/Devin.app"),
+        ]));
+  }
+  // ?gone - VS Code и Antigravity не установлены, но их строки сохранены в настройках (как у
+  // людей с 1.0.0: включены, свой прокси). ?gone=claude - ещё и Claude Desktop не установлен.
+  if (params.has("gone")) {
+    for (const a of apps) {
+      if (a.id === "vscode" || a.id === "antigravity") Object.assign(a, { installed: false, location: null, enabled: true, proxy: 1 });
+      if (a.id === "claude-desktop" && params.get("gone") === "claude") Object.assign(a, { installed: false, location: null });
+    }
+  }
+  // ?wizfound=none - на компьютере нет ни одной программы из списка мастера.
+  if (params.get("wizfound") === "none") {
+    for (const a of apps) if (a.builtin) Object.assign(a, { installed: false, location: null });
+  }
+  // ?noclaude / ?nocodex - этой программы нет на компьютере.
+  for (const [q, id] of [["noclaude", "claude-desktop"], ["nocodex", "codex"]]) {
+    const a = apps.find((x) => x.id === id);
+    if (params.has(q) && a) Object.assign(a, { installed: false, location: null });
+  }
+  // Выбор программ: hidden - найдена, но не выбрана (в «Есть на компьютере»). Clod Helper сам
+  // ничего в список не добавляет: выбранное - только то, что человек выбрал (см. шапку: ?apps, ?fresh).
+  const chooseOnly = (ids) => {
+    for (const a of apps) if (a.builtin) Object.assign(a, ids.includes(a.id) ? { hidden: false } : { hidden: true, enabled: false });
+  };
+  const dropOwn = () => {
+    const i = apps.findIndex((a) => a.id === "custom-1");
+    if (i >= 0) apps.splice(i, 1);
+  };
+  if (appsMode === "none") { chooseOnly([]); dropOwn(); }
+  if (appsMode === "some") chooseOnly(["claude-desktop", "vscode"]);
+  if (appsMode === "upgraded") chooseOnly(["claude-desktop", "codex"]);
+  if (appsMode === "many") { chooseOnly(["claude-desktop"]); dropOwn(); }
+  if (appsMode === "claude") { chooseOnly(["claude-desktop"]); dropOwn(); }
+  if (params.has("fresh")) { chooseOnly([]); dropOwn(); }
+  // Как apps::statuses: встроенной строки без программы в интерфейсе нет (и у Claude Desktop тоже).
+  // Строка программы из магазина: «не пускает» считается по нынешнему прокси группы, как в программе.
+  const storeNow = (a) =>
+    a.store && a.store.group
+      ? { ...a, store: { ...a.store, forbidden: a.store.state !== "conflict" && a.store.blocked.includes(R.proxy_assignments_get[a.store.group] ?? 0) } }
+      : a;
+  const shownApps = (list) => list.filter((a) => a.installed || !a.builtin).map(storeNow);
   window.__mockApps = apps; // тест может дописать приложение и прислать tauri://focus
   const health = {
     status: "ok", version: "1.8.0", uptime_sec: 28000, listen: "127.0.0.1:8889", mode: "smart",
@@ -182,17 +394,66 @@
     antigravity: ["#6ba3ff", "#9a6cf2"],
     telegram: ["#6fd0ff", "#1e96c8"],
     "custom-1": ["#ffd34d", "#1a9e4b"],
+    cursor: ["#e6e6e6", "#3b3b3b"],
+    windsurf: ["#8fe8cf", "#1d8f74"],
   };
   const APP_ICONS = Object.fromEntries(
     apps
-      .filter((a) => a.location)
+      // ?noicon - у Antigravity иконка не извлеклась.
+      .filter((a) => a.location && !(params.has("noicon") && a.id === "antigravity"))
       .map((a) => [a.location, ICO(...(APP_ICO[a.id] || ["#8aa0b4", "#4a5a6a"]))]),
   );
+  // Программы из магазина Windows: что находит поиск (как store_apps::items), с Mac - честная тихая строка.
+  const WA_AUMID = "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App";
+  const WA_ALIASES = ["вацап", "ватсап", "вотсап", "ватцап"];
+  const STORE_FOUND = win
+    ? [
+        { name: "WhatsApp", path: WA_AUMID, store: "ask", icon: ICO("#8ef0a8", "#1fa855"), aliases: WA_ALIASES },
+        { name: "Калькулятор", path: "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", store: "no", why: "container", icon: ICO("#a9b4c0", "#4a5563") },
+        { name: "Камера", path: "Microsoft.WindowsCamera_8wekyb3d8bbwe!App", store: "no", why: "container", icon: ICO("#9aa6b4", "#3f4a58") },
+        { name: "Блокнот", path: "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App", store: "no", why: "no_method", icon: ICO("#c7cdd4", "#59636e") },
+        { name: "Slack", path: "91750D7E.Slack_8she8kybcnzg4!Slack", store: "ok", icon: ICO("#f6c77a", "#6b2f7f") },
+      ]
+    : [{ name: "WhatsApp", path: "/Applications/WhatsApp.app", store: "no", why: "mac", icon: ICO("#8ef0a8", "#1fa855"), aliases: WA_ALIASES }];
+  const STORE_ROUTE = {
+    [WA_AUMID]: { route: "webview", calls_direct: true, group: "whatsapp", exe: "WhatsApp.Root.exe" },
+    "91750D7E.Slack_8she8kybcnzg4!Slack": { route: "exe", calls_direct: false, exe: "slack.exe" },
+  };
+  for (const f of STORE_FOUND) APP_ICONS[f.path] = f.icon;
+  const storeRow = (over) => ({ route: "webview", state: "needs_apply", calls_direct: true, group: "whatsapp", blocked: [], forbidden: false, ours: false, ...over });
+  const waMode = win ? params.get("wa") : null;
+  const WA_BLOCKED = params.has("storeforbidden") || waMode === "forbidden" ? [0] : [];
+  // Тексты отказа - как webview2_route::foreign_text / env_text.
+  const foreignText = (name) => `Другая программа уже задала ${name} свою настройку. Clod Helper её не трогает, поэтому прокси не включится`;
+  const envText = (name) => `В Windows задана настройка, которая перебивает прокси для ${name}. Clod Helper её не трогает`;
+  if (waMode) {
+    const conflict = waMode === "conflict" ? "foreign" : waMode === "envconflict" ? "env" : null;
+    const state = waMode === "ask" ? "needs_apply" : conflict ? "conflict" : "ready";
+    apps.push(app("custom-2", "WhatsApp", "msix", false, WA_AUMID, {
+      process_names: ["WhatsApp.Root.exe"],
+      store: storeRow({ state, blocked: WA_BLOCKED, ours: state === "ready", ...(conflict ? { conflict } : {}) }),
+    }));
+  }
+  // ?waorphan - наша настройка WhatsApp без строки (=nobridge - и без моста).
+  let storeOrphans = win && params.has("waorphan")
+    ? [{ id: WA_AUMID, name: "WhatsApp", bridge: params.get("waorphan") !== "nobridge" }]
+    : [];
+  window.__storeProbed = [];
+  // Как store_apps::next_custom_id: наибольший номер + 1 (убранные не дают повторов).
+  const nextCustomId = () =>
+    `custom-${Math.max(0, ...apps.map((a) => Number(/^custom-(\d+)$/.exec(a.id)?.[1] ?? 0))) + 1}`;
+  window.__storeApplied = [];
+  window.__storeAdded = [];
   // ?cause - почему не работает второй прокси (строки - как у proxies_ping и моста).
+  // stall - соединение замирает (итог полной проверки, программа его помнит); denied - прокси
+  // отказал в доступе (403): не оплачен или доступ по IP.
+  const STALL = "Соединение с сервером замирает: сеть этого хостинга ограничена";
   const CAUSES = {
+    stall: { ms: 131, alive: false, stalled: true, error: STALL },
+    denied: { ms: 131, alive: false, error: "Прокси отказал в доступе (403)" },
     auth: { ms: 131, alive: false, error: "Прокси не принял логин или пароль" },
-    silent: { ms: 131, alive: false, error: "Порт открыт, но прокси молчит. Скорее всего, ваш провайдер блокирует IP этого сервера: попросите у хостинга новый IP" },
-    closed: { ms: null, alive: null, error: "Прокси не отвечает - порт закрыт или сервер выключен" },
+    silent: { ms: 131, alive: false, error: "Порт открыт, но прокси молчит: сервер завис или ваш провайдер не пропускает к нему данные" },
+    closed: { ms: null, alive: null, error: "Прокси не отвечает - порт закрыт, сервер выключен или провайдер не пускает к нему" },
     "5xx": { ms: 131, alive: false, error: "Прокси ответил ошибкой 502" },
   };
   const cause = params.get("cause");
@@ -211,8 +472,14 @@
     sota: { active: false, name: null, sota: true },
   };
   let layout = null;
-  let leak = params.get("tg") === "blocked"
+  let leak = params.get("tg") === "blocked" || params.get("guard") === "all"
     ? { enabled: true, services: "claude,telegram", auto_restore: true, verified: true }
+    : params.get("guard") === "off"
+    ? { enabled: false, services: "", auto_restore: false, verified: null }
+    : params.get("guard") === "tg"
+    ? { enabled: true, services: "telegram", auto_restore: true, verified: null }
+    : params.get("guard") === "leaky"
+    ? { enabled: true, services: "claude", auto_restore: true, verified: false }
     : { enabled: true, services: "claude", auto_restore: true, verified: true };
   // «Сайты»: список сайтов, браузеры и системная автонастройка прокси.
   const SITES = {
@@ -290,6 +557,9 @@
       ? { ok: false, ms: null, error: "Claude недоступен в вашем регионе: сайт отказал через этот прокси (403)." }
       : params.has("claudeblock")
       ? { ok: false, ms: null, error: "Сайт Claude через прокси не открывается: он отвечает отказом (403). Возможно, этот прокси блокируют." }
+      // ?reachproxy - к сайту Claude не пустил сам прокси (403 на CONNECT), а не сайт.
+      : params.has("reachproxy")
+      ? { ok: false, ms: null, error: "Прокси не пустил мост к сайту Claude. Сам Claude тут ни при чём: проверьте оплату и доступ в кабинете продавца прокси" }
       : { ok: true, ms: 640, error: null },
     vpn_status: VPN[params.get("vpn")] || { active: false, name: null, sota: false },
     apps_list: apps,
@@ -306,11 +576,17 @@
       { id: "custom-1", running: true, via_bridge: 0, direct: 9, proxy_extension: { id: "foxy", name: "FoxyProxy" } },
     ],
     apps_icons: BROWSERS_DEMO ? BROWSERS_DEMO.exe : APP_ICONS,
-    claude_proxy_status: {
-      policy: { configured: true, managed: true, conflict: null, proxy_url: "http://127.0.0.1:8890", pac_configured: false, notice: null, auto_restore: true },
-      bridge_ready: true, bridge_error: null, network_enforced: false,
-    },
-    telegram_status: { supported: true, app_path: "/Applications/Telegram.app", running: true, socks_ready: true, via_bridge: 4, direct: 0 },
+    claude_proxy_status: params.has("nopolicy")
+      ? {
+          policy: { configured: false, managed: false, conflict: null, proxy_url: null, pac_configured: false, notice: null, auto_restore: false },
+          bridge_ready: true, bridge_error: null, network_enforced: false,
+        }
+      : {
+          policy: { configured: true, managed: true, conflict: null, proxy_url: "http://127.0.0.1:8890", pac_configured: false, notice: null, auto_restore: true },
+          bridge_ready: true, bridge_error: null, network_enforced: false,
+        },
+    // ?tg=other и ?tg=blocked - Telegram не идёт через мост (как в apps_traffic).
+    telegram_status: { supported: true, app_path: "/Applications/Telegram.app", running: true, socks_ready: true, via_bridge: ["other", "blocked"].includes(params.get("tg")) ? 0 : 4, direct: 0 },
     // ?down=1 - один прокси пула не отвечает, ?down=2 - два, ?down=all - все.
     proxies_get: params.has("down")
       ? ["http://u:p@185.68.187.138:8000", "socks5://u:p@93.1.2.3:1080", "http://u:p@193.8.114.42:8080"]
@@ -361,6 +637,20 @@
     R.update_check = null;
     R.update_latest = null;
   }
+  // ?pin2 - Claude закреплён за вторым прокси (с ?cause=... - причина на шаге прокси «Проверки по шагам»).
+  if (params.has("pin2")) R.proxy_assignments_get = { anthropic: 1 };
+  // ?wa=... - соединения WhatsApp: открыт напрямую (до настройки, чужая настройка), через мост, закрыт.
+  // known_direct - сам WhatsApp к сетям Meta (фото профилей для панелей Windows): строку не портит.
+  if (waMode) {
+    const t = { id: "custom-2", running: waMode !== "closed", via_bridge: 0, direct: 0, known_direct: 0, proxy_extension: null };
+    if (waMode === "ask" || waMode === "direct" || waMode === "conflict" || waMode === "envconflict") Object.assign(t, { direct: 7, known_direct: 1 });
+    if (waMode === "ready") t.via_bridge = 5;
+    if (waMode === "known") Object.assign(t, { via_bridge: 5, known_direct: 2 });
+    if (waMode === "leak") Object.assign(t, { via_bridge: 4, direct: 1 });
+    R.apps_traffic.push(t);
+  }
+  // ?auto - Claude ни за чем не закреплён: идёт через основной («Авто»).
+  if (params.has("auto")) R.proxy_assignments_get = {};
   // ?rupin - Claude закреплён за вторым прокси, и именно он в России (первый - не в России).
   if (params.has("rupin")) {
     R.proxy_assignments_get = { anthropic: 1 };
@@ -386,13 +676,244 @@
   }
   // ?ru - живая проверка страны прокси тоже говорит «Россия» (как кэш).
   if (params.has("ru")) R.check_proxy = { ...R.check_proxy, country_code: "RU", country_name: "Russia" };
+  // ?apps=none - новый человек после мастера: ничего не подключено, Claude Desktop, Codex и
+  // Telegram открыты напрямую. ?apps=upgraded - Telegram (не выбран) ходит через свой прокси.
+  // Открыты, но идут напрямую (их ещё не подключали).
+  const goDirect = (ids) => {
+    R.apps_traffic = R.apps_traffic.map((t) => (t.id in ids ? { ...t, via_bridge: 0, direct: ids[t.id], other_proxy: null } : t));
+    if ("telegram" in ids) R.telegram_status = { ...R.telegram_status, via_bridge: 0, direct: ids.telegram };
+  };
+  if (appsMode === "none") {
+    R.claude_proxy_status = {
+      policy: { configured: false, managed: false, conflict: null, proxy_url: null, pac_configured: false, notice: null, auto_restore: false },
+      bridge_ready: true, bridge_error: null, network_enforced: false,
+    };
+    goDirect({ "claude-desktop": 4, codex: 3, telegram: 2 });
+    // Мастер пропустили: переменных прокси нет, Claude Code и терминал - «Выключено».
+    R.global_proxy_env = { present: false, points_to_bridge: false, values: [] };
+  }
+  // ?apps=claude - выбран и подключён только Claude Desktop, найденное идёт напрямую.
+  if (appsMode === "claude") goDirect({ codex: 3, telegram: 2 });
+  if (appsMode === "upgraded") {
+    R.apps_traffic = R.apps_traffic.map((t) => (t.id === "telegram" ? { ...t, via_bridge: 0, direct: 0, other_proxy: "127.0.0.1:1442" } : t));
+    R.telegram_status = { ...R.telegram_status, via_bridge: 0, direct: 0 };
+  }
+  // ?fb - запасной путь к прокси (см. шапку). Без него стенд прежний.
+  const fbMode = params.get("fb");
+  if (fbMode) {
+    const SILENT = "Порт открыт, но прокси молчит: сервер завис или ваш провайдер не пропускает к нему данные";
+    const happVpn = ["via", "via2", "trying", "failed", "maybe", "offline", "captive", "refused", "happex", "offer", "site", "directok", "ipv6", "fakeip"].includes(fbMode);
+    const genericVpn = fbMode === "failedvpn";
+    const tunnel = happVpn || genericVpn;
+    const vpnName = happVpn ? "Happ" : null;
+    const primaryDown = ["trying", "failed", "maybe", "failedvpn", "offline", "captive", "refused", "needtun", "notun", "happex", "offer", "site", "directok", "ipv6", "fakeip"].includes(fbMode);
+    // Как в мосте: отказ через VPN - это и via_failed, и via_refused.
+    const viaFailed = ["failed", "maybe", "failedvpn", "offline", "captive", "refused", "fakeip"].includes(fbMode);
+    // Путь, который выбрал мост: через VPN (site - путь доказан, молчит сайт; fakeip - напрямую нельзя).
+    const viaPath = ["via", "site", "fakeip"].includes(fbMode);
+    // Мост без vpn_route в /healthz: стоит (stopped, stoppedold) или старый (oldbridge). На Linux мост
+    // его отдаёт (так стенд проверяет, что программа прячет функцию по platform), а supported - нет.
+    const noRoute = ["stopped", "stoppedold", "oldbridge"].includes(fbMode);
+    const fb = {
+      // linux и oldbridge: настройка включена (например, перенесена с другого компьютера), а показывать нечего.
+      enabled: !["off", "offer"].includes(fbMode),
+      chosen: fbMode !== "off",
+      supported: !noRoute && fbMode !== "linux",
+      platform: fbMode !== "linux",
+      bridge: !noRoute,
+      // Как в программе: мост ответил с vpn_route, иначе - по версии установленного моста.
+      bridge_installed: fbMode !== "linux" && !["stoppedold", "oldbridge"].includes(fbMode),
+      active: false,
+      upstream: 0,
+      tunnel,
+      vpn_name: vpnName,
+      happ: happVpn,
+      excluded_in_happ: fbMode === "happex",
+      happ_hosts: fbMode === "happex" ? 1 : 0,
+      happ_rule_maybe: fbMode === "maybe",
+      need_tun: fbMode === "needtun",
+      need_tun_app: fbMode === "needtun" ? "Happ" : null,
+      work_vpn: fbMode === "work",
+      paused: fbMode === "work" ? "work_vpn" : null,
+      // Как в программе: http или socks5 с логином. Строки про это в окне нет (решение владельца).
+      plain_auth: /^(http|socks5h?):\/\/[^/]*@/i.test(R.proxies_ping[0].url),
+      // Как в программе: состояние интернета есть, только когда не вышло ни так, ни так.
+      internet:
+        fbMode === "offline" ? "offline" : fbMode === "captive" ? "captive" : viaFailed && params.get("fbnet") !== "unknown" ? "ok" : null,
+    };
+    fb.active = fb.enabled && fb.supported && !fb.paused;
+    window.__fb = fb;
+    window.__fbSets = [];
+    window.__fbForget = 0;
+    // Итог пути стареет, как у моста: age_sec - сколько секунд назад.
+    const step = (ok, stage, age = 4) => {
+      const at = Date.now() - age * 1000;
+      return { ok, get age_sec() { return Math.floor((Date.now() - at) / 1000); }, stage };
+    };
+    const unknown = fbMode === "ipv6" ? "ipv6" : fbMode === "fakeip" ? "fake_ip" : null;
+    const route = {
+      path: viaPath ? "vpn" : "direct",
+      switched: viaPath,
+      switch_id: viaPath ? 1 : 0,
+      since_sec: viaPath ? 240 : null,
+      restored: false,
+      via_failed: viaFailed,
+      via_refused: fbMode === "refused",
+      direct_unknown: unknown,
+      // Напрямую: directok - путь доказан, молчит сайт; ipv6 и fakeip - напрямую не пробуют.
+      direct: fbMode === "directok" ? step(true, "site") : unknown ? null : primaryDown || viaPath ? step(false, "silent") : null,
+      vpn: fbMode === "site" ? step(true, "site") : fbMode === "via" ? step(true, "ok") : viaFailed ? step(false, "silent") : null,
+      excluded_in_happ: fbMode === "happex",
+    };
+    // Переход моста - всегда с событием (switch_id растёт только так).
+    const switchEvent = (upstream, to, stage, age = 240) => ({ age_sec: age, upstream, from: to === "vpn" ? "direct" : "vpn", to, stage });
+    // via2: мост ходит и ко второму прокси пула (адрес - тот же, что у проверки стенда).
+    if ((fbMode === "via2" || params.has("fbspare")) && health.upstreams.length < 2) {
+      health.upstreams.push({ url: R.proxies_ping[1].url, healthy: true, ok: 300, fail: 2, fail_streak: 0, latency_ms: 131 });
+    }
+    if (fb.bridge) {
+      const events = [];
+      if (viaPath) events.push(switchEvent(0, "vpn", unknown ?? "silent"));
+      if (fbMode === "via2") events.push(switchEvent(1, "vpn", "silent"));
+      health.vpn_route = {
+        enabled: fb.enabled,
+        tunnel: tunnel ? vpnName || "VPN" : null,
+        tunnel_index: tunnel ? 20 : null,
+        tunnel_gen: tunnel ? 5 : null,
+        tunnels: tunnel ? 1 : 0,
+        // Программа одобрила туннель: включено и не рабочий VPN.
+        usable: tunnel && fb.enabled && !fb.paused,
+        events,
+        stats: { switches: events.length, to_vpn: events.length, to_direct: 0, via_failed: viaFailed ? 1 : 0, tunnel_ok: viaPath ? 40 : 0, tunnel_fail: viaFailed ? 1 : 0 },
+      };
+      const directRoute = { ...route, path: "direct", switched: false, switch_id: 0, since_sec: null, via_failed: false, via_refused: false, direct_unknown: null, direct: null, vpn: null, excluded_in_happ: false };
+      const viaRoute = { ...directRoute, path: "vpn", switched: true, switch_id: 1, since_sec: 240, direct: step(false, "silent"), vpn: step(true, "ok") };
+      health.upstreams = health.upstreams.map((u, i) => ({ ...u, route: i === 0 ? route : fbMode === "via2" && i === 1 ? viaRoute : directRoute }));
+    }
+    /** Мост сменил путь к прокси №i: switch_id растёт, событие - в журнал моста. */
+    const switchTo = (i, to, stage) => {
+      const r = health.upstreams[i]?.route;
+      const vr = health.vpn_route;
+      if (!r || !vr) return;
+      r.switch_id += 1;
+      vr.events = [...vr.events, switchEvent(i, to, stage, 0)].slice(-16);
+      vr.stats = { ...vr.stats, switches: (vr.stats.switches ?? 0) + 1, [to === "vpn" ? "to_vpn" : "to_direct"]: (vr.stats[to === "vpn" ? "to_vpn" : "to_direct"] ?? 0) + 1 };
+    };
+    if (primaryDown) Object.assign(health.upstreams[0], { healthy: false, fail_streak: 9, fail: 60 });
+    // Выключено, а прокси отвечает только через Happ: Claude через мост не открывается.
+    if (fbMode === "offer") R.claude_reach = { ok: false, ms: null, error: "Мост не смог подключиться к прокси: соединение не прошло." };
+    if (fbMode === "stopped" || fbMode === "stoppedold") R.shim_status = { ...R.shim_status, running: false };
+    // &fbcause - у основного другая беда, VPN ей не поможет (тексты - как у ?cause).
+    const fbCause = primaryDown ? CAUSES[params.get("fbcause")] : undefined;
+    R.proxies_ping = R.proxies_ping.map((x, i) =>
+      i === 1 && fbMode === "via2"
+        ? { ...x, alive: true, via_vpn: true }
+        : i === 1 && params.has("fbspare")
+        ? { ...x, alive: false, ms: null, error: SILENT }
+        : i !== 0
+        ? x
+        : fbMode === "via"
+          ? { ...x, alive: true, via_vpn: true }
+          : fbMode === "offer"
+            ? { ...x, alive: true, via_vpn: true }
+            : fbCause
+              ? { ...x, ...fbCause }
+              : primaryDown
+                ? { ...x, alive: false, error: ["needtun", "notun"].includes(fbMode) ? "Прокси не отвечает - порт закрыт, сервер выключен или провайдер не пускает к нему" : SILENT }
+                : x,
+    );
+    if (!params.has("vpn")) {
+      R.vpn_status = fbMode === "needtun"
+        ? { active: false, name: null, sota: false, need_tun: true, need_tun_app: "Happ" }
+        : fbMode === "work"
+          ? { active: true, name: null, sota: false, work: true }
+          : tunnel
+            ? { active: true, name: vpnName, sota: false }
+            : R.vpn_status;
+    }
+    // Мост перешёл к основному через VPN (как после включения настройки).
+    window.__fbVia = () => {
+      Object.assign(health.upstreams[0], { healthy: true, fail_streak: 0 });
+      switchTo(0, "vpn", "silent");
+      if (health.upstreams[0].route) Object.assign(health.upstreams[0].route, { path: "vpn", switched: true, via_failed: false, vpn: step(true, "ok") });
+      R.proxies_ping = R.proxies_ping.map((x, i) => (i === 0 ? { url: x.url, host: x.host, port: x.port, ms: 74, alive: true, via_vpn: true } : x));
+    };
+    // Мост вернулся к основному напрямую (прокси снова отвечает так).
+    window.__fbDirect = () => {
+      Object.assign(health.upstreams[0], { healthy: true, fail_streak: 0 });
+      switchTo(0, "direct", "probe");
+      const r = health.upstreams[0].route;
+      if (r) Object.assign(r, { path: "direct", switched: false, via_failed: false, via_refused: false, direct: step(true, "ok"), vpn: null });
+      R.proxies_ping = R.proxies_ping.map((x, i) => (i === 0 ? { url: x.url, host: x.host, port: x.port, ms: 74 } : x));
+    };
+    // В Happ включили режим TUN: VPN забирает весь трафик, его видят и программа, и мост.
+    window.__fbTunOn = () => {
+      R.vpn_status = { active: true, name: "Happ", sota: false };
+      Object.assign(fb, { tunnel: true, vpn_name: "Happ", happ: true, need_tun: false, need_tun_app: null });
+      if (health.vpn_route) Object.assign(health.vpn_route, { tunnel: "Happ", tunnel_index: 20, tunnel_gen: 6, tunnels: 1, usable: fb.enabled && !fb.paused });
+      window.__emit("vpn-fallback", structuredClone(fb));
+    };
+    // «Убрал»: мост взял правила с новым vpn_reset и забыл прошлые неудачи через VPN.
+    window.__fbReset = () => {
+      for (const u of health.upstreams) if (u.route) Object.assign(u.route, { via_failed: false, via_refused: false, vpn: null });
+      Object.assign(fb, { happ_rule_maybe: false, internet: null });
+      window.__emit("vpn-fallback", structuredClone(fb));
+    };
+    // Через VPN снова не вышло у прокси №i: свежая неудача; у основного программа
+    // опять подозревает правило Happ.
+    window.__fbViaFail = (i = 0) => {
+      const r = health.upstreams[i]?.route;
+      if (r) Object.assign(r, { via_failed: true, vpn: step(false, "silent", 0) });
+      if (health.vpn_route) health.vpn_route.stats = { ...health.vpn_route.stats, via_failed: (health.vpn_route.stats.via_failed ?? 0) + 1, tunnel_fail: (health.vpn_route.stats.tunnel_fail ?? 0) + 1 };
+      if (i !== 0) return;
+      Object.assign(fb, { happ_rule_maybe: fb.happ && fb.happ_hosts === 0, internet: "ok" });
+      window.__emit("vpn-fallback", structuredClone(fb));
+    };
+  }
   // Тесты подменяют ответы: page.addInitScript(() => { window.__mockOverrides = {...} }).
   Object.assign(R, window.__mockOverrides || {});
   if (params.has("fresh")) {
+    // Ничего ещё не подключено: открытые программы идут напрямую (wizclaude=early - ниже, как было).
+    goDirect({ "claude-desktop": 4, codex: 3, telegram: 2 });
+    // Задачи автозапуска моста ещё нет: её ставит wizard_install (шаг «task»).
+    R.bridge_task_status = { registered: false, state: null };
     R.settings_get = { proxy_url: null };
     R.shim_script_path = null;
     R.shim_status = { running: false };
+    // Первый запуск: Claude Desktop и терминал ещё не подключены.
+    R.claude_proxy_status = {
+      policy: { configured: false, managed: false, conflict: null, proxy_url: null, pac_configured: false, notice: null, auto_restore: false },
+      bridge_ready: false, bridge_error: null, network_enforced: false,
+    };
+    if (params.get("wizclaude") === "early") {
+      R.claude_proxy_status.policy.configured = true;
+      R.apps_traffic = R.apps_traffic.map((t) => (t.id === "claude-desktop" ? { ...t, via_bridge: 0, direct: 5 } : t));
+    }
+    R.global_proxy_env = params.get("wizenv") === "foreign"
+      ? { present: true, points_to_bridge: false, values: [["HTTPS_PROXY", "http://127.0.0.1:2080"]] }
+      : { present: false, points_to_bridge: false, values: [] };
+    // «Сайты»: браузеры для режима «Только в выбранных» (с иконками).
+    if (!BROWSERS_DEMO) {
+      const chromeExe = win ? "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" : "/Applications/Google Chrome.app";
+      const edgeExe = win ? "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe" : "/Applications/Microsoft Edge.app";
+      SITES.sites_scope_get = {
+        supported: true,
+        selected: false,
+        browsers: [
+          { domain: win ? "Google\\Chrome" : "com.google.Chrome", name: "Google Chrome", state: "off", conflict: null, exe: chromeExe },
+          { domain: win ? "Microsoft\\Edge" : "com.microsoft.Edge", name: "Microsoft Edge", state: "off", conflict: null, exe: edgeExe },
+        ],
+      };
+      R.apps_icons = { ...R.apps_icons, [chromeExe]: ICO("#ffd34d", "#1a9e4b"), [edgeExe]: ICO("#58d6a6", "#1268c4") };
+    }
+    // Свои программы бывают только у тех, кто уже пользовался программой.
+    const own = apps.findIndex((a) => a.id === "custom-1");
+    if (own >= 0) apps.splice(own, 1);
   }
+  // Включение строки мастера не выходит: ?wizenablefail=claude,telegram,...
+  const enableFail = new Set((params.get("wizenablefail") || "").split(",").filter(Boolean));
+  // window.__enableHeal = true - «Повторить» пройдёт.
+  const failsOn = (id) => enableFail.has(id) && !window.__enableHeal;
   // Пауза моста: таймер возобновления живёт тут, как в настоящей программе - в бэкенде, а не в окне.
   let pause = null; // { resume_at, timer }
   window.__pauseCalls = [];
@@ -439,9 +960,6 @@
   window.__reports = [];
   window.__uiErrors = [];
   window.__R = R; // тесты меняют ответы на лету (например, растущие ошибки прокси)
-  // Мастер: стоят ли Claude Desktop и Codex.
-  const wizApps = { claude: !params.has("noclaude"), codex: !params.has("nocodex") };
-  window.__install = (id) => { wizApps[id] = true; };
   let cbId = 1;
   // События Tauri: listen() регистрирует колбэк, window.__emit(имя, данные)
   // доставляет его (как emit из Rust) - для хода установки мастера и т.п.
@@ -451,7 +969,77 @@
   window.__emit = (event, payload) => {
     for (const l of listeners) if (l.event === event) callbacks[l.handler]?.({ event, id: l.id, payload });
   };
+  // Тихая перепроверка замирающих (в программе - раз в 15 минут): прокси снова отдаёт
+  // данные, пометка снята, окну приходит событие proxies:stall (как emit из Rust).
+  window.__stallRecheck = () => {
+    window.__stallCleared = true;
+    window.__emit("proxies:stall", null);
+  };
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  // «Отключить и вернуть как было»: отметка и итог по частям, как restore.rs.
+  // ?off - уже отключено (мост стоит, задачи нет); ?offleft - задача осталась.
+  const restoreAll = ["claude_policy", "leak_guard", "system_pac", "env", "autostart", "bridge", "task"];
+  const restoreOff = { off: false, since: null, removed: [], left: [], shortcuts: false };
+  if (params.has("off") || params.has("offleft")) {
+    const left = params.has("offleft") ? ["task"] : [];
+    Object.assign(restoreOff, {
+      off: true, since: Date.now() - 3 * 86400_000, removed: restoreAll.filter((p) => !left.includes(p)), left, shortcuts: true,
+    });
+    R.shim_status = { ...R.shim_status, running: false };
+    R.bridge_task_status = { registered: !!left.length, state: left.length ? "Ready" : null };
+  }
+  window.__restoreRuns = 0;
+  const clearRestoreOff = () => {
+    if (!restoreOff.off) return;
+    Object.assign(restoreOff, { off: false, since: null, removed: [], left: [], shortcuts: false });
+    window.__emit("restore:changed", { ...restoreOff });
+  };
+  const restoreRun = async () => {
+    window.__restoreRuns++;
+    await wait(params.has("restoreslow") ? 1500 : params.has("still") ? 100 : 400);
+    const step = (part, state = "done", error = null) => ({ part, state, error });
+    const user = ["system_pac", "env", "autostart", "bridge", "task"];
+    const base = { claude_running: true, telegram: true, shortcuts: true, error: null };
+    if (params.has("restorecancel")) {
+      return { ...base, cancelled: true, off: false, steps: [step("claude_policy", "failed"), step("leak_guard", "failed"), ...user.map((p) => step(p, "kept"))] };
+    }
+    if (params.has("restorefail")) {
+      return {
+        ...base, cancelled: false, off: false,
+        steps: [step("claude_policy"), step("leak_guard", "failed", "Не удалось снять правила брандмауэра."), ...user.map((p) => step(p, "kept"))],
+      };
+    }
+    // Переменные прокси не снялись: мост, задача и открытие при входе оставлены, отметки нет.
+    if (params.has("restorepartial")) {
+      return {
+        ...base, cancelled: false, off: false,
+        steps: [
+          step("claude_policy"), step("leak_guard"), step("system_pac"), step("env", "failed", "Нет доступа к переменным среды"),
+          step("autostart", "kept"), step("bridge", "kept"), step("task", "kept"),
+        ],
+      };
+    }
+    // Повторный запуск на отключённой программе: снимается то, что осталось.
+    const steps = restoreOff.off
+      ? restoreOff.left.map((p) => step(p))
+      : [step("claude_policy"), step("leak_guard"), ...user.map((p) => step(p))];
+    if (params.has("restoreleft") && !restoreOff.off) steps[6] = step("task", "failed", "Не получилось подтвердить: настройка осталась");
+    // ?restorebrowsers - у браузеров были политики («Всегда через мост» или «только в выбранных»).
+    if (params.has("restorebrowsers") && !restoreOff.off) steps.splice(2, 0, step("browsers"));
+    const done = steps.filter((s) => s.state === "done").map((s) => s.part);
+    const left = steps.filter((s) => s.state === "failed").map((s) => s.part);
+    Object.assign(restoreOff, {
+      off: true,
+      since: restoreOff.off ? restoreOff.since : Date.now(),
+      removed: [...new Set([...restoreOff.removed, ...done])].filter((p) => !left.includes(p)),
+      left,
+      shortcuts: true,
+    });
+    R.shim_status = { ...R.shim_status, running: false };
+    R.bridge_task_status = { registered: !!left.length, state: left.length ? "Ready" : null };
+    window.__emit("restore:changed", { ...restoreOff });
+    return { ...base, cancelled: false, off: true, steps };
+  };
   // ?live: монитор программы присылает /healthz событием (по умолчанию стенд молчит,
   // чтобы не менять поведение тестов).
   window.__healthEvents = 0;
@@ -490,17 +1078,121 @@
     unregisterCallback: () => {},
     convertFileSrc: (p) => p,
     invoke: async (cmd, args) => {
+      // Все вызовы по порядку: тест проверяет, что «Отмена» ничего не меняла.
+      (window.__invokes ||= []).push(cmd);
       // «Проверка по шагам»: команд нет в программе - ?netcmdfail (internet_check), ?reachcmdfail (claude_reach),
       // ?pingfail (proxies_ping) отвечают ошибкой; ?startfail - «Запустить мост» падает.
+      // «Обновить Claude» (macOS). Claude после загрузки: по умолчанию открыт и тихо (отсчёт),
+      // ?claudebusy - идёт работа (вопрос), ?claudeclosed - закрыт (ставим сразу).
+      // ?claudeupdated - уже последняя, ?claudeupdatefail - подпись не прошла,
+      // ?claudebecamebusy - к концу отсчёта началась работа. window.__claudeApplied - режимы установки.
+      if (cmd === "claude_update_check") {
+        await wait(50);
+        return params.has("claudeupdated")
+          ? { installed: "19.28495.1", latest: "19.28495.1", available: false }
+          : { installed: "4.16336.0", latest: "19.28495.1", available: true };
+      }
+      if (cmd === "claude_update_prepare") {
+        const total = 447272792;
+        for (const done of [0, total / 2, total]) {
+          window.__emit("claude-update:progress", { stage: "download", done, total });
+          await wait(150);
+        }
+        window.__emit("claude-update:progress", { stage: "verify", done: 0, total: 0 });
+        await wait(150);
+        if (params.has("claudeupdatefail")) throw "Claude из загрузки не прошёл проверку (подписан не Anthropic) - не ставлю";
+        const busy = params.has("claudebusy");
+        const running = !params.has("claudeclosed");
+        const activity = { running, sessions: running ? 2 : 0, working: busy ? 1 : 0, chat: busy, busy, window_s: 30 };
+        return { version: "19.28495.1", activity, next: !running ? "install" : busy ? "ask" : "countdown" };
+      }
+      if (cmd === "claude_update_apply") {
+        (window.__claudeApplied ||= []).push(args.mode);
+        if (args.mode === "if_quiet" && params.has("claudebecamebusy"))
+          throw "В Claude началась работа - обновление не ставлю, чтобы её не прервать";
+        const closing = args.mode !== "closed";
+        for (const stage of closing ? ["close", "install", "launch"] : ["install"]) {
+          window.__emit("claude-update:progress", { stage, done: 0, total: 0 });
+          await wait(100);
+        }
+        return { version: "19.28495.1", relaunched: closing, launch_error: null };
+      }
+      if (cmd === "claude_update_wait") {
+        window.__claudeWaitCancelled = false;
+        for (const done of [0, 5, 10]) {
+          if (window.__claudeWaitCancelled) throw "Ожидание отменено";
+          window.__emit("claude-update:progress", { stage: "wait", done, total: 120 });
+          await wait(400);
+        }
+        if (window.__claudeWaitCancelled) throw "Ожидание отменено";
+        if (window.__claudeWaitHold) { while (!window.__claudeWaitCancelled) await wait(100); throw "Ожидание отменено"; }
+        (window.__claudeApplied ||= []).push("wait");
+        return { version: "19.28495.1", relaunched: true, launch_error: null };
+      }
+      if (cmd === "claude_update_cancel_wait") { window.__claudeWaitCancelled = true; return null; }
+      // Windows и Linux: как обновляется Claude. ?platform=win - Store, ?cupd=installer - установщик с сайта;
+      // ?platform=linux - apt (?cupd=aptfail - пароль не введён). window.__claudeStore - открытые ссылки Store.
+      if (cmd === "claude_update_kind") {
+        if (params.get("platform") === "linux") return "apt";
+        return params.get("cupd") === "installer" ? "installer" : "store";
+      }
+      if (cmd === "claude_update_open_store") { (window.__claudeStore ??= []).push(args.kind); return null; }
+      if (cmd === "claude_update_apt") {
+        await wait(300);
+        if (params.get("cupd") === "aptfail") throw "Обновление отменено: пароль не введён";
+        return "0.14.10";
+      }
       if (cmd === "internet_check" && params.has("netcmdfail")) throw "unknown command: internet_check";
       if (cmd === "claude_reach" && params.has("reachcmdfail")) throw "unknown command: claude_reach";
       if (cmd === "proxies_ping" && params.has("pingfail")) throw "unknown command: proxies_ping";
+      // ?pinglatch - первая обычная проверка пула: ответ считается сразу, а отдаётся после
+      // window.__pingUnlatch().
+      if (cmd === "proxies_ping" && params.has("pinglatch") && !(args && args.deep) && !window.__pingLatched) {
+        window.__pingLatched = true;
+        const answer = await window.__TAURI_INTERNALS__.invoke(cmd, args);
+        await new Promise((r) => (window.__pingUnlatch = r));
+        return answer;
+      }
+      // Мастер, ?wizfail=vpn: напрямую прокси не отвечает, а через Happ отвечает - мастер
+      // предлагает запасной путь (&wizvpn=none - VPN без имени). vpn_fallback_set включает его,
+      // и проверка проходит (&fbnoheal - не проходит и так, ?fbsetfail - включить не вышло).
+      if (cmd === "proxies_ping" && params.get("wizfail") === "vpn" && !window.__wizHeal) {
+        return R.proxies_ping.map((x, i) => (i === 0 ? { ...x, ms: 80, alive: true, via_vpn: true } : x));
+      }
+      if (cmd === "vpn_fallback_set" && params.get("wizfail") === "vpn" && !window.__fb) {
+        (window.__fbSets ||= []).push(args.enabled);
+        await wait(250);
+        if (params.has("fbsetfail")) throw "Не получилось записать правила моста";
+        if (!params.has("fbnoheal")) window.__wizHeal = true;
+        return null;
+      }
+      // Мастер, ?wizfail: проверка через мост не прошла - прокси выключен или не принял пароль.
+      if (cmd === "proxies_ping" && params.has("wizfail") && !window.__wizHeal) {
+        const auth = params.get("wizfail") === "auth";
+        return R.proxies_ping.map((x, i) =>
+          i === 0 ? { ...x, ms: auth ? 80 : null, alive: false, error: auth ? "Прокси не принял логин или пароль (407)" : "Порт закрыт или сервер выключен" } : x);
+      }
+      if (cmd === "shim_test" && params.has("wizfail") && !window.__wizHeal) {
+        await wait(params.has("still") ? 50 : 600);
+        return { ok: false, error: params.get("wizfail") === "auth" ? "Прокси не принял логин или пароль" : "Мост не смог открыть соединение через прокси" };
+      }
+      if (cmd === "open_windows_security") { (window.__winSecurity ||= []).push(Date.now()); return null; }
+      if (cmd === "open_login_items") { (window.__loginItems ||= []).push(Date.now()); return null; }
+      if (cmd === "autostart_get" && params.has("loginapproval")) return { enabled: true, needs_approval: true };
       if (cmd === "shim_start" && params.has("startfail")) { await wait(100); throw "os error 5: access denied (secret detail)"; }
+      // ?cutfail - статусы политики Claude и защиты от утечек не читаются; window.__cutCalls - сколько раз их спросили.
+      if (cmd === "claude_proxy_status" || cmd === "leak_guard_status") {
+        (window.__cutCalls ||= []).push(cmd);
+        if (params.has("cutfail")) throw "Политика Claude: нет доступа";
+      }
       // Остановка и запуск моста: остановка идёт заметное время (кнопка со спиннером).
       if (cmd === "shim_stop") { window.__stops = (window.__stops || 0) + 1; await wait(700); R.shim_status = { ...R.shim_status, running: false }; return 0; }
+      if (cmd === "restore_state") return { ...restoreOff };
+      if (cmd === "restore_run") return restoreRun();
       if (cmd === "shim_start") {
         await wait(300);
         clearPause();
+        clearRestoreOff();
         R.shim_status = { ...R.shim_status, running: true };
         window.__emit("bridge-pause", null);
         return 1;
@@ -519,6 +1211,8 @@
       // ?notask - задача автозапуска моста пропала; ?taskfail - «Исправить» не вышло.
       if (cmd === "bridge_task_register") {
         await wait(params.has("still") ? 200 : 600);
+        if (params.get("taskfail") === "denied")
+          throw "Windows не дала включить автозапуск моста: не хватает прав. Так бывает, если задачу раньше создал другой пользователь или её блокирует антивирус.";
         if (params.has("taskfail")) throw "Планировщик заданий отказал: нет прав администратора";
         return (R.bridge_task_status = { registered: true, state: "Ready" });
       }
@@ -526,7 +1220,14 @@
       // ?noapps - ни одно приложение не запущено.
       // ?poolfail - список прокси не читается, пока window.__poolFailOff не true.
       if (cmd === "proxies_get" && params.has("poolfail") && !window.__poolFailOff) throw "Не удалось прочитать настройки";
-      if (cmd === "apps_list") window.__appsListCalls = (window.__appsListCalls || 0) + 1;
+      if (cmd === "apps_list") {
+        window.__appsListCalls = (window.__appsListCalls || 0) + 1;
+        return structuredClone(shownApps(R.apps_list));
+      }
+      // ?gone=claude - Claude Desktop не установлен, значит и не запущен.
+      if (cmd === "apps_traffic" && params.get("gone") === "claude" && !params.has("trafficfail")) {
+        return R.apps_traffic.map((t) => (t.id === "claude-desktop" ? { ...t, running: false, via_bridge: 0 } : t));
+      }
       if (cmd === "apps_traffic") {
         if (params.has("trafficfail") && !window.__trafficFailOff) throw "Не удалось прочитать соединения";
         if (params.has("noapps")) return R.apps_traffic.map((t) => ({ ...t, running: false }));
@@ -600,6 +1301,7 @@
         window.__trayPinned = true;
         return null;
       }
+      if (cmd === "shop_renew" && params.has("renewfail")) throw "Не получилось открыть браузер";
       if (cmd === "shop_renew") { (window.__renewed ||= []).push(args.url); return null; }
       if (cmd === "proxies_set") {
         await wait(params.has("still") ? 20 : 400);
@@ -617,6 +1319,21 @@
         return structuredClone(R.proxy_labels_get);
       }
       if (cmd === "check_proxy") (window.__checked ||= []).push(args.url);
+      if (cmd === "check_proxy" && params.has("pcheck")) {
+        await wait(params.has("still") ? 20 : 300);
+        const kind = params.get("pcheck");
+        const socks = args.url.startsWith("socks5://");
+        const fail = (cause, error, extra = {}) => ({ reachable: false, error, ...(cause ? { cause } : {}), ...extra });
+        if (kind === "socks" && socks) return structuredClone(R.check_proxy);
+        if (kind === "socksauth" && socks) return fail("auth", "Прокси не принял логин или пароль");
+        if (kind === "auth") return fail("auth", "ip-api.com вернул код 407", { status_code: 407 });
+        if (kind === "refused") return fail("refused", "Не удалось подключиться к прокси (проверьте адрес и порт)");
+        if (kind === "denied") return fail("denied", "ip-api.com вернул код 403", { status_code: 403 });
+        if (kind === "timeout") return fail("timeout", "Прокси не ответил за 10 секунд");
+        if (kind === "other") return fail(null, "Ошибка: error sending request");
+        // SOCKS5-сервер на HTTP-запрос просто закрывает соединение.
+        return fail("protocol", "Ошибка: connection closed before message completed");
+      }
       if (cmd === "apps_layout_get") return layout;
       if (cmd === "apps_layout_set") { layout = args.layout; return null; }
       if (cmd === "leak_guard_set") {
@@ -628,11 +1345,14 @@
       if (cmd === "leak_guard_status") return { ...leak, stale: R.leak_stale || "" };
       // Как бэкенд: статус Telegram знает, закрыт ли ему прямой выход.
       const tgGuarded = () => leak.enabled && leak.services.split(",").includes("telegram");
-      if (cmd === "telegram_status") return { ...structuredClone(R.telegram_status), guarded: tgGuarded() };
+      // Мост стоит - через него соединений нет.
+      if (cmd === "telegram_status") return { ...structuredClone(R.telegram_status), ...(R.shim_status.running ? {} : { via_bridge: 0 }), guarded: tgGuarded() };
       // «Подключить»: окно прокси в Telegram, ожидание подключения через мост,
       // и только потом защита от утечек.
       if (cmd === "telegram_setup") {
-        await new Promise((r) => setTimeout(r, 800));
+        (window.__telegramSetups ||= []).push(true);
+        await new Promise((r) => setTimeout(r, params.has("still") ? 150 : 1600));
+        if (failsOn("telegram")) throw "Telegram не подключился к мосту - в его окне «Прокси» нажмите «Подключить». Прямой доступ Telegram не закрыт";
         R.apps_traffic = R.apps_traffic.map((t) => (t.id === "telegram" ? { ...t, via_bridge: 3, direct: 0, other_proxy: null } : t));
         const services = leak.enabled && leak.services.includes("claude") ? ["claude", "telegram"] : ["telegram"];
         leak = { enabled: true, services: services.join(","), auto_restore: true, verified: services.includes("claude") ? true : null };
@@ -665,10 +1385,20 @@
         }
         return structuredClone(R.proxies_get);
       }
-      if (cmd === "set_global_proxy_env") return (R.global_proxy_env = { present: true, points_to_bridge: true, values: [] });
+      if (cmd === "set_global_proxy_env") {
+        (window.__envSets ||= []).push(true);
+        await wait(params.has("still") ? 30 : 300);
+        if (failsOn("terminal")) throw "Не получилось записать переменные прокси: нет доступа к настройкам пользователя";
+        return (R.global_proxy_env = { present: true, points_to_bridge: true, values: [] });
+      }
       if (cmd === "clear_global_proxy_env") return (R.global_proxy_env = { present: false, points_to_bridge: false, values: [] });
       if (cmd === "bridge_set_route_mode") { health.mode = args.mode; return null; }
       if (cmd === "browser_policy_status") return args.id === "custom-1" ? structuredClone(R.browser_policy_status) : null;
+      if (cmd === "apps_remove" && apps.find((x) => x.id === args.id)?.store?.ours) {
+        // Своя настройка Windows снимается окном прав; отказ - строка остаётся.
+        await wait(params.has("still") ? 60 : 600);
+        if (params.has("storefail")) throw "Разрешение не дано";
+      }
       if (cmd === "apps_remove") {
         // Как бэкенд: убранные Telegram и Claude теряют и защиту от утечек.
         const guard = { telegram: "telegram", "claude-desktop": "claude" }[args.id];
@@ -676,22 +1406,89 @@
           const rest = leak.services.split(",").filter((x) => x && x !== guard);
           leak = { enabled: rest.length > 0, services: rest.join(","), auto_restore: rest.length > 0, verified: rest.includes("claude") ? true : null };
         }
-        const a = apps.find((x) => x.id === args.id);
-        if (a) a.hidden = true;
-        return apps;
+        // Встроенная снова только найдена (в «Есть на компьютере»), своя убирается насовсем.
+        const i = apps.findIndex((x) => x.id === args.id);
+        if (i >= 0 && apps[i].builtin) Object.assign(apps[i], { hidden: true, enabled: false });
+        else if (i >= 0) apps.splice(i, 1);
+        return shownApps(apps);
       }
       // Как бэкенд: убранные из списка (и встроенные) тоже находятся, выбор
       // возвращает их в список.
       if (cmd === "apps_search") {
         const q = String(args.query).toLowerCase();
         const back = apps.filter((a) => a.hidden && a.name.toLowerCase().includes(q)).map((a) => ({ name: a.name, path: a.location }));
-        return [...back, ...R.apps_search.filter((f) => f.name.toLowerCase().includes(q))];
+        // Программы из магазина: по имени и по русским названиям (от 3 букв), как store_apps::alias_needles.
+        const alias = (f) => q.length >= 3 && (f.aliases || []).some((a) => a.startsWith(q) || q.startsWith(a));
+        const starts = (f) => f.name.toLowerCase().split(/[ .\-_]/).some((w) => w.startsWith(q)) || alias(f);
+        const hit = (f) => f.name.toLowerCase().includes(q) || alias(f);
+        const strip = ({ aliases, ...f }) => f;
+        // Как apps::pick_found: что можно добавить - наверху; «пока нельзя» - внизу, не больше двух
+        // и только на запрос от трёх букв с начала имени или слова.
+        const ok = STORE_FOUND.filter((f) => f.store !== "no" && hit(f)).map(strip);
+        const muted = q.length >= 3 ? STORE_FOUND.filter((f) => f.store === "no" && starts(f)).slice(0, 2).map(strip) : [];
+        const top = [...back, ...R.apps_search.filter((f) => f.name.toLowerCase().includes(q)), ...ok];
+        return [...top.slice(0, 6 - muted.length), ...muted];
       }
+      // Программа из магазина ведёт окно через прокси: одно окно прав Windows.
+      // ?storefail - отказ в окне прав.
+      if (cmd === "apps_store_route_apply") {
+        window.__storeApplied.push(args.id);
+        // ?storehold - окно прав «открыто», пока тест не позовёт window.__storeRelease().
+        if (params.has("storehold")) await new Promise((r) => (window.__storeRelease = r));
+        else await wait(params.has("still") ? 300 : 600);
+        const a = apps.find((x) => x.id === args.id);
+        if (!a || !a.store) throw "Нет такой программы";
+        if (a.store.state === "conflict") throw a.store.conflict === "env" ? envText(a.name) : foreignText(a.name);
+        if (params.has("storefail")) throw "Разрешение не дано";
+        a.store.state = "ready";
+        a.store.ours = true;
+        return structuredClone(shownApps(apps));
+      }
+      // Проверка прокси после смены в настройках: выбор не меняется, только пометки.
+      if (cmd === "apps_store_probe") {
+        window.__storeProbed.push(args.id);
+        await wait(params.has("still") ? 30 : 200);
+        return structuredClone(shownApps(apps));
+      }
+      if (cmd === "apps_store_orphans") return structuredClone(storeOrphans);
+      if (cmd === "apps_store_orphans_clear") {
+        await wait(params.has("still") ? 60 : 600);
+        if (params.has("storefail")) throw "Разрешение не дано";
+        storeOrphans = storeOrphans.filter((o) => !args.ids.includes(o.id));
+        return structuredClone(storeOrphans);
+      }
+      // Кто без моста без связи: строки из магазина с нашей настройкой.
+      if (cmd === "apps_store_bridge_only") return apps.filter((a) => !a.hidden && a.store?.ours).map((a) => a.name);
       if (cmd === "apps_add_custom") {
+        // Программа из магазина (AppID): строка msix со своим способом. «Пока нельзя» - отказ.
+        const found = STORE_FOUND.find((f) => f.path === args.exePath);
+        if (found && found.store === "no") {
+          throw found.why === "mac" ? "На Mac эту программу пока нельзя пустить через прокси" : "Эту программу пока нельзя пустить через прокси";
+        }
+        if (found && !apps.some((x) => x.location === found.path)) {
+          const route = STORE_ROUTE[found.path];
+          const webview = route.route === "webview";
+          // Окно на движке Edge: сначала окно прав Windows, строка - только после согласия.
+          if (webview) {
+            if (params.has("storehold")) await new Promise((r) => (window.__storeRelease = r));
+            else await wait(params.has("still") ? 60 : 600);
+            if (params.has("storeconflict")) throw foreignText(found.name);
+            if (params.has("storefail")) throw "Разрешение не дано";
+          }
+          window.__storeAdded.push(found.path);
+          const id = nextCustomId();
+          apps.push(app(id, found.name, "msix", false, found.path, {
+            process_names: [route.exe],
+            store: storeRow({ route: route.route, calls_direct: route.calls_direct, group: route.group, state: "ready", ours: webview, blocked: route.group ? WA_BLOCKED : [] }),
+          }));
+          // WhatsApp уже открыт - напрямую, пока его не перезапустили.
+          if (webview) R.apps_traffic.push({ id, running: !params.has("noapps"), via_bridge: 0, direct: 7, proxy_extension: null });
+          return structuredClone(shownApps(apps));
+        }
         const a = apps.find((x) => x.hidden && x.location === args.exePath);
-        if (a) a.hidden = false;
-        else apps.push(app(`custom-${apps.length + 1}`, args.name, "custom", false, args.exePath));
-        return structuredClone(apps);
+        if (a) Object.assign(a, a.builtin && a.id !== "claude-desktop" && a.id !== "telegram" ? { hidden: false, enabled: true } : { hidden: false });
+        else apps.push(app(nextCustomId(), args.name, "custom", false, args.exePath));
+        return structuredClone(shownApps(apps));
       }
       // Инструменты → очистка Claude и архив чатов.
       if (cmd === "claude_wipe_scan") {
@@ -732,13 +1529,30 @@
         await new Promise((r) => setTimeout(r, 800));
         return { removed_bytes: 2100000000, removed_items: 240, failed: [], closed_desktop: true, archive };
       }
+      // «Без прокси»: ярлык на рабочем столе ставится и убирается вместе с режимом.
+      // window.__noProxy - вызовы [id, on]; ?noproxyfail - ярлык не создался, режим не меняется.
+      if (cmd === "apps_no_proxy_set") {
+        await wait(300);
+        (window.__noProxy ||= []).push([args.id, args.on]);
+        if (params.has("noproxyfail")) throw "Не удалось создать ярлык: нет доступа к рабочему столу";
+        const a = R.apps_list.find((x) => x.id === args.id);
+        if (a) Object.assign(a, { no_proxy: args.on, no_proxy_shortcut: args.on });
+        return structuredClone(shownApps(R.apps_list));
+      }
       if (cmd === "apps_settings_set") {
         await new Promise((r) => setTimeout(r, 500));
         const a = R.apps_list.find((x) => x.id === args.id);
         if (a) { a.proxy = args.proxy; if (args.fullProxy !== null) a.full_proxy = args.fullProxy; }
-        return structuredClone(R.apps_list);
+        return structuredClone(shownApps(R.apps_list));
       }
-      if (cmd === "proxy_assignments_set") { await new Promise((r) => setTimeout(r, 500)); R.proxy_assignments_get = args.assignments; return null; }
+      // Как bridge_rules: прокси программы из магазина мост берёт на ходу, сервисов - перезапуском.
+      if (cmd === "proxy_assignments_set") {
+        await new Promise((r) => setTimeout(r, 500));
+        const before = R.proxy_assignments_get, after = args.assignments;
+        const moved = [...new Set([...Object.keys(before), ...Object.keys(after)])].filter((g) => before[g] !== after[g]);
+        R.proxy_assignments_get = after;
+        return moved.every((g) => g === "whatsapp") ? "reload" : "restart";
+      }
       // ?claudedirect - Claude Desktop открыт без прокси: «Открыть» отвечает предложением
       // перезапуска (тот же текст, что claude_desktop::RESTART_OFFER); ?relaunchfail - перезапуск
       // не вышел. window.__launched / __relaunched - что запускалось.
@@ -754,7 +1568,12 @@
         await new Promise((r) => setTimeout(r, params.has("relaunchslow") ? 1000 : params.has("still") ? 60 : 700));
         (window.__relaunched ||= []).push(args.id);
         if (params.has("relaunchfail")) throw "Claude Desktop не закрылся - закройте его и нажмите «Открыть»";
+        const sa = apps.find((x) => x.id === args.id);
+        if (sa?.store?.route === "webview" && sa.store.state === "conflict") throw sa.store.conflict === "env" ? envText(sa.name) : foreignText(sa.name);
+        if (sa?.store?.route === "webview" && sa.store.state !== "ready") throw `Нужно разрешение Windows: нажмите «Разрешить» в строке ${sa.name}`;
         if (args.id === "claude-desktop") window.__claudeRelaunched = true;
+        // Перезапущена через мост: соединения идут через него, напрямую - ни одного.
+        R.apps_traffic = R.apps_traffic.map((t) => (t.id === args.id ? { ...t, running: true, via_bridge: Math.max(t.via_bridge, 3), direct: 0, other_proxy: null } : t));
         return null;
       }
       // Перенос настроек: окна выбора файла. Отмена (?dialogcancel) - путь не выбран (null).
@@ -832,6 +1651,49 @@
       if (cmd === "notices_mark_read") {
         for (const i of R.notices_list) if (!args.ids.length || args.ids.includes(i.id)) i.read = true;
         return structuredClone(R.notices_list);
+      }
+      // Запасной путь к прокси (?fb): настройка и забытое правило Happ.
+      if (cmd === "vpn_fallback_get" && window.__fb) {
+        window.__fbGets = (window.__fbGets || 0) + 1;
+        if (params.has("fbslow")) await wait(Number(params.get("fbslow")) || 1500);
+        return structuredClone(window.__fb);
+      }
+      if (cmd === "vpn_fallback_set" && window.__fb) {
+        window.__fbSets.push(args.enabled);
+        await wait(250);
+        if (params.has("fbsetfail")) throw "Не получилось записать правила моста";
+        const fb = window.__fb;
+        if (!fb.platform) throw "Запасной путь на этой системе не поддерживается";
+        fb.enabled = !!args.enabled;
+        fb.chosen = true;
+        fb.active = fb.enabled && fb.supported && !fb.paused;
+        if (health.vpn_route) Object.assign(health.vpn_route, { enabled: fb.enabled, usable: !!health.vpn_route.tunnel && fb.enabled && !fb.paused });
+        window.__emit("vpn-fallback", structuredClone(fb));
+        return structuredClone(fb);
+      }
+      if (cmd === "vpn_fallback_happ_forget" && window.__fb) {
+        window.__fbForget++;
+        await wait(200);
+        if (params.has("fbforgetfail")) throw "Не получилось записать правила моста";
+        // Как в программе: правило забыто сразу, а прошлые неудачи через VPN мост
+        // забудет, когда возьмёт правила (vpn_reset): до тех пор догадка остаётся.
+        Object.assign(window.__fb, { excluded_in_happ: false, happ_hosts: 0 });
+        for (const u of health.upstreams) if (u.route) u.route.excluded_in_happ = false;
+        const reset = params.get("fbreset");
+        if (reset !== "never") setTimeout(() => window.__fbReset(), Number(reset) || 1500);
+        window.__emit("vpn-fallback", structuredClone(window.__fb));
+        return structuredClone(window.__fb);
+      }
+      // Человек подтвердил правило в Happ: список хостов заменяется целиком (как в программе).
+      if (cmd === "vpn_happ_added") {
+        window.__happAdded = args.hosts;
+        const fb = window.__fb;
+        if (!fb) return null;
+        const hosts = (args.hosts || []).map((h) => String(h).toLowerCase());
+        fb.happ_hosts = hosts.length;
+        fb.excluded_in_happ = fb.happ && hosts.includes(String(R.proxies_ping[0].host).toLowerCase());
+        window.__emit("vpn-fallback", structuredClone(fb));
+        return structuredClone(fb);
       }
       // «Добавить исключения в Happ»: запоминаем адреса вместо открытия Happ.
       if (cmd === "vpn_happ_add") {
@@ -936,6 +1798,29 @@
         return null;
       }
       if (cmd === "update_toast_open") { (window.__toastOpened ||= []).push(args.id); return null; }
+      // Полная проверка пула (deep) - только по действию человека; window.__pingDeep - флаг каждого вызова.
+      if (cmd === "proxies_ping") (window.__pingDeep ||= []).push(!!(args && args.deep));
+      // ?stall - соединение через основной прокси замирает: мост считает его живым, видно только
+      // полной проверке; дальше программа помнит итог и в обычных проверках. ?stall=all - замирают
+      // все прокси пула, и программа это уже знает.
+      if (cmd === "proxies_ping" && params.has("stall") && !window.__heal && !window.__stallCleared) {
+        const all = params.get("stall") === "all";
+        if ((args && args.deep) || all) window.__stallSeen = true;
+        if (window.__stallSeen) {
+          await wait(300);
+          return R.proxies_ping.map((x, i) => (i === 0 || all ? { ...x, alive: false, stalled: true, error: STALL } : x));
+        }
+      }
+      // ?pinghold - обычная проверка пула висит, пока тест её не отпустит.
+      if (cmd === "proxies_ping" && params.has("pinghold") && !(args && args.deep) && !window.__pingReleased) {
+        await new Promise((r) => {
+          (window.__pingHeld ||= []).push(r);
+          window.__pingRelease = () => {
+            window.__pingReleased = true;
+            window.__pingHeld.forEach((f) => f());
+          };
+        });
+      }
       if (cmd === "proxies_ping" && params.has("pingslow")) await wait(600);
       if (cmd === "proxies_ping" && window.__heal) health.upstreams.forEach((u) => { u.healthy = true; u.fail_streak = 0; });
       if (cmd === "proxies_ping" && window.__heal) return R.proxies_ping.map((x) => ({ ...x, ms: 74, alive: true, error: undefined }));
@@ -965,6 +1850,7 @@
         return null;
       }
       if (cmd === "telemetry_report_preview") {
+        await wait(params.has("previewslow") ? 800 : 20);
         return JSON.stringify({ v: "0.9.1", os: win ? "windows" : "macos", nonce: args.nonce, text: args.text, diag: "Версия: 0.9.1\nПрокси: <proxy>", ...(args.contact ? { contact: args.contact } : {}) }, null, 2);
       }
       if (cmd === "privacy_set") {
@@ -976,7 +1862,7 @@
       }
       if (cmd === "telemetry_report") {
         (window.__reportNonces ||= []).push(args.nonce);
-        await wait(params.has("reportslow") ? 9000 : 600);
+        await wait(params.has("reportslow") ? 11000 : 600);
         if (params.has("reportlimit")) throw "Лимит отчётов на сегодня исчерпан. Попробуйте завтра";
         if (params.has("reportbusy")) throw "Сервер сейчас не принимает отчёты. Попробуйте позже";
         if (params.has("reportfail")) throw "Не получилось отправить. Проверьте интернет и попробуйте ещё раз";
@@ -1013,15 +1899,31 @@
         (window.__setupAsked ||= []).push({ noticeSeen });
         return structuredClone(R.notices_banners.filter((x) => x.when === "setup"));
       }
-      if (cmd === "wizard_apps") return { ...wizApps };
-      if (cmd === "wizard_open_store") {
-        (window.__opened ||= []).push(args.app);
-        if (params.has("autoinstall")) setTimeout(() => window.__install(args.app), 2000);
-        return null;
-      }
+      // Мастер: Claude Desktop подключается без переменных терминала (их включает своя строка).
       if (cmd === "wizard_connect_claude") {
-        await wait(params.has("still") ? 60 : 900);
-        return { ok: !params.has("claudeerr"), running: params.has("claudeopen") };
+        (window.__claudeConnects ||= []).push(true);
+        await wait(params.has("still") ? 60 : 1100);
+        const running = !params.has("noapps") && !!R.apps_traffic.find((t) => t.id === "claude-desktop")?.running;
+        if ((params.has("claudeerr") && !window.__enableHeal) || failsOn("claude")) {
+          const error = params.get("claudeerr") === "bare" ? null : params.get("claudeerr") === "long" ? CLAUDE_LONG : CLAUDE_DENIED;
+          return { ok: false, running, error };
+        }
+        R.claude_proxy_status.policy = { ...R.claude_proxy_status.policy, configured: true, managed: true, proxy_url: "http://127.0.0.1:8890" };
+        return { ok: true, running, error: null };
+      }
+      // Строка мастера и «Добавить» в «Есть на компьютере»: найденная программа - в список
+      // (как apps::choose). Программы, которые Clod Helper открывает через прокси, ещё и включены.
+      if (cmd === "apps_add_builtin") {
+        const own = args.id === "claude-desktop" || args.id === "telegram";
+        (window.__appsAdded ||= []).push(args.id);
+        if (!own) (window.__appsOn ||= []).push(args.id);
+        await wait(params.has("still") ? 30 : 250);
+        if (params.get("addfail") === args.id || (!own && failsOn(args.id)))
+          throw "Не получилось сохранить настройки. Повторите или включите в «Приложениях»";
+        const a = apps.find((x) => x.id === args.id && x.builtin && x.installed);
+        if (!a) throw "Программа не найдена на компьютере";
+        Object.assign(a, own ? { hidden: false } : { hidden: false, enabled: true });
+        return structuredClone(shownApps(apps));
       }
       if (cmd === "telemetry_ui_error") {
         window.__uiErrors.push({ msg: args.msg, stack: args.stack });
@@ -1031,34 +1933,63 @@
         autoUpdate = !!args.enabled;
         return { enabled: autoUpdate, offer: false };
       }
-      // Мастер: фазы установки событиями "wizard:step", как wizard_install.
+      // Мастер: установка идёт фоном, как wizard_install (мост, автозапуск, пресеты,
+      // проверка). Терминал, Claude Desktop и браузер установка не трогает - их
+      // включает шаг выбора. Проверка через мост не прошла - ответ, а не исключение.
       if (cmd === "wizard_install") {
-        const step = params.has("wizslow") ? 900 : params.has("still") ? 40 : 420;
-        const phases = ["bridge", "task", "env", "presets", "claude", "test"];
-        for (const ph of phases) {
-          if (ph === "claude" && !wizApps.claude) {
-            window.__emit("wizard:step", "claude:skip");
-            continue;
-          }
-          window.__emit("wizard:step", ph + ":start");
+        (window.__wizInstalls ||= []).push(args.proxyUrl);
+        const step = params.has("still") ? 40 : 420;
+        const wizfail = params.get("wizfail");
+        for (const ph of ["bridge", "task", "presets", "test"]) {
           await wait(step);
-          if (ph === "bridge" && params.get("wizfail") === "bridge") {
-            window.__emit("wizard:step", "bridge:err");
-            throw "Не удалось установить мост: файл занят другой программой";
+          // Шаг «task» прошёл - задача автозапуска моста стоит (ниже - отказы на этом шаге).
+          if (ph === "test") R.bridge_task_status = { registered: true, state: "Running" };
+          // Мост поставлен и запущен, задача стоит (как в жизни): «Обзор» после мастера - «Мост активен».
+          if (ph === "presets") R.shim_status = { running: true, pid: 1, uptime_sec: 1, listen: "127.0.0.1:8889" };
+          if (ph === "bridge" && wizfail === "bridge") {
+            throw "Файл моста занят другой программой. Подождите минуту и нажмите «Повторить». Не поможет - перезагрузите компьютер.";
           }
-          if (ph === "test" && params.has("wizfail")) {
-            window.__emit("wizard:step", "test:err");
-            throw "Прокси не ответил за 10 секунд (185.68.187.138:8000)";
+          if (ph === "task" && wizfail === "denied") {
+            throw "Windows не дала запустить мост: не хватает прав. Часто так делает антивирус: проверьте его журнал, разрешите Clod Helper и нажмите «Повторить».";
           }
-          if (ph === "claude" && params.has("claudeerr")) {
-            window.__emit("wizard:step", "claude:err");
-            continue;
+          if (ph === "task" && wizfail === "sac") {
+            throw "Windows не пускает мост: его заблокировал Smart App Control или политика организации. Настройка - в «Безопасности Windows», раздел «Управление приложениями и браузером». На рабочем компьютере спросите администратора.";
           }
-          window.__emit("wizard:step", ph + ":ok");
         }
         if (params.has("wizhold")) await new Promise((r) => (window.__wizRelease = r));
-        const claude = !wizApps.claude ? "absent" : params.has("claudeerr") ? "err" : "ok";
-        return { test: structuredClone(R.shim_test), env_on: true, claude, claude_running: claude === "ok" && params.has("claudeopen") };
+        // Установка запускает мост: отключённая программа снова включена.
+        if (restoreOff.off) {
+          clearRestoreOff();
+          R.shim_status = { ...R.shim_status, running: true };
+          R.bridge_task_status = { registered: true, state: "Running" };
+        }
+        const test = params.has("wizfail") && !window.__wizHeal
+          ? { ok: false, error: wizfail === "auth" ? "Прокси не принял логин или пароль" : "Мост не смог открыть соединение через прокси" }
+          : structuredClone(R.shim_test);
+        const fallback_offer = wizfail === "vpn" && !test.ok ? { vpn_name: params.get("wizvpn") === "none" ? null : "Happ", plain_auth: false } : null;
+        return { test, fallback_offer };
+      }
+      // Шаг выбора: строка «Сайты в браузерах» (wizard_browser) и её включение (wizard_browser_enable).
+      if (cmd === "wizard_browser") {
+        if (wizBrowser.kind === "fail") throw "Command wizard_browser not found";
+        if (params.has("wizbrowserslow")) await wait(1500);
+        return { ...wizBrowser.now };
+      }
+      if (cmd === "wizard_browser_enable") {
+        const mode = args.mode ?? wizBrowser.now.mode;
+        (window.__browserEnables ||= []).push(mode);
+        if (args.browsers) (window.__browserPicks ||= []).push(args.browsers);
+        wizBrowser.now = { ...wizBrowser.now, mode };
+        await wait(params.has("still") ? 150 : 700);
+        if (wizBrowser.kind === "err" || failsOn("browser")) throw "Браузер не подключился. Попробуйте ещё раз или включите в «Сайтах»";
+        if (wizBrowser.kind === "cancel") throw "Разрешение не дано, браузеры остались как были";
+        if (wizBrowser.kind === "gone") {
+          wizBrowser.now = { state: "blocked", mode: "all", note: wizBrowser.foreign };
+          return { ...wizBrowser.now };
+        }
+        wizBrowser.now = { state: "on", mode: wizBrowser.now.mode, note: null };
+        if (wizBrowser.now.mode === "all") SITES.system_pac_status = { supported: true, enabled: true, active: true, foreign: null };
+        return { ...wizBrowser.now };
       }
       // «Сайты»: список запоминается, чтобы «В список» и «Включить» были видны.
       // Подмена из __mockOverrides для этих трёх команд работает тоже (по ней стенд список не ведёт).

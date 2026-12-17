@@ -9,7 +9,9 @@
 //! Входит: пул прокси (без логина и пароля, если так выбрано), резервы,
 //! имена прокси, сайты, закрепления сервисов, свои приложения и настройки
 //! встроенных, браузеры «не трогать». Не входит: ключи и сроки магазина,
-//! приватность, автозапуск, системные политики, счётчики.
+//! приватность, автозапуск, системные политики, счётчики, запасной путь к
+//! прокси через VPN (он про VPN этого компьютера). Замена списка прокси
+//! забывает правило Happ «напрямую»: оно было для прежних прокси.
 //!
 //! Решения - в чистых функциях над `Settings` (тесты без диска); файлы и
 //! мост - в командах (commands::transfer).
@@ -316,9 +318,10 @@ pub fn collect(s: &Settings, with_secrets: bool) -> Data {
     Data { proxies, assignments, sites, apps, sites_bypass }
 }
 
-/// Встроенное приложение настроено человеком (иначе в файл не нужно).
+/// Встроенное приложение выбрано или настроено человеком (иначе в файл не
+/// нужно: найденные программы ложатся невыбранными сами).
 fn builtin_changed(p: &AppProfile) -> bool {
-    p.enabled || p.hidden || p.proxy.is_some() || p.full_proxy.is_some()
+    p.enabled || !p.hidden || p.proxy.is_some() || p.full_proxy.is_some()
 }
 
 /// Файл целиком: заголовок, данные и подпись.
@@ -405,6 +408,8 @@ pub fn apply(s: &mut Settings, d: &Data, mode: Mode, exists: &dyn Fn(&str) -> bo
         s.proxy_backups.clear();
         s.proxy_labels.clear();
         s.proxy_assignments.clear();
+        // Правило Happ «напрямую» было для прежних прокси.
+        s.happ_direct_hosts.clear();
     }
     let known = |s: &Settings, pool: &[String], addr: &str| {
         find_addr(pool, addr).is_some()
@@ -487,6 +492,15 @@ pub fn apply(s: &mut Settings, d: &Data, mode: Mode, exists: &dyn Fn(&str) -> bo
     // ─ Приложения ─
     if mode == Mode::Replace {
         s.app_profiles.retain(|p| p.builtin);
+        // Встроенных, которых нет в файле, человек там не выбирал: как у
+        // нового - найдены, но не выбраны, без своего прокси (номера прокси
+        // прежнего пула всё равно не про новый).
+        for p in s.app_profiles.iter_mut().filter(|p| !d.apps.iter().any(|a| a.builtin && a.id == p.id)) {
+            p.hidden = true;
+            p.enabled = false;
+            p.proxy = None;
+            p.full_proxy = None;
+        }
     }
     for a in &d.apps {
         let proxy = pool_index(&pool, a.proxy.as_ref());
@@ -501,6 +515,8 @@ pub fn apply(s: &mut Settings, d: &Data, mode: Mode, exists: &dyn Fn(&str) -> bo
                         p.full_proxy = a.full_proxy;
                     } else {
                         p.enabled |= a.enabled;
+                        // Выбрана в файле - выбрана и здесь.
+                        p.hidden &= a.hidden;
                         p.proxy = p.proxy.or(proxy);
                         p.full_proxy = p.full_proxy.or(a.full_proxy);
                     }
@@ -522,6 +538,7 @@ pub fn apply(s: &mut Settings, d: &Data, mode: Mode, exists: &dyn Fn(&str) -> bo
                         hidden: a.hidden,
                         proxy,
                         full_proxy: a.full_proxy,
+                        no_proxy: false,
                     });
                     res.added.apps += 1;
                 }
@@ -561,6 +578,7 @@ pub fn apply(s: &mut Settings, d: &Data, mode: Mode, exists: &dyn Fn(&str) -> bo
             hidden: a.hidden,
             proxy,
             full_proxy: a.full_proxy,
+            no_proxy: false,
         });
         res.added.apps += 1;
     }
@@ -606,6 +624,7 @@ mod tests {
             hidden: false,
             proxy: None,
             full_proxy: None,
+            no_proxy: false,
         }
     }
 
@@ -745,13 +764,60 @@ mod tests {
         assert_eq!(r.skipped_apps, vec!["App custom-2".to_string()]);
     }
 
+    /// В файл попадают только выбранные или настроенные встроенные: найденные,
+    /// но не выбранные, ложатся невыбранными сами. Выбранная в файле -
+    /// выбрана и здесь; «Заменить текущие» снимает выбор с тех, кого в файле нет.
+    #[test]
+    fn builtin_choice_travels_with_the_file() {
+        let mut src = source();
+        let mut found = app("antigravity", None, true);
+        (found.enabled, found.hidden) = (false, true);
+        let mut chosen = app("telegram", None, true);
+        chosen.enabled = false;
+        src.app_profiles.extend([found, chosen]);
+        let data = round_trip(&src, false);
+        let ids: Vec<&str> = data.apps.iter().filter(|a| a.builtin).map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["vscode", "telegram"], "найденная, но не выбранная - не в файле");
+
+        // «Добавить к текущим»: выбранная в файле становится выбранной, свой выбор остаётся.
+        let hidden = |id: &str| {
+            let mut p = app(id, None, true);
+            (p.enabled, p.hidden) = (false, true);
+            p
+        };
+        let mut mine = app("codex", None, true);
+        mine.enabled = false;
+        let mut dst = Settings { app_profiles: vec![hidden("telegram"), hidden("vscode"), mine.clone()], ..Default::default() };
+        apply(&mut dst, &data, Mode::Merge, &exists).unwrap();
+        let get = |s: &Settings, id: &str| s.app_profiles.iter().find(|p| p.id == id).cloned().unwrap();
+        assert!(!get(&dst, "telegram").hidden && !get(&dst, "vscode").hidden);
+        assert!(!get(&dst, "codex").hidden, "выбор на этом компьютере не снимается");
+
+        // «Заменить текущие»: кого нет в файле - не выбран, без своего прокси.
+        mine.proxy = Some(0);
+        let mut dst = Settings { app_profiles: vec![hidden("telegram"), mine], ..Default::default() };
+        apply(&mut dst, &data, Mode::Replace, &exists).unwrap();
+        let codex = get(&dst, "codex");
+        assert!(codex.hidden && !codex.enabled && codex.proxy.is_none());
+        assert!(!get(&dst, "telegram").hidden);
+    }
+
     #[test]
     fn replace_keeps_local_passwords() {
         let data = round_trip(&source(), false);
-        let mut dst = Settings { proxies: vec![B.into()], proxy_url: Some(B.into()), ..Default::default() };
+        let mut dst = Settings {
+            proxies: vec![B.into()],
+            proxy_url: Some(B.into()),
+            happ_direct_hosts: vec!["9.9.9.9".into()],
+            vpn_fallback: Some(true),
+            ..Default::default()
+        };
         apply(&mut dst, &data, Mode::Replace, &exists).unwrap();
         assert_eq!(dst.proxies, vec!["http://1.1.1.1:8000".to_string(), B.to_string()]);
         assert_eq!(dst.proxy_assignments.get("anthropic"), Some(&1));
+        // Правило Happ было для прежних прокси; запасной путь - про этот компьютер.
+        assert!(dst.happ_direct_hosts.is_empty());
+        assert_eq!(dst.vpn_fallback, Some(true));
     }
 
     #[test]

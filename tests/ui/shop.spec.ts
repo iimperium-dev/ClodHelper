@@ -22,6 +22,12 @@ function collectErrors(page: Page) {
   return errors;
 }
 
+// Сроки прокси в стенде - декабрь 2026. Часы страницы стоят на 28 ноября 2026,
+// иначе после этих дат тесты видели бы «срок закончился» вместо «до 15 декабря».
+test.beforeEach(async ({ page }) => {
+  await page.clock.setFixedTime(new Date(2026, 10, 28, 12, 0));
+});
+
 const poolWrites = (page: Page) => page.evaluate(() => (window as unknown as Win).__poolWrites ?? []);
 const dialog = (page: Page) => page.getByRole("dialog", { name: "Добавить купленный прокси?" });
 

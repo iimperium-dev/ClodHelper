@@ -3,6 +3,8 @@ import { cn } from "../lib/cn";
 import { useReducedMotion } from "framer-motion";
 import { useUiActive } from "../lib/uiLive";
 import { WarnPulse } from "./StatusOrb";
+import { useWinter } from "../lib/season";
+import { useSwitchedOffIdle } from "../lib/restore";
 
 interface Props {
   size?: number;
@@ -18,11 +20,13 @@ interface Props {
   у иконки в трее. Используется в titlebar и сайдбаре.
 */
 export function BrandMark({ size = 32, withStatus = true, className }: Props) {
-  const { orb, orbPulse, pause } = useStatus();
-  // Намеренная пауза - бейдж приглушённый, не красный.
-  const st = pause.paused ? "paused" : orb;
+  const { orb, orbPulse, pause, status } = useStatus();
+  // Намеренная пауза или отключённая программа - бейдж приглушённый, не красный.
+  const off = useSwitchedOffIdle(status);
+  const st = pause.paused || off ? "paused" : orb;
   const reduce = useReducedMotion();
   const active = useUiActive();
+  const winter = useWinter();
   const dotColor =
     st === "ok"
       ? "bg-vb-emerald"
@@ -58,6 +62,19 @@ export function BrandMark({ size = 32, withStatus = true, className }: Props) {
           strokeLinecap="round"
         />
         <circle cx="25.2" cy="16" r="2.3" fill="var(--color-vb-emerald-bright)" />
+        {/* Зимой - ледяной блик по кромке плитки, ярче у верхнего края. */}
+        {winter && (
+          <g data-testid="brand-frost">
+            <defs>
+              <linearGradient id="brand-rim" x1="0" y1="0" x2="0.35" y2="1">
+                <stop offset="0" stopColor="oklch(96% 0.03 225)" stopOpacity="0.75" />
+                <stop offset="0.45" stopColor="oklch(96% 0.03 225)" stopOpacity="0.12" />
+                <stop offset="1" stopColor="oklch(96% 0.03 225)" stopOpacity="0" />
+              </linearGradient>
+            </defs>
+            <rect x="0.5" y="0.5" width="31" height="31" rx="7" fill="none" stroke="url(#brand-rim)" />
+          </g>
+        )}
       </svg>
       {withStatus && (
         <span

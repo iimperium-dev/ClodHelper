@@ -22,7 +22,8 @@ use crate::traffic::AppTraffic;
 /// Начало id уведомления; дальше - id приложений через запятую.
 pub const TOAST_PREFIX: &str = "bypass-";
 
-/// Telegram предлагает своё окно прокси сам (telegram::auto_prompt_once).
+/// Telegram подключают в нём самом (окно «Добавить прокси» по кнопке), его
+/// путь видно в «Приложениях» - уведомление с перезапуском ему не поможет.
 /// VS Code ходит к своим серверам напрямую по замыслу: прокси нужен только
 /// терминалу и расширениям (переменные окружения).
 const SKIP: &[&str] = &["telegram", "vscode"];
@@ -66,8 +67,10 @@ impl Watch {
     }
 }
 
+/// Только программы, которые человек выбрал (в списке и включены): о
+/// найденных, но не выбранных, Clod Helper молчит.
 fn watched(p: &AppProfile) -> bool {
-    p.enabled && !p.hidden && !SKIP.contains(&p.id.as_str())
+    p.enabled && !p.hidden && !p.no_proxy && !SKIP.contains(&p.id.as_str())
 }
 
 /// Браузер подключён только для сайтов из списка (или только для AI):
@@ -91,12 +94,30 @@ pub fn toast_text(names: &[String], restart: bool) -> (String, &'static str) {
     (title, sub)
 }
 
+/// Клик по уведомлению только открывает Clod Helper, без перезапуска:
+/// браузер (вкладки), окно на движке Edge из магазина (в нём может идти
+/// звонок, а без настройки Windows перезапуск не поможет).
+fn opens_window(p: &AppProfile) -> bool {
+    crate::apps::is_chromium_browser(p) || crate::store_apps::opens_window_instead(p)
+}
+
+/// Есть ли что проверять: подключённое приложение, кроме браузеров «только
+/// сайты» (их не проверяем вовсе, см. browser_direct_by_design).
+fn any_to_check(profiles: &[AppProfile]) -> bool {
+    profiles.iter().any(|p| watched(p) && !browser_direct_by_design(p))
+}
+
 /// Проверить и, если пора, показать уведомление.
 pub fn check(app: &AppHandle, watch: &mut Watch) {
-    let mut s = crate::settings::load_with_presets();
-    if !s.app_profiles.iter().any(watched) {
+    // Сначала сохранённые профили, а поиск установленных программ
+    // (load_with_presets) - только если есть что проверять. Иначе он шёл
+    // каждые 30 секунд весь день, даже когда ничего не подключено.
+    // Встроенные профили приходят выключенными, поэтому подключённый
+    // профиль всегда уже лежит в настройках.
+    if !any_to_check(&crate::settings::load().app_profiles) {
         return;
     }
+    let mut s = crate::settings::load_with_presets();
     // Браузеры «только сайты» не проверяем вовсе (см. browser_direct_by_design).
     s.app_profiles.retain(|p| !(watched(p) && browser_direct_by_design(p)));
     if !s.app_profiles.iter().any(watched) {
@@ -112,9 +133,7 @@ pub fn check(app: &AppHandle, watch: &mut Watch) {
         .filter_map(|id| s.app_profiles.iter().find(|p| &p.id == id).map(|p| p.name.clone()))
         .collect();
     tracing::info!("мимо моста после открытия не через программу: {}", ids.join(", "));
-    let restart = !ids
-        .iter()
-        .any(|id| s.app_profiles.iter().any(|p| &p.id == id && crate::apps::is_chromium_browser(p)));
+    let restart = !ids.iter().any(|id| s.app_profiles.iter().any(|p| &p.id == id && opens_window(p)));
     let (title, sub) = toast_text(&names, restart);
     let id = format!("{TOAST_PREFIX}{}", ids.join(","));
     crate::update_notify::show_toast_text(app, &id, &title, sub);
@@ -133,9 +152,9 @@ pub fn relaunch_from_toast(app: &AppHandle, id: &str) {
     let app = app.clone();
     std::thread::spawn(move || {
         let profiles = crate::settings::load_with_presets().app_profiles;
-        // Среди названных есть браузер: не закрываем его с вкладками, а
-        // открываем Clod Helper - там статус и кнопка «Перезапустить».
-        if ids.iter().any(|id| profiles.iter().any(|p| &p.id == id && crate::apps::is_chromium_browser(p))) {
+        // Среди названных есть браузер или окно на движке Edge: не закрываем
+        // его, а открываем Clod Helper - там статус и кнопка.
+        if ids.iter().any(|id| profiles.iter().any(|p| &p.id == id && opens_window(p))) {
             crate::show_main_window(&app);
             return;
         }
@@ -251,5 +270,46 @@ mod tests {
         assert!(browser_direct_by_design(&chrome), "только сайты: прямые соединения - норма");
         chrome.full_proxy = Some(true);
         assert!(!browser_direct_by_design(&chrome), "весь трафик: мимо моста - повод сказать");
+    }
+
+    /// WhatsApp из магазина: уведомление не закрывает его (звонок), а
+    /// открывает Clod Helper.
+    #[test]
+    fn store_window_is_never_closed_from_the_toast() {
+        let mut wa = profile("custom-3", true);
+        wa.builtin = false;
+        wa.kind = crate::apps::LaunchKind::Msix;
+        wa.exe_path = None;
+        wa.app_id = Some("Nope.NotInstalled_abcdefghijklm!App".into());
+        assert!(opens_window(&wa), "способ неизвестен - не закрываем");
+        assert!(!opens_window(&profile("codex", true)));
+    }
+
+    #[test]
+    fn nothing_to_check_without_connected_apps() {
+        assert!(!any_to_check(&[]));
+        let mut hidden = profile("codex", true);
+        hidden.hidden = true;
+        let quiet = [profile("codex", false), hidden, profile("telegram", true), profile("vscode", true)];
+        assert!(!any_to_check(&quiet), "выключенные, убранные и SKIP - поиск программ не нужен");
+        assert!(any_to_check(&[profile("codex", false), profile("custom-1", true)]));
+        // Подключён только браузер «только сайты» - его не проверяем,
+        // значит и поиск программ не нужен. Весь трафик - уже нужен.
+        let mut chrome = profile("custom-chrome", true);
+        chrome.exe_path = Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe".into());
+        chrome.full_proxy = Some(false);
+        chrome.proxy = None;
+        assert!(!any_to_check(&[chrome.clone()]), "браузер «только сайты» - нечего проверять");
+        chrome.full_proxy = Some(true);
+        assert!(any_to_check(&[chrome]));
+    }
+
+    /// check() смотрит сохранённые профили до поиска программ: встроенный
+    /// профиль, включённый с самого начала, проверка бы не увидела.
+    #[test]
+    fn builtin_presets_come_disabled() {
+        for p in crate::apps::builtin_presets() {
+            assert!(!p.enabled, "{} включён по умолчанию", p.id);
+        }
     }
 }

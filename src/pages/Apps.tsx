@@ -1,14 +1,16 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { motion } from "framer-motion";
-import { LayoutGrid, List, Loader2, Plus } from "lucide-react";
+import { AlertTriangle, LayoutGrid, List, Loader2, Plus, X } from "lucide-react";
 import { Button } from "../components/Button";
 import { type RowAction, type RowStatus } from "../components/AppRow";
 import { AppSearchAdd } from "../components/AppSearchAdd";
 import { AppsBoard } from "../components/AppsBoard";
 import { AppSettingsModal } from "../components/AppSettingsModal";
+import { CodeModeRow } from "../components/CodeModeRow";
+import { FoundApps } from "../components/FoundApps";
 import { LaunchNotice } from "../components/LaunchNotice";
-import { ConfirmStrip } from "../components/ConfirmStrip";
-import { removeConsequences } from "../lib/removeApp";
+import { ConfirmRow } from "../components/ConfirmStrip";
+import { removeNote } from "../lib/removeApp";
 import { isRestartOffer } from "../lib/launch";
 import { moveApp } from "../lib/appLayout";
 import { reconcile, type AppsLayout, type AppsView } from "../lib/appLayout";
@@ -23,6 +25,9 @@ import {
   appsList,
   appsRelaunch,
   appsRemove,
+  appsStoreOrphans,
+  appsStoreOrphansClear,
+  appsStoreRouteApply,
   appsTraffic,
   claudeProxyDisable,
   claudeProxyEnable,
@@ -35,13 +40,17 @@ import type {
   AppProfileStatus,
   AppTraffic,
   ClaudeProxyStatus,
+  StoreOrphan,
+  StoreRow,
   TelegramStatus,
 } from "../lib/types";
 import { fadeInUp, staggerContainer } from "../lib/motion";
-import { isMac } from "../lib/platform";
+import { isMac, isLinux } from "../lib/platform";
 import { cn } from "../lib/cn";
 import { trafficText } from "../lib/trafficText";
 import { useStatus } from "../lib/status";
+import { foundApps, foundByPath, isChosen } from "../lib/appChoice";
+import { addFoundApp, addLine, shortRowError } from "../lib/addApp";
 
 /** Статус по соединениям: раз в 5с, после действия - чаще (ждём переключения). */
 const TRAFFIC_POLL_MS = 5_000;
@@ -54,7 +63,12 @@ const TELEGRAM_ID = "telegram";
 /** Как полностью перезапустить Claude Desktop, чтобы он перечитал прокси. */
 const RESTART_CLAUDE = isMac
   ? "Перезапустите Claude Desktop (Cmd+Q и открыть снова)."
-  : "Перезапустите Claude Desktop (закройте его через значок в трее и откройте снова).";
+  : isLinux
+    ? "Перезапустите Claude Desktop (меню Claude - Выход и открыть снова)."
+    : "Перезапустите Claude Desktop (закройте его через значок в трее и откройте снова).";
+
+/** «Перезапустить WhatsApp?»: что будет. */
+const STORE_RESTART_NOTE = "Закроется и откроется снова. Идущий звонок прервётся";
 
 /** Общая часть статуса: что показывают живые соединения процесса. */
 function trafficStatus(t: AppTraffic | undefined, idle: string): RowStatus {
@@ -63,15 +77,22 @@ function trafficStatus(t: AppTraffic | undefined, idle: string): RowStatus {
 }
 
 /*
-  Приложения: один список одинаковых строк. У каждой - статус по ЖИВЫМ
-  соединениям (через мост / мимо моста) и одна кнопка, если что-то не так.
-  Claude Desktop и Telegram - такие же строки; их настройка - та же кнопка
-  «Подключить», а не отдельные панели. macOS и Windows - одна логика:
-  соединения считаются по lsof / netstat.
+  Приложения: сверху - то, что человек выбрал, один список одинаковых строк.
+  У каждой - статус по ЖИВЫМ соединениям (через мост / мимо моста) и одна
+  кнопка, если что-то не так. Claude Desktop и Telegram - такие же строки;
+  их настройка - та же кнопка «Подключить», а не отдельные панели.
+  Claude Desktop в списке нет - ниже раздел «Терминал» (режим Claude Code).
+  Под тонкой линией, тише - «Есть на компьютере»: найденные программы,
+  которые Clod Helper сам в список не добавляет. «Добавить» у каждой - тот
+  же путь, что строка мастера (lib/addApp). Своя программа - кнопкой «Своя
+  программа» вверху; нашлась там встроенная - добавляется тем же путём.
+  macOS и Windows - одна логика: соединения считаются по lsof / netstat.
 */
 export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
-  const { status: shim } = useStatus();
+  const { status: shim, pause } = useStatus();
   const bridgeDown = shim !== null && !shim.running;
+  /** Программа из магазина ждёт окна прав Windows (id строки). */
+  const [granting, setGranting] = useState<string | null>(null);
   const [apps, setApps] = useState<AppProfileStatus[] | null>(null);
   const [adding, setAdding] = useState(false);
   const [launchNote, setLaunchNote] = useState<{ id: string; text: string; restart: boolean } | null>(null);
@@ -106,7 +127,14 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
       .then((l) => setSavedLayout((l as AppsLayout | null) ?? null))
       .catch(() => setSavedLayout(null));
   }, []);
-  const visible = (apps ?? []).filter((a) => !a.hidden);
+  const visible = (apps ?? []).filter(isChosen);
+  const found = apps ? foundApps(apps) : [];
+  // Добавили из «Есть на компьютере», а перезапуск через прокси не вышел:
+  // программа уже в списке (там же «Перезапустить»), причина - здесь.
+  const [addNote, setAddNote] = useState<{ id: string; text: string; full: string } | null>(null);
+  // В поиске «Своя программа» выбрали найденную встроенную: её добавляет
+  // «Есть на компьютере» - тем же путём, что «Добавить» (окно Telegram, права).
+  const [startFound, setStartFound] = useState<{ id: string; n: number } | null>(null);
   const layout = reconcile(savedLayout ?? null, visible);
   const saveTimer = useRef<number | null>(null);
   const updateLayout = (l: AppsLayout) => {
@@ -123,12 +151,20 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
   }, [editing]);
   const fastTicks = useRef(0);
 
-  // Пришли с другого экрана «к этому приложению»: прокрутить к строке и подсветить ~1.5 с.
+  // Пришли с другого экрана «к этому приложению» (или только что добавили его
+  // из «Есть на компьютере»): прокрутить к строке и подсветить ~1.5 с.
+  // Переход к строке - янтарём (ей может быть нужно внимание), только что
+  // добавленная - нейтрально: успех не должен выглядеть предупреждением.
+  // У добавленной n < 0.
   const focusDone = useRef(-1);
+  const [added, setAdded] = useState<{ id: string; n: number } | null>(null);
+  const target = added ?? focus ?? null;
+  // Новый переход с другого экрана главнее прежней подсветки добавленного.
+  useEffect(() => setAdded(null), [focus]);
   const rowsReady = apps !== null && savedLayout !== undefined;
   useEffect(() => {
-    if (!focus || !rowsReady || focusDone.current === focus.n) return;
-    const sel = `[data-app-id="${CSS.escape(focus.id)}"]`;
+    if (!target || !rowsReady || focusDone.current === target.n) return;
+    const sel = `[data-app-id="${CSS.escape(target.id)}"]`;
     let tries = 0;
     let t = 0;
     const go = () => {
@@ -138,20 +174,45 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
         if (++tries < 10) t = window.setTimeout(go, 60);
         return;
       }
-      focusDone.current = focus.n;
+      focusDone.current = target.n;
+      const flash = target.n < 0 ? "app-flash-added" : "app-flash";
       el.scrollIntoView({ block: "center", behavior: "smooth" });
-      el.classList.remove("app-flash");
+      el.classList.remove("app-flash", "app-flash-added");
       void el.offsetWidth;
-      el.classList.add("app-flash");
-      t = window.setTimeout(() => el.classList.remove("app-flash"), 1600);
+      el.classList.add(flash);
+      t = window.setTimeout(() => el.classList.remove(flash), 1600);
     };
     t = window.setTimeout(go, 60);
     return () => window.clearTimeout(t);
-  }, [focus, rowsReady]);
+  }, [target, rowsReady]);
 
   const load = useCallback(async () => {
     setApps(await appsList().catch(() => []));
   }, []);
+
+  // Наша настройка Windows осталась без строки (или без моста): программа
+  // ходит в мост, а снять настройку из её строки уже нельзя.
+  const [orphans, setOrphans] = useState<StoreOrphan[]>([]);
+  const [orphanBusy, setOrphanBusy] = useState(false);
+  const [orphanError, setOrphanError] = useState<string | null>(null);
+  const loadOrphans = useCallback(() => {
+    if (isMac) return;
+    appsStoreOrphans()
+      .then((o) => setOrphans(o ?? []))
+      .catch(() => {});
+  }, []);
+  useEffect(loadOrphans, [loadOrphans]);
+  const clearOrphans = async () => {
+    setOrphanBusy(true);
+    setOrphanError(null);
+    try {
+      setOrphans((await appsStoreOrphansClear(orphans.map((o) => o.id))) ?? []);
+    } catch (e) {
+      setOrphanError(String(e).replace(/^Error:\s*/i, ""));
+    } finally {
+      setOrphanBusy(false);
+    }
+  };
 
   // Настоящие иконки программ - и своих, и встроенных (у приложений Store -
   // логотип из пакета); если иконку не достать - первая буква имени.
@@ -207,16 +268,60 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
     return r;
   };
 
+  /** Что будет по «Добавить» у найденной программы - те же слова, что в мастере. */
+  const foundLine = (app: AppProfileStatus) =>
+    addLine(app.id, traffic[app.id], { mac: isMac, configured: app.id === CLAUDE_ID && !!claude?.policy?.configured });
+
+  /**
+   * «Добавить» в «Есть на компьютере»: подключение и список - как в
+   * мастере. Строка переезжает в список, когда всё закончилось. Отказ в
+   * окне прав или в Telegram - программа не добавлена, причина остаётся в
+   * её строке. Добавилась, а перезапуск не вышел - она уже в списке (там
+   * «Перезапустить»), коротко - над списком, полный текст - в подсказке.
+   */
+  const addFound = async (app: AppProfileStatus, note: (text: string) => void) => {
+    const got: { list: AppProfileStatus[] | null } = { list: null };
+    setAddNote(null);
+    try {
+      await addFoundApp(app.id, {
+        note,
+        mac: isMac,
+        running: !!traffic[app.id]?.running,
+        configured: app.id === CLAUDE_ID && !!claude?.policy?.configured,
+        onChosen: (list) => {
+          got.list = list;
+        },
+      });
+    } catch (e) {
+      if (!got.list) throw e;
+      setAddNote({
+        id: app.id,
+        text: `${app.name} в списке, но не перезапустился через прокси. Нажмите «Перезапустить» в его строке`,
+        full: String(e).replace(/^Error:\s*/i, "").trim(),
+      });
+    } finally {
+      fastTicks.current = FAST_TICKS;
+      void loadSetup();
+      void loadTraffic();
+    }
+    setApps(got.list ?? (await appsList().catch(() => apps ?? [])));
+    setAdded({ id: app.id, n: -Date.now() });
+  };
+
   const shortcutMenu = (app: AppProfileStatus): RowAction[] => [
     {
       label: "Ярлык на рабочий стол",
       run: () => appsCreateShortcut(app.id, "desktop").then(() => "Ярлык на рабочем столе"),
     },
     {
-      label: isMac ? "Ярлык в «Программы»" : "Ярлык в меню Пуск",
+      label: isMac ? "Ярлык в «Программы»" : isLinux ? "Ярлык в меню программ" : "Ярлык в меню Пуск",
       run: () =>
         appsCreateShortcut(app.id, "start_menu").then(() =>
-          isMac ? "Ярлык в «Программах» - перетащите его в Dock" : "Ярлык в Пуске",
+          isMac
+            ? "Ярлык в «Программах» - перетащите его в Dock"
+            : isLinux
+              ? "Ярлык в меню программ - его можно закрепить в доке"
+              : "Ярлык в Пуске",
         ),
     },
   ];
@@ -228,7 +333,9 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
     app: AppProfileStatus,
   ): { status: RowStatus | null; action: RowAction | null; menu: RowAction[] } => {
     let r = describeInner(app);
-    if (restartPending.has(app.id) && traffic[app.id]?.running) {
+    // Окно на движке Edge с новым входом моста сначала ждёт разрешения
+    // Windows (строка сама это пишет), перезапуск - после него.
+    if (restartPending.has(app.id) && traffic[app.id]?.running && app.store?.route !== "webview" && !app.no_proxy) {
       r = {
         ...r,
         status: { tone: "warn", text: "Прокси сменён - перезапустите" },
@@ -255,9 +362,27 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
       : [{ label: "Удалить из списка", run: () => askRemove(app.id), danger: true }];
     const t = traffic[app.id];
     const relaunch: RowAction = {
-      label: "Перезапустить через мост",
+      label: "Перезапустить",
       run: () => after(appsRelaunch(app.id)),
     };
+    // Программа из магазина: окно на движке Edge идёт через прокси по
+    // настройке Windows, остальные - как свои программы.
+    const storeRow = app.store ? describeStore(app, app.store, t, remove) : null;
+    if (storeRow) return storeRow;
+    // «Без прокси»: прямые соединения тут не утечка, перезапуск через мост не нужен.
+    if (app.no_proxy) {
+      return {
+        status: { tone: "muted", text: t?.running ? "Открыт без прокси" : "Откроется без прокси" },
+        action: null,
+        menu: [
+          {
+            label: "Ярлык на рабочий стол",
+            run: () => appsCreateShortcut(app.id, "desktop").then(() => "Ярлык на рабочем столе"),
+          },
+          ...remove,
+        ],
+      };
+    }
     if (app.id === CLAUDE_ID) {
       const policy = claude?.policy;
       const menu = shortcutMenu(app);
@@ -278,7 +403,7 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
       }
       if (policy && !policy.configured) {
         if (policy.conflict) {
-          return { status: { tone: "warn", text: "Задан чужой прокси Claude - Helper его не меняет" }, action: null, menu };
+          return { status: { tone: "warn", text: "У Claude Desktop свой прокси, Clod Helper его не трогает" }, action: null, menu };
         }
         return {
           status: { tone: "warn", text: "Прокси Claude не настроен" },
@@ -368,20 +493,133 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
     return { status: st, action: st.tone === "warn" ? relaunch : null, menu: [...shortcutMenu(app), ...remove] };
   };
 
+  /**
+   * Строка программы из магазина Windows (WhatsApp). null - обычная строка
+   * (программа на Electron или с переменными прокси). Окно на движке Edge
+   * читает прокси из настройки Windows: её ставит одно окно прав, а открытая
+   * программа подхватит её только после перезапуска - его спрашиваем.
+   */
+  const describeStore = (
+    app: AppProfileStatus,
+    s: StoreRow,
+    t: AppTraffic | undefined,
+    remove: RowAction[],
+  ): { status: RowStatus | null; action: RowAction | null; menu: RowAction[] } | null => {
+    const menu = remove;
+    if (s.route === "none" || s.state === "unsupported") {
+      return { status: { tone: "muted", text: "Пока нельзя пустить через прокси" }, action: null, menu };
+    }
+    if (s.route !== "webview" || s.state === "missing") return null;
+    const running = !!t?.running;
+    if (s.state === "conflict") {
+      const text = s.conflict === "env" ? "Мешает настройка Windows" : "Мешает настройка другой программы";
+      return { status: { tone: "warn", text }, action: null, menu };
+    }
+    if (s.forbidden) {
+      return {
+        status: { tone: "warn", text: `Этот прокси не пускает ${app.name}` },
+        action: { label: "Выбрать другой", run: () => setSettingsId(app.id) },
+        menu,
+      };
+    }
+    if (s.state === "needs_apply" || s.state === "stale") {
+      // Окно прав открыто: подсказка, кнопка остаётся (со спиннером).
+      if (granting === app.id) {
+        return { status: { tone: "warn", text: "Разрешите в окне Windows" }, action: { label: "Разрешить", run: () => {} }, menu };
+      }
+      return {
+        status: { tone: "warn", text: "Нужно разрешение Windows" },
+        action: {
+          label: "Разрешить",
+          run: async () => {
+            setGranting(app.id);
+            try {
+              const list = await after(appsStoreRouteApply(app.id));
+              setApps(list);
+            } finally {
+              setGranting(null);
+            }
+            // Открытая программа держит прежнее соединение: спрашиваем перезапуск.
+            if (running) {
+              askRestart(app.id);
+              return null;
+            }
+            return "Готово";
+          },
+        },
+        menu,
+      };
+    }
+    // Настройка стоит. Мост стоит - программе некуда идти.
+    if (pause.paused) {
+      return { status: { tone: running ? "warn" : "muted", text: `На паузе ${app.name} без связи` }, action: null, menu };
+    }
+    if (bridgeDown) {
+      return { status: { tone: running ? "warn" : "muted", text: `Мост стоит, ${app.name} без связи` }, action: null, menu };
+    }
+    const idle = "Настроен · откроется через мост";
+    if (!running) return { status: { tone: "muted", text: idle }, action: null, menu };
+    const restart: RowAction = { label: "Перезапустить", run: () => askRestart(app.id) };
+    // Окно чата напрямую к сетям Meta - утечка. Движку адрес прокси задан при
+    // запуске, значит окно открыто до настройки. Сам WhatsApp ходит в мост
+    // своими соединениями (переменные прокси), поэтому смотрим только direct:
+    // иначе текст скакал бы между «Открыт до настройки» и «Частично мимо».
+    if (t && t.direct > 0) {
+      return { status: { tone: "warn", text: "Открыт до настройки - идёт мимо моста", wrap: true }, action: restart, menu };
+    }
+    if (t && t.via_bridge > 0) {
+      // known_direct (сам WhatsApp: фото профилей для панелей Windows)
+      // строку не портит.
+      const tt = trafficText(t);
+      return {
+        status: {
+          tone: tt.tone,
+          text: tt.text ?? "Через мост",
+          note: s.calls_direct ? "Звонки могут идти напрямую" : undefined,
+        },
+        action: tt.tone === "warn" ? restart : null,
+        menu,
+      };
+    }
+    return { status: trafficStatus(t, idle), action: null, menu };
+  };
+
+  // «Перезапустить» у программы из магазина - в два клика: закроется окно,
+  // в котором человек, может быть, пишет сообщение.
+  const [restartAsk, setRestartAsk] = useState<{ id: string; name: string; busy: boolean; error: string | null } | null>(
+    null,
+  );
+  const askRestart = (id: string, name?: string) => {
+    const app = apps?.find((a) => a.id === id);
+    setRestartAsk({ id, name: name ?? app?.name ?? "", busy: false, error: null });
+  };
+  const confirmRestart = async () => {
+    const ask = restartAsk;
+    if (!ask || ask.busy) return;
+    setRestartAsk({ ...ask, busy: true, error: null });
+    try {
+      await after(appsRelaunch(ask.id));
+      setRestartAsk((r) => (r?.id === ask.id ? null : r));
+    } catch (e) {
+      setRestartAsk((r) => (r?.id === ask.id ? { ...r, busy: false, error: String(e) } : r));
+    }
+  };
+
   /** Убрать из списка. Ошибку отдаёт тому, кто спрашивал подтверждение. */
   const removeApp = async (id: string) => {
     try {
       setApps(await appsRemove(id));
       // Telegram и Claude теряют и защиту от утечек - перечитать их статус.
       void loadSetup();
+      loadOrphans();
     } catch (e) {
       void load();
       throw e;
     }
   };
 
-  // «Убрать из списка» - в два клика, как удаление прокси: сначала вопрос
-  // полосой под приложением, с тем, что ещё снимется (защита, политика).
+  // «Убрать из списка» - в два клика, как удаление прокси: сначала строка
+  // приложения становится вопросом, с тем, что ещё снимется (защита, политика).
   const [removeAsk, setRemoveAsk] = useState<{
     id: string;
     name: string;
@@ -398,7 +636,7 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
     // Вопрос - сразу; что ещё снимется, дописываем, когда узнаем (статус
     // защиты может идти секунду: он проверяет соединение).
     setRemoveAsk({ id, name: app.name, note: null, busy: false, error: null });
-    const note = await removeConsequences(id);
+    const note = await removeNote(id, app.installed, app.store, app.name, !!traffic[id]?.running);
     if (seq !== askSeq.current || !note) return;
     setRemoveAsk((r) => (r?.id === id ? { ...r, note } : r));
   };
@@ -422,24 +660,35 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
       removing.current = false;
     }
   };
-  /** Полоса подтверждения - под строкой (список) или под папкой (сетка).
-      Пока полоса уезжает, AnimatePresence держит её с прежним текстом. */
-  const renderConfirm = (ids: string[], className?: string) => {
-    const view = removeAsk && ids.includes(removeAsk.id) ? removeAsk : null;
-    return (
-      <ConfirmStrip
-        open={!!view}
-        text={view ? `Убрать ${view.name} из списка?` : ""}
-        note={view?.note}
+  /** Вопрос на месте строки (список) или ряда плиток (сетка) - про то приложение, о котором спросили. */
+  const renderConfirm = (id: string, icon: ReactNode, className: string) =>
+    restartAsk?.id === id && removeAsk?.id !== id ? (
+      <ConfirmRow
+        icon={icon}
+        text={`Перезапустить ${restartAsk.name}?`}
+        note={STORE_RESTART_NOTE}
+        wrap
+        calm
+        confirmLabel="Перезапустить"
+        busy={restartAsk.busy}
+        error={restartAsk.error}
+        onConfirm={() => void confirmRestart()}
+        onCancel={() => !restartAsk.busy && setRestartAsk(null)}
+        className={className}
+      />
+    ) : removeAsk?.id === id ? (
+      <ConfirmRow
+        icon={icon}
+        text={`Убрать ${removeAsk.name}?`}
+        note={removeAsk.note}
         confirmLabel="Убрать"
-        busy={view?.busy}
-        error={view?.error}
+        busy={removeAsk.busy}
+        error={removeAsk.error}
         onConfirm={() => void confirmRemove()}
         onCancel={cancelRemove}
         className={className}
       />
-    );
-  };
+    ) : null;
 
   // «Открыть» у Claude Desktop, открытого без прокси: вопрос с кнопкой
   // «Перезапустить» над списком (в обоих видах). В виде плитками здесь же -
@@ -472,7 +721,7 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
             Приложения
           </h1>
           <p className="text-[12px] text-vb-silver-faint">
-            {editing ? "Перетаскивайте между папками" : "Всё, что идёт через ваш прокси"}
+            {editing ? "Перетаскивайте между папками" : "Что вы пустили через прокси"}
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-2">
@@ -487,7 +736,12 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
               Готово
             </Button>
           ) : (
-            <Button variant="secondary" size="sm" onClick={() => setAdding((v) => !v)}>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => setAdding((v) => !v)}
+              title={adding ? undefined : "Добавить свою программу"}
+            >
               {/* Плюс поворачивается в крестик: открытый поиск закрывается той же кнопкой */}
               <Plus
                 className={cn(
@@ -495,7 +749,7 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
                   adding && "rotate-45",
                 )}
               />
-              {adding ? "Закрыть" : "Добавить"}
+              {adding ? "Закрыть" : "Своя программа"}
             </Button>
           )}
         </div>
@@ -506,12 +760,72 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
         <AppSearchAdd
           existing={visible.map((a) => a.location ?? "").filter(Boolean)}
           onAdd={async (name, path) => {
-            setApps(await appsAddCustom(name, path));
+            // Нашлась встроенная из «Есть на компьютере» (Telegram, Claude
+            // Desktop…) - её добавляют там, с её подключением.
+            const builtin = apps ? foundByPath(apps, path) : undefined;
+            if (builtin) {
+              setAdding(false);
+              setStartFound({ id: builtin.id, n: Date.now() });
+              return;
+            }
+            const before = new Set(visible.map((a) => a.id));
+            const list = await appsAddCustom(name, path);
+            setApps(list);
             setAdding(false);
-            void loadTraffic();
+            // Новая строка (или вернувшаяся из убранных) - подсветить.
+            const fresh = list.find((a) => isChosen(a) && !before.has(a.id));
+            if (fresh) setAdded({ id: fresh.id, n: -Date.now() });
+            const now = await appsTraffic().catch(() => [] as AppTraffic[]);
+            setTraffic(Object.fromEntries(now.map((t) => [t.id, t])));
+            fastTicks.current = FAST_TICKS;
+            // Окно на движке Edge уже открыто: настройка Windows подхватится
+            // только после перезапуска - спрашиваем сразу.
+            if (fresh?.store?.route === "webview" && fresh.store.state === "ready" && now.some((t) => t.id === fresh.id && t.running)) {
+              askRestart(fresh.id, fresh.name);
+            }
           }}
           onClose={() => setAdding(false)}
         />
+      )}
+
+      {addNote && (
+        <div
+          role="alert"
+          className="mt-4 flex items-start gap-2.5 rounded-xl border border-vb-warn/30 bg-vb-warn/[0.06] px-3.5 py-2.5 text-[13px] leading-snug text-vb-silver"
+        >
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-vb-warn" aria-hidden />
+          <span className="min-w-0 flex-1" title={addNote.full}>
+            {addNote.text}
+          </span>
+          <button
+            type="button"
+            onClick={() => setAddNote(null)}
+            aria-label="Скрыть"
+            className="-my-0.5 shrink-0 rounded p-1 text-vb-silver-faint hover:text-vb-silver focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-vb-emerald/50"
+          >
+            <X className="h-3.5 w-3.5" aria-hidden />
+          </button>
+        </div>
+      )}
+
+      {orphans.length > 0 && (
+        <div
+          role="alert"
+          data-testid="store-orphans"
+          className="mt-4 flex items-start gap-2.5 rounded-xl border border-vb-warn/30 bg-vb-warn/[0.06] px-3.5 py-2.5 text-[13px] leading-snug text-vb-silver"
+        >
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-vb-warn" aria-hidden />
+          <span className="min-w-0 flex-1">
+            {orphans.some((o) => !o.bridge)
+              ? `${orphanNames(orphans)} без связи: настройка ведёт в мост, а моста нет`
+              : `Осталась настройка прокси для ${orphanNames(orphans)}, а в списке ${orphans.length > 1 ? "их" : "его"} нет`}
+            {orphanError && <span className="mt-1 block text-[12px] text-vb-loss">{orphanError}</span>}
+          </span>
+          <Button size="sm" variant="secondary" onClick={() => void clearOrphans()} disabled={orphanBusy}>
+            {orphanBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+            Снять настройку
+          </Button>
+        </div>
       )}
 
       {launchNote && (
@@ -532,10 +846,13 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
             <Loader2 className="h-4 w-4 animate-spin" />
             Загружаю приложения…
           </div>
-        ) : apps.length === 0 ? (
-          <div className="surface-card p-8 text-center text-[13px] text-vb-silver-dim">
-            Приложений пока нет - добавьте своё через кнопку выше.
-          </div>
+        ) : visible.length === 0 ? (
+          // Ничего не выбрано: одна строка, ниже - что есть на компьютере.
+          <p className="px-1 text-[13px] leading-relaxed text-vb-silver-dim" data-testid="apps-empty">
+            {found.length
+              ? "Пока ничего не выбрано. Добавьте программы ниже."
+              : "Пока ничего не выбрано. Свою программу можно добавить кнопкой выше."}
+          </p>
         ) : (
           <AppsBoard
             apps={visible}
@@ -553,6 +870,27 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
           />
         )}
       </motion.section>
+
+      {/* «Claude Code и терминал» обычно - в настройках Claude Desktop; его нет в списке - разделом здесь. */}
+      {apps !== null && !visible.some((a) => a.id === CLAUDE_ID) && !editing && (
+        <motion.div variants={fadeInUp}>
+          <CodeModeRow />
+        </motion.div>
+      )}
+
+      {found.length > 0 && !editing && (
+        <motion.div variants={fadeInUp}>
+          <FoundApps
+            apps={found}
+            icons={icons}
+            line={foundLine}
+            onAdd={addFound}
+            short={shortRowError}
+            compact={layout.view === "grid"}
+            start={startFound}
+          />
+        </motion.div>
+      )}
       {(() => {
         const app = visible.find((a) => a.id === settingsId) ?? null;
         return (
@@ -568,10 +906,25 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
               await removeApp(app.id);
               setSettingsId(null);
             }}
+            running={!!(app && traffic[app.id]?.running)}
+            onStoreGrant={
+              app?.store?.route === "webview" && (app.store.state === "needs_apply" || app.store.state === "stale")
+                ? async () => {
+                    setGranting(app.id);
+                    try {
+                      setApps(await after(appsStoreRouteApply(app.id)));
+                    } finally {
+                      setGranting(null);
+                    }
+                  }
+                : undefined
+            }
             onRelaunch={() =>
               app ? after(appsRelaunch(app.id)).then(() => clearPending(app.id)) : Promise.resolve()
             }
-            needsRestart={!!app && restartPending.has(app.id) && !!traffic[app.id]?.running}
+            needsRestart={
+              !!app && app.store?.route !== "webview" && restartPending.has(app.id) && !!traffic[app.id]?.running
+            }
             onProxySaved={(id) => {
               if (traffic[id]?.running) setRestartPending((old) => new Set(old).add(id));
             }}
@@ -586,6 +939,11 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
       })()}
     </motion.div>
   );
+}
+
+/** «WhatsApp», «WhatsApp и Slack». */
+function orphanNames(list: StoreOrphan[]): string {
+  return list.map((o) => o.name).join(" и ");
 }
 
 /** Переключатель вида - сегмент в духе iOS: подложка перетекает пружиной. */

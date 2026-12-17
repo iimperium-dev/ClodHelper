@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
   animate,
@@ -10,8 +10,9 @@ import {
 } from "framer-motion";
 import { FolderPlus, Trash2 } from "lucide-react";
 import { AppRow, type RowAction, type RowStatus } from "./AppRow";
-import { AppTile } from "./AppTile";
+import { AppIcon, AppTile } from "./AppTile";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
+import { HIDE_NO_FLICKER } from "./ConfirmStrip";
 import { moveApp, newFolderId, type AppsLayout } from "../lib/appLayout";
 import { cn } from "../lib/cn";
 import type { AppProfileStatus } from "../lib/types";
@@ -33,10 +34,11 @@ interface Props {
   onLaunch: (id: string) => Promise<void>;
   /** Плитки и меню: у них нет своей строки для ошибки - её показывает страница. */
   onError?: (id: string, e: unknown) => void;
-  /** «Убрать из списка»: спросить подтверждение (полоса - renderConfirm). */
+  /** «Убрать из списка»: спросить подтверждение (вопрос - renderConfirm). */
   onRemove: (id: string) => void;
-  /** Полоса подтверждения для приложений ids (открыта, если вопрос про одно из них). */
-  renderConfirm?: (ids: string[], className?: string) => ReactNode;
+  /** Вопрос «Убрать?» на месте приложения id (ConfirmRow с этими icon и
+      className - отступами строки); null - про него не спрашиваем. */
+  renderConfirm?: (id: string, icon: ReactNode, className: string) => ReactNode;
   onSettings: (id: string) => void;
 }
 
@@ -106,6 +108,12 @@ export function AppsBoard({
   const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
   const byId = new Map(apps.map((a) => [a.id, a]));
   const grid = layout.view === "grid";
+  // Сетка: ряд плиток, на месте которого сейчас вопрос «Убрать?» (GridAsk).
+  const [askRow, setAskRow] = useState<AskRow | null>(null);
+  const onAskRow = useCallback(
+    (r: AskRow | null) => setAskRow((prev) => (sameRow(prev, r) ? prev : r)),
+    [],
+  );
 
   // ── Перетаскивание ──
   const [drag, setDrag] = useState<{ id: string; w: number; h: number; landing: boolean } | null>(null);
@@ -347,7 +355,31 @@ export function AppsBoard({
 
   const folders = shown.folders.filter((f) => editing || f.apps.some((id) => byId.has(id)));
 
-  const content = (app: AppProfileStatus, info: RowInfo, ghost = false) =>
+  /** Вопрос «Убрать?» про приложение - или null, если спрашивают не о нём. */
+  const askOf = (app: AppProfileStatus, className: string): ReactNode =>
+    renderConfirm?.(
+      app.id,
+      <AppIcon name={app.name} icon={app.location ? icons[app.location] : undefined} size={32} dim={!app.installed} />,
+      className,
+    ) ?? null;
+
+  // Сетка: про какое приложение вопрос - и сам вопрос во всю ширину папки.
+  const gridAsk = (() => {
+    if (!grid || !renderConfirm) return null;
+    for (const f of folders) {
+      for (const id of f.apps) {
+        const app = byId.get(id);
+        const node = app ? askOf(app, "h-full rounded-[9px] bg-vb-surface-2/50 px-4") : null;
+        if (node) return { id, node };
+      }
+    }
+    return null;
+  })();
+  // Плитки ряда, который сейчас вопрос. Ответили - видны в том же кадре:
+  // фокус вернётся на «−», с которого спросили.
+  const rowHidden = new Set(gridAsk && askRow?.id === gridAsk.id ? askRow.ids : []);
+
+  const content = (app: AppProfileStatus, info: RowInfo, ghost = false, ask: ReactNode = null) =>
     grid ? (
       <AppTile
         appId={app.id}
@@ -369,7 +401,7 @@ export function AppsBoard({
         onRemove={() => onRemove(app.id)}
         onSettings={ghost ? undefined : () => onSettings(app.id)}
         onLaunch={() => onLaunch(app.id)}
-        below={ghost ? undefined : renderConfirm?.([app.id], "ml-11 mt-2.5")}
+        confirm={ghost ? null : ask}
       />
     );
 
@@ -452,6 +484,10 @@ export function AppsBoard({
                 )}
                 {items.map((app) => {
                   const info = describe(app);
+                  // Список: строка сама становится вопросом (AppRow). Сетка:
+                  // в плитке вопрос не помещается - вопросом становится ряд
+                  // плиток (GridAsk ниже), плитки ряда прячутся на месте.
+                  const ask = grid ? null : askOf(app, "px-4 py-3");
                   return (
                     <BoardItem
                       key={app.id}
@@ -460,16 +496,21 @@ export function AppsBoard({
                       editing={editing}
                       reduced={reduced}
                       placeholder={drag?.id === app.id}
+                      asking={!!ask}
+                      hidden={!!gridAsk && rowHidden.has(app.id)}
                       onPress={startPress}
                       onContextMenu={(e) => openMenu(e, app, info)}
                     >
-                      {content(app, info)}
+                      {content(app, info, false, ask)}
                     </BoardItem>
                   );
                 })}
+                {gridAsk && folder.apps.includes(gridAsk.id) && (
+                  <GridAsk key={gridAsk.id} id={gridAsk.id} onRow={onAskRow}>
+                    {gridAsk.node}
+                  </GridAsk>
+                )}
               </div>
-              {/* Сетка: под плиткой места нет - вопрос под папкой. */}
-              {grid && renderConfirm?.(items.map((a) => a.id), "mt-2")}
             </motion.section>
           );
         })}
@@ -531,6 +572,70 @@ export function AppsBoard({
   );
 }
 
+/** Ряд сетки, который сейчас вопрос: про кого спросили и кто с ним в ряду. */
+interface AskRow {
+  id: string;
+  ids: string[];
+}
+
+const sameRow = (a: AskRow | null, b: AskRow | null) =>
+  a === b || (!!a && !!b && a.id === b.id && a.ids.join() === b.ids.join());
+
+/*
+  Вопрос «Убрать?» в сетке. В плитку он не помещается, поэтому вопросом
+  становится весь ряд плиток, где она стоит: строка-вопрос, как в виде
+  списком, встаёт поверх ряда ровно в его высоту, а плитки ряда прячутся
+  на своих местах. Ничего не сдвигается: ни соседние плитки, ни папки ниже.
+  Ряд меряется по самим плиткам и заново - при смене ширины окна.
+*/
+function GridAsk({
+  id,
+  onRow,
+  children,
+}: {
+  id: string;
+  onRow: (r: AskRow | null) => void;
+  children: ReactNode;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [box, setBox] = useState<{ top: number; height: number } | null>(null);
+
+  useLayoutEffect(() => {
+    // Родитель - папка (position: relative): плитки - её прямые потомки.
+    const folder = ref.current?.parentElement;
+    if (!folder) return;
+    const measure = () => {
+      const tiles = [...folder.querySelectorAll<HTMLElement>(":scope > [data-drop-app]")];
+      const tile = tiles.find((t) => t.dataset.dropApp === id);
+      if (!tile) return;
+      const top = tile.offsetTop;
+      const height = tile.offsetHeight;
+      setBox((b) => (b && b.top === top && b.height === height ? b : { top, height }));
+      onRow({ id, ids: tiles.filter((t) => Math.abs(t.offsetTop - top) < 2).map((t) => t.dataset.dropApp!) });
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(folder);
+    return () => {
+      ro.disconnect();
+      onRow(null);
+    };
+  }, [id, onRow]);
+
+  // До замера (тот же кадр, до отрисовки) - прозрачный, но не invisible:
+  // при «меньше движения» видимость менялась бы с переходом, и фокус на
+  // «Отмена» в этот миг не встал бы.
+  return (
+    <div
+      ref={ref}
+      className={cn("absolute inset-x-0 z-10 flex", !box && "opacity-0")}
+      style={box ? { top: box.top, height: box.height } : undefined}
+    >
+      <div className="surface-card flex w-full min-w-0">{children}</div>
+    </div>
+  );
+}
+
 /*
   Элемент доски: нажатие передаётся доске (она решает - тап, долгое
   нажатие или перетаскивание). В режиме упорядочивания плитки покачиваются
@@ -543,6 +648,8 @@ function BoardItem({
   editing,
   reduced,
   placeholder,
+  asking,
+  hidden,
   onPress,
   onContextMenu,
   children,
@@ -552,6 +659,10 @@ function BoardItem({
   editing: boolean;
   reduced: boolean;
   placeholder: boolean;
+  /** Строка списка сейчас - вопрос «Убрать?»: чуть светлее, углы - по карточке. */
+  asking?: boolean;
+  /** Плитка в ряду, который сейчас вопрос: держит место, но не видна. */
+  hidden?: boolean;
   onPress: (e: React.PointerEvent, id: string, el: HTMLElement) => void;
   onContextMenu: (e: React.MouseEvent) => void;
   children: React.ReactNode;
@@ -567,8 +678,19 @@ function BoardItem({
       transition={SPRING}
       data-drop-app={id}
       onPointerDown={(e) => onPress(e, id, e.currentTarget)}
-      onContextMenu={onContextMenu}
-      className={cn("relative select-none", grid && "touch-none", editing && "cursor-grab")}
+      // На вопросе меню приложения не нужно.
+      onContextMenu={asking ? (e) => e.preventDefault() : onContextMenu}
+      className={cn(
+        "relative select-none",
+        grid && "touch-none",
+        editing && "cursor-grab",
+        // Внутренний радиус карточки списка (10px минус рамка).
+        !grid && "transition-colors duration-150 first:rounded-t-[9px] last:rounded-b-[9px]",
+        asking && "bg-vb-surface-2/50",
+        // Прячется плавно, видимой становится сразу (как InPlaceConfirm).
+        grid && ["transition-opacity duration-150", HIDE_NO_FLICKER],
+        hidden && "invisible opacity-0 transition-[opacity,visibility]",
+      )}
     >
       <AnimatePresence>
         {placeholder && (

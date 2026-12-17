@@ -6,6 +6,7 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -91,6 +92,16 @@ pub struct Settings {
     /// автоподсказка) - сами больше не открываем, решает пользователь.
     #[serde(default)]
     pub telegram_prompted: bool,
+    /// Версия перехода на выбор программ (`APPS_CHOICE_V`). Меньше - один раз
+    /// при чтении настроек встроенные строки, которыми человек не
+    /// пользовался, уходят из списка «Приложений» в «Есть на компьютере».
+    #[serde(default)]
+    pub apps_choice_v: u8,
+    /// Переход на выбор программ отложил Telegram (`apps::UseFacts::telegram_later`):
+    /// окно прокси в нём когда-то показывали, а подключил ли его человек, не
+    /// видно. Решается при первом его запуске (`apps::settle_telegram_choice`).
+    #[serde(default)]
+    pub apps_choice_tg_pending: bool,
     /// Раскладка «Приложений»: вид и папки с порядком (UI хранит как есть,
     /// бэкенд не интерпретирует). None - умная раскладка по умолчанию.
     #[serde(default)]
@@ -191,6 +202,20 @@ pub struct Settings {
     /// предложения или плашка). Пока false, ничего автоматически не уходит.
     #[serde(default)]
     pub privacy_notice_seen: bool,
+    /// Запасной путь к прокси через VPN (vpn_fallback.rs). None - человек не
+    /// выбирал: действует VPN_FALLBACK_DEFAULT. Остаётся на этом компьютере
+    /// (в перенос настроек не входит).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn_fallback: Option<bool>,
+    /// Хосты прокси, для которых человек подтвердил правило Happ «напрямую»:
+    /// через Happ к ним не пройти, мост такой путь не пробует.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub happ_direct_hosts: Vec<String>,
+    /// Сколько раз человек нажал «Убрал» в окне про исключения Happ. Растёт -
+    /// мост забывает прошлые неудачи через VPN и снова пробует (поле
+    /// vpn_reset в правилах моста). Остаётся на этом компьютере.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub vpn_reset: u64,
     /// Что уже отправлено в статистику (см. telemetry.rs).
     #[serde(default)]
     pub telemetry: TelemetryState,
@@ -219,6 +244,11 @@ pub struct Settings {
     /// (системная автонастройка). Какие выбраны - видно по их политикам.
     #[serde(default)]
     pub sites_scope_selected: bool,
+    /// Браузеры режима «только в выбранных» (домены их политик), когда сами
+    /// политики сняты кнопкой «Вернуть как было». «Включить» на «Готово»
+    /// мастера возвращает именно их; новый выбор в «Сайтах» это забывает.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sites_scope_saved: Vec<String>,
     /// Программы, которые «Сайты» не трогают (антидетект-браузеры и т.п.).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sites_bypass: Vec<crate::browser_ext::BypassApp>,
@@ -233,6 +263,11 @@ pub struct Settings {
     /// возвращает их, а не стирает настройку пользователя насовсем.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_proxy_env: Option<std::collections::HashMap<String, String>>,
+    /// Прокси-переменные поставили мы: от включения до выключения. Так наши
+    /// NO_PROXY и NODE_USE_ENV_PROXY не сходят за чужие, даже если другая
+    /// программа стёрла HTTP(S)_PROXY (env_proxy::foreign_values).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub proxy_env_ours: bool,
     /// Переменные прокси сняты кнопкой «Остановить мост»: вернуть их, когда
     /// мост снова запустится (кнопкой, автозапуском или после перезагрузки).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -297,6 +332,15 @@ pub struct TelemetryState {
     pub install_week: Option<String>,
     /// День, когда прокси реально работал.
     pub used_day: Option<String>,
+    /// День (UTC), когда ни один прокси не отвечал в сумме час и больше за
+    /// сутки. Уходит в ближайший пинг (флаг `out`) и стирается после ответа 2xx.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outage_day: Option<String>,
+    /// Счёт сбоя за сутки: день (UTC) и сколько миллисекунд ни один прокси не
+    /// отвечал. Пишется по ходу сбоя, чтобы перезапуск программы не обнулял
+    /// счёт и не отмечал тот же день второй раз.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outage_acc: Option<(String, u64)>,
     /// "auto" | "manual": как запущено обновление (пишет установщик).
     pub pending_how: Option<String>,
     /// Версия, для которой "how" уже отправлен.
@@ -304,6 +348,32 @@ pub struct TelemetryState {
     /// Обновились со старой версии (до статистики): не новая установка,
     /// первый пинг идёт без first/iw/how.
     pub legacy: bool,
+    /// Мост ходил к прокси через VPN (запасной путь) с прошлой принятой
+    /// отметки. Уходит флагом `vu` и стирается после ответа 2xx.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub vpn_used: bool,
+    /// Сколько раз мост перешёл на путь через VPN с прошлой отметки. Уходит
+    /// корзиной `vs` (0-3).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub vpn_switches: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
+}
+
+/// Запасной путь к прокси, пока человек сам не выбрал. Одна константа: если
+/// её когда-нибудь поменять, включится у всех, кто не выбирал, - поэтому
+/// выбор человека хранится отдельно (Some).
+pub const VPN_FALLBACK_DEFAULT: bool = false;
+
+/// Включён ли запасной путь в настройках (без учёта системы и моста).
+pub fn vpn_fallback_on(s: &Settings) -> bool {
+    s.vpn_fallback.unwrap_or(VPN_FALLBACK_DEFAULT)
 }
 
 pub fn crash_reports_on(s: &Settings) -> bool {
@@ -333,6 +403,37 @@ pub fn set_usage_stats(on: bool) -> Result<Settings, String> {
 pub fn set_privacy_notice_seen() -> Result<Settings, String> {
     with_settings_strict(|s| {
         s.privacy_notice_seen = true;
+        Ok(())
+    })
+}
+
+/// Запасной путь к прокси через VPN: выбор человека.
+pub fn set_vpn_fallback(on: bool) -> Result<Settings, String> {
+    with_settings(|s| {
+        s.vpn_fallback = Some(on);
+        Ok(())
+    })
+}
+
+/// Человек подтвердил, что добавил правило Happ «к этим прокси - напрямую»:
+/// запомнить хосты (без схемы, логина и порта). Пустой список - забыть.
+pub fn set_happ_direct_hosts(hosts: Vec<String>) -> Result<Settings, String> {
+    with_settings(|s| {
+        let mut clean: Vec<String> =
+            hosts.iter().map(|h| crate::vpn_fallback::host_key(h)).filter(|h| !h.is_empty()).collect();
+        clean.sort();
+        clean.dedup();
+        s.happ_direct_hosts = clean;
+        Ok(())
+    })
+}
+
+/// «Убрал» в окне про исключения Happ: забыть правило Happ «напрямую» и
+/// попросить мост забыть прошлые неудачи через VPN (vpn_reset растёт).
+pub fn forget_happ_rule() -> Result<Settings, String> {
+    with_settings(|s| {
+        s.happ_direct_hosts.clear();
+        s.vpn_reset = s.vpn_reset.wrapping_add(1).max(1);
         Ok(())
     })
 }
@@ -561,6 +662,9 @@ pub struct ShopMeta {
     /// Когда срок последний раз сверяли с магазином (секунды Unix).
     #[serde(default)]
     pub checked_at: Option<u64>,
+    /// Напоминание о сроке уже показали (см. shop::reminder_days).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reminded: Option<crate::shop::Reminded>,
 }
 
 /// Купленный прокси для пула.
@@ -888,18 +992,78 @@ pub fn load_with_presets() -> Settings {
     // Поиск установленных приложений - до блокировки: остальные чтения
     // настроек (опрос статусов, окна) не должны ждать детекта.
     let presets = crate::apps::builtin_presets();
+    // Переход на выбор программ: следы использования (соединения, политика,
+    // ярлыки) - тоже до блокировки и только пока переход не сделан. Сделан -
+    // второго чтения файла нет (настройки читают часто: опрос соединений,
+    // монитор).
+    let pending = !APPS_CHOICE_DONE.load(Ordering::Relaxed);
+    let facts = if pending {
+        load_checked()
+            .ok()
+            .filter(|s| s.apps_choice_v < APPS_CHOICE_V && s.app_profiles.iter().any(|p| p.builtin && !p.hidden))
+            .map(|s| crate::apps::UseFacts::collect(&s))
+    } else {
+        None
+    };
     let _g = SETTINGS_LOCK.lock().ok();
     // Нечитаемый файл: отдаём умолчания, но на диск ничего не пишем.
     let Ok(mut s) = load_checked() else { return Settings::default() };
-    if merge_presets(&mut s.app_profiles, presets) {
-        let _ = save(&s);
+    let mut changed = false;
+    let mut migrated = false;
+    if s.apps_choice_v < APPS_CHOICE_V {
+        match &facts {
+            Some(f) => migrated = migrate_apps_choice(&mut s, f),
+            // Прятать нечего (новый человек) - только флаг.
+            None if !s.app_profiles.iter().any(|p| p.builtin && !p.hidden) => {
+                migrated = migrate_apps_choice(&mut s, &crate::apps::UseFacts::default())
+            }
+            // Следы не собраны (файл поменялся между чтениями) - в другой раз.
+            None => {}
+        }
+        changed |= migrated;
+    } else if pending {
+        APPS_CHOICE_DONE.store(true, Ordering::Relaxed);
+    }
+    changed |= merge_presets(&mut s.app_profiles, presets);
+    if changed && save(&s).is_ok() && migrated {
+        APPS_CHOICE_DONE.store(true, Ordering::Relaxed);
     }
     s
 }
 
+/// Переход на выбор программ уже записан в настройки (флаг прочитан или
+/// сохранён): `load_with_presets` больше не читает файл дважды.
+static APPS_CHOICE_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Текущая версия перехода на выбор программ (`Settings::apps_choice_v`).
+pub const APPS_CHOICE_V: u8 = 1;
+
+/// Один раз: до 1.1.0 найденные встроенные программы сами ложились в список
+/// «Приложений». Те, которыми человек не пользовался (apps::UseFacts),
+/// становятся невыбранными: уходят в «Есть на компьютере». Свои приложения,
+/// убранные и использованные строки - как были. Telegram, которому окно
+/// прокси когда-то показывали, остаётся до его запуска (`apps_choice_tg_pending`).
+/// Флаг ставится и при пустом списке: новые люди перехода не ждут.
+fn migrate_apps_choice(s: &mut Settings, facts: &crate::apps::UseFacts) -> bool {
+    crate::apps::hide_unchosen(&mut s.app_profiles, &|p| facts.used(p));
+    s.apps_choice_tg_pending = s.app_profiles.iter().any(|p| p.builtin && !p.hidden && facts.telegram_later(p));
+    s.apps_choice_v = APPS_CHOICE_V;
+    true
+}
+
 /// Merge detected presets without filesystem access so migrations can be checked
 /// independently of the installed apps and the user's saved proxy settings.
+/// Единственный вопрос к диску - цел ли сохранённый путь встроенной (`exists`).
 fn merge_presets(profiles: &mut Vec<AppProfile>, presets: Vec<AppProfile>) -> bool {
+    merge_presets_with(profiles, presets, &|p| std::path::Path::new(p).exists())
+}
+
+/// `merge_presets` с подставной проверкой «есть ли файл» (для тестов).
+fn merge_presets_with(
+    profiles: &mut Vec<AppProfile>,
+    presets: Vec<AppProfile>,
+    exists: &dyn Fn(&str) -> bool,
+) -> bool {
     let mut changed = false;
     let before = profiles.len();
     profiles.retain(|p| !crate::apps::OBSOLETE_IDS.contains(&p.id.as_str()));
@@ -920,17 +1084,64 @@ fn merge_presets(profiles: &mut Vec<AppProfile>, presets: Vec<AppProfile>) -> bo
                 }
                 continue;
             }
+            // Windsurf обновлением стал Devin Desktop (вместо Windsurf.exe - Devin.exe):
+            // имя строки и путь - по найденной программе, иначе строка так и
+            // звалась бы «Windsurf» и вела бы к пропавшему файлу. Путь у
+            // встроенных только из поиска, имя человек не меняет.
+            if preset.id == crate::apps::WINDSURF_ID && preset.exe_path.is_some()
+                && (existing.exe_path != preset.exe_path || existing.name != preset.name)
+            {
+                existing.exe_path = preset.exe_path;
+                existing.name = preset.name;
+                changed = true;
+                continue;
+            }
+            // Строка пришла переносом настроек с другой системы (Codex на
+            // Windows - пакет Store, на Mac - обычная программа): запуск и
+            // имена процессов - как у этой системы. Иначе поставленная
+            // программа так и не находилась бы, и строка не появилась бы.
+            if existing.kind != preset.kind {
+                existing.kind = preset.kind.clone();
+                existing.process_names = preset.process_names.clone();
+                changed = true;
+            }
             // Профиль уже есть - обновим только автодетект-поля (путь/AppID могли
             // появиться если приложение поставили позже), сохранив enabled.
             if existing.exe_path.is_none() && preset.exe_path.is_some() {
                 existing.exe_path = preset.exe_path.clone();
                 changed = true;
             }
+            // Сохранённого файла больше нет, а поиск нашёл программу в другом
+            // месте: Telegram из Microsoft Store после обновления живёт в папке
+            // новой версии, программу могли переставить. Путь у встроенных
+            // только из поиска - берём найденный, выбор человека остаётся.
+            if let (Some(saved), Some(found)) = (&existing.exe_path, &preset.exe_path) {
+                if saved != found && !exists(saved) {
+                    existing.exe_path = Some(found.clone());
+                    changed = true;
+                }
+            }
             if existing.app_id.is_none() && preset.app_id.is_some() {
                 existing.app_id = preset.app_id.clone();
                 changed = true;
             }
         } else {
+            // Встроенные (кроме Claude Desktop) - только когда программа
+            // стоит на компьютере. Уже сохранённые строки выше не удаляются:
+            // их прячет от интерфейса apps::shown_profiles.
+            if preset.exe_path.is_none() && preset.app_id.is_none()
+                && crate::apps::only_when_found(&preset)
+            {
+                continue;
+            }
+            // Найденная программа в список «Приложений» сама не попадает:
+            // ложится невыбранной, её предлагают мастер и «Есть на
+            // компьютере». В список - по выбору человека (apps::choose).
+            // Claude Desktop - так же. Если человек уже добавил эту программу
+            // как свою, его строка и её настройки остаются как были.
+            let mut preset = preset;
+            preset.hidden = true;
+            preset.enabled = false;
             profiles.push(preset);
             changed = true;
         }
@@ -980,9 +1191,33 @@ pub fn set_saved_proxy_env(
     })
 }
 
+/// Добавить чужие env-переменные к снимку, не перезаписывая уже сохранённые.
+pub fn add_saved_proxy_env(
+    foreign: std::collections::HashMap<String, String>,
+) -> Result<Settings, String> {
+    with_settings(|s| {
+        crate::env_proxy::merge_saved(&mut s.saved_proxy_env, foreign);
+        Ok(())
+    })
+}
+
+pub fn set_proxy_env_ours(v: bool) -> Result<Settings, String> {
+    with_settings(|s| {
+        s.proxy_env_ours = v;
+        Ok(())
+    })
+}
+
 pub fn set_sites_scope_selected(selected: bool) -> Result<Settings, String> {
     with_settings(|s| {
         s.sites_scope_selected = selected;
+        Ok(())
+    })
+}
+
+pub fn set_sites_scope_saved(browsers: Vec<String>) -> Result<Settings, String> {
+    with_settings(|s| {
+        s.sites_scope_saved = browsers;
         Ok(())
     })
 }
@@ -1166,7 +1401,9 @@ pub fn auto_update_state(s: &Settings) -> AutoUpdateState {
     let configured = s.proxy_url.is_some() || !s.proxies.is_empty();
     AutoUpdateState {
         enabled: s.auto_update == Some(true),
-        offer: s.auto_update.is_none() && configured,
+        // Linux: пакет ставится только с паролем, тихого обновления нет -
+        // и предлагать нечего (auto_update::handles_silently).
+        offer: !cfg!(target_os = "linux") && s.auto_update.is_none() && configured,
     }
 }
 
@@ -1247,6 +1484,44 @@ mod tests {
         let old: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(old.update_snooze_until, None);
         assert!(!serde_json::to_string(&old).unwrap().contains("update_snooze_until"));
+    }
+
+    /// Файл настроек 1.0 читается: новые поля 1.1 (переменные прокси «наши»,
+    /// долгий сбой для статистики, напоминание о сроке покупки) получают
+    /// значения по умолчанию и пустыми в файл не пишутся. Заполненные -
+    /// переживают запись и чтение.
+    #[test]
+    fn settings_from_1_0_read_and_new_fields_are_optional() {
+        let url = "http://u:p@1.2.3.4:8000";
+        let old = r#"{
+            "proxy_url": "http://u:p@1.2.3.4:8000",
+            "saved_proxy_env": {"NO_PROXY": "corp.local"},
+            "telemetry": {"last_day": "2026-12-01", "used_day": "2026-12-01"},
+            "shop_proxies": {"http://u:p@1.2.3.4:8000": {"key": "k", "expires_at": "2026-12-22T00:00:00Z", "checked_at": 100}}
+        }"#;
+        let mut s: Settings = serde_json::from_str(old).unwrap();
+        assert_eq!(s.proxy_url.as_deref(), Some(url));
+        assert!(!s.proxy_env_ours);
+        assert_eq!((s.telemetry.outage_day.as_deref(), s.telemetry.outage_acc.as_ref()), (None, None));
+        assert_eq!(s.telemetry.used_day.as_deref(), Some("2026-12-01"));
+        assert_eq!(s.shop_proxies[url].reminded, None);
+        assert_eq!(s.shop_proxies[url].checked_at, Some(100));
+        let text = serde_json::to_string(&s).unwrap();
+        for key in ["proxy_env_ours", "outage_day", "outage_acc", "reminded"] {
+            assert!(!text.contains(key), "{key} пустым в файл не пишется: {text}");
+        }
+
+        s.proxy_env_ours = true;
+        s.telemetry.outage_day = Some("2026-12-13".into());
+        s.telemetry.outage_acc = Some(("2026-12-14".into(), 1_200_000));
+        let reminded = crate::shop::Reminded { expires_at: "2026-12-22T00:00:00Z".into(), days: 3 };
+        s.shop_proxies.get_mut(url).unwrap().reminded = Some(reminded.clone());
+        let again: Settings = serde_json::from_str(&serde_json::to_string_pretty(&s).unwrap()).unwrap();
+        assert!(again.proxy_env_ours);
+        assert_eq!(again.telemetry.outage_day.as_deref(), Some("2026-12-13"));
+        assert_eq!(again.telemetry.outage_acc, Some(("2026-12-14".to_string(), 1_200_000)));
+        assert_eq!(again.shop_proxies[url].reminded, Some(reminded));
+        assert_eq!(again.saved_proxy_env, s.saved_proxy_env);
     }
 
     #[test]
@@ -1412,7 +1687,8 @@ mod tests {
         let fresh = Settings::default();
         assert_eq!(auto_update_state(&fresh), AutoUpdateState { enabled: false, offer: false }, "до мастера не предлагаем");
         let old = Settings { proxy_url: Some("http://1.2.3.4:80".into()), ..Settings::default() };
-        assert_eq!(auto_update_state(&old), AutoUpdateState { enabled: false, offer: true });
+        let offer = !cfg!(target_os = "linux");
+        assert_eq!(auto_update_state(&old), AutoUpdateState { enabled: false, offer });
         let declined = Settings { auto_update: Some(false), ..old.clone() };
         assert_eq!(auto_update_state(&declined), AutoUpdateState { enabled: false, offer: false });
         let on = Settings { auto_update: Some(true), ..old };
@@ -1433,7 +1709,8 @@ mod tests {
         let off = Settings { crash_reports: Some(false), usage_stats: Some(false), ..old };
         assert!(!crash_reports_on(&off) && !usage_stats_on(&off));
         let p = privacy_state(&off);
-        assert!(!p.crash_reports && !p.usage_stats && !p.auto_update && p.offer);
+        assert!(!p.crash_reports && !p.usage_stats && !p.auto_update);
+        assert_eq!(p.offer, !cfg!(target_os = "linux"), "Linux: тихого обновления нет - и предложения");
     }
 
     #[test]
@@ -1459,6 +1736,7 @@ mod tests {
             hidden: false,
             proxy: None,
             full_proxy: None,
+            no_proxy: false,
         }
     }
 
@@ -1476,6 +1754,7 @@ mod tests {
             hidden: false,
             proxy: None,
             full_proxy: None,
+            no_proxy: false,
         };
         let codex = AppProfile {
             id: "codex".into(),
@@ -1489,6 +1768,7 @@ mod tests {
             hidden: false,
             proxy: None,
             full_proxy: None,
+            no_proxy: false,
         };
         let mut profiles = vec![custom, codex.clone()];
         let previous_profiles = serde_json::to_value(&profiles).unwrap();
@@ -1507,8 +1787,363 @@ mod tests {
         assert_eq!(profiles[2].id, crate::claude_desktop::PROFILE_ID);
         assert!(profiles[2].builtin);
         assert!(!profiles[2].enabled);
+        assert!(profiles[2].hidden, "Claude Desktop сам в список не попадает");
         assert!(!merge_presets(&mut profiles, presets));
         assert_eq!(profiles.len(), 3);
+    }
+
+    fn editor(id: &str, exe_path: Option<&str>, builtin: bool) -> AppProfile {
+        AppProfile {
+            id: id.into(),
+            name: id.into(),
+            kind: if builtin { LaunchKind::ExeFlag } else { LaunchKind::Custom },
+            exe_path: exe_path.map(str::to_owned),
+            app_id: None,
+            process_names: vec!["Cursor.exe".into()],
+            enabled: !builtin,
+            builtin,
+            hidden: false,
+            proxy: None,
+            full_proxy: None,
+            no_proxy: false,
+        }
+    }
+
+    /// Все встроенные, кроме Claude Desktop, ложатся в настройки, только
+    /// когда программа найдена (у Codex на Windows - по AppID пакета).
+    #[test]
+    fn builtins_seed_only_when_installed_claude_always() {
+        let mut codex = editor("codex", None, true);
+        codex.kind = LaunchKind::Msix;
+        let missing = vec![
+            claude_preset(LaunchKind::Msix, None, None),
+            editor("vscode", None, true),
+            codex.clone(),
+            editor("antigravity", None, true),
+            editor(crate::apps::CURSOR_ID, None, true),
+            editor(crate::apps::WINDSURF_ID, None, true),
+            editor(crate::apps::TELEGRAM_ID, None, true),
+        ];
+        let mut profiles = Vec::new();
+        assert!(merge_presets(&mut profiles, missing.clone()));
+        let ids: Vec<&str> = profiles.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, [crate::claude_desktop::PROFILE_ID], "строка без программы - только у Claude Desktop");
+        assert!(!merge_presets(&mut profiles, missing));
+
+        // Поставили позже - строка появляется при следующем чтении.
+        codex.app_id = Some("OpenAI.Codex_2p2nqsd0c76g0!App".into());
+        let tg = editor(crate::apps::TELEGRAM_ID, Some(r"D:\Telegram Desktop\Telegram.exe"), true);
+        assert!(merge_presets(&mut profiles, vec![codex, tg]));
+        let ids: Vec<&str> = profiles.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, [crate::claude_desktop::PROFILE_ID, "codex", crate::apps::TELEGRAM_ID]);
+        // Найденные - невыбранные: в «Есть на компьютере», не в списке.
+        assert!(profiles.iter().all(|p| !p.enabled && p.hidden));
+    }
+
+    /// У людей с 1.0.0 строка Antigravity уже лежит в настройках, хотя
+    /// программы нет. Её не удаляем и не меняем: интерфейс её прячет, а
+    /// поставят программу - вернётся со своим выбором.
+    #[test]
+    fn saved_builtin_without_program_kept_as_is() {
+        let mut saved = editor("antigravity", None, true);
+        saved.enabled = true;
+        saved.proxy = Some(2);
+        saved.full_proxy = Some(true);
+        let mut profiles = vec![claude_preset(LaunchKind::Msix, None, None), saved.clone()];
+        let before = serde_json::to_value(&profiles).unwrap();
+        assert!(!merge_presets(&mut profiles, vec![editor("antigravity", None, true)]));
+        assert_eq!(serde_json::to_value(&profiles).unwrap(), before, "настройки на диске не трогаются");
+
+        let exe = r"C:\Users\u\AppData\Local\Programs\Antigravity\Antigravity.exe";
+        assert!(merge_presets(&mut profiles, vec![editor("antigravity", Some(exe), true)]));
+        let ag = &profiles[1];
+        assert_eq!(ag.exe_path.as_deref(), Some(exe));
+        assert!(ag.enabled && ag.proxy == Some(2) && ag.full_proxy == Some(true), "выбор человека остаётся");
+    }
+
+    /// Telegram из Microsoft Store: сохранённый путь ведёт в папку прежней
+    /// версии и после обновления пропадает. Строка берёт найденный путь,
+    /// выбор человека остаётся. Пока сохранённый файл цел - путь не трогаем.
+    #[test]
+    fn builtin_path_refreshed_when_saved_file_is_gone() {
+        let old = r"C:\Program Files\WindowsApps\TelegramMessengerLLP.TelegramDesktop_6.2.0.0_x64__t4vj0pshhgkwm\Telegram.exe";
+        let new = r"C:\Program Files\WindowsApps\TelegramMessengerLLP.TelegramDesktop_6.3.4.0_x64__t4vj0pshhgkwm\Telegram.exe";
+        let mut saved = editor(crate::apps::TELEGRAM_ID, Some(old), true);
+        saved.enabled = true;
+        saved.proxy = Some(2);
+        let found = || vec![editor(crate::apps::TELEGRAM_ID, Some(new), true)];
+
+        // Прежний файл на месте (например, второй Telegram) - ничего не меняем.
+        let mut profiles = vec![saved.clone()];
+        assert!(!merge_presets_with(&mut profiles, found(), &|_| true));
+        assert_eq!(profiles[0].exe_path.as_deref(), Some(old));
+
+        // Прежнего файла нет - путь найденный, включение и прокси - как были.
+        assert!(merge_presets_with(&mut profiles, found(), &|p| p != old));
+        assert_eq!(profiles[0].exe_path.as_deref(), Some(new));
+        assert!(profiles[0].enabled && profiles[0].proxy == Some(2));
+        assert!(!merge_presets_with(&mut profiles, found(), &|p| p != old), "второй раз менять нечего");
+
+        // Поиск ничего не нашёл - сохранённый путь не стираем.
+        let mut profiles = vec![saved];
+        assert!(!merge_presets_with(&mut profiles, vec![editor(crate::apps::TELEGRAM_ID, None, true)], &|_| false));
+        assert_eq!(profiles[0].exe_path.as_deref(), Some(old));
+    }
+
+    /// Перенос настроек с Mac на Windows: строка Codex пришла обычной
+    /// программой, а здесь он из Microsoft Store. Когда Codex поставят,
+    /// строка берёт способ запуска этой системы - иначе он не нашёлся бы.
+    #[test]
+    fn imported_builtin_takes_this_system_launch_kind() {
+        let mut from_mac = editor("codex", None, true);
+        from_mac.process_names = vec!["Codex".into(), "codex".into(), "node".into()];
+        from_mac.enabled = true;
+        let mut profiles = vec![from_mac];
+        let mut here = editor("codex", None, true);
+        here.kind = LaunchKind::Msix;
+        here.app_id = Some("OpenAI.Codex_2p2nqsd0c76g0!App".into());
+        here.process_names = vec!["ChatGPT.exe".into(), "codex.exe".into()];
+        assert!(merge_presets(&mut profiles, vec![here.clone()]));
+        assert_eq!(profiles[0].kind, LaunchKind::Msix);
+        assert_eq!(profiles[0].app_id, here.app_id);
+        assert_eq!(profiles[0].process_names, here.process_names);
+        assert!(profiles[0].enabled, "выбор человека остаётся");
+        assert!(!merge_presets(&mut profiles, vec![here]), "второй раз менять нечего");
+    }
+
+    #[test]
+    fn cursor_and_windsurf_appear_only_when_installed() {
+        let mut profiles = Vec::new();
+        let missing = vec![
+            editor(crate::apps::CURSOR_ID, None, true),
+            editor(crate::apps::WINDSURF_ID, None, true),
+        ];
+        assert!(!merge_presets(&mut profiles, missing), "не стоят - строк «Не установлен» нет");
+        assert!(profiles.is_empty());
+
+        let cursor = r"C:\Users\Иван\AppData\Local\Programs\cursor\Cursor.exe";
+        assert!(merge_presets(&mut profiles, vec![editor(crate::apps::CURSOR_ID, Some(cursor), true)]));
+        assert_eq!(profiles.len(), 1);
+        assert!(profiles[0].hidden && !profiles[0].enabled, "найдена, но не выбрана");
+        // Удалили программу: в настройках строка остаётся, прячет её интерфейс.
+        assert!(!merge_presets(&mut profiles, vec![editor(crate::apps::CURSOR_ID, None, true)]));
+        assert_eq!(profiles.len(), 1);
+    }
+
+    #[test]
+    fn preset_does_not_duplicate_own_app_with_same_file() {
+        let own = editor("custom-1", Some(r"C:\Users\u\AppData\Local\Programs\cursor\Cursor.exe"), false);
+        let mut profiles = vec![own.clone()];
+        // Регистр важен только на Windows - здесь отличается лишь хвостом.
+        let preset = editor(crate::apps::CURSOR_ID, Some(r"C:\Users\u\AppData\Local\Programs\cursor\Cursor.exe\"), true);
+        assert!(merge_presets(&mut profiles, vec![preset.clone()]));
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(serde_json::to_value(&profiles[0]).unwrap(), serde_json::to_value(&own).unwrap());
+        assert!(profiles[1].hidden, "встроенная ложится убранной, своя строка остаётся");
+        assert!(!merge_presets(&mut profiles, vec![preset]));
+    }
+
+    fn tg_row(enabled: bool) -> AppProfile {
+        let mut p = editor(crate::apps::TELEGRAM_ID, Some(r"D:\Telegram Desktop\Telegram.exe"), true);
+        p.enabled = enabled;
+        p
+    }
+
+    /// Обновление с 1.0.0: строки, которые легли сами и которых человек не
+    /// касался, уходят в «Есть на компьютере». Что включал, настраивал, чем
+    /// пользовался - как было. Свои и уже убранные строки не трогаются.
+    #[test]
+    fn upgrade_hides_only_untouched_builtins() {
+        let mut claude = claude_preset(LaunchKind::Msix, Some(r"C:\WindowsApps\Claude\Claude.exe"), None);
+        claude.hidden = false;
+        let vscode = editor("vscode", Some(r"C:\VS\Code.exe"), true);
+        let mut codex = editor("codex", None, true);
+        codex.enabled = true;
+        let mut antigravity = editor("antigravity", Some(r"C:\AG\Antigravity.exe"), true);
+        antigravity.proxy = Some(1);
+        let cursor = editor(crate::apps::CURSOR_ID, Some(r"C:\Cursor\Cursor.exe"), true);
+        let mut removed = editor(crate::apps::WINDSURF_ID, Some(r"C:\W\Devin.exe"), true);
+        removed.hidden = true;
+        let own = editor("custom-1", Some(r"C:\Tools\x.exe"), false);
+        let mut s = Settings {
+            app_profiles: vec![claude, vscode, codex, antigravity, cursor, removed, tg_row(false), own.clone()],
+            ..Default::default()
+        };
+        // Политики Claude нет, через мост сейчас идёт только Cursor.
+        let facts = crate::apps::UseFacts { via_bridge: vec![crate::apps::CURSOR_ID.into()], ..Default::default() };
+        assert!(migrate_apps_choice(&mut s, &facts));
+        assert_eq!(s.apps_choice_v, APPS_CHOICE_V);
+        assert!(!s.apps_choice_tg_pending, "окно прокси Telegram не показывали - ждать нечего");
+        let chosen: Vec<&str> = s.app_profiles.iter().filter(|p| !p.hidden).map(|p| p.id.as_str()).collect();
+        assert_eq!(chosen, ["codex", "antigravity", crate::apps::CURSOR_ID, "custom-1"]);
+        // Кроме «убрано» ничего не меняется: включение и прокси на месте.
+        let ag = s.app_profiles.iter().find(|p| p.id == "antigravity").unwrap();
+        assert_eq!(ag.proxy, Some(1));
+        assert!(s.app_profiles.iter().find(|p| p.id == "codex").unwrap().enabled);
+        assert_eq!(serde_json::to_value(s.app_profiles.last().unwrap()).unwrap(), serde_json::to_value(&own).unwrap());
+    }
+
+    /// Следы использования: политика Claude, ярлык «(proxy)», защита от
+    /// утечек (Telegram, Codex, Claude), закреплённый прокси сервиса, патч
+    /// Antigravity, телеметрия Claude, своя папка в раскладке.
+    #[test]
+    fn upgrade_keeps_rows_with_traces_of_use() {
+        use crate::apps::UseFacts;
+        let claude = {
+            let mut c = claude_preset(LaunchKind::Msix, Some(r"C:\WindowsApps\Claude\Claude.exe"), None);
+            c.hidden = false;
+            c
+        };
+        let none = UseFacts::default();
+        assert!(!none.used(&claude), "Claude Desktop без политики - не выбран");
+        assert!(UseFacts { claude_policy: true, ..Default::default() }.used(&claude));
+        assert!(UseFacts { assigned_groups: vec!["anthropic".into()], ..Default::default() }.used(&claude));
+        let vscode = editor("vscode", Some(r"C:\VS\Code.exe"), true);
+        assert!(!none.used(&vscode));
+        assert!(UseFacts { shortcuts: vec!["vscode".into()], ..Default::default() }.used(&vscode));
+        let ag = editor("antigravity", Some(r"C:\AG\Antigravity.exe"), true);
+        assert!(UseFacts { antigravity_patch: true, ..Default::default() }.used(&ag));
+        assert!(!UseFacts { antigravity_patch: true, ..Default::default() }.used(&vscode));
+        let mut full = vscode.clone();
+        full.full_proxy = Some(true);
+        assert!(none.used(&full), "«весь трафик» настраивал человек");
+
+        // Защита от утечек: у Codex и Claude - своя; правила не прочитались -
+        // не знаем, оставляем всех, кому её ставят.
+        let codex = editor("codex", None, true);
+        assert!(!none.used(&codex));
+        assert!(UseFacts { guards: vec!["codex".into()], ..Default::default() }.used(&codex));
+        assert!(UseFacts { guards: vec!["claude".into()], ..Default::default() }.used(&claude));
+        assert!(!UseFacts { guards: vec!["claude".into()], ..Default::default() }.used(&codex));
+        let unknown = UseFacts { guards_unknown: true, ..Default::default() };
+        assert!(unknown.used(&codex) && unknown.used(&claude) && unknown.used(&tg_row(false)));
+        assert!(!unknown.used(&vscode), "VS Code защитой не закрывают");
+        // «Не отправлять телеметрию» меняли - Claude Desktop настраивали.
+        assert!(UseFacts { claude_telemetry_set: true, ..Default::default() }.used(&claude));
+        // Своя папка в раскладке - строку раскладывал человек.
+        assert!(UseFacts { own_folders: vec!["vscode".into()], ..Default::default() }.used(&vscode));
+
+        // Telegram: защита от утечек - подключён. Открыт и идёт мимо моста -
+        // не подключал. Окно прокси показывали, а Telegram закрыт - решим при
+        // его запуске (пока строка остаётся).
+        let tg = tg_row(false);
+        assert!(!none.used(&tg));
+        assert!(UseFacts { guards: vec!["telegram".into()], ..Default::default() }.used(&tg));
+        let later = UseFacts { telegram_prompted: true, ..Default::default() };
+        assert!(later.used(&tg) && later.telegram_later(&tg));
+        assert!(!later.telegram_later(&vscode));
+        let open = UseFacts { telegram_prompted: true, running: vec![crate::apps::TELEGRAM_ID.into()], ..Default::default() };
+        assert!(!open.used(&tg) && !open.telegram_later(&tg));
+        let through = UseFacts { via_bridge: vec![crate::apps::TELEGRAM_ID.into()], ..open };
+        assert!(through.used(&tg) && !through.telegram_later(&tg), "идёт через мост - решено сразу");
+        let guarded = UseFacts { telegram_prompted: true, guards: vec!["telegram".into()], ..Default::default() };
+        assert!(guarded.used(&tg) && !guarded.telegram_later(&tg), "«Подключить» включает защиту - решено сразу");
+    }
+
+    /// Окно прокси Telegram показывали (в 1.0.0 - обычно автоподсказкой), он
+    /// закрыт: строка остаётся с отметкой «решить при запуске». Открыли - идёт
+    /// через мост: остаётся; мимо моста или через свой прокси: в «Есть на
+    /// компьютере». Пока соединений нет - ждём.
+    #[test]
+    fn upgrade_defers_prompted_telegram_until_it_runs() {
+        use crate::apps::{telegram_verdict, UseFacts};
+        use crate::traffic::AppTraffic;
+        let mut s = Settings { app_profiles: vec![tg_row(false)], telegram_prompted: true, ..Default::default() };
+        assert!(migrate_apps_choice(&mut s, &UseFacts { telegram_prompted: true, ..Default::default() }));
+        assert!(!s.app_profiles[0].hidden && s.apps_choice_tg_pending);
+
+        let tg = &s.app_profiles[0];
+        let t = |running: bool, via_bridge: u32, direct: u32, other: Option<&str>| AppTraffic {
+            id: crate::apps::TELEGRAM_ID.into(),
+            running,
+            via_bridge,
+            direct,
+            other_proxy: other.map(str::to_string),
+            ..Default::default()
+        };
+        assert_eq!(telegram_verdict(tg, None, false), None, "не открыт - ждём");
+        assert_eq!(telegram_verdict(tg, Some(&t(false, 0, 0, None)), false), None);
+        assert_eq!(telegram_verdict(tg, Some(&t(true, 0, 0, None)), false), None, "ещё не вышел в сеть");
+        assert_eq!(telegram_verdict(tg, Some(&t(true, 3, 0, None)), false), Some(false), "через мост - наш");
+        assert_eq!(telegram_verdict(tg, Some(&t(true, 0, 4, None)), false), Some(true), "напрямую - не выбирал");
+        assert_eq!(telegram_verdict(tg, Some(&t(true, 0, 0, Some("127.0.0.1:1442"))), false), Some(true), "свой прокси");
+        assert_eq!(telegram_verdict(tg, Some(&t(true, 0, 4, None)), true), Some(false), "защита - подключал");
+        let mut removed = tg.clone();
+        removed.hidden = true;
+        assert_eq!(telegram_verdict(&removed, None, false), Some(false), "убрал сам - решено");
+        let mut own_proxy = tg.clone();
+        own_proxy.proxy = Some(1);
+        assert_eq!(telegram_verdict(&own_proxy, Some(&t(true, 0, 4, None)), false), Some(false), "настраивал прокси строки");
+
+        // Не показывали - отметки нет, решено сразу.
+        let mut s = Settings { app_profiles: vec![tg_row(false)], ..Default::default() };
+        assert!(migrate_apps_choice(&mut s, &UseFacts::default()));
+        assert!(s.app_profiles[0].hidden && !s.apps_choice_tg_pending);
+        let old: Settings = serde_json::from_str(r#"{"apps_choice_v": 1}"#).unwrap();
+        assert!(!old.apps_choice_tg_pending, "поля нет - ждать нечего");
+    }
+
+    /// Своя папка в раскладке «Приложений» - след человека; умные папки
+    /// раскладываются сами и следом не считаются.
+    #[test]
+    fn own_layout_folders_are_traces() {
+        let layout = serde_json::json!({
+            "view": "grid",
+            "folders": [
+                { "id": "ai", "name": "AI", "apps": ["claude-desktop", "codex"] },
+                { "id": "f-1733", "name": "Работа", "apps": ["vscode", "telegram"] },
+                { "id": "other", "name": "Другое", "apps": ["custom-1"] }
+            ]
+        });
+        let s = Settings { apps_layout: Some(layout), ..Default::default() };
+        let facts = crate::apps::UseFacts { own_folders: crate::apps::own_folder_apps(s.apps_layout.as_ref()), ..Default::default() };
+        assert_eq!(facts.own_folders, ["vscode", "telegram"]);
+        assert!(crate::apps::own_folder_apps(None).is_empty());
+    }
+
+    /// Переход - один раз: флаг стоит, в настройках 1.0.0 его нет. Новые
+    /// люди (пустой список) тоже получают флаг. Новая программа после
+    /// перехода ложится невыбранной, выбранные строки остаются.
+    #[test]
+    fn upgrade_runs_once() {
+        let mut s = Settings::default();
+        assert!(migrate_apps_choice(&mut s, &crate::apps::UseFacts::default()));
+        assert_eq!(s.apps_choice_v, APPS_CHOICE_V);
+
+        let old: Settings = serde_json::from_str(r#"{"telegram_prompted": true}"#).unwrap();
+        assert_eq!(old.apps_choice_v, 0, "в настройках 1.0.0 флага нет");
+        assert!(old.telegram_prompted, "поле старых версий читается как раньше");
+
+        let mut s = Settings { app_profiles: vec![tg_row(false)], ..Default::default() };
+        assert!(migrate_apps_choice(&mut s, &crate::apps::UseFacts::default()));
+        assert!(s.app_profiles[0].hidden);
+        crate::apps::choose(&mut s.app_profiles, crate::apps::TELEGRAM_ID).unwrap();
+        assert!(!s.app_profiles[0].hidden, "выбор человека");
+        let cursor = editor(crate::apps::CURSOR_ID, Some(r"C:\Cursor\Cursor.exe"), true);
+        assert!(merge_presets(&mut s.app_profiles, vec![cursor]));
+        assert!(!s.app_profiles[0].hidden && s.app_profiles[1].hidden);
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.apps_choice_v, APPS_CHOICE_V, "флаг сохраняется: второй раз не прячем");
+    }
+
+    #[test]
+    fn windsurf_row_follows_rename_to_devin() {
+        let old = r"C:\Users\u\AppData\Local\Programs\Windsurf\Windsurf.exe";
+        let new = r"C:\Users\u\AppData\Local\Programs\Windsurf\Devin.exe";
+        let mut saved = editor(crate::apps::WINDSURF_ID, Some(old), true);
+        saved.name = "Windsurf".into();
+        saved.enabled = true;
+        let mut profiles = vec![saved];
+        let mut preset = editor(crate::apps::WINDSURF_ID, Some(new), true);
+        preset.name = "Devin Desktop".into();
+        assert!(merge_presets(&mut profiles, vec![preset.clone()]));
+        assert_eq!(profiles[0].name, "Devin Desktop");
+        assert_eq!(profiles[0].exe_path.as_deref(), Some(new));
+        assert!(profiles[0].enabled, "выбор человека остаётся");
+        assert!(!merge_presets(&mut profiles, vec![preset]), "второй раз менять нечего");
+        // Программу не нашли - строку не трогаем.
+        assert!(!merge_presets(&mut profiles, vec![editor(crate::apps::WINDSURF_ID, None, true)]));
+        assert_eq!(profiles[0].name, "Devin Desktop");
     }
 
     #[test]

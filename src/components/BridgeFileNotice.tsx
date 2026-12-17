@@ -3,7 +3,7 @@ import { AnimatePresence, motion } from "framer-motion";
 import { Check, CheckCircle2, Copy, ExternalLink, Loader2, ShieldAlert } from "lucide-react";
 import { Button } from "./Button";
 import { bridgeFileDismiss, bridgeFileRetry, openWindowsSecurity } from "../lib/api";
-import { isMac } from "../lib/platform";
+import { isWindows } from "../lib/platform";
 import { useStatus } from "../lib/status";
 import { cn } from "../lib/cn";
 
@@ -33,7 +33,7 @@ function PathCopy({ path }: { path: string }) {
 }
 
 const OpenSecurity = ({ label }: { label: string }) =>
-  isMac ? null : (
+  !isWindows ? null : (
     <button
       type="button"
       onClick={() => void openWindowsSecurity().catch(() => {})}
@@ -50,7 +50,7 @@ function ExclusionSteps({ dirs, start = 1, open = true }: { dirs: string[]; star
     <li className="flex gap-2.5">
       <Num n={start} />
       <div className="min-w-0 flex-1">
-        {isMac
+        {!isWindows
           ? "Добавьте папку в исключения вашего антивируса:"
           : "Добавьте папку в исключения. Откройте «Защита от вирусов и угроз», затем «Управление настройками», «Исключения», «Добавить исключение» и выберите «Папка»:"}
         {dirs.map((d) => (
@@ -158,7 +158,7 @@ export function BridgeFileNotice({ className }: { className?: string }) {
                 <li className="flex gap-2.5">
                   <Num n={1} />
                   <div className="min-w-0 flex-1">
-                    {isMac ? (
+                    {!isWindows ? (
                       <>Разрешите файл <span className="font-mono text-vb-fg">clod-bridge</span> в карантине вашего антивируса.</>
                     ) : (
                       <>

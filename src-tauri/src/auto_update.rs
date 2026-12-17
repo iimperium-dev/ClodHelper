@@ -383,7 +383,10 @@ pub fn decide(f: &Facts) -> Verdict {
 /// Обновление ставится само (а не всплывающим уведомлением): автообновление
 /// включено, оно не ручное и не исчерпало неудачи.
 pub fn handles_silently(s: &Settings, info: &UpdateInfo, now: u64) -> bool {
-    s.auto_update == Some(true)
+    // Linux: пакет ставится только с паролем администратора - тихо не
+    // выйдет. Там всегда обычное уведомление с кнопкой.
+    !cfg!(target_os = "linux")
+        && s.auto_update == Some(true)
         && !info.manual_only
         && rollout_passes(info.rollout, rollout_number_for(s))
         && failure_gate(s.update_failures.as_ref(), &info.version, now) != FailGate::Exhausted
@@ -1261,7 +1264,8 @@ mod tests {
         };
         let on = Settings { auto_update: Some(true), update_rollout: Some(5), ..Settings::default() };
         let now = 1_000_000;
-        assert!(handles_silently(&on, &info(false, 100), now));
+        // Linux: пакет ставится только с паролем - тихой установки нет.
+        assert_eq!(handles_silently(&on, &info(false, 100), now), !cfg!(target_os = "linux"));
         assert!(!handles_silently(&Settings { auto_update: Some(false), ..on.clone() }, &info(false, 100), now));
         assert!(!handles_silently(&Settings { auto_update: None, ..on.clone() }, &info(false, 100), now));
         assert!(!handles_silently(&on, &info(true, 100), now), "ручное - с кнопкой");

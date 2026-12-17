@@ -181,7 +181,7 @@ fn vpn_toast_due(last: &mut Option<(String, bool)>, now: Option<BypassHealth>) -
 fn vpn_toast_text(ok: bool, name: Option<&str>) -> (String, &'static str) {
     let vpn = name.map_or("VPN".to_string(), |n| format!("VPN {n}"));
     if ok {
-        (format!("Заметили {vpn} и обошли его"), "Прокси работают как обычно")
+        (format!("{vpn} не мешает прокси"), "Clod Helper обошёл его, всё работает как обычно")
     } else {
         (format!("{vpn} не пускает мимо себя"), "Нажмите, покажем, что делать")
     }
@@ -259,16 +259,23 @@ fn run(app: AppHandle, h: TrayHandles) {
     let mut vpn_present = open.vpn_on;
     let mut all_down_ticks: u32 = 0;
     let mut net_logged_down = open.net_down;
+    // Статистика долгого сбоя: когда и с каким итогом проверяли интернет.
+    let mut outage_inet: Option<(Instant, bool)> = None;
     let mut bridge_logged_down = open.bridge_down;
     // Сколько тиков подряд не отвечает каждый прокси (ключ - адрес из healthz).
     let mut proxy_bad_ticks: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     // Имена (как в журнале) прокси, о сбое которых уже записали.
     let mut proxy_logged_down: std::collections::HashSet<String> = open.proxies_down;
     let mut bridge_restarted = false;
+    // Запасной путь к прокси: переходы путей и за каким туннелем следим.
+    let mut route = RouteWatch::default();
 
     loop {
         let listening = port_listening();
         let on_screen = any_window_on_screen(&app);
+        // Настройки на этот тик: имена прокси для журнала и уведомлений,
+        // срок купленного прокси. Читаются не больше раза и только если нужны.
+        let mut tick_settings = TickSettings::new(crate::settings::load);
 
         // healthz - только если порт жив и мы не в «легаси-паузе».
         let health: Option<Health> = if listening
@@ -285,7 +292,14 @@ fn run(app: AppHandle, h: TrayHandles) {
                         vpn_present = bypass.is_some();
                         conn_log::record(if vpn_present { Kind::VpnOn } else { Kind::VpnOff }, None, None);
                     }
-                    if let Some(ok) = vpn_toast_due(&mut vpn_told, bypass) {
+                    // Запасной путь включён: «не пускает мимо себя» - не беда,
+                    // мост сам пойдёт к прокси через VPN. Совет «выключите VPN»
+                    // тут лишний.
+                    // Итог «не пускает» при включённом не запоминаем: выключат
+                    // запасной путь - совет понадобится, и он прозвучит.
+                    let fallback_on = crate::vpn_fallback::bridge_enabled(&raw);
+                    let quiet = fallback_on && bypass.as_ref().is_some_and(|b| b.ok == Some(false));
+                    if let Some(ok) = if quiet { None } else { vpn_toast_due(&mut vpn_told, bypass) } {
                         // Чаще раза в 10 минут не говорим: VPN, который то
                         // пускает, то нет, иначе сыпал бы уведомлениями.
                         if nf_vpn.ready() {
@@ -297,6 +311,7 @@ fn run(app: AppHandle, h: TrayHandles) {
                     }
                     let uptime = raw.get("uptime_sec").and_then(|v| v.as_u64());
                     let restarted = matches!((last_uptime, uptime), (Some(a), Some(b)) if b < a);
+                    route.tick(&app, &raw, &mut tick_settings, tick, restarted);
                     last_uptime = uptime;
                     bridge_restarted = restarted;
                     if restarted && !poll_extra {
@@ -352,27 +367,40 @@ fn run(app: AppHandle, h: TrayHandles) {
                     ping_high_streak = if high { ping_high_streak + 1 } else { 0 };
                     if ping_high_streak == PING_ALERT_STREAK && internet_ok() {
                         let ms = last_latency_ms.unwrap_or_default();
-                        let name = health_proxy_name(hh.upstreams.first().map(|u| u.url.as_str()));
+                        let name = health_proxy_name(tick_settings.get(), hh.upstreams.first().map(|u| u.url.as_str()));
                         conn_log::record(Kind::ProxySlow, name.as_deref(), Some(ms.min(u128::from(u32::MAX)) as u32));
                         if nf_ping.ready() {
                             corner_toast(&app, "proxy-slow", "Прокси отвечает медленно", &format!("{ms} мс уже пару минут - соединения могут тормозить"));
                         }
                     }
-                    spawn_latency_probe(addr);
+                    // Запасной путь: путь у моста - у прокси №1 по его отпечатку
+                    // (на одном адресе бывают прокси с разными логинами и путями).
+                    let ident = crate::vpn_fallback::enabled()
+                        .then(|| crate::settings::bridge_upstreams(tick_settings.get()).first().map(|u| crate::bridge_rules::proxy_ident(u)))
+                        .flatten();
+                    spawn_latency_probe(addr, ident);
                 }
             }
         }
 
-        // Telegram мимо моста → один раз сами открываем его окно прокси.
-        if tick % LATENCY_EVERY_TICKS == 6 && listening {
-            crate::telegram::auto_prompt_once();
+        // Программу отключили («Вернуть как было»), а мост всё же поднялся
+        // (задачу автозапуска снять не вышло): сами ничего не подключаем.
+        let switched_off = (tick % LATENCY_EVERY_TICKS == 6 || tick % BYPASS_EVERY_TICKS == 4)
+            && crate::restore::is_off();
+
+        // Окно прокси Telegram сами не открываем: только когда человек
+        // выбрал Telegram в мастере или в «Приложениях». Раз в минуту при
+        // живом мосте - только решение перехода 1.1.0 об отложенном Telegram
+        // (его строка остаётся, если он идёт через мост).
+        if tick % LATENCY_EVERY_TICKS == 6 && listening && !switched_off {
+            crate::apps::settle_telegram_choice();
         }
 
         // Подключённое приложение открылось мимо прокси (например, система
         // сама открыла его после перезагрузки) - уведомление с перезапуском.
         // Первая проверка через ~20 с после старта, дальше раз в ~30 с; только
         // при живом мосте: перезапускать через неготовый мост бессмысленно.
-        if tick % BYPASS_EVERY_TICKS == 4 && health.is_some() {
+        if tick % BYPASS_EVERY_TICKS == 4 && health.is_some() && !switched_off {
             crate::bypass_watch::check(&app, &mut bypass);
         }
 
@@ -462,7 +490,7 @@ fn run(app: AppHandle, h: TrayHandles) {
             .map(|hh| hh.upstreams.iter().map(|u| (u.url.clone(), u.healthy)).collect())
             .unwrap_or_default();
         if all_down_ticks == UPSTREAM_ALERT_TICKS && internet() {
-            let name = if pool_names.len() == 1 { health_proxy_name(Some(&pool_names[0].0)) } else { None };
+            let name = if pool_names.len() == 1 { health_proxy_name(tick_settings.get(), Some(&pool_names[0].0)) } else { None };
             conn_log::record(Kind::NetDown, name.as_deref(), None);
             net_logged_down = true;
         }
@@ -470,18 +498,25 @@ fn run(app: AppHandle, h: TrayHandles) {
             conn_log::record(Kind::NetUp, None, None);
             net_logged_down = false;
         }
+        // Статистика: подтверждённый сбой (как в журнале) копится за сутки -
+        // флаг «долгий сбой». Только пока есть интернет (проверка раз в
+        // минуту): без сети прокси ни при чём. Сбой мог остаться открытым с
+        // прошлого запуска - первая проверка сразу.
+        if net_logged_down && all_down {
+            if outage_inet.is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(60)) {
+                outage_inet = Some((Instant::now(), internet()));
+            }
+            if outage_inet.is_some_and(|(_, ok)| ok) {
+                crate::telemetry::note_outage(TICK);
+            }
+        } else if !net_logged_down {
+            outage_inet = None;
+        }
         if pool_names.len() > 1 {
-            for (url, healthy) in &pool_names {
-                let n = proxy_bad_ticks.entry(url.clone()).or_insert(0);
-                *n = if *healthy { 0 } else { *n + 1 };
-                let name = health_proxy_name(Some(url)).unwrap_or_default();
-                if *n == UPSTREAM_ALERT_TICKS && internet() {
-                    conn_log::record(Kind::ProxyDown, Some(&name), None);
-                    proxy_logged_down.insert(name.clone());
-                }
-                if *healthy && proxy_logged_down.remove(&name) {
-                    conn_log::record(Kind::ProxyUp, Some(&name), None);
-                }
+            // Метки прокси - только когда есть что записать в журнал.
+            let name = |url: &str| conn_log::display_name(&tick_settings.get().proxy_labels, url);
+            for (kind, name) in pool_log_events(&pool_names, &mut proxy_bad_ticks, &mut proxy_logged_down, &mut internet, name) {
+                conn_log::record(kind, Some(&name), None);
             }
         } else if health.is_some() {
             // Пул реально стал из одного прокси (или пуст).
@@ -491,12 +526,20 @@ fn run(app: AppHandle, h: TrayHandles) {
         upstream_bad_ticks = if upstream_ok { 0 } else { upstream_bad_ticks + 1 };
         // Тревога - только если сбой держится UPSTREAM_ALERT_TICKS тиков (~30с)
         // и интернет у самого Mac есть: при отвалившемся Wi‑Fi прокси ни при чём.
-        if upstream_bad_ticks == UPSTREAM_ALERT_TICKS && internet_ok() && nf_upstream.ready() {
+        // Интернет - тот же замер, что для журнала на этом тике.
+        if upstream_bad_ticks == UPSTREAM_ALERT_TICKS && internet() && nf_upstream.ready() {
             let pool = health.as_ref().map(|hh| hh.upstreams.len()).unwrap_or(1);
-            let bad = health.as_ref().and_then(|hh| hh.upstreams.iter().find(|u| !u.healthy)).map(|u| u.url.as_str());
-            let name = health_proxy_name(bad);
-            let (title, sub) = proxy_toast_text(false, pool, name.as_deref());
-            corner_toast(&app, "proxy-down", &title, &sub);
+            let bad: Vec<&str> = health
+                .as_ref()
+                .map(|hh| hh.upstreams.iter().filter(|u| !u.healthy).map(|u| u.url.as_str()).collect())
+                .unwrap_or_default();
+            let t = down_toast(tick_settings.get(), &bad, pool, crate::auto_update::now_secs());
+            match t.renew.as_deref() {
+                Some(addr) => {
+                    let _ = crate::update_notify::show_toast_renew(&app, t.id, &t.title, &t.sub, addr);
+                }
+                None => corner_toast(&app, t.id, &t.title, &t.sub),
+            }
             upstream_alerted = true;
         }
         // Парное «отбой тревоги» - иначе пользователь не знает, кончилось ли.
@@ -513,12 +556,178 @@ fn run(app: AppHandle, h: TrayHandles) {
     }
 }
 
+/// Запасной путь к прокси на тиках монитора: переходы путей (журнал,
+/// уведомление, статистика) и смена VPN (правила моста зависят от него).
+/// Запасной путь выключен - ничего сверх прежнего: ни vpn::status, ни записей.
+#[derive(Default)]
+struct RouteWatch {
+    tracker: crate::vpn_fallback::Tracker,
+    /// Туннель из /healthz на прошлом тике (Some - следили).
+    tunnel: Option<crate::vpn_fallback::TunnelSig>,
+    /// Прокси моста по номерам: адреса из настроек (подписи для журнала) и
+    /// их отпечатки (ключи переходов: у одного адреса бывает несколько логинов).
+    proxies: Vec<String>,
+    idents: Vec<String>,
+    /// Адреса из /healthz, к которым относятся `proxies`: сменились - перечитать.
+    /// None - ещё не читали.
+    heads: Option<Vec<String>>,
+}
+
+impl RouteWatch {
+    /// `restarted` - мост перезапустился (счётчики переходов у него с нуля).
+    fn tick(&mut self, app: &AppHandle, raw: &serde_json::Value, settings: &mut TickSettings, tick: u32, restarted: bool) {
+        use crate::vpn_fallback as vf;
+        let enabled = vf::bridge_enabled(raw);
+        // Настройка включена, а мост её не применяет (пауза под рабочим VPN
+        // с прошлого запуска программы): за VPN всё равно следим, иначе пауза
+        // не снимется. enabled() - из памяти, с выключенной ничего не стоит.
+        if enabled || vf::watching() || vf::enabled() {
+            let sig = vf::TunnelSig::of(raw);
+            let changed = self.tunnel.as_ref() != Some(&sig);
+            self.tunnel = Some(sig);
+            // Туннель появился, пропал, сменил имя или номер, туннелей стало
+            // больше или меньше - сразу; Happ поверх того же туннеля и рабочий
+            // VPN без туннеля видны только по программе - раз в минуту.
+            if changed || tick % 12 == 0 {
+                vf::recheck_vpn();
+            }
+        } else {
+            self.tunnel = None;
+        }
+        if !enabled {
+            // Выключили или пауза: пути забыть, а когда говорили уведомлением -
+            // помнить (иначе после паузы оно прозвучало бы снова сразу).
+            self.tracker.forget_paths();
+            return;
+        }
+        if restarted {
+            self.tracker.bridge_restarted();
+        }
+        self.load_proxies(raw, settings, restarted || tick % 12 == 0);
+        let now = Instant::now();
+        let notes = self.tracker.observe(raw, &self.idents, now);
+        let via = vf::any_via_vpn(raw);
+        let switches = notes.iter().filter(|n| matches!(n, vf::RouteNote::ToVpn { .. })).count() as u32;
+        vf::note_usage(via, switches);
+        if notes.is_empty() {
+            return;
+        }
+        let vpn = crate::vpn::status().name;
+        for note in notes {
+            if !vf::journal_worthy(&note) {
+                continue;
+            }
+            // Подпись человека, если она не адрес; адресов в журнале нет.
+            let mut name = |i: usize| self.proxies.get(i).and_then(|u| vf::label_of(settings.get(), u));
+            match note {
+                vf::RouteNote::ToVpn { index, url, stage } => {
+                    let n = name(index);
+                    conn_log::record_route(Kind::RouteVpn, n.as_deref(), vpn.as_deref(), stage.as_deref());
+                    if self.tracker.toast_due(index, self.idents.get(index), &url, now) {
+                        let (title, sub) = vf::toast_text(vpn.as_deref());
+                        crate::update_notify::show_toast_text(app, vf::TOAST_ID, &title, &sub);
+                    }
+                }
+                vf::RouteNote::ToDirect { index, stage, .. } => {
+                    let n = name(index);
+                    conn_log::record_route(Kind::RouteDirect, n.as_deref(), vpn.as_deref(), stage.as_deref());
+                }
+                vf::RouteNote::Refused { index, .. } => {
+                    let n = name(index);
+                    conn_log::record_route(Kind::RouteRefused, n.as_deref(), vpn.as_deref(), None);
+                }
+                vf::RouteNote::VpnGoneDown { index, .. } => {
+                    let n = name(index);
+                    conn_log::record_route(Kind::VpnGoneProxyDown, n.as_deref(), None, None);
+                }
+            }
+        }
+    }
+
+    /// Прокси моста по номерам из настроек (тот же список, что в правилах
+    /// моста). Перечитываем, когда сменился список в /healthz, после
+    /// перезапуска моста и раз в минуту (сменили логин у того же адреса).
+    fn load_proxies(&mut self, raw: &serde_json::Value, settings: &mut TickSettings, force: bool) {
+        let heads: Vec<String> = raw["upstreams"]
+            .as_array()
+            .map(|a| a.iter().map(|u| u["url"].as_str().unwrap_or("").to_string()).collect())
+            .unwrap_or_default();
+        if !force && self.heads.as_ref() == Some(&heads) {
+            return;
+        }
+        let list = crate::settings::bridge_upstreams(settings.get());
+        self.idents = list.iter().map(|u| crate::bridge_rules::proxy_ident(u)).collect();
+        self.proxies = list;
+        self.heads = Some(heads);
+    }
+}
+
 /// Имя прокси из ответа моста для журнала и уведомлений: метка человека или
 /// host:port. None - адреса нет.
-fn health_proxy_name(url: Option<&str>) -> Option<String> {
+fn health_proxy_name(s: &crate::settings::Settings, url: Option<&str>) -> Option<String> {
     let url = url?;
-    let labels = crate::settings::load().proxy_labels;
-    Some(conn_log::display_name(&labels, url)).filter(|n| !n.is_empty())
+    Some(conn_log::display_name(&s.proxy_labels, url)).filter(|n| !n.is_empty())
+}
+
+/// Настройки на один тик монитора. Журнал (метки прокси), уведомление о
+/// сбое (срок купленного прокси) и медленный прокси берут один снимок:
+/// файл читается не больше раза за тик и только когда он правда нужен.
+struct TickSettings {
+    load: fn() -> crate::settings::Settings,
+    loaded: Option<crate::settings::Settings>,
+}
+
+impl TickSettings {
+    fn new(load: fn() -> crate::settings::Settings) -> Self {
+        TickSettings { load, loaded: None }
+    }
+
+    fn get(&mut self) -> &crate::settings::Settings {
+        let load = self.load;
+        self.loaded.get_or_insert_with(load)
+    }
+}
+
+/// Отдельные прокси пула на этом тике: счётчики сбоев и что записать в
+/// журнал. Сбой - когда держится UPSTREAM_ALERT_TICKS тиков и интернет есть,
+/// возвращение - сразу. `name` - имя прокси для журнала (метка человека или
+/// host:port). Зовётся, только когда есть что записать, и не больше раза на
+/// прокси: раньше метки читались из настроек на каждый прокси каждые 5 секунд.
+fn pool_log_events(
+    pool: &[(String, bool)],
+    bad_ticks: &mut std::collections::HashMap<String, u32>,
+    logged_down: &mut std::collections::HashSet<String>,
+    mut internet: impl FnMut() -> bool,
+    mut name: impl FnMut(&str) -> String,
+) -> Vec<(Kind, String)> {
+    let mut names: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
+    let mut name_of = |url| names.entry(url).or_insert_with(|| name(url)).clone();
+    let mut out = Vec::new();
+    for (url, healthy) in pool {
+        let n = bad_ticks.entry(url.clone()).or_insert(0);
+        *n = if *healthy { 0 } else { *n + 1 };
+        if *n == UPSTREAM_ALERT_TICKS && internet() {
+            let name = name_of(url.as_str());
+            logged_down.insert(name.clone());
+            out.push((Kind::ProxyDown, name));
+        }
+        // Записанный сбой (в том числе из журнала прошлого запуска) ищется
+        // по имени, поэтому имя нужно, пока хоть один сбой открыт.
+        if *healthy && !logged_down.is_empty() {
+            let name = name_of(url.as_str());
+            if logged_down.remove(&name) {
+                out.push((Kind::ProxyUp, name));
+            }
+        }
+    }
+    // Сбой прокси, которого под этим именем в пуле больше нет (убрали или
+    // переименовали, пока не работал), не закрылся бы никогда, а имена
+    // искались бы на каждом тике. Забываем молча, как при пуле из одного.
+    if !logged_down.is_empty() {
+        let current: std::collections::HashSet<String> = pool.iter().map(|(u, _)| name_of(u.as_str())).collect();
+        logged_down.retain(|n| current.contains(n));
+    }
+    out
 }
 
 /// Наше уведомление в углу экрана (прокси, мост, медленная связь). «Не
@@ -526,6 +735,28 @@ fn health_proxy_name(url: Option<&str>) -> Option<String> {
 /// выглядел убого, а состояние и так видно в окне программы.
 fn corner_toast(app: &AppHandle, id: &str, title: &str, sub: &str) {
     let _ = crate::update_notify::show_toast_text(app, id, title, sub);
+}
+
+/// Уведомление о сбое прокси.
+struct DownToast {
+    id: &'static str,
+    title: String,
+    sub: String,
+    /// host:port для кнопки «Продлить» (срок купленного прокси вышел).
+    renew: Option<String>,
+}
+
+/// Какое уведомление показать о сбое прокси. `bad` - неработающие прокси
+/// (адреса из ответа моста). Если у купленного прокси из них вышел срок, дело
+/// не в связи: «Срок прокси закончился» с кнопкой «Продлить», а не «не отвечает».
+fn down_toast(s: &crate::settings::Settings, bad: &[&str], pool: usize, now: u64) -> DownToast {
+    let name = |u: &str| Some(conn_log::display_name(&s.proxy_labels, u)).filter(|n| !n.is_empty());
+    if let Some((url, addr)) = bad.iter().find_map(|u| crate::shop::expired_addr(s, u, now).map(|a| (*u, a))) {
+        let (title, sub) = crate::shop::expired_text(name(url).as_deref());
+        return DownToast { id: crate::shop::TOAST_EXPIRED, title, sub, renew: Some(addr) };
+    }
+    let (title, sub) = proxy_toast_text(false, pool, bad.first().and_then(|u| name(u)).as_deref());
+    DownToast { id: "proxy-down", title, sub, renew: None }
 }
 
 /// Тексты окна о прокси: заголовок и строка под ним (до ~70 знаков).
@@ -550,19 +781,26 @@ fn proxy_toast_text(back: bool, pool: usize, name: Option<&str>) -> (String, Str
     (title.to_string(), sub)
 }
 
+/// Подсказка значка, когда мост не слушает. `off` - программа отключена
+/// («Вернуть как было»): мост держится остановленным тем же флагом, что
+/// после «Остановить», но человек отключал программу, а не мост.
+fn down_tooltip(off: bool, manually_stopped: bool) -> &'static str {
+    if off {
+        "Clod Helper отключён"
+    } else if manually_stopped {
+        "Clod Helper - мост остановлен вручную"
+    } else {
+        "Clod Helper - мост не работает!"
+    }
+}
+
 fn describe(
     state: BridgeState,
     health: &Option<Health>,
     latency: Option<u128>,
 ) -> String {
     match state {
-        BridgeState::Down => {
-            if shim::manually_stopped() {
-                "Clod Helper - мост остановлен вручную".into()
-            } else {
-                "Clod Helper - мост не работает!".into()
-            }
-        }
+        BridgeState::Down => down_tooltip(crate::restore::is_off(), shim::manually_stopped()).into(),
         _ => match health {
             Some(hh) => {
                 let mode = if hh.mode == "smart" { "smart" } else { "весь трафик" };
@@ -732,8 +970,8 @@ fn upstream_addr(url_masked: &str) -> Option<String> {
 /// Медиана трёх TCP-коннектов до upstream, мс. Один замер врёт: потерянный
 /// SYN даёт «2-3 секунды» при живом прокси. Неудачные попытки не считаются;
 /// None - не подключились ни разу.
-fn measure_latency_median(addr: &str) -> Option<u128> {
-    let mut v: Vec<u128> = (0..3).filter_map(|_| measure_connect_ms(addr)).collect();
+fn measure_latency_median(addr: &str, ident: Option<&str>) -> Option<u128> {
+    let mut v: Vec<u128> = (0..3).filter_map(|_| measure_connect_ms(addr, ident)).collect();
     if v.is_empty() {
         return None;
     }
@@ -762,13 +1000,14 @@ fn end_latency_probe() {
 }
 
 /// Запустить замер пинга в фоне (если прошлый уже закончился). Результат
-/// попадёт в LATENCY_MS к следующему тику латентности.
-fn spawn_latency_probe(addr: String) {
+/// попадёт в LATENCY_MS к следующему тику латентности. `ident` - отпечаток
+/// прокси (bridge_rules::proxy_ident), если путь к нему решает мост.
+fn spawn_latency_probe(addr: String, ident: Option<String>) {
     if !begin_latency_probe() {
         return;
     }
     std::thread::spawn(move || {
-        let ms = measure_latency_median(&addr);
+        let ms = measure_latency_median(&addr, ident.as_deref());
         if let Ok(mut g) = LATENCY_MS.lock() {
             *g = Some((addr, ms));
         }
@@ -795,17 +1034,27 @@ fn internet_ok() -> bool {
 
 /// Время TCP-коннекта до upstream, мс. None - не подключились (это отдельно
 /// подсветит healthz как unhealthy при реальном использовании).
-fn measure_connect_ms(addr: &str) -> Option<u128> {
+fn measure_connect_ms(addr: &str, ident: Option<&str>) -> Option<u128> {
     let sock = addr.to_socket_addrs().ok()?.next()?;
     let start = Instant::now();
     // Мимо VPN, как ходит мост: иначе замер мерил бы путь через сервер VPN.
-    crate::net_bypass::connect_timeout(&sock, Duration::from_secs(4)).ok()?;
+    // С запасным путём - тем путём, что мост выбрал для этого прокси.
+    crate::net_bypass::connect_timeout_for(&sock, ident, Duration::from_secs(4)).ok()?;
     Some(start.elapsed().as_millis())
 }
 
 #[cfg(test)]
 mod tests {
     use super::{win_tray_file, begin_latency_probe, end_latency_probe, BridgeState, extra_poll_due, merge_listener, proxy_toast_text, vpn_toast_due, vpn_toast_text, BypassHealth, HIDDEN_EXTRA_EVERY_TICKS};
+
+    #[test]
+    fn switched_off_tray_tooltip_says_program_is_off() {
+        // Отключили программу: не «мост остановлен вручную», хотя флаг тот же.
+        assert_eq!(super::down_tooltip(true, true), "Clod Helper отключён");
+        assert_eq!(super::down_tooltip(true, false), "Clod Helper отключён");
+        assert_eq!(super::down_tooltip(false, true), "Clod Helper - мост остановлен вручную");
+        assert_eq!(super::down_tooltip(false, false), "Clod Helper - мост не работает!");
+    }
 
     #[test]
     fn latency_counts_only_for_the_same_proxy() {
@@ -836,6 +1085,71 @@ mod tests {
     }
 
     #[test]
+    fn pool_names_only_when_there_is_something_to_log() {
+        use super::{pool_log_events, Kind, UPSTREAM_ALERT_TICKS};
+        let (a, b) = ("http://a:1".to_string(), "http://b:2".to_string());
+        let pool = |b_ok: bool| vec![(a.clone(), true), (b.clone(), b_ok)];
+        let mut bad = std::collections::HashMap::new();
+        let mut down = std::collections::HashSet::new();
+        let mut asked: Vec<String> = Vec::new();
+        let mut tick = |p: &[(String, bool)], inet: bool, asked: &mut Vec<String>| {
+            pool_log_events(p, &mut bad, &mut down, || inet, |u: &str| {
+                asked.push(u.to_string());
+                format!("name {u}")
+            })
+        };
+        // Здоровый пул и начало сбоя до порога: имена не нужны.
+        for _ in 0..3 {
+            assert!(tick(&pool(true), true, &mut asked).is_empty());
+        }
+        for _ in 1..UPSTREAM_ALERT_TICKS {
+            assert!(tick(&pool(false), true, &mut asked).is_empty());
+        }
+        assert!(asked.is_empty(), "{asked:?}");
+        // Порог: сбой записан под именем. Пока он открыт, имена ищутся,
+        // но не больше раза на прокси за тик.
+        assert_eq!(tick(&pool(false), true, &mut asked), [(Kind::ProxyDown, format!("name {b}"))]);
+        assert_eq!(asked, [b.clone(), a.clone()]);
+        asked.clear();
+        assert!(tick(&pool(false), true, &mut asked).is_empty());
+        assert_eq!(asked, [a.clone(), b.clone()]);
+        // Вернулся - сразу запись; дальше имена снова не нужны.
+        assert_eq!(tick(&pool(true), true, &mut asked), [(Kind::ProxyUp, format!("name {b}"))]);
+        asked.clear();
+        assert!(tick(&pool(true), true, &mut asked).is_empty());
+        assert!(asked.is_empty(), "{asked:?}");
+        // Без интернета на пороге сбой не пишется (прокси ни при чём).
+        for _ in 0..UPSTREAM_ALERT_TICKS + 2 {
+            assert!(tick(&pool(false), false, &mut asked).is_empty());
+        }
+        assert!(asked.is_empty(), "{asked:?}");
+    }
+
+    #[test]
+    fn pool_closes_or_forgets_failures_from_before() {
+        use super::{pool_log_events, Kind};
+        let pool = vec![("http://a:1".to_string(), true), ("http://b:2".to_string(), true)];
+        let mut bad = std::collections::HashMap::new();
+        let name = |u: &str| format!("name {u}");
+        // Сбой из журнала прошлого запуска: прокси здоров - сразу «вернулся».
+        let mut down = std::collections::HashSet::from(["name http://a:1".to_string()]);
+        let ev = pool_log_events(&pool, &mut bad, &mut down, || true, name);
+        assert_eq!(ev, [(Kind::ProxyUp, "name http://a:1".to_string())]);
+        assert!(down.is_empty());
+        // Прокси под этим именем в пуле нет (убрали или переименовали):
+        // записи нет, сбой забыт, и на следующем тике имена не нужны.
+        let mut down = std::collections::HashSet::from(["Немецкий".to_string()]);
+        assert!(pool_log_events(&pool, &mut bad, &mut down, || true, name).is_empty());
+        assert!(down.is_empty());
+        let mut asked = 0;
+        pool_log_events(&pool, &mut bad, &mut down, || true, |u: &str| {
+            asked += 1;
+            name(u)
+        });
+        assert_eq!(asked, 0);
+    }
+
+    #[test]
     fn proxy_toast_texts_are_short_and_plain() {
         let (t, s) = proxy_toast_text(false, 1, Some("Немецкий"));
         assert_eq!(t, "Прокси не отвечает");
@@ -857,6 +1171,58 @@ mod tests {
         assert_eq!((t.as_str(), s.as_str()), ("Прокси снова работает", "Соединения идут как обычно"));
     }
 
+    /// Сбой на пороге: журнал (общий сбой и отдельные прокси) и уведомление
+    /// берут один снимок настроек за тик, без сбоя файл не читается.
+    #[test]
+    fn tick_reads_settings_once_and_only_when_needed() {
+        use super::{down_toast, health_proxy_name, pool_log_events, TickSettings, UPSTREAM_ALERT_TICKS};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static LOADS: AtomicUsize = AtomicUsize::new(0);
+        fn load() -> crate::settings::Settings {
+            LOADS.fetch_add(1, Ordering::SeqCst);
+            let mut s = crate::settings::Settings::default();
+            s.proxy_labels.insert("http://u:p@10.0.0.1:8000".into(), "Финляндия".into());
+            s
+        }
+        let mut ts = TickSettings::new(load);
+        assert_eq!(LOADS.load(Ordering::SeqCst), 0, "не понадобились - не читаются");
+
+        let pool = vec![("http://u:****@10.0.0.1:8000".to_string(), false), ("http://v:****@10.0.0.2:8000".to_string(), false)];
+        let mut bad = std::collections::HashMap::from([(pool[0].0.clone(), UPSTREAM_ALERT_TICKS - 1), (pool[1].0.clone(), UPSTREAM_ALERT_TICKS - 1)]);
+        let mut down = std::collections::HashSet::new();
+        let net = health_proxy_name(ts.get(), None);
+        assert_eq!(net, None);
+        let ev = pool_log_events(&pool, &mut bad, &mut down, || true, |u: &str| crate::conn_log::display_name(&ts.get().proxy_labels, u));
+        assert_eq!(ev.len(), 2);
+        let urls: Vec<&str> = pool.iter().map(|(u, _)| u.as_str()).collect();
+        let t = down_toast(ts.get(), &urls, pool.len(), 0);
+        assert_eq!(t.id, "proxy-down");
+        assert_eq!(health_proxy_name(ts.get(), Some(&pool[0].0)).as_deref(), Some("Финляндия"));
+        assert_eq!(LOADS.load(Ordering::SeqCst), 1, "один снимок на тик");
+    }
+
+    #[test]
+    fn expired_purchase_says_term_ended_not_down() {
+        let mut s = crate::settings::Settings::default();
+        let url = "http://buyer:pw@45.142.7.19:8000".to_string();
+        s.proxy_labels.insert(url.clone(), "Финляндия".into());
+        s.shop_proxies.insert(
+            url,
+            crate::settings::ShopMeta { key: "k".into(), expires_at: Some("2026-12-15T00:00:00Z".into()), ..Default::default() },
+        );
+        let end = crate::shop::iso_secs("2026-12-15T00:00:00Z").unwrap();
+        // Адреса - как их отдаёт мост: пароль скрыт.
+        let bad = ["http://u:****@10.0.0.9:8000", "http://buyer:****@45.142.7.19:8000"];
+        let t = super::down_toast(&s, &bad, 2, end + 60);
+        assert_eq!((t.id, t.title.as_str()), ("proxy-expired", "Срок прокси закончился"));
+        assert!(t.sub.starts_with("Прокси Финляндия "), "{}", t.sub);
+        assert_eq!(t.renew.as_deref(), Some("45.142.7.19:8000"));
+        // До срока - обычное «не отвечает» о первом неработающем.
+        let t = super::down_toast(&s, &bad, 2, end - 60);
+        assert_eq!((t.id, t.title.as_str(), t.renew), ("proxy-down", "Прокси не отвечает", None));
+        assert!(t.sub.starts_with("10.0.0.9:8000. "), "{}", t.sub);
+    }
+
     #[test]
     fn vpn_toast_once_per_tunnel_and_outcome() {
         let st = |t: &str, ok: Option<bool>| Some(BypassHealth { tunnel: t.into(), ok });
@@ -872,7 +1238,7 @@ mod tests {
         assert_eq!(vpn_toast_due(&mut last, st("utun4", Some(false))), Some(false));
         // Другой туннель - тоже.
         assert_eq!(vpn_toast_due(&mut last, st("utun7", Some(false))), Some(false));
-        assert_eq!(vpn_toast_text(true, Some("Happ")).0, "Заметили VPN Happ и обошли его");
+        assert_eq!(vpn_toast_text(true, Some("Happ")).0, "VPN Happ не мешает прокси");
         assert_eq!(vpn_toast_text(false, None).0, "VPN не пускает мимо себя");
     }
     use serde_json::json;

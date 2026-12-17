@@ -7,7 +7,7 @@
 // манифест подписан разработчиком (scripts/publish-release.mjs).
 //
 // Пункты «Что нового» (src/whats-new.json) — строка (для всех) или
-// { "text": "…", "platforms": ["mac"] | ["windows"] }. У каждой ОС в
+// { "text": "…", "platforms": ["mac"] | ["windows"] | ["linux"] }. У каждой ОС в
 // манифесте свой список: пустой — в релизе для неё ничего нового, и
 // программа на этой ОС (≥0.8.11) обновление не предлагает. Пустой список
 // заполняется пунктами ближайшей прошлой версии с пунктами для этой ОС
@@ -61,8 +61,10 @@ const items = notes[version]?.items ?? [];
 const platforms = {};
 const win = entry("_x64-setup.exe");
 const mac = entry("_universal.dmg");
+const linux = entry("_amd64.deb");
 if (win) platforms["windows-x86_64"] = { ...win, ...highlightsFor(notes, version, "windows") };
 if (mac) platforms["darwin-universal"] = { ...mac, ...highlightsFor(notes, version, "mac") };
+if (linux) platforms["linux-x86_64"] = { ...linux, ...highlightsFor(notes, version, "linux") };
 if (!Object.keys(platforms).length) {
   console.error("нет ни одного установщика");
   process.exit(1);

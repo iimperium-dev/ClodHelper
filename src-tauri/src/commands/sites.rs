@@ -24,7 +24,7 @@ pub(crate) fn normalize_domain(input: &str) -> Option<String> {
     (host.contains('.') && host.len() <= 253 && host.split('.').all(label_ok)).then_some(host)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn sites_get() -> Vec<SiteEntry> {
     settings::load().sites
 }
@@ -130,7 +130,7 @@ pub struct SitesScope {
     pub browsers: Vec<ScopeBrowser>,
 }
 
-fn scope_browsers() -> Vec<ScopeBrowser> {
+pub(crate) fn scope_browsers() -> Vec<ScopeBrowser> {
     let mut out: Vec<ScopeBrowser> = Vec::new();
     for (name, exe) in crate::browser_ext::installed_browsers() {
         let Some(domain) = crate::browser_policy::policy_domain(&exe) else { continue };
@@ -169,33 +169,40 @@ pub async fn sites_scope_get() -> Result<SitesScope, String> {
 /// окном UAC; браузеры с «Всегда через мост» и с чужой политикой не трогаем.
 #[tauri::command]
 pub async fn sites_scope_set(selected: bool, browsers: Vec<String>) -> Result<SitesScope, String> {
-    tokio::task::spawn_blocking(move || -> Result<SitesScope, String> {
-        let current = scope_browsers();
-        let pac_now: Vec<&str> = current.iter().filter(|b| b.state == "pac").map(|b| b.domain).collect();
-        if selected {
-            let enable: Vec<&str> = current
-                .iter()
-                .filter(|b| b.state == "off" && browsers.iter().any(|x| x == b.domain))
-                .map(|b| b.domain)
-                .collect();
-            let disable: Vec<&str> = pac_now.iter().copied().filter(|d| !browsers.iter().any(|x| x == d)).collect();
-            crate::browser_policy::apply_pac(&enable, &disable)?;
-            if settings::load().system_pac {
-                crate::system_pac::disable()?;
-            }
-        } else {
-            crate::browser_policy::apply_pac(&[], &pac_now)?;
-            crate::system_pac::enable()?;
+    tokio::task::spawn_blocking(move || scope_apply(selected, &browsers))
+        .await
+        .map_err(|e| format!("Внутренняя ошибка: {e}"))?
+}
+
+/// Режим «Сайтов» (блокирующе): то же делает «Включить» на «Готово» мастера.
+pub(crate) fn scope_apply(selected: bool, browsers: &[String]) -> Result<SitesScope, String> {
+    let current = scope_browsers();
+    let pac_now: Vec<&str> = current.iter().filter(|b| b.state == "pac").map(|b| b.domain).collect();
+    if selected {
+        let enable: Vec<&str> = current
+            .iter()
+            .filter(|b| b.state == "off" && browsers.iter().any(|x| x == b.domain))
+            .map(|b| b.domain)
+            .collect();
+        let disable: Vec<&str> = pac_now.iter().copied().filter(|d| !browsers.iter().any(|x| x == d)).collect();
+        crate::browser_policy::apply_pac(&enable, &disable)?;
+        if settings::load().system_pac {
+            crate::system_pac::disable()?;
         }
-        settings::set_sites_scope_selected(selected)?;
-        Ok(scope_now())
-    })
-    .await
-    .map_err(|e| format!("Внутренняя ошибка: {e}"))?
+    } else {
+        crate::browser_policy::apply_pac(&[], &pac_now)?;
+        crate::system_pac::enable()?;
+    }
+    settings::set_sites_scope_selected(selected)?;
+    // Выбор сделан заново - браузеры, запомненные при «Вернуть как было», не нужны.
+    if !settings::load().sites_scope_saved.is_empty() {
+        settings::set_sites_scope_saved(Vec::new())?;
+    }
+    Ok(scope_now())
 }
 
 /// «Не трогать эти браузеры»: текущий список.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn sites_bypass_get() -> Vec<crate::browser_ext::BypassApp> {
     settings::load().sites_bypass
 }
@@ -438,13 +445,15 @@ pub struct SeenHosts {
 /// «Подсмотреть»: хосты со входа сайтов, к которым ходили с момента `since`
 /// (миллисекунды по часам моста - их отдаёт тот же ответ в now_ms).
 /// `reset` - начать запись с чистого листа (мост ≥1.10.2 забывает прежние
-/// хосты; старый параметр игнорирует).
+/// хосты; старый параметр игнорирует). Сброс мост принимает только с
+/// заголовком программы (мост ≥1.18.2): чужая страница его не подделает.
 #[tauri::command]
 pub async fn sites_hosts(since: u64, reset: Option<bool>) -> Result<SeenHosts, String> {
     let reset = if reset.unwrap_or(false) { "&reset=1" } else { "" };
     // Опрос раз в 1,5 с, пока идёт «Подсмотреть»: клиент общий, не новый.
     crate::monitor::loopback_client()?
         .get(format!("http://127.0.0.1:{}/hosts?since={since}{reset}", crate::tasks::SITES_PORT))
+        .header("X-Clod-Helper", "1")
         .timeout(std::time::Duration::from_secs(3))
         .send()
         .await

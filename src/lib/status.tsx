@@ -59,6 +59,9 @@ const PROCESS_SCAN_EVERY_TICKS = 6;
 const VPN_CHECK_EVERY_TICKS = 2;
 /** Окно оценки стабильности прокси: последние N тиков (~1 мин). */
 const QUALITY_WINDOW = 12;
+/** И не старше минуты: в скрытом окне тики реже, и «сбоит» держалось бы
+    несколько минут после того, как прокси уже пришёл в себя. */
+const QUALITY_MAX_AGE_MS = 60_000;
 /** «Нестабилен»: доля отказов в окне выше порога при ≥2 отказах. */
 const UNSTABLE_FAIL_RATE = 0.1;
 
@@ -97,10 +100,16 @@ export interface ProxyState {
   backupOf?: number;
   /** Прокси пула не работает, но его подменяет этот резерв (индекс). */
   coveredBy?: number;
+  /** Соединение замирает на первых килобайтах: мост считает прокси живым и
+      на резерв не переходит. */
+  stalled?: boolean;
   /** Человек скрыл предупреждение о поломке этого прокси (знает причину,
       например, не оплатил). Проверки идут как раньше, но «Обзор», сайдбар
       и мигание орба его не считают. Заработает - метка снимется сама. */
   muted?: boolean;
+  /** Проверка программы: напрямую прокси не ответил, а через VPN ответил
+      (ProxyPing.via_vpn). Есть только когда так и есть. */
+  viaVpn?: boolean;
 }
 
 /** Прокси пула (без резервов) - с исходными индексами. */
@@ -138,16 +147,23 @@ export function proxyStatesOf(
     const p = poolPing[i];
     const q = quality[i];
     const url = p?.url ?? health?.upstreams[i]?.url ?? "";
-    const base = { url, host: p?.host || hostOf(url), ms: p?.ms, backupOf: parentOf(i) };
+    const base = { url, host: p?.host || hostOf(url), ms: p?.ms, backupOf: parentOf(i), ...(p?.via_vpn ? { viaVpn: true } : {}) };
     // Мост прямо сейчас ходит через этот прокси без сбоев - он работает,
     // что бы ни показала наша отдельная проверка (её тестовые адреса бывают
     // недоступны из страны пользователя или через конкретный прокси).
     const u = health?.upstreams[i];
     const bridgeProves = !!u && u.healthy && u.ok > 0 && (u.fail_streak ?? 0) === 0 && q?.state !== "down";
+    // Замирание мост не видит: подключения открываются, а данные встают.
+    const stalled = p?.stalled === true;
     // Настоящий запрос через прокси не прошёл (или порт закрыт) - не работает,
     // какой бы красивый ни был TCP-пинг.
-    if (p && (p.alive === false || p.ms === null) && !bridgeProves) {
-      return { ...base, state: "down" as const, reason: p.error ?? "Прокси не отвечает" };
+    if (p && (p.alive === false || p.ms === null) && (!bridgeProves || stalled)) {
+      return {
+        ...base,
+        state: "down" as const,
+        reason: p.error ?? "Прокси не отвечает",
+        ...(stalled ? { stalled: true } : {}),
+      };
     }
     if (p?.alive === true) {
       if (q && q.state !== "ok") {
@@ -171,13 +187,78 @@ export function proxyStatesOf(
     return { ...base, state: q || bridgeProves ? ("ok" as const) : ("unknown" as const) };
   });
   // Упавший прокси с живым резервом: трафик идёт через резерв (мост так
-  // и делает - первый живой по порядку).
+  // и делает - первый живой по порядку). Замирающий - нет: мост его не бросает.
   states.forEach((s, i) => {
-    if (s.backupOf !== undefined || s.state !== "down") return;
+    if (s.backupOf !== undefined || s.state !== "down" || s.stalled) return;
     const j = states.findIndex((b) => b.backupOf === i && (b.state === "ok" || b.state === "slow"));
     if (j >= 0) s.coveredBy = j;
   });
   return states;
+}
+
+/** Как мост идёт к одному прокси (запасной путь, мост 1.20+). */
+export interface RouteUp {
+  path: "direct" | "vpn";
+  /** Через VPN тоже не вышло. */
+  viaFailed: boolean;
+  /** Через VPN прокси отказал сам (пускает только с домашнего адреса). */
+  viaRefused: boolean;
+  /** Прокси в правиле Happ «напрямую»: через Happ к нему не пройти. */
+  excludedInHapp: boolean;
+  /** Мосту прокси не ответил: не жив или несколько отказов подряд. */
+  failing: boolean;
+  /** Прямой путь проверяли, и он не прошёл. */
+  directDown: boolean;
+  /** Прямой путь до прокси работает (в том числе stage site: молчит сайт, а
+      не путь). Беда не в пути - VPN не поможет. */
+  directOk: boolean;
+  /** Второго пути нет вовсе (IPv6, свой адрес, имя не нашлось): мост через
+      VPN не пойдёт. */
+  noSecondPath: boolean;
+}
+
+/** Запасной путь к прокси, каким его видит мост. Меняется, только когда
+    меняется сам путь, а не счётчики /healthz. */
+export interface RouteLive {
+  /** null - мост не ответил; false - мост или система без запасного пути. */
+  bridge: boolean | null;
+  /** Мост применяет настройку. */
+  enabled: boolean;
+  /** Мост видит VPN, который забирает весь трафик. */
+  tunnel: boolean;
+  /** Через него можно идти: программа одобрила туннель (не рабочий VPN). */
+  usable: boolean;
+  /** По индексу прокси в мосте (как health.upstreams). */
+  ups: RouteUp[];
+}
+
+const NO_ROUTE: RouteLive = { bridge: null, enabled: false, tunnel: false, usable: false, ups: [] };
+
+/** Прямой путь невозможен, но этого второго пути у моста нет вовсе. */
+const NO_SECOND_PATH = new Set(["ipv6", "local", "dns"]);
+
+/** Сколько отказов подряд - уже не случайность (как у подсказки в 1.0). */
+const ROUTE_FAIL_STREAK = 3;
+
+export function routeLiveOf(h: BridgeHealth | null): RouteLive {
+  if (!h) return NO_ROUTE;
+  const vr = h.vpn_route;
+  return {
+    bridge: vr !== undefined && vr !== null,
+    enabled: vr?.enabled === true,
+    tunnel: !!vr?.tunnel,
+    usable: !!vr?.tunnel && vr?.usable === true,
+    ups: h.upstreams.map((u) => ({
+      path: u.route?.path === "vpn" ? "vpn" : "direct",
+      viaFailed: u.route?.via_failed === true,
+      viaRefused: u.route?.via_refused === true,
+      excludedInHapp: u.route?.excluded_in_happ === true,
+      failing: !u.healthy || (u.fail_streak ?? 0) >= ROUTE_FAIL_STREAK,
+      directDown: u.route?.direct?.ok === false,
+      directOk: u.route?.direct?.ok === true,
+      noSecondPath: NO_SECOND_PATH.has(u.route?.direct_unknown ?? ""),
+    })),
+  };
 }
 
 export interface TrafficSample {
@@ -213,8 +294,10 @@ interface StatusContextValue {
   pause: PauseInfo;
   /** Принудительное обновление после действий (start/stop/toggle). */
   refresh: () => Promise<void>;
-  /** Пингануть пул сейчас (после изменения пула / по кнопке). */
-  refreshPoolPing: () => Promise<void>;
+  /** Пингануть пул сейчас (после изменения пула / по кнопке). deep - ещё и
+      проверка на замирание (качает 128 КБ через прокси): только по действию
+      человека («Проверить», «Проверить снова»). */
+  refreshPoolPing: (deep?: boolean) => Promise<void>;
   /** Оптимистичная подмена env-статуса (после set/clear). */
   setEnv: (v: GlobalProxyEnv) => void;
   /** Файл моста пропал (антивирус): восстановлен / удаляется снова / нет копии. */
@@ -229,6 +312,8 @@ interface StatusContextValue {
   poolDownSince: number | null;
   /** VPN рядом с мостом (null - ещё не проверяли). */
   vpn: VpnStatus | null;
+  /** Запасной путь к прокси по ответу моста: меняется, только когда меняется путь. */
+  route: RouteLive;
   /** Скрыть или вернуть предупреждение о неработающем прокси (по URL). */
   setAlertMuted: (url: string, mute: boolean) => Promise<void>;
 }
@@ -289,7 +374,7 @@ export function StatusProvider({ children }: { children: ReactNode }) {
   const [versions, setVersions] = useSameSkippingState<BridgeVersions | null>(null);
   const [quality, setQuality] = useSameSkippingState<UpstreamQuality[]>([]);
   /** Окно дельт ok/fail по каждому прокси + прошлые абсолютные счётчики. */
-  const qualityWindow = useRef<{ ok: number; fail: number }[][]>([]);
+  const qualityWindow = useRef<{ ok: number; fail: number; at: number }[][]>([]);
   const lastCounters = useRef<{ ok: number; fail: number }[] | null>(null);
   const tick = useRef(0);
   /** Пауза, какой её сообщила программа: at - когда включится сам (null - без таймера). */
@@ -321,6 +406,20 @@ export function StatusProvider({ children }: { children: ReactNode }) {
       refresh после действия) не должен перезатирать более свежее состояние -
       иначе UI на 5с «откатывается» и sparkline рисует ложные всплески. */
   const gen = useRef(0);
+  /** Поколение полного refresh: автозапуск, переменные и версии читает только
+      он. Интервальный тик их не читает - и не должен отменять их ответ (иначе
+      после мастера «Мост не запустится сам» висело бы до следующего полного). */
+  const fullGen = useRef(0);
+  /** Переменные прокси поставило или сняло действие (режим Claude Code,
+      «Вернуть»): ответ полного refresh, начатого раньше, уже устарел. */
+  const envGen = useRef(0);
+  const setEnvByAction = useCallback(
+    (v: GlobalProxyEnv) => {
+      envGen.current += 1;
+      setEnv(v);
+    },
+    [setEnv],
+  );
 
   /** Повторный замер, если какой-то прокси не ответил: короткий сбой у
       провайдера не должен висеть красным «нет связи» до следующего круга. */
@@ -328,22 +427,39 @@ export function StatusProvider({ children }: { children: ReactNode }) {
   /** Проверку пула попросили, пока окно скрыто: сделаем при показе. Скрытый
       трей-попап не проверяет пул параллельно с главным окном. */
   const pingWanted = useRef(false);
+  /** Сколько раз программа сама сняла пометку «замирает» (событие
+      proxies:stall). Проверка пула, начатая раньше, могла прочитать старую
+      пометку: её ответ уже не годится, нужна новая следом. */
+  const stallGen = useRef(0);
   // Проверка идёт до ~10 с (настоящий запрос через каждый прокси): вызовы,
-  // пришедшие пока она идёт, ждут её же, а не запускают ещё одну.
-  const inflight = useRef<Promise<void> | null>(null);
-  const refreshPoolPing = useCallback(() => {
+  // пришедшие пока она идёт, ждут её же, а не запускают ещё одну. Полную
+  // (deep) обычная не заменяет: она идёт следом. Так же следом идёт новая,
+  // если идущая началась до снятия пометки (gen - stallGen на старте, null -
+  // ещё ждёт очереди).
+  type PingRun = { run: Promise<void>; deep: boolean; gen: number | null };
+  const inflight = useRef<PingRun | null>(null);
+  const refreshPoolPing = useCallback((deep?: boolean) => {
     pingWanted.current = false;
-    if (!inflight.current) {
-      inflight.current = runPoolPing().finally(() => {
-        inflight.current = null;
-      });
-    }
-    return inflight.current;
+    const full = deep === true;
+    const cur = inflight.current;
+    const fresh = cur !== null && (cur.gen === null || cur.gen === stallGen.current);
+    if (cur && fresh && (cur.deep || !full)) return cur.run;
+    const next: PingRun = { run: Promise.resolve(), deep: full, gen: null };
+    const start = () => {
+      next.gen = stallGen.current;
+      return runPoolPing(full);
+    };
+    const run: Promise<void> = (cur ? cur.run.then(start) : start()).finally(() => {
+      if (inflight.current?.run === run) inflight.current = null;
+    });
+    next.run = run;
+    inflight.current = next;
+    return run;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  const runPoolPing = async () => {
+  const runPoolPing = async (deep = false) => {
     try {
-      const list = await proxiesPing();
+      const list = await proxiesPing(deep);
       setPoolPing(list);
       // После проверки: заработавший прокси Rust уже снял со скрытых.
       proxyAlertsMutedGet().then(setMutedUrls, () => {});
@@ -389,8 +505,9 @@ export function StatusProvider({ children }: { children: ReactNode }) {
     else {
       h.upstreams.forEach((u, i) => {
         const w = qualityWindow.current[i];
-        w.push({ ok: u.ok - prev[i].ok, fail: u.fail - prev[i].fail });
+        w.push({ ok: u.ok - prev[i].ok, fail: u.fail - prev[i].fail, at: Date.now() });
         if (w.length > QUALITY_WINDOW) w.shift();
+        while (w.length && Date.now() - w[0].at > QUALITY_MAX_AGE_MS) w.shift();
       });
     }
     return h.upstreams.map((u, i) => {
@@ -466,6 +583,20 @@ export function StatusProvider({ children }: { children: ReactNode }) {
     };
   }, [setBridgeFile]);
 
+  // Программа тихо перепроверила замирающий прокси (раз в 15 минут), и он
+  // снова отдаёт данные: обычная проверка пула покажет его рабочим. Без
+  // уведомлений, скрытое окно - при показе. Идущая проверка могла прочитать
+  // пометку до снятия - её ответ не в счёт, нужна новая (stallGen).
+  useEffect(() => {
+    const un = listen("proxies:stall", () => {
+      stallGen.current += 1;
+      wantPoolPing();
+    });
+    return () => {
+      void un.then((f) => f());
+    };
+  }, [wantPoolPing]);
+
   useEffect(() => {
     const un = listen<BridgeHealth>("bridge-health", (e) => {
       lastEvent.current = Date.now();
@@ -488,13 +619,16 @@ export function StatusProvider({ children }: { children: ReactNode }) {
   const refresh = useCallback(async (full = true) => {
     const g = ++gen.current;
     const fresh = () => gen.current === g;
+    const fg = full ? ++fullGen.current : fullGen.current;
+    const freshFull = () => fullGen.current === fg;
+    const eg = envGen.current;
     const t = tick.current++;
     const slow: Promise<unknown>[] = full
       ? [
-          bridgeTaskStatus().then((v) => fresh() && setTask(v)).catch(() => {}),
-          globalProxyEnv().then((v) => fresh() && setEnv(v)).catch(() => {}),
-          bridgeExeLegacy().then((v) => fresh() && setExeLegacy(v)).catch(() => {}),
-          bridgeVersions().then((v) => fresh() && setVersions(v)).catch(() => {}),
+          bridgeTaskStatus().then((v) => freshFull() && setTask(v)).catch(() => {}),
+          globalProxyEnv().then((v) => freshFull() && envGen.current === eg && setEnv(v)).catch(() => {}),
+          bridgeExeLegacy().then((v) => freshFull() && setExeLegacy(v)).catch(() => {}),
+          bridgeVersions().then((v) => freshFull() && setVersions(v)).catch(() => {}),
           // Сразу, не дожидаясь моста: при показе скрытого окна (трей-попап)
           // «работает / остановлен» иначе висел бы прежним, пока идёт опрос.
           shimStatus().then((v) => fresh() && setStatus(v)).catch(() => {}),
@@ -594,6 +728,12 @@ export function StatusProvider({ children }: { children: ReactNode }) {
   // Не ответила (команды нет в старой версии) - паузы нет.
   const refreshRef = useRef(refresh);
   refreshRef.current = refresh;
+  // Программа сама обновила мост после запуска: версии и статус, спрошенные
+  // до замены, устарели (иначе висит «Новый мост - Обновить»).
+  useEffect(() => {
+    const un = listen("bridge-updated", () => void refreshRef.current());
+    return () => void un.then((f) => f());
+  }, []);
   useEffect(() => {
     let alive = true;
     void bridgePauseGet()
@@ -662,6 +802,13 @@ export function StatusProvider({ children }: { children: ReactNode }) {
     prevProxies.current = next;
     return next;
   }, [poolPing, health, quality, mutedUrls]);
+  // Путь к прокси: новый объект, только когда он правда сменился.
+  const prevRoute = useRef<RouteLive>(NO_ROUTE);
+  const route = useMemo(() => {
+    const next = routeLiveOf(health);
+    if (!sameData(next, prevRoute.current)) prevRoute.current = next;
+    return prevRoute.current;
+  }, [health]);
   const orb = orbStateOf(status, proxies);
   const orbPulse = orbPulseOf(orb, proxies);
   // Отсчёт «прокси не работает уже N минут» - для баннера по ситуации.
@@ -690,7 +837,7 @@ export function StatusProvider({ children }: { children: ReactNode }) {
       poolPing,
       refresh,
       refreshPoolPing,
-      setEnv,
+      setEnv: setEnvByAction,
       bridgeFile,
       setBridgeFile,
       pac,
@@ -698,12 +845,13 @@ export function StatusProvider({ children }: { children: ReactNode }) {
       sitesBroken,
       poolDownSince,
       vpn,
+      route,
       setAlertMuted,
     }),
     [
       status, health, healthErr, task, env, exeLegacy, versions, quality, proxies, orb, orbPulse, pause,
-      history, poolPing, refresh, refreshPoolPing, setEnv, bridgeFile, setBridgeFile, pac, setPac,
-      sitesBroken, poolDownSince, vpn, setAlertMuted,
+      history, poolPing, refresh, refreshPoolPing, setEnvByAction, bridgeFile, setBridgeFile, pac, setPac,
+      sitesBroken, poolDownSince, vpn, route, setAlertMuted,
     ],
   );
 

@@ -3,6 +3,7 @@ mod apps;
 mod auto_update;
 mod autostart;
 mod bridge_file;
+mod bridge_rules;
 mod bridge_pause;
 mod claude_desktop;
 mod claude_policy;
@@ -12,6 +13,7 @@ mod claude_wipe;
 mod commands;
 mod conn_log;
 mod diagnostics;
+mod direct_launch;
 mod media;
 mod notices;
 mod telemetry;
@@ -25,6 +27,9 @@ mod firewall;
 // юнит-тестами, а реальный прогон на macOS доступен только в CI.
 #[cfg(any(not(target_os = "windows"), test))]
 mod macos;
+// Linux: systemd --user, окружение сессии, ярлыки .desktop. В тестах - на любой ОС.
+#[cfg(any(target_os = "linux", test))]
+mod linux;
 // Разбор ярлыков .lnk: нужен на Windows, тесты - на любой ОС.
 #[cfg(any(target_os = "windows", test))]
 mod lnk;
@@ -33,10 +38,12 @@ mod net_bypass;
 mod proxy;
 mod reach;
 mod regval;
+mod restore;
 mod settings;
 mod settings_transfer;
 mod shim;
 mod site_rule;
+mod store_apps;
 mod shop;
 mod tasks;
 mod telegram;
@@ -46,6 +53,9 @@ mod browser_ext;
 mod browser_policy;
 mod bypass_watch;
 mod leak_guard;
+mod claude_update;
+mod claude_update_other;
+mod claude_activity;
 mod privacy;
 mod sound;
 mod system_pac;
@@ -55,7 +65,12 @@ mod update_splash;
 mod updater;
 mod vscode_config;
 mod webview_vis;
+// Окна сами поднимаются после сбоя WebView2: на Windows, тесты - на любой ОС.
+#[cfg(any(target_os = "windows", test))]
+mod webview_guard;
+mod webview2_route;
 mod vpn;
+mod vpn_fallback;
 mod usage;
 #[cfg(target_os = "windows")]
 mod win;
@@ -65,8 +80,21 @@ mod wincom;
 mod fwrule;
 
 use tauri::{
-    tray::{MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    tray::TrayIconBuilder,
     Manager, WindowEvent,
+};
+
+/// Флаг установщика при удалении (src-tauri/windows/hooks.nsh).
+#[cfg(target_os = "windows")]
+const STORE_APPS_CLEANUP_FLAG: &str = "--store-apps-cleanup";
+
+/// Название системы для текстов («Windows не дала…», отчёт диагностики).
+pub(crate) const OS_NAME: &str = if cfg!(target_os = "windows") {
+    "Windows"
+} else if cfg!(target_os = "macos") {
+    "macOS"
+} else {
+    "Linux"
 };
 
 /// Служебные CLI-режимы, которые отрабатывают и выходят без GUI
@@ -82,14 +110,31 @@ pub fn cli_mode() -> Option<i32> {
         if let Some(code) = claude_desktop::launch_cli(&args) {
             return Some(code);
         }
+        // Ярлык «<Имя> (без прокси)»: открыть программу без переменных
+        // прокси и выйти, окно Clod Helper не открывается.
+        if let Some(code) = direct_launch::cli(&args) {
+            return Some(code);
+        }
+        // Удаление Clod Helper (хук установщика): снять настройки прокси
+        // программ из магазина, пока мост ещё на месте.
+        if args.iter().any(|a| a == STORE_APPS_CLEANUP_FLAG) {
+            return Some(store_apps::uninstall_cleanup());
+        }
     }
-    #[cfg(not(target_os = "windows"))]
+    // Linux: ярлык Claude Desktop запускает Clod Helper без окна.
+    #[cfg(target_os = "linux")]
+    {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if let Some(code) = claude_desktop::launch_cli(&args) {
+            return Some(code);
+        }
+    }
+    #[cfg(target_os = "macos")]
     {
         let args: Vec<String> = std::env::args().collect();
         if let Some(code) = env_proxy::apply_env_cli(&args) {
             return Some(code);
         }
-        #[cfg(target_os = "macos")]
         if let Some(code) = autostart::login_item_cli(&args) {
             return Some(code);
         }
@@ -105,6 +150,26 @@ pub fn run() {
     // Первой строкой: set_var безопасен, пока других потоков нет.
     #[cfg(not(target_os = "windows"))]
     macos::init_path_env();
+    // Linux: WebKitGTK с DMA-BUF на части видеокарт (NVIDIA, виртуальные
+    // машины) рисует пустое окно. Тот же рецепт, что у других программ на
+    // Tauri; человек может переопределить переменную сам.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    }
+    // Linux под Wayland: окно не может само выбрать место на экране, и
+    // уведомление в углу появлялось бы посреди экрана. Через XWayland место
+    // соблюдается. Только если XWayland есть (DISPLAY задан); свой
+    // GDK_BACKEND человека не трогаем. После запуска GTK переменная
+    // убирается (setup) - запускаемым программам она не передаётся.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WAYLAND_DISPLAY").is_some()
+        && std::env::var_os("DISPLAY").is_some()
+        && std::env::var_os("GDK_BACKEND").is_none()
+    {
+        std::env::set_var("GDK_BACKEND", "x11");
+        std::env::set_var("CLOD_SET_GDK_BACKEND", "1");
+    }
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -141,18 +206,24 @@ pub fn run() {
     let builder = tauri::Builder::default();
     // Одна копия: второй запуск сразу выходит, а запущенная показывает окно
     // (кроме тихого автозапуска --tray). Плагин должен стоять первым.
-    #[cfg(target_os = "windows")]
+    // macOS сам не запускает вторую копию (LaunchServices).
+    #[cfg(not(target_os = "macos"))]
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
         if !args.iter().any(|a| a == "--tray") {
             show_main_window(app);
         }
     }));
+    // Упал движок окон (WebView2) - окна поднимаются сами, программа не
+    // выходит, даже когда окон на миг не осталось ни одного.
+    #[cfg(target_os = "windows")]
+    let builder = builder.plugin(webview_guard::plugin());
     // Ссылки clodhelper:// со страницы покупки. Вторая копия, открытая
     // ссылкой, передаёт её сюда через single-instance (фича deep-link).
     let builder = builder.plugin(tauri_plugin_deep_link::init());
-    // Автозапуск: на Windows - плагин (ключ Run), на macOS - SMAppService
-    // (src/autostart.rs); плагин там больше не регистрируется.
-    #[cfg(target_os = "windows")]
+    // Автозапуск: на Windows - плагин (ключ Run), на Linux - он же (ярлык в
+    // ~/.config/autostart), на macOS - SMAppService (src/autostart.rs);
+    // плагин там больше не регистрируется.
+    #[cfg(not(target_os = "macos"))]
     let builder = builder.plugin(tauri_plugin_autostart::init(
         tauri_plugin_autostart::MacosLauncher::LaunchAgent,
         Some(vec!["--tray"]),
@@ -165,6 +236,14 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::check_proxy,
             commands::claude_proxy_status,
+            commands::claude_update_check,
+            commands::claude_update_prepare,
+            commands::claude_update_apply,
+            commands::claude_update_wait,
+            commands::claude_update_cancel_wait,
+            commands::claude_update_kind,
+            commands::claude_update_open_store,
+            commands::claude_update_apt,
             commands::telegram_status,
             commands::apps_traffic,
             commands::apps_open_extension,
@@ -226,9 +305,15 @@ pub fn run() {
             // App profiles
             commands::apps_list,
             commands::apps_add_custom,
+            commands::apps_store_route_apply,
+            commands::apps_store_probe,
+            commands::apps_store_orphans,
+            commands::apps_store_orphans_clear,
+            commands::apps_store_bridge_only,
             commands::apps_remove,
             commands::apps_launch,
             commands::apps_create_shortcut,
+            commands::apps_no_proxy_set,
             // Killswitch
             commands::killswitch_status,
             commands::killswitch_enable,
@@ -249,9 +334,11 @@ pub fn run() {
             commands::bridge_set_route_mode,
             commands::bridge_update,
             commands::wizard_install,
-            commands::wizard_apps,
-            commands::wizard_open_store,
             commands::wizard_connect_claude,
+            commands::wizard_browser,
+            commands::wizard_browser_enable,
+            commands::apps_add_builtin,
+            commands::open_login_items,
             // Прокси-пул
             commands::proxies_get,
             commands::proxies_set,
@@ -307,6 +394,10 @@ pub fn run() {
             commands::internet_check,
             commands::claude_reach,
             commands::vpn_happ_add,
+            commands::vpn_happ_added,
+            commands::vpn_fallback_get,
+            commands::vpn_fallback_set,
+            commands::vpn_fallback_happ_forget,
             commands::proxy_speedtest,
             // Окна (трей-попап)
             commands::show_main_window,
@@ -319,8 +410,17 @@ pub fn run() {
             shop::shop_remember,
             shop::shop_meta_get,
             shop::shop_renew,
+            // «Отключить и вернуть как было»
+            restore::restore_state,
+            restore::restore_run,
         ])
         .setup(|app| {
+            // GTK уже запущен - x11 для своих окон больше не нужен (см. main).
+            #[cfg(target_os = "linux")]
+            if std::env::var_os("CLOD_SET_GDK_BACKEND").is_some() {
+                std::env::remove_var("GDK_BACKEND");
+                std::env::remove_var("CLOD_SET_GDK_BACKEND");
+            }
             // PATH из login-шелла - в фоне; запуски node/npm ждут его барьер.
             #[cfg(not(target_os = "windows"))]
             macos::spawn_path_resolver();
@@ -328,13 +428,16 @@ pub fn run() {
             let handles = setup_tray(app.handle())?;
 
             setup_deep_link(app.handle());
-            // Срок прокси из магазина: сверка раз в сутки.
-            shop::spawn_expiry_check();
+            // Срок прокси из магазина: сверка раз в сутки, напоминания за 3 дня и за день.
+            shop::spawn_expiry_check(app.handle().clone());
 
             // Трей-монитор: живая иконка (зелёная/жёлтая/красная точка),
             // tooltip со счётчиками и системные уведомления о переходах
             // (мост упал/ожил, upstream лежит, высокий пинг).
             monitor::spawn(app.handle().clone(), handles);
+            // Замирающие прокси: тихая перепроверка раз в 15 минут, только
+            // помеченные и только пока программа включена.
+            commands::spawn_stall_recheck(app.handle().clone());
 
             // Watchdog: авто-подъём упавшего шима (корневой фикс «деплой роняет
             // мост → Claude Code теряет связь»). Фоновый поток, переживает любые
@@ -346,6 +449,10 @@ pub fn run() {
                 app.handle(),
                 commands::resolve_resource(app.handle(), shim::BRIDGE_EXE).ok(),
             );
+            // Программу отключили кнопкой «Вернуть как было» - мост не
+            // поднимать, пока человек не включит её снова (и пауза моста
+            // тоже: её таймер запустил бы мост).
+            restore::init(app.handle());
             // Пауза моста с прошлого запуска - до watchdog и автообновления
             // моста: они не должны поднять мост на паузе.
             bridge_pause::init(app.handle());
@@ -353,14 +460,23 @@ pub fn run() {
 
             // Миграция старых установок: .vbs в Startup → задача Планировщика
             // с автоперезапуском. Фоново - PS-вызовы медленные, UI не ждёт.
-            std::thread::spawn(tasks::migrate_from_startup_vbs);
+            if !restore::is_off() {
+                std::thread::spawn(tasks::migrate_from_startup_vbs);
+            }
             // Ярлыки Claude Desktop прежних версий запускали powershell.exe.
             #[cfg(target_os = "windows")]
             std::thread::spawn(apps::migrate_claude_shortcuts);
+            // Программы из магазина Windows: список для поиска «Добавить» -
+            // заранее, и проверка своей настройки окна (WhatsApp).
+            store_apps::warm_up();
+            #[cfg(target_os = "windows")]
+            std::thread::spawn(store_apps::startup_check);
 
             // Мост обновляется вместе с приложением: встроенный новее
             // установленного - тихо заменить (перезапуск моста ~1 с).
-            {
+            // Отключённую программу не трогаем: перезапуск моста включил бы
+            // её снова (задача могла остаться, если её не удалось снять).
+            if !restore::is_off() {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     commands::auto_update_bridge(handle).await;
@@ -380,13 +496,27 @@ pub fn run() {
             telemetry::mark_legacy();
             telemetry::spawn();
 
+            // Переменные на мосту без NODE_USE_ENV_PROXY или без «[::1]» в
+            // NO_PROXY (поставлены версией до них) - дописать, иначе
+            // Node-программы ходят напрямую. Первым: он же решает, чьи
+            // переменные, и сохраняет NODE_USE_ENV_PROXY человека, пока его
+            // не переписала миграция ниже.
             // macOS: агент переменных старого формата (`/bin/sh -c`, виден в
             // «Объектах входа» как безымянный «sh») → `clod-helper --apply-env`.
-            #[cfg(not(target_os = "windows"))]
-            std::thread::spawn(env_proxy::migrate_legacy_agent);
+            // Обе записи включают переменные: отключённую программу не трогаем.
+            if !restore::is_off() {
+                std::thread::spawn(|| {
+                    env_proxy::ensure_node_flag();
+                    #[cfg(target_os = "macos")]
+                    env_proxy::migrate_legacy_agent();
+                });
+            }
 
-            // Автозапуск плагина («Clod Helper.plist») → SMAppService.
-            std::thread::spawn(autostart::migrate_legacy);
+            // Автозапуск плагина («Clod Helper.plist») → SMAppService. Тоже
+            // включение: после «Вернуть как было» его нет.
+            if !restore::is_off() {
+                std::thread::spawn(autostart::migrate_legacy);
+            }
 
             // «Сайты во всех браузерах»: снять зависшую запись «Подсмотреть»
             // (окно закрыли посреди неё) и освежить метку PAC.
@@ -411,6 +541,15 @@ pub fn run() {
         .on_window_event(|window, event| {
             match event {
                 WindowEvent::CloseRequested { api, .. } => {
+                    // Linux без значка у часов («чистый» GNOME без расширения
+                    // AppIndicator): спрятанное окно было бы не вернуть. Там
+                    // крестик закрывает программу, мост работает дальше
+                    // (служба systemd), а открыть её снова - из меню программ.
+                    #[cfg(target_os = "linux")]
+                    if window.label() == "main" && !linux::tray_available() {
+                        window.app_handle().exit(0);
+                        return;
+                    }
                     // Close-to-tray: крестик прячет окно, не закрывает приложение.
                     // Полный выход - только через меню трея "Выход".
                     api.prevent_close();
@@ -474,9 +613,28 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<monitor::TrayHandles> {
         .icon_as_template(true);
     #[cfg(not(target_os = "macos"))]
     let builder = builder.icon(app.default_window_icon().unwrap().clone());
-    let tray = builder
-        .tooltip("Clod Helper")
-        .on_tray_icon_event(|tray, event| match event {
+    // Linux: значок у часов (AppIndicator) не сообщает программе о щелчке -
+    // только показывает меню. Поэтому там короткое нативное меню, а попап
+    // недоступен; всё остальное - в главном окне.
+    #[cfg(target_os = "linux")]
+    let builder = {
+        use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+        let open = MenuItem::with_id(app, "open", "Открыть Clod Helper", true, None::<&str>)?;
+        let quit = MenuItem::with_id(app, "quit", "Выйти из Clod Helper", true, None::<&str>)?;
+        let menu = Menu::with_items(app, &[&open, &PredefinedMenuItem::separator(app)?, &quit])?;
+        builder
+            .menu(&menu)
+            .on_menu_event(|app, event| match event.id.as_ref() {
+                "open" => show_main_window(app),
+                "quit" => app.exit(0),
+                _ => {}
+            })
+    };
+    let builder = builder.tooltip("Clod Helper");
+    #[cfg(not(target_os = "linux"))]
+    use tauri::tray::{MouseButtonState, TrayIconEvent};
+    #[cfg(not(target_os = "linux"))]
+    let builder = builder.on_tray_icon_event(|tray, event| match event {
             #[cfg(target_os = "windows")]
             TrayIconEvent::DoubleClick {
                 button: tauri::tray::MouseButton::Left,
@@ -490,7 +648,7 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<monitor::TrayHandles> {
                 rect,
                 ..
             } => show_tray_popup(tray.app_handle(), position.x, position.y, rect),
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(target_os = "macos")]
             TrayIconEvent::Click {
                 button_state: MouseButtonState::Up,
                 position,
@@ -498,8 +656,8 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<monitor::TrayHandles> {
                 ..
             } => show_tray_popup(tray.app_handle(), position.x, position.y, rect),
             _ => {}
-        })
-        .build(app)?;
+        });
+    let tray = builder.build(app)?;
 
     Ok(monitor::TrayHandles { tray })
 }
@@ -617,7 +775,15 @@ fn mac_show_panel(win: &tauri::WebviewWindow) {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn show_tray_popup(app: &tauri::AppHandle, cx: f64, cy: f64, icon: tauri::Rect) {
+    // Окна умерли вместе с движком и сами не поднялись - поднять сейчас
+    // (главное окно - как было); попап - следующим щелчком. Окно на
+    // странице ошибки - перезагрузить.
+    #[cfg(target_os = "windows")]
+    if webview_guard::revive(app, false) {
+        return;
+    }
     // Окно объявлено в tauri.conf.json и создаётся при старте; если его нет
     // (создание упало) - создаём на лету, иначе клик по трею «молчит».
     let win = match app.get_webview_window("tray") {
@@ -749,8 +915,9 @@ fn setup_deep_link(app: &tauri::AppHandle) {
     // Схему в реестр пишет установщик; здесь - починка, если запись стёрли
     // или программу перенесли. Отладочная сборка запись не трогает, чтобы не
     // перехватить ссылки у установленной программы (CLOD_DEEPLINK_REGISTER=1
-    // - зарегистрировать и её). На macOS схема живёт в Info.plist.
-    #[cfg(target_os = "windows")]
+    // - зарегистрировать и её). На macOS схема живёт в Info.plist, на Linux
+    // - в ярлыке из пакета .deb (MimeType и %u, src-tauri/linux).
+    #[cfg(windows)]
     if !cfg!(debug_assertions) || std::env::var("CLOD_DEEPLINK_REGISTER").is_ok_and(|v| v == "1") {
         if let Err(e) = dl.register_all() {
             tracing::warn!("deep-link: регистрация схемы: {e}");
@@ -764,10 +931,22 @@ fn setup_deep_link(app: &tauri::AppHandle) {
 }
 
 pub(crate) fn show_main_window(app: &tauri::AppHandle) {
+    // Окна умерли вместе с движком и сами не поднялись - создать заново,
+    // главное сразу на экране. Пересоздаются прямо сейчас - откроется, когда
+    // будет готово.
+    #[cfg(target_os = "windows")]
+    if webview_guard::revive(app, true) {
+        return;
+    }
     if let Some(win) = app.get_webview_window("main") {
         set_dock_visible(app, true);
         webview_vis::show(&win);
         let _ = win.unminimize();
+        // Окно после сбоя движка создано в трее, а до сбоя было развёрнутым.
+        #[cfg(target_os = "windows")]
+        if webview_guard::take_maximize_on_show() {
+            let _ = win.maximize();
+        }
         let _ = win.set_focus();
     }
 }

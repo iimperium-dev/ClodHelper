@@ -52,3 +52,59 @@ test("Windows с 0.9.5 на 0.9.8 - пункты 0.9.6-0.9.8 для Windows бе
   await expect(d.getByText(/Мост можно поставить на паузу/)).toHaveCount(0);
   expect(errors).toEqual([]);
 });
+
+/*
+  1.1.0: главное - карточками. Сначала свёрнуты (заголовок и строка),
+  по клику раскрываются: картинка, подробности, «Где найти». Открыта одна.
+  Пункты без title - коротким списком «И ещё».
+*/
+test("1.1.0 на Windows: карточки свёрнуты, раскрываются по одной, картинки грузятся", async ({ page }) => {
+  const { d, errors } = await dialog(page, "whatsnew=1.1.0&from=1.0.0&platform=win");
+  await expect(d.getByText("Главное")).toBeVisible();
+  const vpn = d.getByRole("button", { name: /Прокси через VPN/ });
+  const noProxy = d.getByRole("button", { name: /Запуск программы без прокси/ });
+  await expect(vpn).toHaveAttribute("aria-expanded", "false");
+  await expect(d.getByText(/Где найти/)).toHaveCount(0);
+
+  await vpn.click();
+  await expect(vpn).toHaveAttribute("aria-expanded", "true");
+  await expect(d.getByText(/Где найти: Настройки/)).toBeVisible();
+  const img = d.locator("img").first();
+  await expect(img).toBeVisible();
+  await expect.poll(() => img.evaluate((i: HTMLImageElement) => i.complete && i.naturalWidth > 0)).toBe(true);
+
+  // Открыли другую - первая свернулась.
+  await noProxy.click();
+  await expect(noProxy).toHaveAttribute("aria-expanded", "true");
+  await expect(vpn).toHaveAttribute("aria-expanded", "false");
+  await noProxy.click();
+  await expect(noProxy).toHaveAttribute("aria-expanded", "false");
+
+  // Только Windows: своя карточка про Store; про Mac и Linux - нет.
+  await expect(d.getByRole("button", { name: /Видно, как обновляется Claude Desktop/ })).toBeAttached();
+  await expect(d.getByText("И ещё")).toBeAttached();
+  await expect(d.getByText(/Microsoft Store можно найти/)).toBeAttached();
+  expect(errors).toEqual([]);
+});
+
+test("1.1.0: у каждой карточки есть картинка, и она на месте", async ({ page }) => {
+  const { d } = await dialog(page, "whatsnew=1.1.0&from=1.0.0&platform=win");
+  const cards = d.locator("button[aria-expanded]");
+  const n = await cards.count();
+  expect(n).toBeGreaterThanOrEqual(5);
+  for (let i = 0; i < n; i++) {
+    await cards.nth(i).click();
+    const img = d.locator("img").first();
+    await expect(img).toBeVisible();
+    await expect.poll(() => img.evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0)).toBe(true);
+  }
+});
+
+test("1.1.0 на Linux: карточки про VPN нет, обновление Claude - своё", async ({ page }) => {
+  const { d, errors } = await dialog(page, "whatsnew=1.1.0&from=1.0.0&platform=linux");
+  await expect(d.getByText("Главное")).toBeVisible();
+  await expect(d.getByRole("button", { name: /Прокси через VPN/ })).toHaveCount(0);
+  await expect(d.getByRole("button", { name: /Запуск программы без прокси/ })).toBeVisible();
+  await expect(d.getByText(/Microsoft Store/)).toHaveCount(0);
+  expect(errors).toEqual([]);
+});

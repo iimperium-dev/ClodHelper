@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Clod Helper",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "identifier": "ru.iimperium.clodhelper",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -82,6 +82,7 @@
       },
       "nsis": {
         "installerIcon": "icons/icon.ico",
+        "installerHooks": "windows/hooks.nsh",
         "installMode": "currentUser",
         "displayLanguageSelector": false,
         "languages": ["Russian"]

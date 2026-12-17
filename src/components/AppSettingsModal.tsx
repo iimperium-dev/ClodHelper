@@ -7,18 +7,17 @@ import { CountryFlag } from "./CountryFlag";
 import { CopyIp } from "./CopyIp";
 import { hostOnly, hostPort, loadGeoCache, saveGeoCache } from "../lib/proxyGeo";
 import { AppIcon } from "./AppTile";
-import { ConfirmStrip } from "./ConfirmStrip";
+import { ConfirmRow, InPlaceConfirm } from "./ConfirmStrip";
 import { useDialogFocus } from "../lib/useDialogFocus";
-import { removeConsequences } from "../lib/removeApp";
+import { removeNote } from "../lib/removeApp";
 import type { RowAction, RowStatus } from "./AppRow";
 import {
   appsCreateShortcut,
+  appsNoProxySet,
   appsSettingsSet,
-  clearGlobalProxyEnv,
+  appsStoreProbe,
   leakGuardSet,
   leakGuardStatus,
-  setGlobalProxyEnv,
-  bridgeSetRouteMode,
   browserPolicySet,
   browserPolicyStatus,
   checkProxy,
@@ -32,21 +31,20 @@ import {
   proxyLabelsGet,
 } from "../lib/api";
 import type { AppFolder } from "../lib/appLayout";
-import type { AntigravityStatus } from "../lib/api";
+import type { AntigravityStatus, BridgeApply } from "../lib/api";
 import type { AppProfileStatus, BrowserPolicyStatus, LeakGuardStatus, ProxyCheckResult } from "../lib/types";
 import { cn } from "../lib/cn";
-import { isMac } from "../lib/platform";
+import { isMac, isLinux } from "../lib/platform";
+import { ClaudeUpdateSection, ClaudeUpdateOther } from "./ClaudeUpdateSection";
 import { useStatus, type ProxyState } from "../lib/status";
+import { CODE_MODES, applyCodeMode, codeModeDone, codeModeOf, type CodeMode } from "../lib/codeMode";
+import { reloadRoute } from "../lib/vpnRoute";
+import { countryName } from "../lib/shopClaim";
 
-type CodeMode = "off" | "ai" | "all";
-const CODE_MODES: { id: CodeMode; title: string; sub: string }[] = [
-  { id: "ai", title: "Через прокси только AI", sub: "Claude и другие AI - через прокси; npm, git, загрузки - напрямую, не тратя трафик прокси" },
-  { id: "all", title: "Через прокси всё", sub: "Если что-то не качается из вашей страны (Docker, часть Google Cloud и т.п.)" },
-  { id: "off", title: "Выключено", sub: "Claude Code в терминале - напрямую, без Clod Helper" },
-];
 
-/** Сервис защиты от утечек (брандмауэр: pf на macOS, Windows) по id приложения. */
-const GUARD_OF: Record<string, { id: string; sub: string }> = {
+/** Сервис защиты от утечек (брандмауэр: pf на macOS, Windows) по id приложения.
+    На Linux защиты пока нет - переключатель не показывается. */
+const GUARD_OF: Record<string, { id: string; sub: string }> = isLinux ? {} : {
   "claude-desktop": {
     id: "claude",
     sub: isMac
@@ -88,8 +86,11 @@ function ProxyChoice({
   disabled,
   onPick,
   shown,
+  refused,
 }: {
   title: string;
+  /** Этот прокси не пускает программу (проверено соединением). */
+  refused?: boolean;
   hint?: string;
   badge?: string;
   url?: string;
@@ -149,10 +150,16 @@ function ProxyChoice({
           <span className={cn("truncate text-[13px]", selected ? "font-semibold text-vb-fg" : "text-vb-fg")}>
             {title}
           </span>
-          {hint && <span className="truncate text-[11px] text-vb-silver-faint">{hint}</span>}
+          {!refused && hint && <span className="truncate text-[11px] text-vb-silver-faint">{hint}</span>}
           {badge && (
             <span className="shrink-0 text-[11px] text-vb-emerald/80">{badge}</span>
           )}
+          {refused && badge && (
+            <span aria-hidden="true" className="shrink-0 text-[11px] text-vb-silver-faint">
+              ·
+            </span>
+          )}
+          {refused && <span className="shrink-0 text-[11px] text-vb-warn">не пускает</span>}
         </span>
         {url && (
           <span className="mt-1 flex min-w-0 items-center gap-1.5 whitespace-nowrap text-[11px] leading-none text-vb-silver-faint">
@@ -160,7 +167,7 @@ function ProxyChoice({
               <>
                 <span className="inline-flex shrink-0 items-center gap-1.5">
                   <CountryFlag code={geo.country_code} />
-                  {geo.country_name ?? geo.country_code}
+                  {(geo.country_code ? countryName(geo.country_code) : null) ?? geo.country_name ?? geo.country_code}
                 </span>
                 <span aria-hidden="true">·</span>
               </>
@@ -203,6 +210,10 @@ interface Props {
   needsRestart?: boolean;
   /** Новый прокси сохранён (приложению с флагом запуска нужен перезапуск). */
   onProxySaved?: (appId: string) => void;
+  /** Программа сейчас открыта. */
+  running?: boolean;
+  /** Окно на движке Edge ждёт разрешения Windows: «Разрешить» (окно прав). */
+  onStoreGrant?: () => Promise<void>;
 }
 
 /*
@@ -225,6 +236,8 @@ export function AppSettingsModal({
   actions = [],
   needsRestart = false,
   onProxySaved,
+  running = false,
+  onStoreGrant,
 }: Props) {
   /** Выбранный, но ещё не сохранённый прокси (null - изменений нет). */
   const [draft, setDraft] = useState<number | null>(null);
@@ -247,7 +260,6 @@ export function AppSettingsModal({
   const { env, setEnv, health, refresh, proxies } = useStatus();
   // Гео прокси - общий с экраном «Прокси» кэш; недостающее проверяем фоном.
   const [geo, setGeo] = useState<Record<string, ProxyCheckResult>>(loadGeoCache);
-  const envOn = !!env?.present && !!env.points_to_bridge;
   const envForeign = !!env?.present && !env.points_to_bridge;
   const guardOf = app ? GUARD_OF[app.id] : undefined;
 
@@ -325,8 +337,32 @@ export function AppSettingsModal({
     askFor.current = appId;
     setRemoveError(null);
     setRemoveAsk({ note: null });
-    const note = await removeConsequences(appId);
+    const note = await removeNote(appId, app?.installed ?? true, app?.store, app?.name, running);
     if (askFor.current === appId && note) setRemoveAsk((r) => (r ? { note } : r));
+  };
+
+  // «Перезапустить WhatsApp» - тоже в два клика: в окне может идти звонок.
+  const [restartAsk, setRestartAsk] = useState(false);
+  const [restartBusy, setRestartBusy] = useState(false);
+  const [restartError, setRestartError] = useState<string | null>(null);
+  useEffect(() => {
+    setRestartAsk(false);
+    setRestartBusy(false);
+    setRestartError(null);
+  }, [appId]);
+  const confirmRestart = async () => {
+    if (restartBusy) return;
+    setRestartBusy(true);
+    setRestartError(null);
+    try {
+      await onRelaunch();
+      setRestartAsk(false);
+      setNote("Перезапущено");
+    } catch (e) {
+      setRestartError(String(e).replace(/^Error:\s*/i, ""));
+    } finally {
+      setRestartBusy(false);
+    }
   };
   const confirmRemove = async () => {
     if (removing.current) return;
@@ -343,28 +379,35 @@ export function AppSettingsModal({
     }
   };
 
-  const group = app ? GROUP_OF[app.id] : undefined;
-  const current = !app ? -1 : group ? (assign[group] ?? -1) : (app.proxy ?? -1);
-  const launchable = app ? !group : false; // VS Code и свои: флаг --proxy-server
+  // Программа из магазина со своей группой адресов (WhatsApp) - как сервис.
+  const group = app ? (app.store?.group ?? GROUP_OF[app.id]) : undefined;
+  // У неё прокси всегда выбран явно: «Авто» взял бы самый быстрый, а он
+  // может её не пускать. Назначения ещё нет - основной.
+  const storeGroup = !!app?.store?.group;
+  const current = !app ? -1 : group ? (assign[group] ?? (storeGroup ? 0 : -1)) : (app.proxy ?? -1);
+  // Окно на движке Edge (магазин): прокси - настройкой Windows, не флагом запуска.
+  const webview = app?.store?.route === "webview";
+  const storeState = app?.store?.state;
+  /** Окно на движке Edge с готовой настройкой: открытое - можно перезапустить. */
+  const storeRestart = webview && storeState === "ready" && !app?.store?.forbidden && running;
+  /** Перезапускать «через мост» нечего: окно на движке Edge или программа, которую пока нельзя пустить. */
+  const noBridgeRelaunch = webview || app?.store?.route === "none";
+  const launchable = app ? !group && !webview : false; // VS Code и свои: флаг --proxy-server
+  /** Режим «Без прокси»: программа открывается без переменных прокси. */
+  const direct = !!app?.no_proxy;
+  /** Его можно включить: программа со своим файлом (не только из магазина). */
+  const directOk = !!app && app.installed && launchable && app.kind !== "msix" && app.id !== "claude-desktop" && !app.store;
+  /** Прокси, что не пускают программу (проверено соединением). */
+  const blocked = new Set(app?.store?.blocked ?? []);
   const guardOn = !!guardOf && !!guard?.enabled && guard.services.split(",").includes(guardOf.id);
 
   // Режим Claude Code вне приложения: переменные прокси (вкл/выкл) и режим
   // общего входа моста (только AI / всё). Через него ходят только программы,
   // понимающие системный прокси, - остальные приложения он не трогает.
-  const codeMode: CodeMode | null = !env ? null : !envOn ? "off" : health?.mode === "all" ? "all" : "ai";
+  const codeMode = codeModeOf(env, health);
   const pickCodeMode = (m: CodeMode) => {
     if (m === codeMode) return;
-    void run(async () => {
-      if (m === "off") {
-        setEnv(await clearGlobalProxyEnv());
-        return null;
-      }
-      if (!envOn) setEnv(await setGlobalProxyEnv());
-      if ((health?.mode === "all") !== (m === "all")) await bridgeSetRouteMode(m === "all" ? "all" : "smart");
-      // Полное обновление статуса может идти секунды - не держим окно занятым.
-      void refresh();
-      return null;
-    }, m === "off" ? "Выключено - новые окна терминала пойдут напрямую" : "Сохранено - действует в новых окнах терминала");
+    void run(() => applyCodeMode(m, { env, health, setEnv, refresh }).then(() => null), codeModeDone(m));
   };
 
   const toggleGuard = () => {
@@ -414,13 +457,14 @@ export function AppSettingsModal({
     });
   };
 
-  const run = async (fn: () => Promise<unknown>, done?: string) => {
+  /** `done` - текст после успеха; функцией - если он зависит от того, как прошло. */
+  const run = async (fn: () => Promise<unknown>, done?: string | (() => string)) => {
     setBusy(true);
     setNote(null);
     try {
       const r = await fn();
       onChanged(Array.isArray(r) ? (r as AppProfileStatus[]) : undefined);
-      if (done) setNote(done);
+      if (done) setNote(typeof done === "function" ? done() : done);
     } catch (e) {
       setNote(String(e));
     } finally {
@@ -449,16 +493,25 @@ export function AppSettingsModal({
     const v = draft;
     if (group) {
       // Сервис (Claude, ChatGPT, Telegram): мост перезапускается и сразу ведёт
-      // его через новый прокси - перезапуск приложения не нужен.
+      // его через новый прокси - перезапуск приложения не нужен. Программу из
+      // магазина (WhatsApp) мост переводит на ходу, не обрывая соединений.
       const next = { ...assign };
       if (v < 0) delete next[group];
       else next[group] = v;
-      void run(async () => {
-        await proxyAssignmentsSet(next);
-        setAssign(next);
-        setDraft(null);
-        return null;
-      }, "Сохранено - мост перезапущен");
+      let how: BridgeApply = "nothing";
+      void run(
+        async () => {
+          how = await proxyAssignmentsSet(next);
+          // Claude мог уйти на другой прокси: запасной путь смотрит на него.
+          reloadRoute();
+          setAssign(next);
+          setDraft(null);
+          // Программа из магазина: проверить новый прокси (если ещё не
+          // проверяли) - строка узнаёт, пускает ли он её.
+          return app.store ? await appsStoreProbe(app.id) : null;
+        },
+        () => (how === "restart" ? "Сохранено - мост перезапущен" : "Сохранено"),
+      );
     } else {
       void run(async () => {
         const r = await saveTraffic(v < 0 ? null : v, app.full_proxy ?? null);
@@ -481,7 +534,9 @@ export function AppSettingsModal({
     pool.filter((u) => hostOnly(u) === hostOnly(url)).length > 1 ? hostPort(url) : hostOnly(url);
   const options = [
     // «Авто» = основной прокси пула (при его падении мост уходит на запасные)
-    { v: -1, title: "Авто", hint: "основной, при сбое - запасной", badge: undefined as string | undefined, url: pool[0] },
+    ...(storeGroup
+      ? []
+      : [{ v: -1, title: "Авто", hint: "основной, при сбое - запасной" as string | undefined, badge: undefined as string | undefined, url: pool[0] }]),
     ...pool.map((url, i) => ({
       v: i,
       title: labels[url] || `Прокси ${i + 1}`,
@@ -538,7 +593,7 @@ export function AppSettingsModal({
                         : "text-vb-silver-faint",
                   )}
                 >
-                  {status?.text ?? (app.installed ? "" : "Не установлен")}
+                  {status?.text ?? (app.installed ? "" : "Файл программы не найден")}
                 </div>
               </div>
               <button
@@ -556,34 +611,54 @@ export function AppSettingsModal({
               className={cn("min-h-0 flex-1 overflow-y-auto overscroll-contain", bar && "pb-16")}
               onScroll={(e) => setScrolled(e.currentTarget.scrollTop > 0)}
             >
-              {/* Прокси */}
-              <Section title="Прокси">
-                <div role="radiogroup" aria-label="Прокси" className="divide-y divide-vb-border/60">
-                  {options.map((o, k) => (
-                    <div key={o.v}>
-                      {/* «Авто» отделён от конкретных прокси подписью */}
-                      {k === 1 && (
-                        <div className="px-3.5 pb-0.5 pt-2 text-[10px] font-medium uppercase tracking-wide text-vb-silver-faint">
-                          Или закрепить за прокси
-                        </div>
-                      )}
-                      <ProxyChoice
-                        title={o.title}
-                        hint={o.hint}
-                        badge={o.badge}
-                        url={o.url}
-                        shown={o.url ? shownOf(o.url) : undefined}
-                        geo={o.url ? geo[hostPort(o.url)] : undefined}
-                        live={o.url ? liveOf(o.url) : undefined}
-                        selected={o.v === selectedV}
-                        busy={busy && o.v === selectedV}
-                        disabled={busy}
-                        onPick={() => pickProxy(o.v)}
-                      />
-                    </div>
-                  ))}
-                </div>
-              </Section>
+              {/* Прокси (у «Без прокси» выбирать нечего) */}
+              {!direct && (
+                <Section title="Прокси">
+                  <div role="radiogroup" aria-label="Прокси" className="divide-y divide-vb-border/60">
+                    {options.map((o, k) => (
+                      <div key={o.v}>
+                        {/* «Авто» отделён от конкретных прокси подписью */}
+                        {k === 1 && !storeGroup && (
+                          <div className="px-3.5 pb-0.5 pt-2 text-[10px] font-medium uppercase tracking-wide text-vb-silver-faint">
+                            Или закрепить за прокси
+                          </div>
+                        )}
+                        <ProxyChoice
+                          title={o.title}
+                          hint={o.hint}
+                          badge={o.badge}
+                          url={o.url}
+                          shown={o.url ? shownOf(o.url) : undefined}
+                          refused={o.v >= 0 && blocked.has(o.v)}
+                          geo={o.url ? geo[hostPort(o.url)] : undefined}
+                          live={o.url ? liveOf(o.url) : undefined}
+                          selected={o.v === selectedV}
+                          busy={busy && o.v === selectedV}
+                          disabled={busy}
+                          onPick={() => pickProxy(o.v)}
+                        />
+                      </div>
+                    ))}
+                  </div>
+                  {app.store?.forbidden && (
+                    <p className="px-3.5 pb-2.5 pt-1 text-[11px] leading-snug text-vb-warn" data-testid="store-forbidden">
+                      Выберите прокси, который пускает {app.name}
+                    </p>
+                  )}
+                  {app.store?.calls_direct && storeState === "ready" && !app.store.forbidden && (
+                    <p className="px-3.5 pb-2.5 pt-1 text-[11px] leading-snug text-vb-silver-faint">
+                      Сообщения, фото и голосовые идут через прокси. Звонки могут идти напрямую.
+                    </p>
+                  )}
+                  {storeState === "conflict" && (
+                    <p className="px-3.5 pb-2.5 pt-1 text-[11px] leading-snug text-vb-warn" data-testid="store-conflict">
+                      {app.store?.conflict === "env"
+                        ? `В Windows задана настройка, которая перебивает прокси для ${app.name}. Clod Helper её не трогает`
+                        : `Другая программа уже задала ${app.name} свою настройку. Clod Helper её не трогает, поэтому прокси не включится`}
+                    </p>
+                  )}
+                </Section>
+              )}
 
               {/* Защита от утечек (брандмауэр): Claude и Telegram - включается при подключении */}
               {((guardOf && guard) || telemetryOff !== null) && (
@@ -634,6 +709,9 @@ export function AppSettingsModal({
                 </Section>
               )}
 
+              {/* macOS: встроенный обновлятор Claude идёт мимо прокси - обновляем сами */}
+              {app.id === "claude-desktop" && (isMac ? <ClaudeUpdateSection /> : <ClaudeUpdateOther />)}
+
               {/* Claude: Claude Code вне приложения - системные переменные + режим моста */}
               {app.id === "claude-desktop" && env && (
                 <Section title="Claude Code в терминале и VS Code">
@@ -666,7 +744,7 @@ export function AppSettingsModal({
               )}
 
               {/* Трафик - только для запускаемых с --proxy-server */}
-              {launchable && (
+              {launchable && !direct && (
                 <Section>
                   <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
                     <span className="min-w-0">
@@ -691,9 +769,35 @@ export function AppSettingsModal({
                 </Section>
               )}
 
+              {/* Без прокси: программы, которые не запускаются с настройками прокси */}
+              {(directOk || direct) && (
+                <Section>
+                  <div className="flex items-center justify-between gap-3 px-3.5 py-2.5" data-testid="no-proxy-row">
+                    <span className="min-w-0">
+                      <span className="block text-[13px] text-vb-fg">Запускать без прокси</span>
+                      <span className="block text-[11px] leading-snug text-vb-silver-faint">
+                        Откроется без настроек прокси. Остальные программы работают как прежде.
+                      </span>
+                    </span>
+                    <Toggle
+                      checked={direct}
+                      disabled={busy}
+                      onChange={() =>
+                        void run(
+                          () => appsNoProxySet(app.id, !direct),
+                          direct ? "Ярлык без прокси убран с рабочего стола" : `На рабочем столе ярлык «${app.name} (без прокси)»`,
+                        )
+                      }
+                      label="Запускать без прокси"
+                    />
+                  </div>
+                </Section>
+              )}
+
               {/* Antigravity: снять проверку региона прямо в файлах программы.
                   Выключено по умолчанию, с предупреждением. */}
-              {app.id === "antigravity" && agPatch?.installed && (
+              {/* Linux: программа в /usr/share - без прав root её файлы не поправить. */}
+              {app.id === "antigravity" && agPatch?.installed && !isLinux && (
                 <Section title="Доступ из вашей страны">
                   <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
                     <span className="min-w-0">
@@ -723,8 +827,9 @@ export function AppSettingsModal({
                 </Section>
               )}
 
-              {/* Браузер: политика главнее Dock-запуска и расширений */}
-              {policy && (
+              {/* Браузер: политика главнее Dock-запуска и расширений. «Без прокси» -
+                  предлагать её незачем; уже стоит - оставляем, чтобы её можно было снять. */}
+              {policy && (!direct || policy.configured) && (
                 <Section>
                   <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
                     <span className="min-w-0">
@@ -779,16 +884,50 @@ export function AppSettingsModal({
 
               {/* Действия */}
               <Section>
-                {app.installed && launchable && (
+                {app.installed && direct && (
+                  <ActionRow label="Ярлык на рабочий стол" onClick={() => void run(() => appsCreateShortcut(app.id, "desktop"), "Ярлык на рабочем столе")} />
+                )}
+                {app.installed && launchable && !direct && (
                   <>
                     <ActionRow label="Ярлык на рабочий стол" onClick={() => void run(() => appsCreateShortcut(app.id, "desktop"), "Ярлык на рабочем столе")} />
                     <ActionRow
-                      label={isMac ? "Ярлык в «Программы»" : "Ярлык в меню Пуск"}
-                      onClick={() => void run(() => appsCreateShortcut(app.id, "start_menu"), isMac ? "Ярлык в «Программах»" : "Ярлык в Пуске")}
+                      label={isMac ? "Ярлык в «Программы»" : isLinux ? "Ярлык в меню программ" : "Ярлык в меню Пуск"}
+                      onClick={() =>
+                        void run(
+                          () => appsCreateShortcut(app.id, "start_menu"),
+                          isMac ? "Ярлык в «Программах»" : isLinux ? "Ярлык в меню программ" : "Ярлык в Пуске",
+                        )
+                      }
                     />
                   </>
                 )}
-                {app.installed && (
+                {app.installed && onStoreGrant && (
+                  <ActionRow label="Разрешить" onClick={() => void run(onStoreGrant, "Готово")} />
+                )}
+                {app.installed && storeRestart && (
+                  <InPlaceConfirm
+                    ask={
+                      restartAsk && (
+                        <ConfirmRow
+                          text={`Перезапустить ${app.name}?`}
+                          // Окно узкое: «закроется и откроется» уже в слове «перезапустить».
+                          note="Идущий звонок прервётся"
+                          wrap
+                          calm
+                          confirmLabel="Перезапустить"
+                          busy={restartBusy}
+                          error={restartError}
+                          onConfirm={() => void confirmRestart()}
+                          onCancel={() => !restartBusy && setRestartAsk(false)}
+                          className="bg-vb-surface-2/50 px-3.5 py-2.5"
+                        />
+                      )
+                    }
+                  >
+                    <ActionRow label={`Перезапустить ${app.name}`} onClick={() => setRestartAsk(true)} />
+                  </InPlaceConfirm>
+                )}
+                {app.installed && !noBridgeRelaunch && !direct && (
                   <ActionRow label="Перезапустить через мост" onClick={() => void run(onRelaunch, "Перезапущено")} />
                 )}
                 {actions
@@ -808,19 +947,28 @@ export function AppSettingsModal({
                       }
                     />
                   ))}
-                <ActionRow label="Убрать из списка" danger onClick={() => void askRemove()} />
+                {/* Пункт сам становится вопросом - как строка в списке приложений.
+                    Иконка уже в шапке окна, а окно узкое: место - тексту. */}
+                <InPlaceConfirm
+                  ask={
+                    removeAsk && (
+                      <ConfirmRow
+                        text={`Убрать ${app.name}?`}
+                        note={removeAsk.note}
+                        wrap
+                        confirmLabel="Убрать"
+                        busy={removeBusy}
+                        error={removeError}
+                        onConfirm={() => void confirmRemove()}
+                        onCancel={() => setRemoveAsk(null)}
+                        className="bg-vb-surface-2/50 px-3.5 py-2.5"
+                      />
+                    )
+                  }
+                >
+                  <ActionRow label="Убрать из списка" danger onClick={() => void askRemove()} />
+                </InPlaceConfirm>
               </Section>
-              <ConfirmStrip
-                open={removeAsk !== null}
-                text={`Убрать ${app.name} из списка?`}
-                note={removeAsk?.note}
-                confirmLabel="Убрать"
-                busy={removeBusy}
-                error={removeError}
-                onConfirm={() => void confirmRemove()}
-                onCancel={() => setRemoveAsk(null)}
-                className="mx-4 mb-3"
-              />
             </div>
 
             {/* Плавающая панель: сохранить выбранный прокси / перезапустить */}

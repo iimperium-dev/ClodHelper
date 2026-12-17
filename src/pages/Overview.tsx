@@ -10,6 +10,7 @@ import {
   Pause,
   Play,
   RotateCw,
+  ShieldAlert,
 } from "lucide-react";
 import { Button } from "../components/Button";
 import { StatusOrb } from "../components/StatusOrb";
@@ -24,8 +25,18 @@ import { openCheckSteps } from "../components/CheckSteps";
 import { WhoUsesProxy } from "../components/WhoUsesProxy";
 import { PauseMenu } from "../components/PauseMenu";
 import { pauseResumePhrase } from "../lib/pause";
+import { bridgeStoppedNote, useCutOff } from "../lib/pauseImpact";
 import { hostPort, loadGeoCache } from "../lib/proxyGeo";
-import { ACTION_LABEL, causeOf, isAuthReason, setProxyIntent, type CauseAction } from "../lib/proxyCause";
+import {
+  ACTION_LABEL,
+  causeOf,
+  intentOf,
+  isAuthReason,
+  isRefusedReason,
+  setProxyIntent,
+  stallContext,
+  type CauseAction,
+} from "../lib/proxyCause";
 import {
   bridgePauseFor,
   bridgeTaskRegister,
@@ -40,12 +51,22 @@ import {
   proxyLabelsGet,
   sitesGet,
   shopMetaGet,
+  openWindowsSecurity,
 } from "../lib/api";
 import { isExpired } from "../lib/shopClaim";
+import { useSwitchedOff, useSwitchedOffIdle } from "../lib/restore";
 import { formatUptime, isUsable, useStatus, type ProxyState } from "../lib/status";
 import type { AppProfileStatus, PrivacyReport, ShimTestResult, SiteEntry } from "../lib/types";
 import { fadeInUp, staggerContainer } from "../lib/motion";
 import { cn } from "../lib/cn";
+import { isWindows } from "../lib/platform";
+import { AV_HINT } from "../lib/winSecurity";
+import { ROUTE_TEXT, routeCauseAt, routeExitLine, routeLabelAt, vpnName } from "../lib/vpnRouteUi";
+import { useRouteWorld } from "../lib/useVpnRoute";
+import { RouteOfferNotice } from "../components/vpnRoute/RouteOffer";
+import { RouteLine } from "../components/vpnRoute/RouteLine";
+import { RouteTip } from "../components/vpnRoute/RouteTip";
+import { openHappHelp, openTunHelp } from "../components/vpnRoute/RouteDialogs";
 
 interface Props {
   /** Переход в раздел «Прокси» (клик по строке пула). */
@@ -54,6 +75,8 @@ interface Props {
   onNavigate: (view: "apps" | "sites") => void;
   /** Переход в раздел «Приложения» (клик по ряду «Приложения сейчас»). */
   onOpenApps: (appId?: string) => void;
+  /** «Настройки», раздел «Запасной путь к прокси» (подсказка «Есть запасной путь»). */
+  onOpenRouteSettings?: () => void;
 }
 
 /** Названия сервисов назначений - как в «Прокси». */
@@ -169,7 +192,7 @@ function errorGroups(
   поверхностью с hairline-разделителями (вместо трёх отдельных карточек).
   Описания «для чайника» живут в «?»-подсказках, не в инлайн-тексте.
 */
-export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
+export function Overview({ onOpenProxies, onNavigate, onOpenApps, onOpenRouteSettings }: Props) {
   const {
     status,
     health,
@@ -187,6 +210,12 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
     setAlertMuted,
     pause,
   } = useStatus();
+  // Программа отключена («Вернуть как было»): мосту и не нужно запускаться
+  // самому, «Мост не запустится сам · Исправить» тут лишнее. Пока не знаем - молчим.
+  const switchedOff = useSwitchedOff();
+  // Запасной путь к прокси: подписи у прокси, строка под выходом, причины.
+  const route = useRouteWorld();
+  const taskMissing = task !== null && !task.registered && switchedOff?.off === false;
 
   const [busy, setBusy] = useState<"start" | "stop" | "restart" | "extend" | "test" | null>(null);
   const [testResult, setTestResult] = useState<ShimTestResult | null>(null);
@@ -213,10 +242,20 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
   const running = status?.running ?? false;
   // Пауза с таймером: когда мост включится сам (состояние общее, в StatusProvider).
   const { paused, at: pauseAt, overdue: pauseOverdue } = pause;
+  // Программа отключена («Отключить Clod Helper»): мост стоит намеренно, это
+  // не авария - спокойный индикатор и без «Запустить». Одно «Запустить»
+  // вернуло бы только мост (и сняло бы отметку), а терминал и Claude Desktop
+  // так и шли бы напрямую без подсказки. Включают снова мастером - кнопкой
+  // в полосе прямо над заголовком (вторая такая же здесь была бы лишней).
+  const off = useSwitchedOffIdle(status);
   const [pauseMenu, setPauseMenu] = useState(false);
   const closePauseMenu = useCallback(() => setPauseMenu(false), []);
   const pauseBtn = useRef<HTMLButtonElement | null>(null);
   const startBtn = useRef<HTMLButtonElement | null>(null);
+  // Claude и Telegram без моста без связи (политика, защита от утечек): «напрямую» им не обещаем.
+  // Спрашиваем, когда мост стоит или человек тянется к паузе: к открытию меню ответ уже есть.
+  const [nearPause, setNearPause] = useState(false);
+  const cutOff = useCutOff((!loading && !running) || nearPause || pauseMenu);
   /** После выбора в меню паузы фокус - на «Запустить» (кнопка паузы исчезает). */
   const [focusAfterPause, setFocusAfterPause] = useState(false);
   useEffect(() => {
@@ -334,11 +373,10 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
     setActionError(null);
     try {
       // Заодно - свежий пинг: рядом с выходным IP должна стоять актуальная цифра.
-      const [t, r] = await Promise.all([
-        shimTest(),
-        privacyCheck().catch(() => null),
-        refreshPoolPing(),
-      ]);
+      // Полный: человек сам нажал «Проверить» - смотрим и не замирает ли соединение.
+      // Он дольше (до 20 с на прокси): итог связи его не ждёт, причина появится сама.
+      void refreshPoolPing(true).catch(() => {});
+      const [t, r] = await Promise.all([shimTest(), privacyCheck().catch(() => null)]);
       setTestResult(t);
       setReport(r);
     } catch (e) {
@@ -350,8 +388,9 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
 
   /** Кнопка под причиной поломки. */
   const runCause = async (action: CauseAction, url: string) => {
-    if (action === "replace" || action === "addSpare") {
-      setProxyIntent(action === "replace" ? { kind: "replace", url } : { kind: "add" });
+    const intent = intentOf(action, url);
+    if (intent) {
+      setProxyIntent(intent);
       onOpenProxies();
       return;
     }
@@ -362,7 +401,8 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
         await shimRestart();
         await refresh();
       }
-      await refreshPoolPing();
+      // Разбор причины по кнопке - полная проверка, с замиранием.
+      await refreshPoolPing(true);
     } catch (e) {
       setActionError(String(e));
     } finally {
@@ -403,6 +443,7 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
   // реальный выходной IP.
   const allMode = health?.mode === "all";
   // Сам прокси пула (по индексу моста) или резерв, который его подменяет.
+  // Замирающий прокси мост не бросает (подключения открываются): выход - через него.
   const viaCover = (i: number) => proxies[i]?.coveredBy ?? i;
   const poolIdx = proxies.map((p, i) => (p.backupOf === undefined ? i : -1)).filter((i) => i >= 0);
   const exitIndex: number | null = !poolIdx.length
@@ -411,7 +452,7 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
       ? viaCover(health.strict_upstream_index)
       : allMode
         ? viaCover(0)
-        : viaCover(poolIdx.find((i) => isUsable(proxies[i].state)) ?? 0);
+        : viaCover(poolIdx.find((i) => isUsable(proxies[i].state) || proxies[i].stalled) ?? 0);
   const exitProxy = exitIndex !== null ? proxies[exitIndex] : undefined;
   const exitIp =
     report?.exit?.ip ?? (testResult?.ok && testResult.external_ip ? testResult.external_ip : exitProxy?.host ?? null);
@@ -422,6 +463,12 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
   const exitMs = proxies.find((p) => p.host === exitIp)?.ms ?? undefined;
   const exitState = testResult && !testResult.ok ? "down" : (exitProxy?.state ?? "unknown");
   const spare = allMode ? 0 : poolIdx.filter((i) => i !== exitIndex && isUsable(proxies[i].state)).length;
+  const exitVia = routeExitLine(route, exitIndex);
+  /** «Добавить прокси» из подписи запасного пути: форма в «Прокси», сразу основным. */
+  const addPrimary = () => {
+    setProxyIntent({ kind: "add", primary: true });
+    onOpenProxies();
+  };
 
   return (
     <motion.div
@@ -432,14 +479,16 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
     >
       {/* ── Статус ── */}
       <motion.section variants={fadeInUp} className="flex items-center gap-3">
-        <StatusOrb state={paused ? (pauseOverdue ? "warn" : "paused") : orb} pulse={orbPulse} size={12} />
+        <StatusOrb state={off ? "paused" : paused ? (pauseOverdue ? "warn" : "paused") : orb} pulse={orbPulse} size={12} />
         <div className="min-w-0 flex-1">
           <h1 className="text-[20px] font-semibold leading-tight tracking-[-0.02em] text-vb-fg">
             {loading
               ? "Проверяю…"
               : running
                 ? "Мост активен"
-                : paused
+                : off
+                  ? "Clod Helper отключён"
+                  : paused
                   ? pauseOverdue
                     ? "Пауза кончилась"
                     : "Мост на паузе"
@@ -456,12 +505,13 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
                     ? "Антивирус удалил файл моста"
                     : pauseAt !== null
                       ? pauseOverdue
-                        ? "Приложения идут без прокси - запустите мост"
+                        ? bridgeStoppedNote(cutOff, true)
                         : pauseResumePhrase(pauseAt, pause.now)
-                      : "Приложения идут напрямую"}
+                      : bridgeStoppedNote(cutOff)}
           </p>
         </div>
         {!loading &&
+          !off &&
           (running ? (
             <div className="flex shrink-0 items-center">
               <button
@@ -481,6 +531,10 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
                   ref={pauseBtn}
                   type="button"
                   onClick={() => setPauseMenu((v) => !v)}
+                  onPointerEnter={() => setNearPause(true)}
+                  onPointerLeave={() => setNearPause(false)}
+                  onFocus={() => setNearPause(true)}
+                  onBlur={() => setNearPause(false)}
                   disabled={busy !== null}
                   title="Поставить мост на паузу"
                   aria-label={busy === "stop" ? "Ставлю мост на паузу" : "Поставить мост на паузу"}
@@ -494,7 +548,7 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
                   {busy === "stop" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Pause className="h-4 w-4" />}
                 </button>
                 <AnimatePresence>
-                  {pauseMenu && <PauseMenu onPick={pauseBridge} onClose={closePauseMenu} anchorRef={pauseBtn} />}
+                  {pauseMenu && <PauseMenu onPick={pauseBridge} onClose={closePauseMenu} anchorRef={pauseBtn} cutOff={cutOff} />}
                 </AnimatePresence>
               </div>
             </div>
@@ -537,9 +591,16 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
           </motion.p>
         )}
       </AnimatePresence>
+      {/* «Исправить» или запуск упёрлись в антивирус: сразу в «Безопасность Windows». */}
+      {actionError && isWindows && AV_HINT.test(actionError) && (
+        <Button size="sm" variant="secondary" className="mt-2" onClick={() => void openWindowsSecurity().catch(() => {})}>
+          <ShieldAlert className="h-3.5 w-3.5" aria-hidden />
+          Безопасность Windows
+        </Button>
+      )}
 
       <AnimatePresence>
-        {pauseUnavailable && !running && (
+        {pauseUnavailable && !running && !off && (
           <motion.p
             role="status"
             initial={{ opacity: 0, height: 0 }}
@@ -554,6 +615,9 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
 
       {/* Антивирус удалил мост: восстановлен сам / инструкция */}
       <BridgeFileNotice className="mt-4" />
+
+      {/* Запасной путь выключен, а прокси отвечает только через VPN */}
+      {running && onOpenRouteSettings && <RouteOfferNotice onOpenSettings={onOpenRouteSettings} />}
 
       {/* VPN рядом: подсказка, только когда есть что чинить */}
       {running && (
@@ -610,6 +674,15 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
               Проверить
             </Button>
           </div>
+          {/* Мост идёт к прокси выхода через VPN: своей тихой строкой под адресом.
+              Выход - по-прежнему этот прокси. */}
+          {exitVia && (
+            <p data-testid="route-exit" className="-mt-2.5 pb-3 pl-9 pr-4 text-[11px] leading-snug text-vb-silver-faint">
+              <span>{exitVia}</span>
+              {"\u00A0"}
+              <RouteTip className="align-[-1px]" now={ROUTE_TEXT.tipNow(vpnName(route.fb))} />
+            </p>
+          )}
           {/* Проверка приватности - вердикт по пунктам */}
           <AnimatePresence>
             {report && (
@@ -657,15 +730,24 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
                   : impactOf(p, i, exitIndex, allMode, pins, proxies);
                 const hurts = impact?.hurts ?? false;
                 const open = openIssue === p.url;
-                const cause = causeOf(p, { inRussia: ru, canAddSpare: poolSize < 5 });
+                // Запасной путь знает больше: пробует через VPN, не вышло и так, нет интернета.
+                const routeCause = ru ? null : routeCauseAt(route, i);
+                const routeLabel = ru ? null : routeLabelAt(route, i);
+                const cause = routeCause ?? causeOf(p, { inRussia: ru, canAddSpare: poolSize < 5, ...stallContext(proxies, i, { exit: exitIndex, pinned: pinnedTo(pins, i).length > 0 }) });
                 const busyHere = causeBusy === p.url;
                 return (
                   <li key={p.url || i} data-testid="proxy-issue">
+                    {/* Подпись запасного пути - часть строки: общая подсветка, нажатие по ней
+                        раскрывает строку. Подписи нет - обёртки как будто нет (как в 1.1.0). */}
+                    <div className={routeLabel ? "transition-colors hover:bg-white/[0.02]" : "contents"}>
                     <button
                       type="button"
                       onClick={() => setOpenIssue(open ? null : p.url)}
                       aria-expanded={open}
-                      className="group flex w-full items-start gap-3 px-4 py-2 text-left transition-colors hover:bg-white/[0.02]"
+                      className={cn(
+                        "group flex w-full items-start gap-3 px-4 py-2 text-left transition-colors",
+                        !routeLabel && "hover:bg-white/[0.02]",
+                      )}
                     >
                       <span
                         className={cn(
@@ -687,7 +769,15 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
                           </span>
                           <span className={cn("ml-auto shrink-0", p.state === "down" && !ru ? "text-vb-loss/80" : "text-vb-warn/80")}>
                             {p.backupOf !== undefined ? "резерв " : ""}
-                            {ru ? "в России" : p.state === "down" ? "не отвечает" : "сбоит"}
+                            {ru
+                              ? "в России"
+                              : p.stalled
+                                ? "замирает"
+                                : isRefusedReason(p.reason)
+                                  ? "нет доступа"
+                                  : p.state === "down"
+                                    ? "не отвечает"
+                                    : "сбоит"}
                           </span>
                           <ChevronDown
                             className={cn(
@@ -696,7 +786,8 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
                             )}
                           />
                         </span>
-                        {name && (
+                        {/* Адрес уже крупно в строке выхода выше - второй раз не пишем. */}
+                        {name && p.host !== exitIp && (
                           <span data-testid="proxy-issue-addr" className="mt-0.5 block truncate font-mono text-[11px] leading-snug text-vb-silver-faint">
                             {p.host}
                           </span>
@@ -713,6 +804,24 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
                         )}
                       </span>
                     </button>
+                    {/* Раскрыли, а причина ниже говорит то же: подпись уходит, остаётся причина. */}
+                    <AnimatePresence initial={false}>
+                      {routeLabel && !(open && routeCause) && (
+                        <motion.div
+                          key="route-label"
+                          initial={{ opacity: 0, height: 0, marginTop: 0 }}
+                          animate={{ opacity: 1, height: "auto", marginTop: -4 }}
+                          exit={{ opacity: 0, height: 0, marginTop: 0 }}
+                          transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                          onClick={() => setOpenIssue(open ? null : p.url)}
+                          className="cursor-pointer overflow-hidden"
+                        >
+                          {/* Рядом уже есть цветная строка влияния - подпись тише. */}
+                          <RouteLine label={routeLabel} onAdd={addPrimary} quiet={!!impact} className="pb-2 pl-[34px] pr-4" />
+                        </motion.div>
+                      )}
+                    </AnimatePresence>
+                    </div>
                     <AnimatePresence initial={false}>
                       {open && (
                         <motion.div
@@ -736,6 +845,17 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
                                 {busyHere && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                                 {ACTION_LABEL[cause.action]}
                               </Button>
+                              {routeCause?.link && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    routeCause.link?.does === "happ" ? openHappHelp() : openTunHelp(routeCause.link?.app ?? null)
+                                  }
+                                  className="rounded px-1.5 py-1 text-[12px] text-vb-silver underline decoration-vb-silver-faint/60 underline-offset-2 transition-colors hover:text-vb-fg"
+                                >
+                                  {routeCause.link.text}
+                                </button>
+                              )}
                               {/* Знаю, почему не работает (например, не оплачен) - не напоминать,
                                   пока он снова не заработает. Проверки идут как раньше. */}
                               {p.state === "down" && !ru && (
@@ -872,7 +992,7 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
       )}
 
       {/* ── Требует внимания (только когда есть что сделать) ── */}
-      {(bridgeOutdated || (running && oldBridge) || (task !== null && !task.registered)) && (
+      {(bridgeOutdated || (running && oldBridge) || taskMissing) && (
         <motion.section variants={fadeInUp} className="mt-3 space-y-2">
           {(bridgeOutdated || (running && oldBridge)) && (
             <div className="flex items-center justify-between gap-3 rounded-lg border border-vb-border bg-vb-surface-2/60 px-4 py-2.5">
@@ -885,7 +1005,7 @@ export function Overview({ onOpenProxies, onNavigate, onOpenApps }: Props) {
               </Button>
             </div>
           )}
-          {task !== null && !task.registered && (
+          {taskMissing && (
             <div className="flex items-center justify-between gap-3 rounded-lg border border-vb-warn/30 bg-vb-warn/[0.05] px-4 py-2.5">
               <p className="text-[12px] text-vb-warn">Мост не запустится сам после перезагрузки</p>
               <Button variant="secondary" size="sm" onClick={handleTaskRegister} disabled={taskBusy}>

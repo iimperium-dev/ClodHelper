@@ -2,6 +2,7 @@ import { useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import { AlertTriangle, Loader2, Plus, RefreshCw, Trash2, X } from "lucide-react";
 import { Button } from "./Button";
+import { ConfirmRow, InPlaceConfirm } from "./ConfirmStrip";
 import { CountryFlag } from "./CountryFlag";
 import { ProxyInputField, useProxyInput } from "./ProxyInput";
 import { checkProxy } from "../lib/api";
@@ -11,6 +12,7 @@ import { MutedLine } from "./ProxyPoolViews";
 import type { ProxyCheckResult } from "../lib/types";
 import { CopyIp } from "./CopyIp";
 import { hostOnly, hostPort } from "../lib/proxyGeo";
+import { countryName } from "../lib/shopClaim";
 
 /** Сколько резервов можно привязать к одному прокси (как в Rust). */
 export const MAX_BACKUPS = 5;
@@ -58,7 +60,7 @@ function Country({ g }: { g?: ProxyCheckResult }) {
   return (
     <span className="inline-flex shrink-0 items-center gap-1.5">
       <CountryFlag code={g.country_code} />
-      {g.country_name ?? g.country_code}
+      {(g.country_code ? countryName(g.country_code) : null) ?? g.country_name ?? g.country_code}
     </span>
   );
 }
@@ -92,7 +94,17 @@ export function ProxyBackups({
   const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirmDel, setConfirmDel] = useState<string | null>(null);
+  const [delBusy, setDelBusy] = useState(false);
   const { setAlertMuted } = useStatus();
+
+  /** Убрать резерв: вопрос стоит со спиннером, пока мост перезапускается. */
+  const removeBackup = async (url: string) => {
+    setDelBusy(true);
+    // Не вышло - ошибку покажет страница, вопрос уходит.
+    await onSave(backups.filter((b) => b !== url));
+    setDelBusy(false);
+    setConfirmDel(null);
+  };
 
   const parentState = states[parentIndex];
   const parentGeo = geo[hostPort(parent)];
@@ -216,81 +228,85 @@ export function ProxyBackups({
         const host = hostOnly(url);
         const live = st?.state;
         return (
-          <motion.div key={url} {...grow(k)} className="group/b relative flex items-center gap-2.5 rounded-lg px-2.5 py-2 transition-colors hover:bg-vb-surface-2/60">
+          <motion.div key={url} {...grow(k)} className="group/b relative rounded-lg transition-colors hover:bg-vb-surface-2/60">
             {/* Отвод от ствола */}
             <motion.span {...tick(k)} aria-hidden className="absolute -left-[15px] top-1/2 h-px w-[15px] origin-left bg-vb-border-strong/80" />
-            <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", dotOf(st))} />
-            <div className="min-w-0 flex-1">
-              <div className="flex min-w-0 items-center gap-1.5">
-                <span className="tnum shrink-0 text-[10px] font-medium text-vb-silver-faint">№{k + 1}</span>
-                <CopyIp text={host} copy={host} className="text-[12px] text-vb-fg" />
-                {serving && (
-                  <span className="shrink-0 rounded-md border border-vb-warn/35 bg-vb-warn/[0.08] px-1.5 py-[3px] text-[10px] font-medium leading-none text-vb-warn">
-                    работает вместо основного
-                  </span>
-                )}
+            {/* Строка резерва сама становится вопросом - как строка прокси над ней. */}
+            <InPlaceConfirm
+              ask={
+                confirmDel === url && (
+                  <ConfirmRow
+                    compact
+                    icon={<span className={cn("h-1.5 w-1.5 rounded-full", dotOf(st))} />}
+                    text={`Убрать резерв ${host}?`}
+                    note={
+                      serving
+                        ? "Сейчас он работает вместо основного"
+                        : backups.length === 1
+                          ? "Других резервов у прокси нет"
+                          : "Остальные резервы останутся"
+                    }
+                    confirmLabel="Убрать"
+                    busy={delBusy}
+                    disabled={busy}
+                    onConfirm={() => void removeBackup(url)}
+                    onCancel={() => setConfirmDel(null)}
+                    className="rounded-lg bg-vb-surface-2/50 px-2.5 py-2"
+                  />
+                )
+              }
+            >
+              <div className="flex items-center gap-2.5 px-2.5 py-2">
+                <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", dotOf(st))} />
+                <div className="min-w-0 flex-1">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className="tnum shrink-0 text-[10px] font-medium text-vb-silver-faint">№{k + 1}</span>
+                    <CopyIp text={host} copy={host} className="text-[12px] text-vb-fg" />
+                    {serving && (
+                      <span className="shrink-0 rounded-md border border-vb-warn/35 bg-vb-warn/[0.08] px-1.5 py-[3px] text-[10px] font-medium leading-none text-vb-warn">
+                        работает вместо основного
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-1 flex min-w-0 items-center gap-1.5 whitespace-nowrap text-[11px] leading-none text-vb-silver-faint">
+                    {geoBusy[hostPort(url)] && !g ? <Loader2 className="h-3 w-3 animate-spin" /> : <Country g={g} />}
+                    {live === "down" ? (
+                      <span className="truncate text-vb-loss">
+                        {g?.country_code && "· "}не работает{st?.reason ? `: ${st.reason.charAt(0).toLowerCase()}${st.reason.slice(1)}` : ""}
+                      </span>
+                    ) : (
+                      typeof st?.ms === "number" && (
+                        <span className={cn("tnum font-mono", live === "slow" || live === "unstable" ? "text-vb-warn" : "")}>
+                          {g?.country_code && "· "}
+                          {st.ms} мс
+                        </span>
+                      )
+                    )}
+                  </div>
+                  {st?.muted && live === "down" && <MutedLine onUnmute={() => void setAlertMuted(url, false).catch(() => {})} />}
+                </div>
+                <div className="flex shrink-0 items-center opacity-0 transition-opacity focus-within:opacity-100 group-hover/b:opacity-100">
+                  <button
+                    type="button"
+                    onClick={() => onRecheck(url)}
+                    disabled={busy || geoBusy[hostPort(url)]}
+                    title="Перепроверить гео и доступность"
+                    className="rounded-lg p-1.5 text-vb-silver-faint transition-colors hover:bg-vb-surface-2 hover:text-vb-silver disabled:opacity-35"
+                  >
+                    {geoBusy[hostPort(url)] ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDel(url)}
+                    disabled={busy}
+                    title="Убрать резерв"
+                    className="rounded-lg p-1.5 text-vb-silver-faint transition-colors hover:bg-vb-loss/10 hover:text-vb-loss disabled:opacity-35"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
               </div>
-              <div className="mt-1 flex min-w-0 items-center gap-1.5 whitespace-nowrap text-[11px] leading-none text-vb-silver-faint">
-                {geoBusy[hostPort(url)] && !g ? <Loader2 className="h-3 w-3 animate-spin" /> : <Country g={g} />}
-                {live === "down" ? (
-                  <span className="truncate text-vb-loss">
-                    {g?.country_code && "· "}не работает{st?.reason ? `: ${st.reason.charAt(0).toLowerCase()}${st.reason.slice(1)}` : ""}
-                  </span>
-                ) : (
-                  typeof st?.ms === "number" && (
-                    <span className={cn("tnum font-mono", live === "slow" || live === "unstable" ? "text-vb-warn" : "")}>
-                      {g?.country_code && "· "}
-                      {st.ms} мс
-                    </span>
-                  )
-                )}
-              </div>
-              {st?.muted && live === "down" && <MutedLine onUnmute={() => void setAlertMuted(url, false).catch(() => {})} />}
-            </div>
-            {confirmDel === url ? (
-              <div className="flex shrink-0 items-center gap-1.5 rounded-lg border border-vb-loss/40 bg-vb-loss/[0.06] px-2 py-1">
-                <span className="text-[11px] font-medium text-vb-loss">Убрать резерв?</span>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => {
-                    setConfirmDel(null);
-                    void onSave(backups.filter((b) => b !== url));
-                  }}
-                  className="rounded-md bg-vb-loss px-2 py-0.5 text-[11px] font-semibold text-white transition-colors hover:bg-vb-loss/85 disabled:opacity-40"
-                >
-                  Да
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmDel(null)}
-                  className="rounded-md px-1.5 py-0.5 text-[11px] font-medium text-vb-silver-dim hover:bg-vb-surface-2 hover:text-vb-silver"
-                >
-                  Отмена
-                </button>
-              </div>
-            ) : (
-              <div className="flex shrink-0 items-center opacity-0 transition-opacity focus-within:opacity-100 group-hover/b:opacity-100">
-                <button
-                  type="button"
-                  onClick={() => onRecheck(url)}
-                  disabled={busy || geoBusy[hostPort(url)]}
-                  title="Перепроверить гео и доступность"
-                  className="rounded-lg p-1.5 text-vb-silver-faint transition-colors hover:bg-vb-surface-2 hover:text-vb-silver disabled:opacity-35"
-                >
-                  {geoBusy[hostPort(url)] ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmDel(url)}
-                  disabled={busy}
-                  title="Убрать резерв"
-                  className="rounded-lg p-1.5 text-vb-silver-faint transition-colors hover:bg-vb-loss/10 hover:text-vb-loss disabled:opacity-35"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            )}
+            </InPlaceConfirm>
           </motion.div>
         );
       })}

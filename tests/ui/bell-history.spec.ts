@@ -23,9 +23,9 @@ test("«Связь»: итог дня и события по дням, скло�
   await expect(panel.getByRole("region", { name: "Вчера" })).toBeVisible();
   await expect(panel.getByRole("region", { name: "26 ноября" })).toBeVisible();
   const today = panel.getByRole("region", { name: "Сегодня" });
-  await expect(today.getByText("Связи нет: прокси Финляндия не отвечает")).toBeVisible();
-  await expect(today.getByText("Прокси Финляндия перестал отвечать")).toHaveCount(0);
-  await expect(today.getByText("Прокси Финляндия отвечает медленно, 2,4 с")).toBeVisible();
+  await expect(today.getByText("Связи нет: прокси «Финляндия» не отвечает")).toBeVisible();
+  await expect(today.getByText("Прокси «Финляндия» перестал отвечать")).toHaveCount(0);
+  await expect(today.getByText("Прокси «Финляндия» отвечает медленно, 2,4 с")).toBeVisible();
   await expect(today.getByText("Мост остановился")).toBeVisible();
   await expect(today.getByText("Снова отвечает")).toHaveCount(1);
   // Связь пропадала на 4 мин (и прокси вместе с ней), мост - на 5 мин, другой прокси - на 6 (в итог он не входит).
@@ -109,7 +109,7 @@ test("?events=ongoing: сбой идёт сейчас - точка у «Связ
   await expect(panel.getByTestId("conn-dot")).toBeVisible();
   await panel.getByRole("tab", { name: "Связь" }).click();
   await expect(panel.getByTestId("conn-summary")).toHaveText("Сейчас нет связи, сбой идёт 12 мин");
-  await expect(panel.getByText("Связи нет: прокси Финляндия не отвечает").first()).toBeVisible();
+  await expect(panel.getByText("Связи нет: прокси «Финляндия» не отвечает").first()).toBeVisible();
 });
 
 test("без сбоя точки у «Связи» нет", async ({ page }) => {
@@ -129,13 +129,13 @@ test("?events=missing: команды нет - вкладок нет, колок
   expect(errors).toEqual([]);
 });
 
-test("?events=proxyonly: сбой одного прокси - итог обычный, точки нет", async ({ page }) => {
+test("?events=proxyonly: сбой одного прокси - связь была, но итог это не скрывает, точки нет", async ({ page }) => {
   const { panel } = await open(page, "&events=proxyonly");
   await expect(panel.getByRole("tab", { name: "Связь" })).toBeVisible();
   await expect(panel.getByTestId("conn-dot")).toHaveCount(0);
   await panel.getByRole("tab", { name: "Связь" }).click();
-  await expect(panel.getByTestId("conn-summary")).toHaveText("Сегодня связь не пропадала");
-  await expect(panel.getByText("Прокси Германия перестал отвечать")).toBeVisible();
+  await expect(panel.getByTestId("conn-summary")).toHaveText("Связь не пропадала, отдельные прокси сбоили 1 раз");
+  await expect(panel.getByText("Прокси «Германия» перестал отвечать")).toBeVisible();
 });
 
 test("?events=midnight: считается только часть сбоя, попавшая в сегодня", async ({ page }) => {

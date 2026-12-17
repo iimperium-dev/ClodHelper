@@ -61,8 +61,7 @@ export const Tools = lazyNamed(() => import("./pages/Tools").then((m) => m.Tools
 export const Settings = lazyNamed(() => import("./pages/Settings").then((m) => m.Settings));
 
 export const StepProxy = lazyNamed(() => import("./wizard/StepProxy").then((m) => m.StepProxy));
-export const StepInstall = lazyNamed(() => import("./wizard/StepInstall").then((m) => m.StepInstall));
-export const StepApps = lazyNamed(() => import("./wizard/StepApps").then((m) => m.StepApps));
+export const StepChoose = lazyNamed(() => import("./wizard/StepChoose").then((m) => m.StepChoose));
 export const StepDone = lazyNamed(() => import("./wizard/StepDone").then((m) => m.StepDone));
 
 export const UpdateDialog = lazyNamed(() => import("./components/UpdateDialog").then((m) => m.UpdateDialog));
@@ -75,7 +74,7 @@ const PAGES: Partial<Record<AppView, LazyView<never>>> = {
   tools: Tools as LazyView<never>,
   settings: Settings as LazyView<never>,
 };
-const STEPS = [StepProxy, StepInstall, StepApps, StepDone];
+const STEPS = [StepProxy, StepChoose, StepDone];
 
 /** Код раздела уже загружен (или это не раздел) - его можно показать сразу. */
 export function pageReady(view: AppView): boolean {

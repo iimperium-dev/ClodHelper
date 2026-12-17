@@ -70,6 +70,11 @@ pub struct AppProfile {
     /// None - по умолчанию: свои программы целиком, встроенные - только AI.
     #[serde(default)]
     pub full_proxy: Option<bool>,
+    /// «Без прокси»: программа открывается без переменных прокси (с ними
+    /// не запускаются антидетект-браузеры). Через мост она не идёт, о
+    /// прямых соединениях Clod Helper не предупреждает (direct_launch.rs).
+    #[serde(default)]
+    pub no_proxy: bool,
 }
 
 /// Runtime-статус профиля для UI - найдено ли приложение на этом ПК.
@@ -89,7 +94,14 @@ pub struct AppProfileStatus {
     pub location: Option<String>,
     /// Существует ли ярлык «<name> (proxy)» на рабочем столе.
     pub desktop_shortcut: bool,
+    /// Режим «Без прокси».
+    pub no_proxy: bool,
+    /// Есть ли ярлык «<name> (без прокси)» на рабочем столе.
+    pub no_proxy_shortcut: bool,
     pub process_names: Vec<String>,
+    /// Своя программа из магазина Windows: как идёт через прокси.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub store: Option<crate::store_apps::StoreRow>,
 }
 
 // ─── Пресеты ─────────────────────────────────────────────────────
@@ -115,6 +127,7 @@ pub fn builtin_presets() -> Vec<AppProfile> {
             hidden: false,
             proxy: None,
             full_proxy: None,
+            no_proxy: false,
         },
         AppProfile {
             id: "codex".into(),
@@ -128,6 +141,7 @@ pub fn builtin_presets() -> Vec<AppProfile> {
             hidden: false,
             proxy: None,
             full_proxy: None,
+            no_proxy: false,
         },
         AppProfile {
             id: "antigravity".into(),
@@ -144,6 +158,13 @@ pub fn builtin_presets() -> Vec<AppProfile> {
             hidden: false,
             proxy: None,
             full_proxy: None,
+            no_proxy: false,
+        },
+        editor_preset(CURSOR_ID, "Cursor", find_cursor_exe(), &["Cursor", "node", "git"]),
+        {
+            let exe = find_windsurf_exe();
+            let name = windsurf_name(exe.as_deref());
+            editor_preset(WINDSURF_ID, name, exe, &["Devin", "Windsurf", "node", "git"])
         },
         // Telegram не понимает --proxy-server и HTTP-прокси: он ходит через
         // SOCKS-вход моста, настраивается в самом Telegram (telegram.rs),
@@ -152,8 +173,7 @@ pub fn builtin_presets() -> Vec<AppProfile> {
             id: TELEGRAM_ID.into(),
             name: "Telegram".into(),
             kind: LaunchKind::ExeFlag,
-            exe_path: crate::macos::find_app(&["Telegram.app", "Telegram Desktop.app"])
-                .map(|p| p.to_string_lossy().to_string()),
+            exe_path: find_telegram_exe().map(|p| p.to_string_lossy().to_string()),
             app_id: None,
             process_names: vec!["Telegram".into()],
             enabled: false,
@@ -161,6 +181,7 @@ pub fn builtin_presets() -> Vec<AppProfile> {
             hidden: false,
             proxy: None,
             full_proxy: None,
+            no_proxy: false,
         },
     ]
 }
@@ -169,17 +190,465 @@ pub fn builtin_presets() -> Vec<AppProfile> {
 pub const TELEGRAM_ID: &str = "telegram";
 /// Бывший профиль «Терминал» (сборки до 0.7.0): убирается из настроек.
 pub const OBSOLETE_IDS: &[&str] = &["terminal"];
+/// Cursor. С 30.11.2026 называется Grok Build, но программа та же: файл
+/// Cursor.exe (Cursor.app), папка установки и запись установщика прежние.
+pub const CURSOR_ID: &str = "cursor";
+/// Windsurf. С 02.06.2026 называется Devin Desktop: обновление переименовало
+/// программу в Devin.exe (Devin.app), запись установщика - «Devin».
+pub const WINDSURF_ID: &str = "windsurf";
+/// Встроенная строка, которая ложится в настройки, только когда программа
+/// найдена: все встроенные, кроме Claude Desktop. Строка Claude Desktop
+/// лежит всегда (на неё опираются запуск, ярлык и проверки), но и она, как
+/// любая встроенная, в список «Приложений» сама не попадает: найденные
+/// программы ложатся убранными (`hidden`) и предлагаются в мастере и в
+/// «Есть на компьютере». В список - только по выбору человека (`choose`).
+pub fn only_when_found(p: &AppProfile) -> bool {
+    p.builtin && p.id != crate::claude_desktop::PROFILE_ID
+}
+
+/// Человек выбрал встроенную программу: строка мастера, «Добавить» в
+/// «Приложениях», подключение Claude Desktop или Telegram. Строка - в
+/// списке. Программы, которые Clod Helper открывает через прокси, ещё и
+/// включены: за ними следит bypass_watch. У Claude Desktop и Telegram своё
+/// подключение (политика, окно прокси), флаг им не нужен - как и раньше.
+/// Один путь для мастера и «Приложений»: `commands::apps_add_builtin`,
+/// `settings::choose_app`.
+pub fn choose(list: &mut [AppProfile], id: &str) -> Result<(), String> {
+    let p = list
+        .iter_mut()
+        .find(|p| p.id == id && p.builtin)
+        .ok_or_else(|| "Программа не найдена на компьютере".to_string())?;
+    p.hidden = false;
+    if p.id != crate::claude_desktop::PROFILE_ID && p.id != TELEGRAM_ID {
+        p.enabled = true;
+    }
+    Ok(())
+}
+
+/// Убрать из списка: встроенная прячется и снова предлагается в «Есть на
+/// компьютере», своя удаляется. Встроенная выключается: убранная программа
+/// не выбрана, уведомлений о ней нет.
+pub fn unchoose(list: &mut Vec<AppProfile>, id: &str) {
+    if let Some(p) = list.iter_mut().find(|p| p.id == id && p.builtin) {
+        p.hidden = true;
+        p.enabled = false;
+    } else {
+        list.retain(|p| p.id != id);
+    }
+}
+
+/// Добавить найденную встроенную программу в список (`choose`), если она
+/// правда стоит на компьютере. Та же программа уже в списке своей строкой
+/// (её когда-то добавили поиском) - вторая строка не нужна: ничего не меняем.
+pub fn add_builtin(list: &mut [AppProfile], id: &str) -> Result<(), String> {
+    let p = list
+        .iter()
+        .find(|p| p.id == id && p.builtin)
+        .filter(|p| profile_installed(p).0)
+        .ok_or_else(|| "Программа не найдена на компьютере".to_string())?;
+    if own_copy_chosen(list, p) {
+        return Ok(());
+    }
+    choose(list, id)
+}
+
+/// Среди выбранных своих приложений есть программа с тем же файлом, что у
+/// встроенной строки.
+fn own_copy_chosen(list: &[AppProfile], builtin: &AppProfile) -> bool {
+    let Some(file) = profile_file(builtin) else { return false };
+    list.iter()
+        .any(|o| !o.builtin && !o.hidden && o.exe_path.as_deref().is_some_and(|e| same_path(e, &file)))
+}
+
+/// Есть ли ярлык «<имя> (proxy)», который делает Clod Helper: на рабочем
+/// столе или в меню «Пуск» (macOS - в «Программах»).
+pub fn has_proxy_shortcut(name: &str) -> bool {
+    let file = format!("{name} (proxy).{SHORTCUT_EXT}");
+    #[cfg(target_os = "windows")]
+    let menu = start_menu_programs();
+    #[cfg(not(target_os = "windows"))]
+    let menu = dirs::home_dir().map(|h| h.join("Applications"));
+    [desktop_dir(), menu].into_iter().flatten().any(|d| d.join(&file).exists())
+}
+
+// ─── Переход на выбор программ (1.1.0) ───────────────────────────
+//
+// До 1.1.0 найденные встроенные программы сами ложились в «Приложения»
+// видимыми. Один раз при обновлении строки, которые человек не трогал,
+// становятся невыбранными: уходят в «Есть на компьютере». Что он включал,
+// настраивал или чем пользовался - остаётся как было. Сомневаемся - оставляем.
+
+/// Следы использования встроенных программ: собираются до блокировки
+/// настроек (соединения, политика Claude, защита от утечек - это команды
+/// системы) и не зовут чтение настроек с пресетами.
+#[derive(Debug, Default, Clone)]
+pub struct UseFacts {
+    /// Программы, у которых сейчас есть соединения через мост.
+    pub via_bridge: Vec<String>,
+    /// Программы, открытые сейчас.
+    pub running: Vec<String>,
+    /// Программы с ярлыком «(proxy)».
+    pub shortcuts: Vec<String>,
+    /// Политика прокси Claude Desktop стоит.
+    pub claude_policy: bool,
+    /// Сервисы, которым защита от утечек закрывает прямой выход («telegram»,
+    /// «codex», «claude»): её включают только действием человека.
+    pub guards: Vec<String>,
+    /// Правила защиты не прочитались - не знаем: строки с защитой оставляем.
+    pub guards_unknown: bool,
+    /// Окно прокси в Telegram уже показывали (кнопка или автоподсказка 1.0.0).
+    pub telegram_prompted: bool,
+    /// Включён патч региона Antigravity.
+    pub antigravity_patch: bool,
+    /// Человек менял «Не отправлять телеметрию» в настройках Claude Desktop.
+    pub claude_telemetry_set: bool,
+    /// Группы сервисов, за которыми человек закрепил прокси.
+    pub assigned_groups: Vec<String>,
+    /// Строки, которые человек сам положил в свои папки «Приложений».
+    pub own_folders: Vec<String>,
+}
+
+/// Умные папки «Приложений» (src/lib/appLayout.ts): в них строки ложатся сами.
+const SMART_FOLDERS: &[&str] = &["ai", "browsers", "messengers", "dev", "other"];
+
+/// id строк из своих папок человека (не умных) в сохранённой раскладке.
+pub(crate) fn own_folder_apps(layout: Option<&serde_json::Value>) -> Vec<String> {
+    let Some(folders) = layout.and_then(|l| l.get("folders")).and_then(|f| f.as_array()) else {
+        return Vec::new();
+    };
+    folders
+        .iter()
+        .filter(|f| f.get("id").and_then(|id| id.as_str()).is_some_and(|id| !SMART_FOLDERS.contains(&id)))
+        .filter_map(|f| f.get("apps").and_then(|a| a.as_array()))
+        .flatten()
+        .filter_map(|id| id.as_str().map(str::to_string))
+        .collect()
+}
+
+impl UseFacts {
+    /// Собрать по сохранённым строкам (без поиска программ).
+    pub fn collect(s: &crate::settings::Settings) -> Self {
+        let rows: Vec<AppProfile> =
+            s.app_profiles.iter().filter(|p| p.builtin && !p.hidden).cloned().collect();
+        let live = crate::traffic::snapshot(&rows);
+        let ids = |f: &dyn Fn(&crate::traffic::AppTraffic) -> bool| {
+            live.iter().filter(|t| f(t)).map(|t| t.id.clone()).collect::<Vec<_>>()
+        };
+        let guards = crate::leak_guard::guarded_services();
+        UseFacts {
+            via_bridge: ids(&|t| t.via_bridge > 0),
+            running: ids(&|t| t.running),
+            shortcuts: rows.iter().filter(|p| has_proxy_shortcut(&p.name)).map(|p| p.id.clone()).collect(),
+            // Политику не прочитать - не знаем: оставляем строку.
+            claude_policy: rows.iter().any(|p| p.id == crate::claude_desktop::PROFILE_ID)
+                && crate::claude_policy::status().map_or(true, |st| st.configured),
+            guards_unknown: guards.is_err(),
+            guards: guards.unwrap_or_default(),
+            telegram_prompted: s.telegram_prompted,
+            antigravity_patch: crate::settings::antigravity_patch_on(s),
+            claude_telemetry_set: s.block_claude_telemetry.is_some(),
+            assigned_groups: s.proxy_assignments.keys().cloned().collect(),
+            own_folders: own_folder_apps(s.apps_layout.as_ref()),
+        }
+    }
+
+    /// Явные следы того, что человек пользовался строкой.
+    fn traced(&self, p: &AppProfile) -> bool {
+        let has = |list: &[String]| list.iter().any(|x| x == &p.id);
+        let guard = |svc: &str| self.guards_unknown || self.guards.iter().any(|g| g == svc);
+        let group = match p.id.as_str() {
+            crate::claude_desktop::PROFILE_ID => Some("anthropic"),
+            "codex" => Some("openai"),
+            TELEGRAM_ID => Some("telegram"),
+            "antigravity" => Some("antigravity"),
+            _ => None,
+        };
+        p.enabled
+            || p.proxy.is_some()
+            || p.full_proxy.is_some()
+            || has(&self.via_bridge)
+            || has(&self.shortcuts)
+            || has(&self.own_folders)
+            || group.is_some_and(|g| self.assigned_groups.iter().any(|x| x == g))
+            || match p.id.as_str() {
+                crate::claude_desktop::PROFILE_ID => {
+                    self.claude_policy || guard("claude") || self.claude_telemetry_set
+                }
+                // Защиту Codex (WebRTC) ставит только Windows - и только по действию.
+                "codex" => guard("codex"),
+                TELEGRAM_ID => guard("telegram"),
+                "antigravity" => self.antigravity_patch,
+                _ => false,
+            }
+    }
+
+    /// Telegram: окно прокси уже показывали, а других следов нет и сам он
+    /// закрыт. Окно в 1.0.0 чаще всего открывала автоподсказка, а не
+    /// человек: решаем при первом запуске Telegram (`telegram_verdict`), до
+    /// тех пор строка остаётся.
+    pub fn telegram_later(&self, p: &AppProfile) -> bool {
+        p.id == TELEGRAM_ID
+            && self.telegram_prompted
+            && !self.traced(p)
+            && !self.running.iter().any(|x| x == TELEGRAM_ID)
+    }
+
+    /// Человек пользовался этой встроенной строкой (или мы не уверены).
+    pub fn used(&self, p: &AppProfile) -> bool {
+        self.traced(p) || self.telegram_later(p)
+    }
+}
+
+/// Отложенное решение по Telegram (переход 1.1.0, `telegram_later`):
+/// Some(true) - убрать в «Есть на компьютере», Some(false) - оставить в
+/// списке, None - ждать (Telegram закрыт или ещё не вышел в сеть).
+pub fn telegram_verdict(row: &AppProfile, t: Option<&crate::traffic::AppTraffic>, guarded: bool) -> Option<bool> {
+    // Убрал сам, настроил или подключил («Не пускать мимо прокси») - решено.
+    if row.hidden || row.proxy.is_some() || row.full_proxy.is_some() || guarded {
+        return Some(false);
+    }
+    let t = t.filter(|t| t.running)?;
+    if t.via_bridge > 0 {
+        return Some(false);
+    }
+    // Открыт и ходит мимо моста - напрямую или через свой прокси: не наш.
+    (t.direct > 0 || t.other_proxy.is_some()).then_some(true)
+}
+
+/// Монитор, раз в минуту при живом мосте: отложенный Telegram решается,
+/// когда он открыт (`telegram_verdict`).
+pub fn settle_telegram_choice() {
+    let s = crate::settings::load();
+    if !s.apps_choice_tg_pending {
+        return;
+    }
+    let row = s.app_profiles.iter().find(|p| p.id == TELEGRAM_ID && p.builtin).cloned();
+    let verdict = match &row {
+        None => Some(false),
+        Some(row) => {
+            let t = crate::traffic::snapshot(std::slice::from_ref(row)).into_iter().find(|t| t.id == TELEGRAM_ID);
+            // Защиту проверяем, только когда она решает (Telegram открыт мимо моста).
+            let open_direct = t.as_ref().is_some_and(|t| t.running && t.via_bridge == 0);
+            let guarded = open_direct
+                && crate::leak_guard::guarded_services().map_or(true, |g| g.iter().any(|x| x == "telegram"));
+            telegram_verdict(row, t.as_ref(), guarded)
+        }
+    };
+    let Some(hide) = verdict else { return };
+    let _ = crate::settings::with_settings_strict(|s| {
+        s.apps_choice_tg_pending = false;
+        if hide {
+            if let Some(p) = s.app_profiles.iter_mut().find(|p| p.id == TELEGRAM_ID && p.builtin && !p.hidden) {
+                p.hidden = true;
+                p.enabled = false;
+            }
+        }
+        Ok(())
+    });
+}
+
+/// Один раз при обновлении: встроенные строки, которые сами легли в список и
+/// которыми человек не пользовался, - невыбранные (`hidden`). Свои
+/// приложения и уже убранные не трогаем. true - что-то поменялось.
+pub fn hide_unchosen(list: &mut [AppProfile], used: &dyn Fn(&AppProfile) -> bool) -> bool {
+    let mut changed = false;
+    for p in list.iter_mut().filter(|p| p.builtin && !p.hidden) {
+        if !used(p) {
+            p.hidden = true;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Редактор на основе VS Code (Cursor, Windsurf): запуск как у VS Code -
+/// с флагом прокси на общий умный вход. Через прокси идут адреса сервиса
+/// (группа «Остальные AI»). У Cursor обновления и расширения - напрямую. У
+/// Windsurf нет: его обновления (update.windsurf.com) и скачивания
+/// (windsurf-stable.codeiumdata.com) на тех же доменах, что и сервер, и идут
+/// через прокси (вопрос владельцу).
+///
+/// Cursor: не проверено вживую. С 3.9 запросы чата и агента идут по HTTP/2
+/// из отдельного процесса, и по форуму Cursor (темы о always-local-singleton
+/// и «Agent ignores http.proxy and HTTPS_PROXY when HTTP/2 is enabled») они
+/// не слушают ни http.proxy, ни HTTPS_PROXY. Флаг --proxy-server их, скорее
+/// всего, тоже не ведёт. Тогда «Открыть» ведёт через мост сам редактор, а
+/// агент к api2.cursor.sh идёт напрямую: это видно по счётчику «мимо моста».
+/// Обход в Cursor - «cursor.general.disableHttp2»; правка его settings.json
+/// и подсказка в строке - на решение владельца.
+fn editor_preset(id: &str, name: &str, exe: Option<PathBuf>, process_names: &[&str]) -> AppProfile {
+    AppProfile {
+        id: id.into(),
+        name: name.into(),
+        kind: LaunchKind::ExeFlag,
+        exe_path: exe.map(|p| p.to_string_lossy().to_string()),
+        app_id: None,
+        process_names: process_names.iter().map(|n| n.to_string()).collect(),
+        enabled: false,
+        builtin: true,
+        hidden: false,
+        proxy: None,
+        full_proxy: None,
+        no_proxy: false,
+    }
+}
+
+/// Имя строки Windsurf - как программа называется у человека: прежняя
+/// установка - «Windsurf», новая или обновлённая - «Devin Desktop».
+fn windsurf_name(exe: Option<&Path>) -> &'static str {
+    // Разбор без учёта ОС: «C:\…\Windsurf.exe», «/Applications/Windsurf.app».
+    let path = exe.map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let leaf = path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("");
+    if leaf == "windsurf.exe" || leaf == "windsurf.app" || leaf == "windsurf" {
+        "Windsurf"
+    } else {
+        "Devin Desktop"
+    }
+}
+
+/// Программа на macOS (бандл в «Программах») или на Linux (по ярлыку
+/// .desktop из пакета или snap, иначе по известным путям).
+#[cfg(not(target_os = "windows"))]
+fn find_native(mac: &[&str], linux_desktop_ids: &[&str], linux_paths: &[&str]) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (linux_desktop_ids, linux_paths);
+        crate::macos::find_app(mac)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = mac;
+        crate::linux::find_program(linux_desktop_ids, linux_paths)
+    }
+}
+
+/// Cursor на macOS - обычный бандл; на Linux - пакет .deb (/usr/share/cursor).
+#[cfg(not(target_os = "windows"))]
+pub fn find_cursor_exe() -> Option<PathBuf> {
+    find_native(&["Cursor.app"], &["cursor.desktop"], &["/usr/share/cursor/cursor", "/opt/Cursor/cursor"])
+}
+
+/// Telegram на macOS - бандл; на Linux - пакет telegram-desktop (apt, snap)
+/// или своя распаковка с сайта (ярлык org.telegram.desktop._….desktop).
+#[cfg(not(target_os = "windows"))]
+pub fn find_telegram_exe() -> Option<PathBuf> {
+    let found = find_native(
+        &["Telegram.app", "Telegram Desktop.app"],
+        &["org.telegram.desktop.desktop", "telegram-desktop_telegram-desktop.desktop", "telegramdesktop.desktop"],
+        &["/usr/bin/telegram-desktop", "/snap/bin/telegram-desktop"],
+    );
+    #[cfg(target_os = "linux")]
+    let found = found.or_else(|| {
+        crate::linux::desktop_entries()
+            .into_iter()
+            .filter_map(|e| crate::linux::exec_program(&e.exec))
+            .map(PathBuf::from)
+            .find(|p| p.file_name().is_some_and(|n| n == "Telegram" || n == "telegram-desktop") && p.is_file())
+    });
+    found
+}
+
+/// Windsurf на macOS: после переименования - Devin.app.
+#[cfg(not(target_os = "windows"))]
+pub fn find_windsurf_exe() -> Option<PathBuf> {
+    find_native(
+        &["Devin.app", "Windsurf.app"],
+        &["devin.desktop", "windsurf.desktop"],
+        &["/usr/share/devin/devin", "/usr/share/windsurf/windsurf"],
+    )
+}
+
+/// Cursor на Windows: установка для пользователя
+/// (%LOCALAPPDATA%\Programs\cursor) или для всех (Program Files\cursor);
+/// иначе - по записи установщика («Cursor (User)», «Cursor»).
+#[cfg(target_os = "windows")]
+pub fn find_cursor_exe() -> Option<PathBuf> {
+    cached_detect(CURSOR_ID, || {
+        find_in_program_dirs(&["cursor\\Cursor.exe"])
+            .or_else(|| installer_entry_exe(&["Cursor"], &["cursor.exe"]))
+    })
+}
+
+/// Windsurf на Windows: Devin.exe новых установок и обновлённых, Windsurf.exe
+/// прежних; запись установщика - «Devin» или «Windsurf».
+#[cfg(target_os = "windows")]
+pub fn find_windsurf_exe() -> Option<PathBuf> {
+    cached_detect(WINDSURF_ID, || {
+        find_in_program_dirs(&["Devin\\Devin.exe", "Windsurf\\Devin.exe", "Windsurf\\Windsurf.exe"])
+            .or_else(|| installer_entry_exe(&["Devin", "Windsurf"], &["devin.exe", "windsurf.exe"]))
+    })
+}
+
+/// Первый существующий файл из `rel` в папках установки программ: для
+/// пользователя, затем для всех.
+#[cfg(target_os = "windows")]
+fn find_in_program_dirs(rel: &[&str]) -> Option<PathBuf> {
+    let bases: Vec<PathBuf> = [
+        std::env::var("LOCALAPPDATA").ok().map(|l| PathBuf::from(l).join("Programs")),
+        std::env::var("PROGRAMFILES").ok().map(PathBuf::from),
+        std::env::var("ProgramFiles(x86)").ok().map(PathBuf::from),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    bases.iter().flat_map(|b| rel.iter().map(move |r| b.join(r))).find(|p| p.is_file())
+}
+
+/// Exe из записи установщика в «Приложениях и возможностях»: имя записи
+/// начинается с одного из `names`, а значок указывает на один из `exes`.
+/// Так находится установка в свою папку.
+#[cfg(target_os = "windows")]
+fn installer_entry_exe(names: &[&str], exes: &[&str]) -> Option<PathBuf> {
+    crate::win::uninstall_entries()
+        .into_iter()
+        .filter(|(name, _)| names.iter().any(|n| name.starts_with(n)))
+        .filter_map(|(_, icon)| icon_exe(&icon).map(PathBuf::from))
+        .find(|p| {
+            let file = p.file_name().map(|f| f.to_string_lossy().to_lowercase()).unwrap_or_default();
+            exes.contains(&file.as_str()) && !is_devin_cli(p) && p.is_file()
+        })
+}
+
+/// Devin CLI: отдельная программа для терминала, а файл называется как у
+/// Devin Desktop - %LOCALAPPDATA%\devin\bin\devin.exe (документация Devin
+/// Desktop, FAQ). Ни строкой Windsurf, ни её соединениями он не считается.
+/// Разбор без учёта ОС.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn is_devin_cli(path: &Path) -> bool {
+    let p = path.to_string_lossy().to_lowercase().replace('\\', "/");
+    p.ends_with("/devin/bin/devin.exe") || p.ends_with("/devin/bin/devin")
+}
+
+/// Детект с кэшем на 30 с: встроенные пресеты ищутся при каждом чтении
+/// настроек, а перебор записей установщиков - не бесплатный.
+#[cfg(target_os = "windows")]
+fn cached_detect(id: &'static str, detect: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static CACHE: Mutex<Option<HashMap<&'static str, (Instant, Option<PathBuf>)>>> = Mutex::new(None);
+    if let Some((t, found)) = CACHE.lock().ok().and_then(|c| c.as_ref().and_then(|m| m.get(id).cloned())) {
+        if t.elapsed() < Duration::from_secs(30) {
+            return found;
+        }
+    }
+    let found = detect();
+    if let Ok(mut c) = CACHE.lock() {
+        c.get_or_insert_with(HashMap::new).insert(id, (Instant::now(), found.clone()));
+    }
+    found
+}
 
 /// На Mac Codex поставляется внутри десктопного ChatGPT.app.
 #[cfg(not(target_os = "windows"))]
 fn find_codex_app() -> Option<PathBuf> {
-    crate::macos::find_app(&["Codex.app", "ChatGPT.app"])
+    find_native(&["Codex.app", "ChatGPT.app"], &["codex.desktop", "chatgpt.desktop"], &[])
 }
 
 /// Antigravity на macOS - обычный бандл в /Applications.
 #[cfg(not(target_os = "windows"))]
 pub fn find_antigravity_exe() -> Option<PathBuf> {
-    crate::macos::find_app(&["Antigravity.app"])
+    find_native(&["Antigravity.app"], &["antigravity.desktop"], &["/usr/share/antigravity/antigravity"])
 }
 
 /// Antigravity на Windows - установка Electron для пользователя (обычно в
@@ -222,6 +691,7 @@ pub fn builtin_presets() -> Vec<AppProfile> {
             hidden: false,
             proxy: None,
             full_proxy: None,
+            no_proxy: false,
         },
         AppProfile {
             id: "codex".into(),
@@ -245,6 +715,7 @@ pub fn builtin_presets() -> Vec<AppProfile> {
             hidden: false,
             proxy: None,
             full_proxy: None,
+            no_proxy: false,
         },
         AppProfile {
             id: "antigravity".into(),
@@ -265,6 +736,24 @@ pub fn builtin_presets() -> Vec<AppProfile> {
             hidden: false,
             proxy: None,
             full_proxy: None,
+            no_proxy: false,
+        },
+        // Как у VS Code: сам редактор + сетевые дети агента в его терминале.
+        editor_preset(
+            CURSOR_ID,
+            "Cursor",
+            find_cursor_exe(),
+            &["Cursor.exe", "node.exe", "git.exe", "python.exe"],
+        ),
+        {
+            let exe = find_windsurf_exe();
+            let name = windsurf_name(exe.as_deref());
+            editor_preset(
+                WINDSURF_ID,
+                name,
+                exe,
+                &["Devin.exe", "Windsurf.exe", "node.exe", "git.exe", "python.exe"],
+            )
         },
         // Telegram Desktop: ходит через SOCKS-вход моста (настройка - в его
         // окне прокси по ссылке tg://socks), «Открыть» - без параметров.
@@ -280,17 +769,45 @@ pub fn builtin_presets() -> Vec<AppProfile> {
             hidden: false,
             proxy: None,
             full_proxy: None,
+            no_proxy: false,
         },
     ]
 }
 
+/// Пакет Telegram Desktop из Microsoft Store (PackageFamilyName
+/// TelegramMessengerLLP.TelegramDesktop_t4vj0pshhgkwm).
+#[cfg(target_os = "windows")]
+const TELEGRAM_STORE_PACKAGE: &str = "TelegramMessengerLLP.TelegramDesktop";
+
+/// Telegram.exe в папке пакета Store: путь из его манифеста, иначе в корне.
+#[cfg(target_os = "windows")]
+fn telegram_in_store_package(root: &Path, manifest: Option<&str>) -> PathBuf {
+    let rel = manifest
+        .and_then(|xml| crate::win::manifest_app_in(xml, "Telegram.exe"))
+        .map(|(exe, _)| exe)
+        .unwrap_or_else(|| "Telegram.exe".into());
+    root.join(rel)
+}
+
+/// Telegram из Microsoft Store - по реестру пакетов пользователя. Записей
+/// установщика и обработчика tg:// в HKCU у него нет, а сохранённый путь
+/// ведёт в папку версии и пропадает после обновления из Store: без этого
+/// он находился бы, только пока запущен.
+#[cfg(target_os = "windows")]
+fn telegram_store_exe() -> Option<PathBuf> {
+    crate::win::store_packages(TELEGRAM_STORE_PACKAGE).into_iter().find_map(|p| {
+        let xml = std::fs::read_to_string(p.root.join("AppxManifest.xml")).ok();
+        Some(telegram_in_store_package(&p.root, xml.as_deref())).filter(|exe| exe.is_file())
+    })
+}
+
 /// Telegram Desktop на Windows. Сначала дешёвое: запись установщика (своя
-/// папка вроде D:\Telegram Desktop), обычные папки, обработчик ссылок tg://;
-/// затем «Приложения и возможности» и запущенный Telegram.exe (переносная
-/// копия). Обработчик tg:// перезаписывает каждый запущенный Telegram, и при
-/// втором аккаунте (копия exe под другим именем) он указывает на копию -
-/// поэтому от него берём только Telegram.exe. Кэш 30 с: детект идёт при
-/// каждом чтении настроек.
+/// папка вроде D:\Telegram Desktop), обычные папки, обработчик ссылок tg://,
+/// пакет Microsoft Store; затем «Приложения и возможности» и запущенный
+/// Telegram.exe (переносная копия). Обработчик tg:// перезаписывает каждый
+/// запущенный Telegram, и при втором аккаунте (копия exe под другим именем)
+/// он указывает на копию - поэтому от него берём только Telegram.exe. Кэш
+/// 30 с: детект идёт при каждом чтении настроек.
 #[cfg(target_os = "windows")]
 pub fn find_telegram_exe() -> Option<PathBuf> {
     use std::sync::Mutex;
@@ -310,6 +827,7 @@ pub fn find_telegram_exe() -> Option<PathBuf> {
                 .find(|p| p.is_file())
         })
         .or_else(|| telegram_link_handler().filter(|p| is_telegram_exe_name(p)))
+        .or_else(telegram_store_exe)
         .or_else(|| {
             crate::win::uninstall_entries()
                 .into_iter()
@@ -358,6 +876,8 @@ pub(crate) struct RunningProc {
     pub name: String,
     /// Путь к exe; None - система не дала (чужой или защищённый процесс).
     pub exe: Option<PathBuf>,
+    /// Родительский процесс (окна движка Edge - дети своей программы).
+    pub parent: Option<u32>,
 }
 
 /// Сколько живёт общий снимок процессов. Статусы (VPN, трафик программ,
@@ -401,6 +921,7 @@ pub(crate) fn running_processes() -> std::sync::Arc<Vec<RunningProc>> {
                 pid: pid.as_u32(),
                 name: p.name().to_string_lossy().into_owned(),
                 exe: p.exe().map(Path::to_path_buf),
+                parent: p.parent().map(|x| x.as_u32()),
             })
             .collect(),
     );
@@ -461,7 +982,8 @@ fn is_telegram_exe_name(p: &Path) -> bool {
 
 #[cfg(not(target_os = "windows"))]
 pub fn find_vscode_exe() -> Option<PathBuf> {
-    crate::macos::find_app(&["Visual Studio Code.app"])
+    // Linux: пакет Microsoft (/usr/share/code) или snap (code_code.desktop).
+    find_native(&["Visual Studio Code.app"], &["code.desktop", "code_code.desktop"], &["/usr/share/code/code"])
 }
 
 #[cfg(target_os = "windows")]
@@ -498,18 +1020,6 @@ pub fn find_codex_app_id() -> Option<String> {
         .map(|p| format!("{}!App", p.family()))
 }
 
-/// Стоит ли ChatGPT Codex: мастер предлагает его поставить, если нет.
-pub fn codex_installed() -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        find_codex_app_id().is_some()
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        find_codex_app().is_some()
-    }
-}
-
 /// Проверить, установлен ли профиль на этом ПК прямо сейчас.
 fn profile_installed(p: &AppProfile) -> (bool, Option<String>) {
     if p.id == crate::claude_desktop::PROFILE_ID {
@@ -529,6 +1039,11 @@ fn profile_installed(p: &AppProfile) -> (bool, Option<String>) {
                 .or_else(|| match p.id.as_str() {
                     "vscode" => find_vscode_exe().map(|x| x.to_string_lossy().to_string()),
                     "antigravity" => find_antigravity_exe().map(|x| x.to_string_lossy().to_string()),
+                    // Сохранённый Windsurf.exe пропадает после переименования в Devin.exe.
+                    CURSOR_ID => find_cursor_exe().map(|x| x.to_string_lossy().to_string()),
+                    WINDSURF_ID => find_windsurf_exe().map(|x| x.to_string_lossy().to_string()),
+                    // Telegram переставили в другую папку: строка не пропадает.
+                    TELEGRAM_ID => find_telegram_exe().map(|x| x.to_string_lossy().to_string()),
                     #[cfg(not(target_os = "windows"))]
                     "codex" => find_codex_app().map(|x| x.to_string_lossy().to_string()),
                     _ => None,
@@ -536,13 +1051,17 @@ fn profile_installed(p: &AppProfile) -> (bool, Option<String>) {
             (path.is_some(), path)
         }
         LaunchKind::Msix => {
-            let id = p.app_id.clone().or_else(|| {
-                if p.id == "codex" {
-                    find_codex_app_id()
-                } else {
-                    None
-                }
-            });
+            // Codex: сохранённый AppID остаётся и после удаления программы,
+            // поэтому стоит ли пакет - каждый раз по реестру пакетов.
+            // Своя программа из магазина: AppID в строке остаётся и после
+            // удаления пакета - стоит ли он, тоже по реестру пакетов.
+            let id = if p.id == "codex" {
+                find_codex_app_id()
+            } else if !p.builtin {
+                p.app_id.clone().filter(|a| store_installed(a))
+            } else {
+                p.app_id.clone()
+            };
             (id.is_some(), id)
         }
     }
@@ -594,23 +1113,53 @@ pub fn desktop_dir() -> Option<PathBuf> {
 /// Расширение ярлыка: `.lnk` на Windows, `.app`-обёртка на macOS.
 #[cfg(target_os = "windows")]
 pub const SHORTCUT_EXT: &str = "lnk";
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 pub const SHORTCUT_EXT: &str = "app";
+#[cfg(target_os = "linux")]
+pub const SHORTCUT_EXT: &str = "desktop";
 
 pub(crate) fn desktop_shortcut_path(name: &str) -> Option<PathBuf> {
     Some(desktop_dir()?.join(format!("{name} (proxy).{SHORTCUT_EXT}")))
 }
 
-/// Собрать статус всех профилей для UI.
+/// Знает ли интерфейс о строке: свои приложения - всегда, встроенные (и
+/// Claude Desktop) - пока программа стоит на компьютере. Строк «Не
+/// установлен» нет. Выбрана ли программа или только найдена («Есть на
+/// компьютере»), интерфейс решает по `hidden`.
+fn shown(p: &AppProfile, installed: bool) -> bool {
+    installed || !p.builtin
+}
+
+/// Профили, которые видит интерфейс («Приложения», мастер, трей, «Кто
+/// использует прокси», проверка приватности): встроенных, чьей программы нет
+/// на компьютере, нет. Из настроек они не удаляются: у людей с прежних
+/// версий такая строка уже сохранена со своим выбором (включение, прокси).
+/// Поставят программу снова - строка вернётся такой, какой была.
+pub fn shown_profiles(profiles: Vec<AppProfile>) -> Vec<AppProfile> {
+    profiles
+        .into_iter()
+        .filter(|p| !p.builtin || profile_installed(p).0)
+        .collect()
+}
+
+/// Собрать статус профилей для UI - только видимых (см. `shown_profiles`).
 pub fn statuses(profiles: &[AppProfile]) -> Vec<AppProfileStatus> {
+    // Настройки - только если в списке есть программа из магазина.
+    let settings = profiles
+        .iter()
+        .any(crate::store_apps::is_store_row)
+        .then(crate::settings::load);
     profiles
         .iter()
-        .map(|p| {
+        .filter_map(|p| {
             let (installed, location) = profile_installed(p);
+            if !shown(p, installed) {
+                return None;
+            }
             let desktop_shortcut = desktop_shortcut_path(&p.name)
                 .map(|x| x.exists())
                 .unwrap_or(false);
-            AppProfileStatus {
+            Some(AppProfileStatus {
                 id: p.id.clone(),
                 name: p.name.clone(),
                 kind: p.kind.clone(),
@@ -619,13 +1168,93 @@ pub fn statuses(profiles: &[AppProfile]) -> Vec<AppProfileStatus> {
                 hidden: p.hidden,
                 proxy: p.proxy,
                 full_proxy: full_proxy_of(p),
+                no_proxy: p.no_proxy,
+                no_proxy_shortcut: p.no_proxy && crate::direct_launch::has_shortcut(&p.name),
                 installed,
                 location,
                 desktop_shortcut,
                 process_names: p.process_names.clone(),
-            }
+                store: settings.as_ref().and_then(|s| crate::store_apps::row(p, s)),
+            })
         })
         .collect()
+}
+
+/// Пакет программы из магазина установлен (AppID «Семейство!Id»).
+fn store_installed(aumid: &str) -> bool {
+    aumid
+        .split_once('!')
+        .is_some_and(|(family, _)| appx_install_location(family).is_some())
+}
+
+/// Номер для новой своей строки: больше всех занятых. По числу строк
+/// нельзя: после удаления строки номер совпал бы с живой.
+pub fn next_custom_id(list: &[AppProfile]) -> String {
+    let max = list
+        .iter()
+        .filter_map(|p| p.id.strip_prefix("custom-")?.parse::<u32>().ok())
+        .max()
+        .unwrap_or(0);
+    format!("custom-{}", max + 1)
+}
+
+/// Программа из магазина пока не идёт через прокси.
+pub const STORE_UNSUPPORTED: &str = "Эту программу пока нельзя пустить через прокси";
+/// macOS: программа, которую пока нельзя пустить через прокси.
+pub const MAC_UNSUPPORTED: &str = "На Mac эту программу пока нельзя пустить через прокси";
+
+/// Добавить программу из магазина по AppID. Пакет встроенной строки
+/// (Claude Desktop, Codex, Telegram) - её строка, не вторая. Уже в списке -
+/// та же строка. `item` - установленный пакет (None - не найден).
+/// Возвращает id строки.
+pub fn add_store(
+    list: &mut Vec<AppProfile>,
+    name: &str,
+    aumid: &str,
+    item: Option<&crate::store_apps::StoreItem>,
+) -> Result<String, String> {
+    if !crate::store_apps::valid_aumid(aumid) {
+        return Err("Программа не найдена на компьютере".into());
+    }
+    if let Some(builtin) = crate::store_apps::builtin_for(aumid) {
+        let hidden = list
+            .iter()
+            .find(|p| p.id == builtin && p.builtin)
+            .ok_or_else(|| "Программа не найдена на компьютере".to_string())?
+            .hidden;
+        if hidden {
+            choose(list, builtin)?;
+        }
+        return Ok(builtin.to_string());
+    }
+    if let Some(p) = list
+        .iter_mut()
+        .find(|p| !p.builtin && p.app_id.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(aumid)))
+    {
+        p.hidden = false;
+        return Ok(p.id.clone());
+    }
+    let item = item.ok_or_else(|| "Программа не найдена на компьютере".to_string())?;
+    if matches!(item.route, crate::store_apps::Route::Unsupported(_)) {
+        return Err(STORE_UNSUPPORTED.into());
+    }
+    let id = next_custom_id(list);
+    let name = if name.trim().is_empty() { item.name.clone() } else { name.trim().to_string() };
+    list.push(AppProfile {
+        id: id.clone(),
+        name,
+        kind: LaunchKind::Msix,
+        exe_path: None,
+        app_id: Some(item.aumid.clone()),
+        process_names: if item.exe.is_empty() { Vec::new() } else { vec![item.exe.clone()] },
+        enabled: true,
+        builtin: false,
+        hidden: false,
+        proxy: None,
+        full_proxy: None,
+        no_proxy: false,
+    });
+    Ok(id)
 }
 
 // ─── Запуск ──────────────────────────────────────────────────────
@@ -636,7 +1265,7 @@ pub fn statuses(profiles: &[AppProfile]) -> Vec<AppProfileStatus> {
 /// DNS провайдера. Редакторы (VS Code) - только AI-сайты (умный общий вход).
 pub fn full_proxy_of(p: &AppProfile) -> bool {
     p.full_proxy
-        .unwrap_or(p.kind == LaunchKind::Custom || service_group_of(p).is_some())
+        .unwrap_or(p.kind == LaunchKind::Custom || crate::store_apps::is_store_row(p) || service_group_of(p).is_some())
 }
 
 /// Группа сервиса, чей прокси - прокси приложения целиком (назначение в
@@ -675,6 +1304,14 @@ pub fn launch_proxy_url(p: &AppProfile) -> String {
                 Some(port) => format!("http://127.0.0.1:{port}"),
                 None => local_proxy_url(),
             },
+            // Своя программа из магазина (Electron, .NET): основной прокси
+            // целиком, не строгий вход Claude (он может не пускать её адреса).
+            None if crate::store_apps::is_store_row(p) => {
+                match crate::store_apps::launch_port(pool, pinned_listeners_available()) {
+                    Some(port) => format!("http://127.0.0.1:{port}"),
+                    None => local_proxy_url(),
+                }
+            }
             None => crate::claude_policy::PROXY_URL.to_string(),
         },
         // VS Code и прочие - на общий вход: терминальный режим «всё через
@@ -688,6 +1325,11 @@ pub fn launch_proxy_url(p: &AppProfile) -> String {
 
 /// Профиль - Chromium-браузер (Chrome, Edge, Brave, Chromium).
 pub fn is_chromium_browser(p: &AppProfile) -> bool {
+    // Linux: политик браузеров нет, домена политики нет ни у кого - браузер
+    // узнаём по имени программы (google-chrome, chromium, brave…).
+    #[cfg(target_os = "linux")]
+    return p.exe_path.as_deref().is_some_and(crate::browser_ext::is_chromium_browser);
+    #[cfg(not(target_os = "linux"))]
     p.exe_path.as_deref().and_then(crate::browser_policy::policy_domain).is_some()
 }
 
@@ -722,11 +1364,12 @@ const WEBRTC_FLAGS: [&str; 2] = [
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
 ];
 /// Те же флаги одной строкой - для ярлыков и команд оболочки.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 const WEBRTC_GUARD: &str =
     "--webrtc-ip-handling-policy=disable_non_proxied_udp --force-webrtc-ip-handling-policy=disable_non_proxied_udp";
 
 /// Мост поднимает закреплённые входы (≥1.7)? Проба версии exe кэшируется в tasks.
-fn pinned_listeners_available() -> bool {
+pub(crate) fn pinned_listeners_available() -> bool {
     crate::shim::bridge_exe_path()
         .filter(|p| p.exists())
         .is_some_and(|exe| crate::tasks::bridge_supports_pin_listen(&exe))
@@ -748,7 +1391,7 @@ fn local_proxy_url() -> String {
 /// Приложение уже открыто мимо моста: настройки прокси применяются только при
 /// старте, поэтому закрываем его штатно (как Cmd+Q - с вопросами о
 /// несохранённом) и запускаем заново через мост.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 pub fn relaunch(p: &AppProfile) -> Result<(), String> {
     let (installed, location) = profile_installed(p);
     if !installed {
@@ -789,6 +1432,104 @@ pub fn relaunch(p: &AppProfile) -> Result<(), String> {
     launch(p)
 }
 
+/// Linux: закрыть программу сигналом SIGTERM - Chromium и Electron на него
+/// сохраняют сессию и выходят штатно (как при выключении компьютера).
+/// Сигнал - только главному процессу: вкладки и помощники закрывает он сам,
+/// а убитые по отдельности вкладки браузер считал бы упавшими. Кто не вышел
+/// за 8 с - завершаем. Трогаем только процессы этой программы (по файлу).
+#[cfg(target_os = "linux")]
+pub fn relaunch(p: &AppProfile) -> Result<(), String> {
+    use std::time::{Duration, Instant};
+    let exe = if p.id == crate::claude_desktop::PROFILE_ID {
+        crate::claude_desktop::detect().map(|i| i.exe_path)
+    } else {
+        profile_installed(p).1
+    };
+    let Some(exe) = exe else { return launch(p) };
+    let running = program_pids(Path::new(&exe));
+    if running.is_empty() {
+        return launch(p);
+    }
+    let not_closed = || format!("{} не закрылся - закройте его и нажмите «Открыть»", p.name);
+    let wait = |secs: u64| -> Vec<u32> {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        loop {
+            let left = alive_pids(&running.iter().map(|(pid, _)| *pid).collect::<Vec<_>>());
+            if left.is_empty() || Instant::now() >= deadline {
+                return left;
+            }
+            std::thread::sleep(Duration::from_millis(400));
+        }
+    };
+    let roots: Vec<u32> = running
+        .iter()
+        .filter(|(_, parent)| !parent.is_some_and(|pp| running.iter().any(|(pid, _)| *pid == pp)))
+        .map(|(pid, _)| *pid)
+        .collect();
+    signal_pids(&roots, sysinfo::Signal::Term);
+    let left = wait(8);
+    if !left.is_empty() {
+        kill_pids(&left);
+        if !wait(3).is_empty() {
+            return Err(not_closed());
+        }
+    }
+    if crate::browser_ext::is_chromium_browser(&exe) && matches!(p.kind, LaunchKind::ExeFlag | LaunchKind::Custom) {
+        return launch_exe(p, &["--restore-last-session"]);
+    }
+    launch(p)
+}
+
+/// Linux: процессы программы `exe` - (PID, PID родителя). Свой файл у
+/// процесса совпадает с файлом программы (ссылки раскрываем: /usr/bin/code
+/// ведёт в /usr/share/code); snap-обёртка /snap/bin/<имя> - процессы из
+/// /snap/<имя>/.
+#[cfg(target_os = "linux")]
+pub(crate) fn program_pids(exe: &Path) -> Vec<(u32, Option<u32>)> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let real = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let snap = exe
+        .strip_prefix("/snap/bin")
+        .ok()
+        .and_then(|n| n.to_str())
+        .map(|n| format!("/snap/{}/", n.split('.').next().unwrap_or(n)));
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::new().with_exe(UpdateKind::OnlyIfNotSet),
+    );
+    let me = std::process::id();
+    sys.processes()
+        .iter()
+        .filter(|(pid, _)| pid.as_u32() != me)
+        .filter(|(_, proc)| {
+            let Some(pe) = proc.exe() else { return false };
+            let pe_str = pe.to_string_lossy();
+            let pe_str = pe_str.trim_end_matches(" (deleted)");
+            Path::new(pe_str) == real || snap.as_deref().is_some_and(|s| pe_str.starts_with(s))
+        })
+        .map(|(pid, proc)| (pid.as_u32(), proc.parent().map(|p| p.as_u32())))
+        .collect()
+}
+
+/// Послать сигнал процессам (Linux).
+#[cfg(target_os = "linux")]
+pub(crate) fn signal_pids(pids: &[u32], signal: sysinfo::Signal) {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    if pids.is_empty() {
+        return;
+    }
+    let list: Vec<Pid> = pids.iter().map(|p| Pid::from_u32(*p)).collect();
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&list), true, ProcessRefreshKind::new());
+    for pid in pids {
+        if let Some(proc) = sys.process(Pid::from_u32(*pid)) {
+            let _ = proc.kill_with(signal);
+        }
+    }
+}
+
 /// Windows: закрыть так же, как Windows закрывает программы для обновления
 /// (win::end_session - программа сохраняет состояние и выходит), дождаться
 /// выхода и запустить через мост. Кто после этого не вышел сам (Electron
@@ -798,19 +1539,40 @@ pub fn relaunch(p: &AppProfile) -> Result<(), String> {
 #[cfg(target_os = "windows")]
 pub fn relaunch(p: &AppProfile) -> Result<(), String> {
     use std::time::{Duration, Instant};
-    let Some(image) = p.process_names.first().map(|n| {
-        let n = n.to_lowercase();
-        if n.ends_with(".exe") { n } else { format!("{n}.exe") }
-    }) else {
-        return launch(p);
-    };
+    // Окно на движке Edge без готовой настройки Windows не закрываем: после
+    // перезапуска оно всё равно пошло бы мимо моста (или не открылось).
+    if let Some(why) = crate::store_apps::relaunch_refusal(p) {
+        return Err(why);
+    }
+    let store = crate::store_apps::is_store_row(p);
     // Claude Desktop из Store: в профиле - AppID, путь к exe - из детекта.
     let exe = if p.id == crate::claude_desktop::PROFILE_ID {
         crate::claude_desktop::detect().map(|i| i.exe_path)
+    } else if store {
+        // Своя программа из магазина: exe - из манифеста пакета.
+        p.app_id
+            .as_deref()
+            .and_then(crate::store_apps::main_exe)
+            .map(|e| e.to_string_lossy().to_string())
     } else {
         profile_installed(p).1
     }
     .filter(|l| l.to_lowercase().ends_with(".exe") && l.contains('\\'));
+    // Имя образа - по найденному exe (программу могли переименовать:
+    // Windsurf.exe → Devin.exe), иначе первое из имён процессов профиля.
+    let image = exe
+        .as_deref()
+        .and_then(|e| Path::new(e).file_name())
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .or_else(|| {
+            p.process_names.first().map(|n| {
+                let n = n.to_lowercase();
+                if n.ends_with(".exe") { n } else { format!("{n}.exe") }
+            })
+        });
+    let Some(image) = image else {
+        return launch(p);
+    };
     // Claude Desktop - по правилам лаунчера: и прежняя версия из Store.
     let claude = p.id == crate::claude_desktop::PROFILE_ID;
     let pids = || {
@@ -835,6 +1597,9 @@ pub fn relaunch(p: &AppProfile) -> Result<(), String> {
     if running.is_empty() {
         return launch(p);
     }
+    // Окна движка Edge программы из магазина - запомнить до закрытия: потом
+    // родителя уже нет.
+    let engine = if store { engine_children(&running) } else { Vec::new() };
     if !crate::win::end_session(&running) {
         return Err(not_closed());
     }
@@ -845,6 +1610,17 @@ pub fn relaunch(p: &AppProfile) -> Result<(), String> {
             return Err(not_closed());
         }
     }
+    // Движок выходит следом за программой. Новый запуск, пока старый движок
+    // жив, подхватил бы его - без прокси. Ждём до 5 с, остаток завершаем.
+    if !engine.is_empty() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut alive = alive_pids(&engine);
+        while !alive.is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(300));
+            alive = alive_pids(&alive);
+        }
+        kill_pids(&alive);
+    }
     // Браузер на Chromium: вернуть все окна и вкладки, как его собственный
     // перезапуск (chrome://restart), что бы ни стояло в «При запуске».
     let restore = exe.as_deref().and_then(crate::browser_policy::policy_domain).is_some();
@@ -854,6 +1630,38 @@ pub fn relaunch(p: &AppProfile) -> Result<(), String> {
     // Claude закрыли, а лаунчер всё ещё видит его открытым - это «не закрылся»,
     // а не новое предложение перезапуститься.
     launch(p).map_err(|e| if claude && e == crate::claude_desktop::RESTART_OFFER { not_closed() } else { e })
+}
+
+/// Окна движка Edge (msedgewebview2.exe) - потомки этих процессов.
+#[cfg(target_os = "windows")]
+fn engine_children(roots: &[u32]) -> Vec<u32> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::new());
+    let procs: Vec<(u32, Option<u32>, String)> = sys
+        .processes()
+        .iter()
+        .map(|(pid, p)| (pid.as_u32(), p.parent().map(|x| x.as_u32()), p.name().to_string_lossy().into_owned()))
+        .collect();
+    descendants_named(&procs, roots, "msedgewebview2.exe")
+}
+
+/// Потомки `roots` на любой глубине с этим именем образа. `procs` - (PID,
+/// родитель, имя).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn descendants_named(procs: &[(u32, Option<u32>, String)], roots: &[u32], image: &str) -> Vec<u32> {
+    let mut tree: Vec<u32> = Vec::new();
+    let mut queue: Vec<u32> = roots.to_vec();
+    while let Some(parent) = queue.pop() {
+        for (pid, pp, _) in procs {
+            if *pp == Some(parent) && !roots.contains(pid) && !tree.contains(pid) {
+                tree.push(*pid);
+                queue.push(*pid);
+            }
+        }
+    }
+    tree.retain(|pid| procs.iter().any(|(p, _, n)| p == pid && n.eq_ignore_ascii_case(image)));
+    tree
 }
 
 /// PID главного процесса программы: имя образа и, если известен, путь к exe.
@@ -886,7 +1694,7 @@ pub(crate) fn pids_where(image: &str, path_ok: impl Fn(&str) -> bool) -> Vec<u32
 
 /// Какие из этих PID ещё живы. Обновляет только их - без снимка всех
 /// процессов системы и без путей к exe.
-#[cfg(target_os = "windows")]
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn alive_pids(pids: &[u32]) -> Vec<u32> {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
     if pids.is_empty() {
@@ -898,7 +1706,7 @@ pub(crate) fn alive_pids(pids: &[u32]) -> Vec<u32> {
     pids.iter().copied().filter(|p| sys.process(Pid::from_u32(*p)).is_some()).collect()
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn kill_pids(pids: &[u32]) {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
     if pids.is_empty() {
@@ -915,6 +1723,10 @@ pub(crate) fn kill_pids(pids: &[u32]) {
 }
 
 pub fn launch(p: &AppProfile) -> Result<(), String> {
+    // «Без прокси»: без переменных прокси и без флагов моста.
+    if p.no_proxy {
+        return crate::direct_launch::launch(p);
+    }
     // Claude Desktop или Codex обновились из Store - запрет UDP (WebRTC)
     // переезжает на новый exe до запуска, иначе новая версия ходит мимо него.
     if p.id == crate::claude_desktop::PROFILE_ID {
@@ -1000,7 +1812,7 @@ fn launch_exe(p: &AppProfile, extra: &[&str]) -> Result<(), String> {
 
     // macOS: бандл запускаем через LaunchServices. Env через `open` не
     // передаётся - его дают глобальные переменные (launchctl setenv).
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
         if p.id == TELEGRAM_ID {
             // Прокси Telegram - в его собственных настройках (SOCKS моста):
@@ -1047,7 +1859,10 @@ fn launch_exe(p: &AppProfile, extra: &[&str]) -> Result<(), String> {
             cmd.env("http_proxy", &proxy);
             cmd.env("https_proxy", &proxy);
             // NO_PROXY: локалхост и служебные - не гонять через мост.
-            cmd.env("NO_PROXY", "localhost,127.0.0.1,::1");
+            cmd.env("NO_PROXY", crate::env_proxy::NO_PROXY_LOCAL);
+            // fetch в Node (агенты в терминале, расширения) без неё
+            // прокси-переменные не читает.
+            cmd.env(crate::env_proxy::NODE_KEY, "1");
             // macOS: программа не из бандла (CLI и т.п.) - с полным PATH шелла,
             // чтобы её дочерние node/git находились.
             #[cfg(not(target_os = "windows"))]
@@ -1078,9 +1893,28 @@ fn is_access_denied(e: &std::io::Error) -> bool {
 /// мост). Псевдонима нет, а флаги программе не нужны (`plain_ok`) -
 /// активация пакета через shell:AppsFolder.
 #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
-fn spawn_app(exe: &Path, build: impl Fn(&Path) -> Command, name: &str, plain_ok: bool) -> Result<(), String> {
-    let err = match build(exe).spawn() {
-        Ok(_) => return Ok(()),
+pub(crate) fn spawn_app(exe: &Path, build: impl Fn(&Path) -> Command, name: &str, plain_ok: bool) -> Result<(), String> {
+    let mut first = build(exe);
+    // Linux: своя группа процессов - программа живёт дальше, когда закрывают
+    // Clod Helper; её вывод - не в наш журнал.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        first
+            .process_group(0)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+    }
+    let err = match first.spawn() {
+        Ok(child) => {
+            // Дождаться выхода в фоне, иначе закрытая программа висит «зомби».
+            #[cfg(target_os = "linux")]
+            crate::linux::reap(child);
+            #[cfg(not(target_os = "linux"))]
+            drop(child);
+            return Ok(());
+        }
         Err(e) => e,
     };
     #[cfg(target_os = "windows")]
@@ -1145,13 +1979,13 @@ pub fn open_in_browser(p: &AppProfile, url: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 pub(crate) fn open_app(app: &str, proxy: &str, name: &str) -> Result<(), String> {
     open_app_with(app, proxy, name, &[])
 }
 
 /// open_app с дополнительными флагами запуска.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn open_app_with(app: &str, proxy: &str, name: &str, extra: &[&str]) -> Result<(), String> {
     // Защита WebRTC в профилях - пока браузер закрыт (флаг ниже соблюдают не все).
     if crate::browser_ext::is_chromium_browser(app) && !crate::browser_ext::bundle_running(app) {
@@ -1180,6 +2014,11 @@ fn open_app_with(app: &str, proxy: &str, name: &str, extra: &[&str]) -> Result<(
 }
 
 fn launch_msix(p: &AppProfile) -> Result<(), String> {
+    if crate::store_apps::is_store_row(p) {
+        if let Some(done) = launch_store_app(p) {
+            return done;
+        }
+    }
     // MSIX-приложение (Codex) НЕ проксируется через `shell:AppsFolder` -
     // активатор глотает аргументы, а Electron/Chromium НЕ читает env-прокси
     // (только `--proxy-server`). Проверено вживую: `shell:AppsFolder` → Codex
@@ -1207,7 +2046,8 @@ fn launch_msix(p: &AppProfile) -> Result<(), String> {
                 cmd.env("HTTPS_PROXY", &proxy);
                 cmd.env("http_proxy", &proxy);
                 cmd.env("https_proxy", &proxy);
-                cmd.env("NO_PROXY", "localhost,127.0.0.1,::1");
+                cmd.env("NO_PROXY", crate::env_proxy::NO_PROXY_LOCAL);
+                cmd.env(crate::env_proxy::NODE_KEY, "1");
                 apply_no_window(&mut cmd);
                 cmd
             },
@@ -1238,9 +2078,65 @@ fn launch_msix(p: &AppProfile) -> Result<(), String> {
     Ok(())
 }
 
+/// Своя программа из магазина: запуск по способу из манифеста. None -
+/// Electron/Chromium: дальше как Codex (exe пакета с `--proxy-server`).
+fn launch_store_app(p: &AppProfile) -> Option<Result<(), String>> {
+    use crate::store_apps::Route;
+    let Some(aumid) = p.app_id.as_deref().filter(|a| crate::store_apps::valid_aumid(a)) else {
+        return Some(Err(format!("{} не найден на этом ПК", p.name)));
+    };
+    let Some(item) = crate::store_apps::route_of(aumid) else {
+        return Some(Err(format!("{} не найден на этом ПК", p.name)));
+    };
+    Some(match item.route {
+        Route::ExeFlag => return None,
+        Route::Unsupported(_) => Err(STORE_UNSUPPORTED.into()),
+        Route::WebView { .. } => {
+            // Прокси держит настройка Windows: без неё программа пошла бы
+            // мимо моста - лучше понятный отказ.
+            let s = crate::settings::load();
+            let port = crate::store_apps::policy_port(p, &s, pinned_listeners_available());
+            let (state, conflict) = crate::webview2_route::status(aumid, port);
+            match crate::store_apps::not_ready_text(&p.name, state, conflict) {
+                Some(why) => Err(why),
+                None => {
+                    let mut cmd = Command::new("explorer.exe");
+                    cmd.arg(format!("shell:AppsFolder\\{aumid}"));
+                    cmd.spawn().map(|_| ()).map_err(|e| format!("Не удалось запустить {}: {e}", p.name))
+                }
+            }
+        }
+        Route::Env => {
+            // Псевдоним запуска передаёт программе переменные прокси.
+            let alias = item
+                .alias
+                .as_deref()
+                .and_then(|a| dirs::data_local_dir().map(|d| d.join("Microsoft").join("WindowsApps").join(a)))
+                .filter(|a| std::fs::symlink_metadata(a).is_ok());
+            match alias {
+                None => Err(store_denied_text(&p.name, None)),
+                Some(alias) => {
+                    let proxy = launch_proxy_url(p);
+                    let mut cmd = Command::new(alias);
+                    for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY"] {
+                        cmd.env(key, &proxy);
+                    }
+                    cmd.env("NO_PROXY", crate::env_proxy::NO_PROXY_LOCAL);
+                    apply_no_window(&mut cmd);
+                    cmd.spawn().map(|_| ()).map_err(|e| format!("Не удалось запустить {}: {e}", p.name))
+                }
+            }
+        }
+    })
+}
+
 /// Найти главный exe MSIX-приложения в установленном пакете (для прямого
 /// запуска с `--proxy-server`). Путь версионированный - резолвим каждый раз.
 fn msix_main_exe(p: &AppProfile) -> Option<PathBuf> {
+    // Своя программа из магазина: exe - из манифеста пакета.
+    if crate::store_apps::is_store_row(p) {
+        return p.app_id.as_deref().and_then(crate::store_apps::main_exe);
+    }
     let root = if p.id == "codex" {
         codex_install_root()?
     } else {
@@ -1271,11 +2167,13 @@ fn msix_main_exe(p: &AppProfile) -> Option<PathBuf> {
 #[cfg(target_os = "windows")]
 fn appx_install_location(family: &str) -> Option<PathBuf> {
     let name = family.split('_').next()?;
+    // Новейшая запись без папки или манифеста (обновление не доехало) -
+    // пропускаем, берём следующую.
     crate::win::store_packages(name)
         .into_iter()
-        .find(|p| p.family().eq_ignore_ascii_case(family))
+        .filter(|p| p.family().eq_ignore_ascii_case(family))
         .map(|p| p.root)
-        .filter(|root| root.exists())
+        .find(|root| root.join("AppxManifest.xml").is_file())
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1306,7 +2204,52 @@ pub enum ShortcutTarget {
 ///
 /// macOS: `.app`-обёртка (см. macos::create_app_wrapper) на рабочем столе или
 /// в `~/Applications` («Программы» - оттуда её можно перетащить в Dock).
-#[cfg(not(target_os = "windows"))]
+///
+/// Linux: ярлык .desktop. На рабочем столе - «<имя> (proxy).desktop»
+/// (исполняемый и помеченный доверенным, иначе GNOME спросит «Доверять?»),
+/// в меню программ - ~/.local/share/applications/clod-helper-<id>.desktop:
+/// оттуда его можно закрепить в доке.
+#[cfg(target_os = "linux")]
+pub fn create_shortcut(p: &AppProfile, target: ShortcutTarget) -> Result<String, String> {
+    let (installed, location) = profile_installed(p);
+    if !installed {
+        return Err(format!("{} не найден - сначала установите приложение", p.name));
+    }
+    let app = location.ok_or_else(|| "Нет пути к приложению".to_string())?;
+    let icon = crate::linux::entry_for_program(&app).and_then(|e| e.icon);
+    let exec: Vec<String> = if p.id == crate::claude_desktop::PROFILE_ID {
+        // Ярлык запускает сам Clod Helper без окна: он проверит мост и
+        // запустит Claude Desktop или покажет причину отказа.
+        let helper = std::env::current_exe().map_err(|e| format!("Не найден файл Clod Helper: {e}"))?;
+        vec![helper.to_string_lossy().to_string(), crate::claude_desktop::LAUNCH_FLAG.to_string()]
+    } else if p.id == TELEGRAM_ID {
+        // Прокси Telegram - в его собственных настройках (SOCKS моста).
+        vec![app.clone()]
+    } else {
+        let mut v = vec![app.clone(), format!("--proxy-server={}", launch_proxy_url(p))];
+        v.extend(WEBRTC_FLAGS.iter().map(|f| f.to_string()));
+        v
+    };
+    let name = format!("{} (proxy)", p.name);
+    let text = crate::linux::shortcut_text(&name, &exec, icon.as_deref(), "Запуск через Clod Helper");
+    let dest = match target {
+        ShortcutTarget::Desktop => desktop_shortcut_path(&p.name).ok_or("Не нашёл папку рабочего стола")?,
+        ShortcutTarget::StartMenu => {
+            let id: String = p.id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+            crate::linux::user_applications_dir()
+                .ok_or("Не нашёл папку меню программ")?
+                .join(format!("clod-helper-{id}.desktop"))
+        }
+    };
+    crate::linux::write_private(&dest, &text, 0o755)?;
+    match target {
+        ShortcutTarget::Desktop => crate::linux::trust_desktop_file(&dest),
+        ShortcutTarget::StartMenu => crate::linux::refresh_menu(),
+    }
+    Ok(dest.to_string_lossy().to_string())
+}
+
+#[cfg(target_os = "macos")]
 pub fn create_shortcut(
     p: &AppProfile,
     target: ShortcutTarget,
@@ -1506,7 +2449,8 @@ pub fn resolve_process_paths(enabled_profiles: &[AppProfile]) -> Vec<String> {
     let codex_enabled = enabled_profiles.iter().any(|p| p.id == "codex" && p.enabled);
     let codex_root = if codex_enabled { codex_install_root() } else { None };
 
-    for prof in enabled_profiles.iter().filter(|p| p.enabled) {
+    // «Без прокси» ходит напрямую: брандмауэр не должен его закрывать.
+    for prof in enabled_profiles.iter().filter(|p| p.enabled && !p.no_proxy) {
         if prof.id == crate::claude_desktop::PROFILE_ID {
             if let Ok(Some(installation)) = crate::claude_desktop::detect_fresh() {
                 push(installation.exe_path);
@@ -1556,10 +2500,23 @@ pub fn resolve_process_paths(enabled_profiles: &[AppProfile]) -> Vec<String> {
                         push(p);
                     }
                 }
+                // Своя программа из магазина: exe пакета, только Electron/
+                // Chromium. Окна движка Edge общие для всех программ - их
+                // не закрываем, иначе закрылись бы и чужие.
+                _ if crate::store_apps::is_store_row(prof) => {
+                    let aumid = prof.app_id.as_deref().unwrap_or_default();
+                    let route = crate::store_apps::route_of(aumid).map(|i| i.route);
+                    if route == Some(crate::store_apps::Route::ExeFlag) {
+                        if let Some(exe) = crate::store_apps::main_exe(aumid) {
+                            push(exe.to_string_lossy().to_string());
+                        }
+                    }
+                }
                 _ => {
-                    // Кастомный профиль: если у него есть exe_path - блокируем его.
-                    if let Some(ep) = &prof.exe_path {
-                        push(ep.clone());
+                    // Свой профиль и прочие встроенные - их exe: сохранённый
+                    // путь, а если его уже нет (Windsurf.exe → Devin.exe) - найденный.
+                    if let Some(ep) = profile_file(prof) {
+                        push(ep);
                     }
                 }
             }
@@ -1673,6 +2630,27 @@ pub struct FoundApp {
     /// «допрыгивала» иконкой следом (Windows; на macOS - отдельным запросом).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// Программа из магазина Windows (путь - AppID): "ok" - добавится сразу,
+    /// "ask" - спросит разрешение Windows, "no" - пока нельзя (см. why).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub store: Option<String>,
+    /// Почему нельзя: "container" | "no_method" | "mac".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+impl FoundApp {
+    pub fn new(name: String, path: String) -> Self {
+        Self { name, path, icon: None, store: None, why: None }
+    }
+}
+
+/// Строки поиска: как написано, транслитом и русским названием программы.
+fn needles(query: &str) -> Vec<String> {
+    let q = query.trim();
+    let mut v = vec![q.to_lowercase(), translit(q)];
+    v.extend(crate::store_apps::alias_needles(q));
+    v
 }
 
 /// Кириллица → латиница: «телег» находит Telegram, «хром» - Chrome.
@@ -1720,9 +2698,9 @@ fn match_score(name: &str, needles: &[String]) -> Option<u32> {
 }
 
 /// Отбор и сортировка ответа Spotlight (`путь   kMDItemDisplayName = Имя`).
-#[cfg_attr(target_os = "windows", allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn rank_found(mdfind_out: &str, query: &str, home: &str) -> Vec<FoundApp> {
-    let needles = vec![query.trim().to_lowercase(), translit(query.trim())];
+    let needles = needles(query);
     let mut found: Vec<(u32, FoundApp)> = Vec::new();
     for line in mdfind_out.lines() {
         let (path, name) = match line.split_once("   kMDItemDisplayName = ") {
@@ -1751,19 +2729,56 @@ fn rank_found(mdfind_out: &str, query: &str, home: &str) -> Vec<FoundApp> {
         if path.starts_with("/Applications/") {
             score += 20;
         }
-        if found.iter().any(|(_, f)| f.path == path) {
+        let mut app = FoundApp::new(name, path.to_string());
+        // Честно: такую программу на Mac пока не пустить через прокси.
+        if crate::store_apps::mac_unsupported(path) {
+            app.store = Some("no".into());
+            app.why = Some("mac".into());
+        }
+        found.push((score, app));
+    }
+    pick_found(found, query)
+}
+
+/// Подсказки поиска: лучшие сначала, не больше 6. То, что можно добавить, -
+/// наверху. Программы «пока нельзя» - внизу, не больше двух и только на
+/// точный запрос (от трёх букв, совпало начало имени или слова): иначе они
+/// забивали бы подсказки на любые две буквы.
+fn pick_found(mut cands: Vec<(u32, FoundApp)>, query: &str) -> Vec<FoundApp> {
+    cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.len().cmp(&b.1.name.len())));
+    let exact = query.trim().chars().count() >= 3;
+    let mut ok: Vec<FoundApp> = Vec::new();
+    let mut muted: Vec<FoundApp> = Vec::new();
+    for (score, app) in cands {
+        if ok.iter().chain(&muted).any(|f| f.path.eq_ignore_ascii_case(&app.path)) {
             continue;
         }
-        found.push((score, FoundApp { name, path: path.to_string(), icon: None }));
+        if app.store.as_deref() == Some("no") {
+            if exact && score >= 200 && muted.len() < 2 {
+                muted.push(app);
+            }
+        } else {
+            ok.push(app);
+        }
     }
-    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.len().cmp(&b.1.name.len())));
-    found.into_iter().take(6).map(|(_, f)| f).collect()
+    ok.truncate(6 - muted.len());
+    ok.extend(muted);
+    ok
+}
+
+/// Оценка программы из магазина: по имени; запасные ключи (имя exe, хвост
+/// имени пакета) - не выше 150. Так «notepad» находит «Блокнот», но ниже
+/// совпадений по имени, а тихие строки по ним не показываются.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn store_score(name: &str, keys: &[String], needles: &[String]) -> Option<u32> {
+    let by_key = keys.iter().filter_map(|k| match_score(k, needles)).max().map(|s| s.min(150));
+    match_score(name, needles).max(by_key)
 }
 
 /// Поиск среди установленных программ через Spotlight: берём все бандлы
 /// приложений разом (с именами как в Finder, в т.ч. «Терминал») и ранжируем
 /// сами - так работают и транслит («телег»), и первые буквы слов («vsc»).
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 pub fn search_installed(query: &str) -> Vec<FoundApp> {
     let q = query.trim();
     if q.chars().count() < 2 {
@@ -1795,6 +2810,62 @@ pub fn search_installed(query: &str) -> Vec<FoundApp> {
     rank_found(&out, q, &home)
 }
 
+/// Linux: ярлыки программ из меню (.desktop из пакетов, snap, flatpak и
+/// своих установок) - имя как в меню, путь - запускаемый файл. Иконки - в
+/// том же ответе.
+#[cfg(target_os = "linux")]
+pub fn search_installed(query: &str) -> Vec<FoundApp> {
+    let q = query.trim();
+    if q.chars().count() < 2 {
+        return Vec::new();
+    }
+    let needles = vec![q.to_lowercase(), translit(q)];
+    let mut found: Vec<(u32, FoundApp)> = Vec::new();
+    for (name, path) in linux_installed_apps() {
+        let file = Path::new(&path).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let Some(score) = match_score(&name, &needles).max(match_score(&file, &needles)) else { continue };
+        if found.iter().any(|(_, f)| f.path == path) {
+            continue;
+        }
+        found.push((score, FoundApp::new(name, path)));
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.len().cmp(&b.1.name.len())));
+    with_icons(found.into_iter().take(6).map(|(_, f)| f).collect())
+}
+
+/// Linux: программы из меню - (имя, запускаемый файл). Без служебных
+/// (NoDisplay), терминальных, наших ярлыков «(proxy)» и самого Clod Helper.
+/// flatpak пропускаем: обёртка `flatpak run` не принимает флаг прокси.
+/// Кэш 30 с - запрос идёт на каждую букву.
+#[cfg(target_os = "linux")]
+fn linux_installed_apps() -> Vec<(String, String)> {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<(std::time::Instant, Vec<(String, String)>)>> = Mutex::new(None);
+    if let Ok(c) = CACHE.lock() {
+        if let Some((t, v)) = c.as_ref() {
+            if t.elapsed() < std::time::Duration::from_secs(30) {
+                return v.clone();
+            }
+        }
+    }
+    let me = std::env::current_exe().ok();
+    let apps: Vec<(String, String)> = crate::linux::desktop_entries()
+        .into_iter()
+        .filter(|e| !e.hidden && !e.terminal && !e.name.ends_with(" (proxy)"))
+        .filter_map(|e| {
+            let prog = crate::linux::exec_program(&e.exec)?;
+            let path = Path::new(&prog);
+            let leaf = path.file_name()?.to_string_lossy().to_string();
+            let skip = leaf == "flatpak" || leaf == "env" || me.as_deref() == Some(path);
+            (!skip && path.is_file()).then_some((e.name, prog))
+        })
+        .collect();
+    if let Ok(mut c) = CACHE.lock() {
+        *c = Some((std::time::Instant::now(), apps.clone()));
+    }
+    apps
+}
+
 /// Windows: ярлыки меню «Пуск» (общие и пользователя) и «Приложения и
 /// возможности» - то, что человек видит как установленные программы
 /// (Telegram в своей папке без ярлыка в «Пуске» - тоже). Ярлыки разбираем
@@ -1805,21 +2876,25 @@ pub fn search_installed(query: &str) -> Vec<FoundApp> {
     if q.chars().count() < 2 {
         return Vec::new();
     }
-    let mut out: Vec<FoundApp> = Vec::new();
-    for (name, exe) in rank_shortcuts(&installed_apps(), q) {
-        if out.iter().any(|f| f.path.eq_ignore_ascii_case(&exe)) {
-            continue;
-        }
-        out.push(FoundApp { name, path: exe, icon: None });
-        if out.len() == 6 {
-            break;
-        }
+    // Ярлыки «Пуска» и программы из магазина Windows - одним списком.
+    let needles = needles(q);
+    let shortcuts: Vec<(String, String)> = installed_apps();
+    let mut found: Vec<(u32, FoundApp)> = scored_shortcuts(&shortcuts, &needles)
+        .into_iter()
+        .map(|(score, name, exe)| (score, FoundApp::new(name, exe)))
+        .collect();
+    for s in crate::store_apps::items().iter() {
+        let Some(score) = store_score(&s.name, &s.keys, &needles) else { continue };
+        let mut app = FoundApp::new(s.name.clone(), s.aumid.clone());
+        app.store = Some(s.route.store().into());
+        app.why = s.route.why().map(Into::into);
+        found.push((score, app));
     }
-    with_icons(out)
+    with_icons(pick_found(found, q))
 }
 
-/// Windows: иконки - в том же ответе (миллисекунды; потом из кэша).
-#[cfg(target_os = "windows")]
+/// Windows и Linux: иконки - в том же ответе (миллисекунды; потом из кэша).
+#[cfg(not(target_os = "macos"))]
 fn with_icons(mut found: Vec<FoundApp>) -> Vec<FoundApp> {
     let paths: Vec<String> = found.iter().filter(|f| f.icon.is_none()).map(|f| f.path.clone()).collect();
     let mut icons = icons(&paths);
@@ -1830,7 +2905,7 @@ fn with_icons(mut found: Vec<FoundApp>) -> Vec<FoundApp> {
 }
 
 /// macOS: иконки подгружает окно поиска отдельным запросом.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn with_icons(found: Vec<FoundApp>) -> Vec<FoundApp> {
     found
 }
@@ -1844,10 +2919,10 @@ pub fn search_with_hidden(query: &str, hidden: &[(String, String)]) -> Vec<Found
     if q.chars().count() < 2 {
         return found;
     }
-    let needles = vec![q.to_lowercase(), translit(q)];
+    let needles = needles(q);
     for (name, path) in hidden {
         if match_score(name, &needles).is_some() && !found.iter().any(|f| same_path(&f.path, path)) {
-            found.insert(0, FoundApp { name: name.clone(), path: path.clone(), icon: None });
+            found.insert(0, FoundApp::new(name.clone(), path.clone()));
         }
     }
     found.truncate(6);
@@ -1963,17 +3038,22 @@ fn is_service_shortcut(name: &str) -> bool {
         .any(|w| n.contains(w))
 }
 
-/// Подходящие по имени ярлыки - лучшие сначала, не больше 12.
+/// Подходящие по имени ярлыки с оценкой - лучшие сначала, не больше 12.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn rank_shortcuts<T: Clone>(items: &[(String, T)], query: &str) -> Vec<(String, T)> {
-    let needles = vec![query.trim().to_lowercase(), translit(query.trim())];
+fn scored_shortcuts<T: Clone>(items: &[(String, T)], needles: &[String]) -> Vec<(u32, String, T)> {
     let mut found: Vec<(u32, &(String, T))> = items
         .iter()
         .filter(|(name, _)| !is_service_shortcut(name))
-        .filter_map(|s| Some((match_score(&s.0, &needles)?, s)))
+        .filter_map(|s| Some((match_score(&s.0, needles)?, s)))
         .collect();
     found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1 .0.len().cmp(&b.1 .0.len())));
-    found.into_iter().take(12).map(|(_, s)| s.clone()).collect()
+    found.into_iter().take(12).map(|(score, s)| (score, s.0.clone(), s.1.clone())).collect()
+}
+
+/// Подходящие по имени ярлыки - лучшие сначала, не больше 12.
+#[cfg(test)]
+fn rank_shortcuts<T: Clone>(items: &[(String, T)], query: &str) -> Vec<(String, T)> {
+    scored_shortcuts(items, &needles(query)).into_iter().map(|(_, n, t)| (n, t)).collect()
 }
 
 /// Программа, которую запускает ярлык: существующий .exe, не системная
@@ -2111,6 +3191,179 @@ mod search_tests {
     }
 
     #[test]
+    fn cursor_and_windsurf_launch_like_vscode() {
+        let presets = builtin_presets();
+        for id in [CURSOR_ID, WINDSURF_ID] {
+            let p = presets.iter().find(|p| p.id == id).expect("пресет есть в списке");
+            assert!(p.builtin && !p.enabled && !p.hidden);
+            assert_eq!(p.kind, LaunchKind::ExeFlag, "запуск с флагом прокси, как у VS Code");
+            // Редактор - только адреса сервиса через прокси, своей группы полного прокси нет.
+            assert!(!full_proxy_of(p));
+            assert_eq!(service_group_of(p), None);
+            assert!(p.process_names.iter().any(|n| n.starts_with("node")), "агент в терминале - node");
+            assert!(only_when_found(p));
+        }
+        let cursor = presets.iter().find(|p| p.id == CURSOR_ID).unwrap();
+        assert_eq!(cursor.name, "Cursor");
+        let windsurf = presets.iter().find(|p| p.id == WINDSURF_ID).unwrap();
+        // Оба имени процесса: прежний Windsurf и переименованный Devin.
+        let names: Vec<String> = windsurf.process_names.iter().map(|n| n.to_lowercase()).collect();
+        assert!(names.iter().any(|n| n.starts_with("devin")) && names.iter().any(|n| n.starts_with("windsurf")));
+    }
+
+    #[test]
+    fn windsurf_row_named_as_installed() {
+        assert_eq!(windsurf_name(Some(Path::new(r"C:\Programs\Windsurf\Windsurf.exe"))), "Windsurf");
+        assert_eq!(windsurf_name(Some(Path::new("/Applications/Windsurf.app"))), "Windsurf");
+        assert_eq!(windsurf_name(Some(Path::new(r"C:\Programs\Windsurf\Devin.exe"))), "Devin Desktop");
+        assert_eq!(windsurf_name(Some(Path::new("/Applications/Devin.app"))), "Devin Desktop");
+        assert_eq!(windsurf_name(None), "Devin Desktop");
+    }
+
+    /// Строка только у тех, у кого программа стоит: все встроенные, кроме
+    /// Claude Desktop (главная программа, в его строке есть установка).
+    #[test]
+    fn builtins_only_when_found_except_claude() {
+        let presets = builtin_presets();
+        for p in &presets {
+            assert_eq!(only_when_found(p), p.id != crate::claude_desktop::PROFILE_ID, "{}", p.id);
+        }
+        for id in ["vscode", "codex", "antigravity", CURSOR_ID, WINDSURF_ID, TELEGRAM_ID] {
+            assert!(presets.iter().any(|p| p.id == id), "{id} - встроенный пресет");
+        }
+        let mut own = presets[0].clone();
+        own.id = "custom-1".into();
+        own.builtin = false;
+        own.kind = LaunchKind::Custom;
+        assert!(!only_when_found(&own), "своё приложение - как было");
+    }
+
+    fn profile(id: &str, builtin: bool, exe: Option<String>) -> AppProfile {
+        AppProfile {
+            id: id.into(),
+            name: id.into(),
+            kind: if builtin { LaunchKind::ExeFlag } else { LaunchKind::Custom },
+            exe_path: exe,
+            app_id: None,
+            process_names: Vec::new(),
+            enabled: true,
+            builtin,
+            hidden: false,
+            proxy: Some(1),
+            full_proxy: None,
+            no_proxy: false,
+        }
+    }
+
+    /// В интерфейс не попадает встроенная, чьей программы нет - и Claude
+    /// Desktop тоже (строк «Не установлен» нет). Свои приложения видны и без
+    /// программы: их человек добавил сам.
+    #[test]
+    fn missing_builtin_hidden_from_ui_own_stays() {
+        let here = std::env::current_exe().unwrap().to_string_lossy().to_string();
+        let gone = if cfg!(windows) { r"C:\nowhere-clod\Editor.exe" } else { "/nowhere-clod/Editor.app" };
+        // Ид без своего поиска на диске: «стоит ли» решает только сохранённый путь.
+        let installed = profile("test-editor", true, Some(here));
+        let missing = profile("test-gone", true, Some(gone.into()));
+        let no_path = profile("test-none", true, None);
+        let own_gone = profile("custom-7", false, Some(gone.into()));
+
+        assert!(shown(&installed, true));
+        assert!(!shown(&missing, false));
+        assert!(shown(&own_gone, false));
+        let mut claude = profile(crate::claude_desktop::PROFILE_ID, true, None);
+        claude.name = "Claude Desktop".into();
+        assert!(!shown(&claude, false), "Claude Desktop без программы - тоже нет строки");
+
+        let all = vec![installed, missing, no_path, own_gone];
+        let want = ["test-editor", "custom-7"];
+        let st = statuses(&all);
+        assert_eq!(st.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), want);
+        assert!(st[0].installed && !st[1].installed);
+        let visible = shown_profiles(all.clone());
+        assert_eq!(visible.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), want);
+        // Сам профиль не трогается: выбор человека остаётся в настройках.
+        assert!(all[1].enabled && all[1].proxy == Some(1));
+    }
+
+    /// Выбрать найденную программу - один путь для мастера и «Добавить»:
+    /// строка в списке; программы, которые открываются через прокси, ещё и
+    /// включены. Убрать - снова только найдена. Своя убирается насовсем.
+    #[test]
+    fn choose_and_unchoose_builtin() {
+        let here = std::env::current_exe().unwrap().to_string_lossy().to_string();
+        let gone = if cfg!(windows) { r"C:\nowhere-clod\Editor.exe" } else { "/nowhere-clod/Editor.app" };
+        let found = |id: &str| {
+            let mut p = profile(id, true, Some(here.clone()));
+            p.enabled = false;
+            p.hidden = true;
+            p.proxy = None;
+            p
+        };
+        let mut missing = profile("test-gone", true, Some(gone.into()));
+        missing.hidden = true;
+        let mut list = vec![
+            found("test-editor"),
+            found(TELEGRAM_ID),
+            found(crate::claude_desktop::PROFILE_ID),
+            missing,
+            profile("custom-1", false, Some(gone.into())),
+        ];
+        add_builtin(&mut list, "test-editor").unwrap();
+        assert!(!list[0].hidden && list[0].enabled);
+        choose(&mut list, TELEGRAM_ID).unwrap();
+        choose(&mut list, crate::claude_desktop::PROFILE_ID).unwrap();
+        assert!(!list[1].hidden && !list[1].enabled, "Telegram подключают в нём самом");
+        assert!(!list[2].hidden && !list[2].enabled, "Claude Desktop - политикой");
+        assert!(add_builtin(&mut list, "test-gone").is_err(), "программы нет на компьютере");
+        assert!(list[3].hidden);
+        assert!(add_builtin(&mut list, "custom-1").is_err(), "своё добавляют поиском");
+        assert!(add_builtin(&mut list, "nope").is_err());
+
+        unchoose(&mut list, "test-editor");
+        assert!(list[0].hidden && !list[0].enabled, "снова в «Есть на компьютере»");
+        unchoose(&mut list, "custom-1");
+        assert!(list.iter().all(|p| p.id != "custom-1"));
+
+        // Та же программа уже в списке своей строкой (добавили поиском):
+        // второй строки нет, встроенная остаётся найденной.
+        let mut list = vec![found("test-editor"), profile("custom-2", false, Some(here.clone()))];
+        add_builtin(&mut list, "test-editor").unwrap();
+        assert!(list[0].hidden && !list[0].enabled);
+        list[1].hidden = true;
+        add_builtin(&mut list, "test-editor").unwrap();
+        assert!(!list[0].hidden, "своя строка убрана - встроенная добавляется");
+    }
+
+    /// Переход 1.1.0: прячутся только встроенные видимые строки без следов.
+    #[test]
+    fn hide_unchosen_touches_only_visible_builtins() {
+        let here = std::env::current_exe().unwrap().to_string_lossy().to_string();
+        let mut list = vec![profile("vscode", true, Some(here.clone())), profile("custom-1", false, None)];
+        list[0].enabled = false;
+        list[0].proxy = None;
+        assert!(hide_unchosen(&mut list, &|_| false));
+        assert!(list[0].hidden && !list[1].hidden);
+        assert!(!hide_unchosen(&mut list, &|_| false), "второй раз менять нечего");
+    }
+
+    /// Telegram из Microsoft Store: exe в папке пакета - по манифесту, без
+    /// него (повреждён, не читается) - в корне пакета.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn telegram_exe_in_store_package() {
+        let root = Path::new(r"C:\Program Files\WindowsApps\TelegramMessengerLLP.TelegramDesktop_6.3.4.0_x64__t4vj0pshhgkwm");
+        let xml = r#"<Package><Applications>
+            <Application Id="Telegram.TelegramDesktop.Store" Executable="Telegram.exe" EntryPoint="Windows.FullTrustApplication">
+            </Application></Applications></Package>"#;
+        assert_eq!(telegram_in_store_package(root, Some(xml)), root.join("Telegram.exe"));
+        let nested = xml.replace(r#"Executable="Telegram.exe""#, r#"Executable="app\Telegram.exe""#);
+        assert_eq!(telegram_in_store_package(root, Some(&nested)), root.join(r"app\Telegram.exe"));
+        assert_eq!(telegram_in_store_package(root, None), root.join("Telegram.exe"));
+        assert!(TELEGRAM_STORE_PACKAGE.starts_with("TelegramMessengerLLP."));
+    }
+
+    #[test]
     fn same_path_as_the_os_sees_it() {
         assert!(same_path("D:\\Telegram Desktop\\Telegram.exe", "D:\\Telegram Desktop\\Telegram.exe"));
         assert!(!same_path("D:\\Telegram Desktop\\Telegram.exe", "D:\\Telegram Desktop\\Updater.exe"));
@@ -2227,6 +3480,11 @@ mod search_tests {
         let r = rank_found(out, "телег", "/Users/u");
         let names: Vec<&str> = r.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, vec!["Telegram", "WebTelegram"]);
+        // WhatsApp на Mac - тихая строка: только на точный запрос.
+        let wa = "/Applications/WhatsApp.app   kMDItemDisplayName = WhatsApp\n";
+        assert!(rank_found(wa, "wh", "/Users/u").is_empty(), "две буквы - не показываем");
+        let r = rank_found(wa, "вацап", "/Users/u");
+        assert_eq!((r[0].name.as_str(), r[0].store.as_deref(), r[0].why.as_deref()), ("WhatsApp", Some("no"), Some("mac")));
         let r = rank_found(out, "терм", "/Users/u");
         assert_eq!(r[0].name, "Терминал");
         let vs = "/Applications/Visual Studio Code.app   kMDItemDisplayName = Visual Studio Code\n";
@@ -2253,7 +3511,7 @@ mod search_tests {
 
 // ─── Иконки программ ────────────────────────────────────────────
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 const ICON_SCRIPT: &str = include_str!("../resources/app-icons.js");
 
 /// Иконки программ как data-URL PNG (для подсказок поиска и строк
@@ -2293,14 +3551,11 @@ pub fn icons(paths: &[String]) -> std::collections::HashMap<String, String> {
         }
     }
 
-    let missing: Vec<&String> = {
-        let c = cache.lock().map(|c| c.clone()).unwrap_or_default();
-        paths
-            .iter()
-            .filter(|p| !c.contains_key(*p) && has_icon(p))
-            .take(24)
-            .collect()
+    let unknown: Vec<&String> = {
+        let c = cache.lock().unwrap_or_else(|e| e.into_inner());
+        paths.iter().filter(|p| !c.contains_key(*p)).collect()
     };
+    let missing: Vec<&String> = unknown.into_iter().filter(|p| has_icon(p)).take(24).collect();
     if !missing.is_empty() {
         let found = extract_icons(&missing);
         if let Ok(mut c) = cache.lock() {
@@ -2315,7 +3570,7 @@ pub fn icons(paths: &[String]) -> std::collections::HashMap<String, String> {
             }
         }
     }
-    let c = cache.lock().map(|c| c.clone()).unwrap_or_default();
+    let c = cache.lock().unwrap_or_else(|e| e.into_inner());
     paths
         .iter()
         .filter_map(|p| c.get(p).map(|v| (p.clone(), v.clone())))
@@ -2326,12 +3581,16 @@ pub fn icons(paths: &[String]) -> std::collections::HashMap<String, String> {
 #[cfg(not(target_os = "windows"))]
 const ICON_CACHE_DIR: &str = "icons";
 #[cfg(target_os = "windows")]
-const ICON_CACHE_DIR: &str = "icons64-v2";
+const ICON_CACHE_DIR: &str = "icons64-v3";
 
 /// Файл, по дате которого видно, что программа обновилась.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn icon_stamp(p: &str) -> PathBuf {
     std::path::Path::new(p).join("Contents/Info.plist")
+}
+#[cfg(target_os = "linux")]
+fn icon_stamp(p: &str) -> PathBuf {
+    PathBuf::from(p)
 }
 #[cfg(target_os = "windows")]
 fn icon_stamp(p: &str) -> PathBuf {
@@ -2348,6 +3607,10 @@ fn has_icon(p: &str) -> bool {
     if msix_root(p).is_some() {
         return true;
     }
+    // Linux: у программ нет расширения - иконку ищем по ярлыку меню.
+    if cfg!(target_os = "linux") {
+        return std::path::Path::new(p).is_file();
+    }
     let ext = if cfg!(target_os = "windows") { ".exe" } else { ".app" };
     p.to_ascii_lowercase().ends_with(ext) && std::path::Path::new(p).exists()
 }
@@ -2359,7 +3622,9 @@ fn has_icon(p: &str) -> bool {
 fn msix_root(p: &str) -> Option<(PathBuf, Option<String>)> {
     if let Some((family, app)) = p.split_once('!') {
         if !p.contains(['\\', '/']) {
-            return Some((appx_install_location(family)?, Some(app.to_string())));
+            // Папка - из уже собранного списка поиска: без прохода по реестру.
+            let root = crate::store_apps::cached_root(p).or_else(|| appx_install_location(family))?;
+            return Some((root, Some(app.to_string())));
         }
     }
     let path = std::path::Path::new(p);
@@ -2398,34 +3663,15 @@ fn msix_logo(p: &str) -> Option<Vec<u8>> {
     best_logo_variant(&root.join(rel.replace('/', "\\")))
 }
 
-/// Лучший вариант ресурса MSIX: «targetsize-N_altform-unplated» (без
-/// цветной подложки) крупнейший, затем targetsize-N, затем scale-N.
+/// Лучший вариант ресурса MSIX для иконки 64 px.
 #[cfg(target_os = "windows")]
 fn best_logo_variant(base: &std::path::Path) -> Option<Vec<u8>> {
     let dir = base.parent()?;
     let stem = base.file_stem()?.to_string_lossy().to_ascii_lowercase();
-    let num = |s: &str, key: &str| -> u32 {
-        s.split(key).nth(1).map(|r| r.chars().take_while(|c| c.is_ascii_digit()).collect::<String>()).and_then(|n| n.parse().ok()).unwrap_or(0)
-    };
     let mut best: Option<(u32, PathBuf)> = None;
     for e in std::fs::read_dir(dir).ok()?.flatten() {
         let name = e.file_name().to_string_lossy().to_ascii_lowercase();
-        if !name.ends_with(".png") || !(name == format!("{stem}.png") || name.starts_with(&format!("{stem}."))) {
-            continue;
-        }
-        // Светлая тема (lightunplated) - тёмный глиф, на нашем фоне не виден.
-        if name.contains("lightunplated") || name.contains("contrast-") {
-            continue;
-        }
-        let score = if name.contains("targetsize-") {
-            // Больше 256 не нужно; без подложки - лучше всего.
-            let n = num(&name, "targetsize-").min(256);
-            if name.contains("altform-unplated") { 3000 + n } else { 2000 + n }
-        } else if name.contains("scale-") {
-            1000 + num(&name, "scale-")
-        } else {
-            1
-        };
+        let Some(score) = logo_score(&name, &stem) else { continue };
         if best.as_ref().is_none_or(|(s, _)| score > *s) {
             best = Some((score, e.path()));
         }
@@ -2433,8 +3679,62 @@ fn best_logo_variant(base: &std::path::Path) -> Option<Vec<u8>> {
     std::fs::read(best?.1).ok()
 }
 
+/// Оценка файла логотипа (больше - лучше): самый маленький
+/// «targetsize-N» от 64 (без цветной подложки - лучше), затем scale-200,
+/// затем другие scale, затем мелкие targetsize. Огромный 256 px не нужен:
+/// это лишние килобайты в каждом ответе поиска. None - не этот ресурс.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn logo_score(name: &str, stem: &str) -> Option<u32> {
+    if !name.ends_with(".png") || !(name == format!("{stem}.png") || name.starts_with(&format!("{stem}."))) {
+        return None;
+    }
+    // Светлая тема (lightunplated) - тёмный глиф, на нашем фоне не виден.
+    if name.contains("lightunplated") || name.contains("contrast-") {
+        return None;
+    }
+    let num = |key: &str| -> u32 {
+        name.split(key)
+            .nth(1)
+            .map(|r| r.chars().take_while(|c| c.is_ascii_digit()).collect::<String>())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0)
+    };
+    let unplated = name.contains("altform-unplated");
+    Some(if name.contains("targetsize-") {
+        let n = num("targetsize-").min(2048);
+        match (n >= 64, unplated) {
+            (true, true) => 9000 - n,
+            (true, false) => 6000 - n,
+            (false, true) => 2000 + n,
+            (false, false) => 1500 + n,
+        }
+    } else if name.contains("scale-") {
+        match num("scale-") {
+            200 => 4000,
+            n => 3000 + n.min(400),
+        }
+    } else {
+        1
+    })
+}
+
+/// Linux: значок из ярлыка программы в меню (тема hicolor или pixmaps,
+/// только PNG): по пути - base64.
+#[cfg(target_os = "linux")]
+fn extract_icons(paths: &[&String]) -> std::collections::HashMap<String, String> {
+    use base64::Engine;
+    paths
+        .iter()
+        .filter_map(|p| {
+            let icon = crate::linux::entry_for_program(p)?.icon?;
+            let png = std::fs::read(crate::linux::find_icon(&icon)?).ok()?;
+            Some((p.to_string(), base64::engine::general_purpose::STANDARD.encode(png)))
+        })
+        .collect()
+}
+
 /// macOS: PNG 64×64 иконок бандлов (JXA, NSWorkspace): путь → base64.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn extract_icons(paths: &[&String]) -> std::collections::HashMap<String, String> {
     use std::io::Write;
     let child = Command::new("/usr/bin/osascript")
@@ -2488,7 +3788,172 @@ mod store_search_smoke {
     }
 }
 
-/// Поиск exe без PowerShell (killswitch) и распознавание старых ярлыков.
+//// Программы из магазина Windows: строка по AppID, номера своих строк.
+#[cfg(test)]
+mod store_row_tests {
+    use super::*;
+    use crate::store_apps::{Route, StoreItem, Why};
+
+    fn row(id: &str, builtin: bool, hidden: bool) -> AppProfile {
+        AppProfile {
+            id: id.into(),
+            name: id.into(),
+            kind: if builtin { LaunchKind::Msix } else { LaunchKind::Custom },
+            exe_path: None,
+            app_id: None,
+            process_names: Vec::new(),
+            enabled: false,
+            builtin,
+            hidden,
+            proxy: None,
+            full_proxy: None,
+            no_proxy: false,
+        }
+    }
+
+    const WA: &str = "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App";
+
+    fn whatsapp(route: Route) -> StoreItem {
+        StoreItem::new("WhatsApp", WA, route, "WhatsApp.Root.exe")
+    }
+
+    #[test]
+    fn custom_ids_never_repeat_a_living_row() {
+        assert_eq!(next_custom_id(&[]), "custom-1");
+        // Строку custom-1 удалили: осталась одна custom-2. По числу строк
+        // новая стала бы custom-2 - второй строкой с тем же номером.
+        let list = vec![row("vscode", true, false), row("custom-2", false, false)];
+        assert_eq!(next_custom_id(&list), "custom-3");
+        let list = vec![row("custom-9", false, false), row("custom-x", false, false), row("custom-10", false, false)];
+        assert_eq!(next_custom_id(&list), "custom-11");
+    }
+
+    #[test]
+    fn whatsapp_becomes_a_store_row_once() {
+        let mut list = vec![row("vscode", true, false), row("custom-1", false, false)];
+        let id = add_store(&mut list, "WhatsApp", WA, Some(&whatsapp(Route::WebView { calls_direct: true }))).unwrap();
+        assert_eq!(id, "custom-2");
+        let p = list.iter().find(|p| p.id == id).unwrap();
+        assert_eq!(p.kind, LaunchKind::Msix);
+        assert!(!p.builtin && !p.hidden && p.enabled);
+        assert_eq!(p.app_id.as_deref(), Some(WA));
+        assert_eq!(p.process_names, ["WhatsApp.Root.exe"]);
+        assert_eq!(p.exe_path, None);
+        assert!(crate::store_apps::is_store_row(p));
+        assert!(full_proxy_of(p), "своя программа - целиком через прокси");
+        // Второй раз - та же строка.
+        assert_eq!(add_store(&mut list, "", WA, Some(&whatsapp(Route::WebView { calls_direct: true }))).unwrap(), id);
+        assert_eq!(list.len(), 3);
+    }
+
+    #[test]
+    fn store_apps_that_cannot_go_through_proxy_are_refused() {
+        let mut list = Vec::new();
+        let calc = StoreItem::new(
+            "Калькулятор",
+            "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+            Route::Unsupported(Why::Container),
+            "CalculatorApp.exe",
+        );
+        assert_eq!(add_store(&mut list, "Калькулятор", &calc.aumid.clone(), Some(&calc)).unwrap_err(), STORE_UNSUPPORTED);
+        assert_eq!(add_store(&mut list, "WhatsApp", WA, None).unwrap_err(), "Программа не найдена на компьютере");
+        assert_eq!(add_store(&mut list, "x", "C:\\x.exe", None).unwrap_err(), "Программа не найдена на компьютере");
+        assert!(list.is_empty(), "ничего не добавлено");
+    }
+
+    #[test]
+    fn builtin_package_returns_its_builtin_row() {
+        let mut codex = row("codex", true, true);
+        codex.app_id = Some("OpenAI.Codex_2p2nqsd0c76g0!App".into());
+        let mut list = vec![codex, row("custom-1", false, false)];
+        let id = add_store(&mut list, "ChatGPT", "OpenAI.Codex_2p2nqsd0c76g0!App", None).unwrap();
+        assert_eq!(id, "codex", "своя строка Codex, не вторая");
+        assert_eq!(list.len(), 2);
+        let c = list.iter().find(|p| p.id == "codex").unwrap();
+        assert!(!c.hidden && c.enabled, "убранная встроенная вернулась в список");
+        // Telegram из магазина - его строка, без включения (подключается своим окном).
+        let mut list = vec![row(TELEGRAM_ID, true, true)];
+        assert_eq!(
+            add_store(&mut list, "Telegram", "TelegramMessengerLLP.TelegramDesktop_t4vj0pshhgkwm!Telegram.TelegramDesktop.Store", None)
+                .unwrap(),
+            TELEGRAM_ID
+        );
+        assert!(!list[0].hidden && !list[0].enabled);
+    }
+
+    fn found(name: &str, store: Option<&str>) -> FoundApp {
+        let mut f = FoundApp::new(name.into(), format!("{name}!App"));
+        f.store = store.map(Into::into);
+        f
+    }
+
+    /// То, что можно добавить, - наверху; «пока нельзя» - не больше двух,
+    /// внизу и только на точный запрос.
+    #[test]
+    fn muted_store_rows_never_crowd_the_suggestions() {
+        let names = |v: Vec<FoundApp>| v.into_iter().map(|f| f.name).collect::<Vec<_>>();
+        let cands = vec![
+            (300, found("Калькулятор", Some("no"))),
+            (200, found("Камера", Some("no"))),
+            (200, found("Карты", Some("no"))),
+            (200, found("Office Kaspersky", None)),
+            (100, found("Skype", Some("ask"))),
+        ];
+        assert_eq!(names(pick_found(cands.clone(), "ка")), ["Office Kaspersky", "Skype"], "две буквы - без тихих строк");
+        assert_eq!(names(pick_found(cands, "кал")), ["Office Kaspersky", "Skype", "Калькулятор", "Карты"]);
+        let weak = vec![(100, found("Paint", Some("no"))), (150, found("Блокнот", Some("no")))];
+        assert!(pick_found(weak, "pain").is_empty(), "совпало только внутри слова или по запасному ключу");
+        let many: Vec<(u32, FoundApp)> =
+            (0..8).map(|i| (300, found(&format!("App{i}"), None))).chain([(300, found("Calc", Some("no")))]).collect();
+        let got = pick_found(many, "app");
+        assert_eq!(got.len(), 6);
+        assert_eq!(got.last().unwrap().name, "Calc", "тихая строка внизу, всего 6");
+        let twice = vec![(300, found("WhatsApp", Some("ask"))), (200, found("WhatsApp", Some("ask")))];
+        assert_eq!(pick_found(twice, "wha").len(), 1, "без повторов");
+    }
+
+    #[test]
+    fn latin_keys_rank_below_names() {
+        let n = needles("notepad");
+        let keys = vec!["Notepad".to_string(), "WindowsNotepad".to_string()];
+        assert_eq!(store_score("Блокнот", &keys, &n), Some(150), "по имени exe, но не выше 150");
+        assert_eq!(store_score("Notepad", &keys, &n), Some(300));
+        assert_eq!(store_score("Блокнот", &[], &n), None);
+        assert_eq!(store_score("Блокнот", &keys, &needles("блок")), Some(300));
+    }
+
+    #[test]
+    fn logo_is_the_smallest_good_size() {
+        let s = |n: &str| logo_score(n, "applist");
+        assert!(s("applist.targetsize-64_altform-unplated.png") > s("applist.targetsize-256_altform-unplated.png"));
+        assert!(s("applist.targetsize-256_altform-unplated.png") > s("applist.targetsize-64.png"), "без подложки лучше");
+        assert!(s("applist.targetsize-64.png") > s("applist.scale-200.png"));
+        assert!(s("applist.scale-200.png") > s("applist.scale-400.png"));
+        assert!(s("applist.scale-400.png") > s("applist.targetsize-48_altform-unplated.png"), "мелкий - только если нет другого");
+        assert!(s("applist.targetsize-48_altform-unplated.png") > s("applist.png"));
+        assert_eq!(s("applist.targetsize-64_altform-lightunplated.png"), None);
+        assert_eq!(s("applist.scale-200_contrast-black.png"), None);
+        assert_eq!(s("other.scale-200.png"), None);
+        assert_eq!(s("applist.scale-200.jpg"), None);
+    }
+
+    #[test]
+    fn engine_windows_are_found_through_the_tree() {
+        let procs = vec![
+            (10, None, "WhatsApp.Root.exe".to_string()),
+            (11, Some(10), "msedgewebview2.exe".into()),
+            (12, Some(11), "msedgewebview2.exe".into()),
+            (13, Some(11), "conhost.exe".into()),
+            (20, Some(99), "msedgewebview2.exe".into()),
+        ];
+        let mut got = descendants_named(&procs, &[10], "MSEdgeWebView2.exe");
+        got.sort();
+        assert_eq!(got, [11, 12], "чужой движок (20) не трогаем");
+        assert!(descendants_named(&procs, &[30], "msedgewebview2.exe").is_empty());
+    }
+}
+
+// Поиск exe без PowerShell (killswitch) и распознавание старых ярлыков.
 #[cfg(test)]
 mod native_lookup_tests {
     use super::*;
@@ -2508,8 +3973,14 @@ mod native_lookup_tests {
 
         let path = std::env::join_paths([b.clone(), root.join("missing"), a.clone(), b.clone()]).unwrap();
         let hits = which_in(&path, "node.exe");
-        assert_eq!(hits.len(), 2, "повторы PATH не дублируются: {hits:?}");
-        assert!(hits[0].starts_with(&*b.to_string_lossy()), "порядок PATH");
+        if cfg!(target_os = "linux") {
+            // Регистр в имени важен: NODE.EXE - другой файл.
+            assert_eq!(hits.len(), 1, "повторы PATH не дублируются: {hits:?}");
+            assert!(hits[0].starts_with(&*a.to_string_lossy()), "{hits:?}");
+        } else {
+            assert_eq!(hits.len(), 2, "повторы PATH не дублируются: {hits:?}");
+            assert!(hits[0].starts_with(&*b.to_string_lossy()), "порядок PATH");
+        }
         assert!(which_in(&path, "node.txt").is_empty(), "только .exe");
         let _ = std::fs::remove_dir_all(&root);
     }

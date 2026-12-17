@@ -207,14 +207,87 @@
     }
   }
 
-  /* Шаг мастера: въезжает со стороны движения (вперёд - справа). */
-  .wizard-enter {
-    animation: wizard-enter 0.26s cubic-bezier(0.22, 1, 0.36, 1) both;
+  /* Шаг мастера (.wizard-enter - контейнер шага, сам не анимируется): части
+     шага входят по очереди (.wz-in), задержка - --wz-d. Вперёд - снизу вверх,
+     назад - сверху (--wizard-dir = ±1). Только transform и opacity. */
+  .wz-in {
+    animation: wz-in 360ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
+    /* --wz-shift: шаг ждёт, пока фишка прокси пролетит полосу заголовка. */
+    animation-delay: calc(var(--wz-d, 0ms) + var(--wz-shift, 0ms));
   }
-  @keyframes wizard-enter {
+  @keyframes wz-in {
     from {
       opacity: 0;
-      transform: translateX(calc(20px * var(--wizard-dir, 1)));
+      transform: translateY(calc(10px * var(--wizard-dir, 1)));
+    }
+  }
+  /* Новые строки итога и подвала: только прозрачность. */
+  .wz-fade {
+    animation: wz-fade 200ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+    animation-delay: var(--wz-d, 0ms);
+  }
+  @keyframes wz-fade {
+    from {
+      opacity: 0;
+    }
+  }
+  /* «Шаг N из 3»: новое число проявляется из 0.2. */
+  .wz-dim-in {
+    animation: wz-dim-in 220ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  }
+  @keyframes wz-dim-in {
+    from {
+      opacity: 0.2;
+    }
+  }
+  /* Галочка рисуется сама (path с pathLength=1). */
+  .wz-draw {
+    stroke-dasharray: 1;
+    stroke-dashoffset: 1;
+    animation: wz-draw 280ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+    animation-delay: var(--wz-d, 0ms);
+  }
+  @keyframes wz-draw {
+    to {
+      stroke-dashoffset: 0;
+    }
+  }
+  /* Строка шага 2 в работе: по её нижней черте бежит тонкий отрезок. */
+  .wz-sweep {
+    animation: wz-sweep 1.4s cubic-bezier(0.77, 0, 0.175, 1) infinite;
+  }
+  @keyframes wz-sweep {
+    from {
+      transform: translateX(-100%);
+    }
+    to {
+      transform: translateX(340%);
+    }
+  }
+  /* Готовая строка: изумрудная черта дорастает слева. */
+  .wz-line-in {
+    transform-origin: left center;
+    animation: wz-line-in 600ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  }
+  @keyframes wz-line-in {
+    from {
+      transform: scaleX(0.62);
+      opacity: 0;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .wz-in,
+    .wz-fade,
+    .wz-dim-in,
+    .wz-line-in {
+      animation: none;
+    }
+    .wz-draw {
+      animation: none;
+      stroke-dashoffset: 0;
+    }
+    .wz-sweep {
+      display: none;
     }
   }
 
@@ -231,6 +304,7 @@
   .ui-asleep .animate-ping,
   .ui-asleep .warn-pulse-5,
   .ui-asleep .warn-pulse-10,
+  .ui-asleep .wz-sweep,
   .ui-idle .deco-loop {
     animation-play-state: paused !important;
   }
@@ -250,12 +324,90 @@
     8%, 20% { opacity: 1; }
   }
 
+  /* Бесконечные декоративные петли - только CSS на transform и opacity:
+     их ведёт компоновщик без главного потока, а со снятием элемента они
+     исчезают. У framer-motion петля с repeat: Infinity после снятия
+     элемента оставалась крутиться вхолостую.
+     Ритм прежний. Масштаб - ease-in-out на каждой половине цикла.
+     Прозрачность раньше шла одной кривой ease-in-out на весь цикл (так
+     framer отдаёт её браузеру), поэтому здесь две половины этой кривой:
+     cubic-bezier(0.42, 0, 0.71, 0.5) и cubic-bezier(0.29, 0.5, 0.58, 1). */
+
+  /* Дыхание орба статуса (StatusOrb): кольцо расходится и гаснет за 3,2 с. */
+  .orb-breathe {
+    animation:
+      orb-breathe-scale 3.2s ease-in-out infinite,
+      orb-breathe-fade 3.2s infinite;
+  }
+  @keyframes orb-breathe-scale {
+    0%, 100% { transform: scale(1); }
+    50% { transform: scale(1.28); }
+  }
+  @keyframes orb-breathe-fade {
+    0% { opacity: 0.7; animation-timing-function: cubic-bezier(0.42, 0, 0.71, 0.5); }
+    50% { opacity: 0; animation-timing-function: cubic-bezier(0.29, 0.5, 0.58, 1); }
+    100% { opacity: 0.7; }
+  }
+  /* Пульс орба, пока статус загружается. */
+  .orb-loading {
+    animation: orb-loading 1.4s infinite;
+  }
+  @keyframes orb-loading {
+    0% { opacity: 0.3; animation-timing-function: cubic-bezier(0.42, 0, 0.71, 0.5); }
+    50% { opacity: 0.9; animation-timing-function: cubic-bezier(0.29, 0.5, 0.58, 1); }
+    100% { opacity: 0.3; }
+  }
+
+  /* Окно обновления (UpdateDialog): волны от логотипа, вторая с задержкой
+     1,1 с (до старта стоит на первом кадре), и свечение за кольцом. */
+  .update-wave {
+    animation: update-wave 2.2s ease-out infinite both;
+  }
+  @keyframes update-wave {
+    from { opacity: 0.6; transform: scale(1); }
+    to { opacity: 0; transform: scale(1.55); }
+  }
+  .update-glow {
+    animation:
+      update-glow-scale 2.4s ease-in-out infinite,
+      update-glow-fade 2.4s infinite;
+  }
+  @keyframes update-glow-scale {
+    0%, 100% { transform: scale(0.95); }
+    50% { transform: scale(1.05); }
+  }
+  @keyframes update-glow-fade {
+    0% { opacity: 0.5; animation-timing-function: cubic-bezier(0.42, 0, 0.71, 0.5); }
+    50% { opacity: 1; animation-timing-function: cubic-bezier(0.29, 0.5, 0.58, 1); }
+    100% { opacity: 0.5; }
+  }
+  /* «Уменьшить движение»: волн нет, свечение ровное. */
+  @media (prefers-reduced-motion: reduce) {
+    .update-wave {
+      animation: none;
+      opacity: 0;
+    }
+    .update-glow {
+      animation: none;
+      opacity: 0.75;
+    }
+  }
+
   /* Строка приложения, к которой перешли с другого экрана: мягкая подсветка ~1.5 с. */
   .app-flash {
     animation: app-flash 1.5s ease-out both;
   }
   @keyframes app-flash {
     0%, 35% { background-color: oklch(76% 0.15 75 / 0.16); }
+    100% { background-color: transparent; }
+  }
+  /* Только что добавленная строка: нейтральная вспышка. Янтарь - для
+     переходов к строке, которой нужно внимание; успех не должен им выглядеть. */
+  .app-flash-added {
+    animation: app-flash-added 1.5s ease-out both;
+  }
+  @keyframes app-flash-added {
+    0%, 35% { background-color: oklch(96% 0.004 160 / 0.07); }
     100% { background-color: transparent; }
   }
 
@@ -331,4 +483,45 @@
 }
 .video-range:hover::-webkit-slider-thumb {
   transform: scale(1.2);
+}
+
+/*
+  Зимнее оформление (lib/season.ts, data-season="winter" на <html>).
+  Сдержанно: фирменная тёмная палитра остаётся, зима - в свете и фактуре.
+  Холодный лунный свет сверху, иней по краям окна, редкий снег
+  (components/WinterLayer.tsx), ледяной блик на кромке карточек.
+*/
+
+/* Лунный свет: холодный, едва заметный, плюс прежнее изумрудное дыхание. */
+html[data-season="winter"] body:not([data-view]) #root {
+  background:
+    radial-gradient(1200px 520px at 62% -18%, oklch(82% 0.04 230 / 0.075), transparent 68%),
+    radial-gradient(900px 420px at 18% -14%, oklch(72% 0.17 158 / 0.045), transparent 70%),
+    var(--color-vb-bg);
+}
+
+/* Карточки: ледяная кромка сверху, как свет на гранях стекла. */
+html[data-season="winter"] .surface-card {
+  border-color: oklch(31% 0.012 220 / 0.9);
+  box-shadow:
+    inset 0 1px 0 oklch(92% 0.03 225 / 0.09),
+    0 1px 2px oklch(0% 0 0 / 0.3),
+    0 18px 40px -24px oklch(0% 0 0 / 0.6);
+}
+
+/* Кристалл-гравюра: полный оборот за 6 минут, только transform.
+   Поворот элемента внутри SVG браузер не отдаёт компоновщику: каждое
+   изменение - раскладка и перерисовка. Плавный поворот делал это на каждом
+   кадре монитора (60-200 в секунду), шагами - 8 раз в секунду. Шаг - 1/8
+   градуса: кончик луча сдвигается на полпикселя, глазу это то же плавное
+   вращение. Крупнее шаг уже виден: при 1 градусе кончик прыгает на 4 px. */
+.winter-crystal {
+  transform-origin: 0 0;
+  animation: winter-crystal 360s steps(2880) infinite;
+}
+@keyframes winter-crystal {
+  to { transform: rotate(360deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .winter-crystal { animation: none; }
 }

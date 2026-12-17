@@ -201,7 +201,7 @@ export function UpdateDialog() {
                         data-testid="update-auto-note"
                         className="mx-5 mt-3 text-[12px] leading-snug text-vb-silver-faint"
                       >
-                        Поставится само, когда программа свёрнута и вы отойдёте от компьютера.
+                        Поставится само, когда окно закрыто или свёрнуто, компьютер простаивает и мост не занят.
                       </p>
                     )
                   )}
@@ -307,18 +307,20 @@ function stageHint(p: UpdateProgress | null): string {
   }
 }
 
-/** Логотип с расходящимися волнами - «есть что-то новое». */
+/**
+ * Логотип с расходящимися волнами - «есть что-то новое». Волны и свечение
+ * кольца - CSS-петли (index.css, update-wave и update-glow): петли framer
+ * после закрытия окна крутились бы дальше без элемента.
+ */
 function PulseLogo() {
   return (
     <div className="relative grid h-16 w-16 place-items-center">
       {[0, 1].map((i) => (
-        <motion.span
+        <span
           key={i}
           aria-hidden
-          className="absolute inset-0 rounded-[18px] border border-vb-emerald/40"
-          initial={{ opacity: 0.6, scale: 1 }}
-          animate={{ opacity: 0, scale: 1.55 }}
-          transition={{ duration: 2.2, repeat: Infinity, delay: i * 1.1, ease: "easeOut" }}
+          className="update-wave deco-loop absolute inset-0 rounded-[18px] border border-vb-emerald/40"
+          style={i ? { animationDelay: `${i * 1.1}s` } : undefined}
         />
       ))}
       <LogoTile size={64} />
@@ -341,12 +343,10 @@ function ProgressRing({ progress, failed }: { progress: UpdateProgress | null; f
   return (
     <div className="relative grid h-[132px] w-[132px] place-items-center">
       {!failed && (
-        <motion.div
+        <div
           aria-hidden
-          className="absolute inset-2 rounded-full"
+          className="update-glow deco-loop absolute inset-2 rounded-full"
           style={{ background: "radial-gradient(circle, var(--color-vb-emerald-glow), transparent 68%)" }}
-          animate={{ opacity: [0.5, 1, 0.5], scale: [0.95, 1.05, 0.95] }}
-          transition={{ duration: 2.4, repeat: Infinity, ease: "easeInOut" }}
         />
       )}
       <svg viewBox="0 0 120 120" className="absolute inset-0 h-full w-full -rotate-90">

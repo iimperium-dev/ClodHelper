@@ -6,6 +6,7 @@ import { checkProxy } from "../lib/api";
 import { useStatus } from "../lib/status";
 import { hostOnly, hostPort, loadGeoCache, saveGeoCache } from "../lib/proxyGeo";
 import { cn } from "../lib/cn";
+import { countryName } from "../lib/shopClaim";
 
 /* ── Кастомный пикер прокси (нативный <select> выбивался из стиля) ── */
 interface SelectProps {
@@ -128,7 +129,7 @@ export function ProxySelect({ value, pool, labels, disabled, onChange }: SelectP
                       {g?.country_code && (
                         <span className="inline-flex shrink-0 items-center gap-1.5">
                           <CountryFlag code={g.country_code} />
-                          {!it.auto && (g.country_name ?? g.country_code)}
+                          {!it.auto && ((g.country_code ? countryName(g.country_code) : null) ?? g.country_name ?? g.country_code)}
                         </span>
                       )}
                       {it.url && (it.auto || labels[it.url]) && (
