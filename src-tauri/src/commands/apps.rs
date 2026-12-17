@@ -725,7 +725,7 @@ pub async fn claude_update_kind() -> crate::claude_update_other::Kind {
 /// Windows: открыть Microsoft Store - обновления (версия из Store) или поиск
 /// Claude (переход с установщика на версию из Store).
 #[tauri::command]
-pub fn claude_update_open_store(app: tauri::AppHandle, kind: crate::claude_update_other::Kind) -> Result<(), String> {
+pub async fn claude_update_open_store(app: tauri::AppHandle, kind: crate::claude_update_other::Kind) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
     app.opener()
         .open_url(crate::claude_update_other::store_link(kind), None::<&str>)
