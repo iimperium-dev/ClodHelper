@@ -579,7 +579,9 @@ pub async fn apps_create_shortcut(
 
 /// Режим «Без прокси»: включить - ярлык «<Имя> (без прокси)» на рабочем
 /// столе и «Открыть» без переменных прокси; выключить - ярлык убирается.
-/// Ярлык не создался или не убрался - режим не меняется.
+/// Ярлык не создался или не убрался - режим не меняется. Папки рабочего
+/// стола нет вовсе (бывает на Linux) - режим включается без ярлыка:
+/// «Открыть» в Clod Helper всё равно запускает без переменных прокси.
 #[tauri::command]
 pub async fn apps_no_proxy_set(id: String, on: bool) -> Result<Vec<AppProfileStatus>, String> {
     blocking(move || -> Result<Vec<AppProfileStatus>, String> {
@@ -591,7 +593,10 @@ pub async fn apps_no_proxy_set(id: String, on: bool) -> Result<Vec<AppProfileSta
             .cloned()
             .ok_or_else(|| "Профиль не найден".to_string())?;
         if on {
-            crate::direct_launch::create_shortcut(&p)?;
+            crate::direct_launch::target_of(&p)?;
+            if crate::direct_launch::shortcut_path(&p.name).is_some() {
+                crate::direct_launch::create_shortcut(&p)?;
+            }
         } else {
             crate::direct_launch::remove_shortcut(&p.name)?;
         }

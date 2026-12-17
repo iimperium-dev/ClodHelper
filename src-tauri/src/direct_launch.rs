@@ -225,6 +225,10 @@ fn write_shortcut(p: &AppProfile, target: &str, dest: &Path) -> Result<(), Strin
 
 #[cfg(target_os = "linux")]
 fn write_shortcut(p: &AppProfile, target: &str, dest: &Path) -> Result<(), String> {
+    // Папка рабочего стола из настроек XDG может быть ещё не создана.
+    if let Some(dir) = dest.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    }
     let icon = crate::linux::entry_for_program(target).and_then(|e| e.icon);
     let text = crate::linux::shortcut_text(
         &shortcut_name(&p.name),
