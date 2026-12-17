@@ -18,8 +18,33 @@ export function onOpenUpdateDialog(fn: (info: UpdateInfo) => void): () => void {
   return () => window.removeEventListener(OPEN, h);
 }
 
-/** Пункт «Что нового»: строка - для всех ОС, объект - только для своих. */
-type WhatsNewItem = string | { text: string; platforms?: ("mac" | "windows" | "linux")[] };
+type Os = "mac" | "windows" | "linux";
+
+/** Пункт «Что нового» в src/whats-new.json: строка - для всех ОС; объект - для
+    ОС из platforms (нет platforms - для всех). text - одна строка (её же видят
+    старые версии и описание релиза); title, details, image, where, icon -
+    карточка с подробностями (с 1.1.0). */
+type WhatsNewEntry =
+  | string
+  | {
+      text: string;
+      platforms?: Os[];
+      title?: string;
+      details?: string[];
+      image?: string;
+      where?: string;
+      icon?: string;
+    };
+
+/** Пункт для окна: карточка (есть title) или простая строка. */
+export type WhatsNewItem = {
+  text: string;
+  title?: string;
+  details?: string[];
+  image?: string;
+  where?: string;
+  icon?: string;
+};
 
 /** «0.9.10» → [0, 9, 10]; не версия - null. */
 function parseVer(v: string): number[] | null {
@@ -44,9 +69,9 @@ const MAX_ITEMS = 30;
 export function whatsNewItems(
   version: string,
   from: string | null = null,
-  os: "mac" | "windows" | "linux" = isMac ? "mac" : isLinux ? "linux" : "windows",
-  notes: Record<string, { items?: WhatsNewItem[] }> = whatsNew as Record<string, { items?: WhatsNewItem[] }>,
-): string[] {
+  os: Os = isMac ? "mac" : isLinux ? "linux" : "windows",
+  notes: Record<string, { items?: WhatsNewEntry[] }> = whatsNew as Record<string, { items?: WhatsNewEntry[] }>,
+): WhatsNewItem[] {
   const to = parseVer(version);
   const after = from ? parseVer(from) : null;
   const versions =
@@ -58,12 +83,17 @@ export function whatsNewItems(
           .sort((a, b) => cmpVer(b[1], a[1]))
           .map(([v]) => v)
       : [version];
-  const out: string[] = [];
+  const out: WhatsNewItem[] = [];
   for (const v of versions) {
     for (const i of notes[v]?.items ?? []) {
-      if (typeof i !== "string" && !(i.platforms ?? []).includes(os)) continue;
-      const t = typeof i === "string" ? i : i.text;
-      if (!out.includes(t)) out.push(t);
+      if (typeof i === "string") {
+        if (!out.some((o) => o.text === i)) out.push({ text: i });
+        continue;
+      }
+      if (i.platforms && !i.platforms.includes(os)) continue;
+      if (out.some((o) => o.text === i.text)) continue;
+      const { platforms: _p, ...item } = i;
+      out.push(item);
     }
   }
   return out.slice(0, MAX_ITEMS);

@@ -53,3 +53,9 @@ test("make-manifest: Mac в выпуске только для Windows полу�
   assert.equal(m.platforms["darwin-universal"].notes_from, "0.9.5");
   assert.equal(m.platforms["darwin-universal"].file, "Clod.Helper_0.9.7_universal.dmg");
 });
+
+test("пункт-карточка без platforms - для всех систем, в описание идёт только text", () => {
+  const rich = { "1.1.0": { items: [{ text: "для всех", title: "Карточка", details: ["подробно"], image: "x.jpg" }, win("только Windows")] } };
+  assert.deepEqual(highlightsFor(rich, "1.1.0", "mac"), { highlights: ["для всех"] });
+  assert.deepEqual(highlightsFor(rich, "1.1.0", "windows"), { highlights: ["для всех", "только Windows"] });
+});
