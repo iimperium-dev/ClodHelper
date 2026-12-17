@@ -122,7 +122,7 @@ test("подпись не прошла - причина видна, Claude не 
   expect(await applied(page)).toEqual([]);
 });
 
-test("windows: раздела обновления Claude нет", async ({ page }) => {
+test("windows: скачивания с проверкой подписи нет - только своя строка про Store", async ({ page }) => {
   await page.setViewportSize({ width: 700, height: 580 });
   await page.goto("/mock.html?still&platform=win");
   await expect(page.getByText("Мост активен").first()).toBeVisible({ timeout: 20_000 });
@@ -131,5 +131,38 @@ test("windows: раздела обновления Claude нет", async ({ page
   await page.getByText("Claude Desktop", { exact: true }).first().hover();
   await page.getByRole("button", { name: "Настройки - Claude Desktop" }).click();
   await expect(page.getByRole("dialog").getByText("Claude Code в терминале и VS Code")).toBeVisible();
-  await expect(page.getByTestId("claude-update")).toHaveCount(0);
+  const section = page.getByTestId("claude-update");
+  await expect(section).toHaveCount(1);
+  await expect(section.getByText(/скачает новую версию через мост/)).toHaveCount(0);
+});
+
+/* ───────── Windows и Ubuntu: то же место, без своей установки ───────── */
+
+test("Windows, Claude из Store: обновляет Store - кнопка открывает его обновления", async ({ page }) => {
+  const { errors, section } = await openClaude(page, "&platform=win");
+  await expect(section.getByText("Claude обновляет Microsoft Store")).toBeVisible();
+  await section.getByRole("button", { name: "Открыть Store" }).click();
+  expect(await page.evaluate(() => (window as unknown as { __claudeStore?: string[] }).__claudeStore)).toEqual(["store"]);
+  await section.screenshot({ path: "test-results/claude-update-win-store.png" });
+  expect(errors).toEqual([]);
+});
+
+test("Windows, установщик с сайта: обновления мимо прокси - предлагаем версию из Store", async ({ page }) => {
+  const { errors, section } = await openClaude(page, "&platform=win&cupd=installer");
+  await expect(section.getByText("Обновления этой версии идут мимо прокси")).toBeVisible();
+  await section.getByRole("button", { name: "Найти в Store" }).click();
+  expect(await page.evaluate(() => (window as unknown as { __claudeStore?: string[] }).__claudeStore)).toEqual(["installer"]);
+  expect(errors).toEqual([]);
+});
+
+test("Ubuntu: обновление через мост, итог с версией; отказ от пароля - понятная строка", async ({ page }) => {
+  const { errors, section } = await openClaude(page, "&platform=linux");
+  await expect(section.getByText("Обновить Claude через мост")).toBeVisible();
+  await section.getByRole("button", { name: "Обновить" }).click();
+  await expect(section.getByText("Claude обновлён до 0.14.10")).toBeVisible();
+  await section.screenshot({ path: "test-results/claude-update-linux.png" });
+  expect(errors).toEqual([]);
+  const fail = await openClaude(page, "&platform=linux&cupd=aptfail");
+  await fail.section.getByRole("button", { name: "Обновить" }).click();
+  await expect(fail.section.getByText("Обновление отменено: пароль не введён")).toBeVisible();
 });

@@ -53,6 +53,7 @@ mod browser_policy;
 mod bypass_watch;
 mod leak_guard;
 mod claude_update;
+mod claude_update_other;
 mod claude_activity;
 mod privacy;
 mod sound;
@@ -234,6 +235,9 @@ pub fn run() {
             commands::claude_update_apply,
             commands::claude_update_wait,
             commands::claude_update_cancel_wait,
+            commands::claude_update_kind,
+            commands::claude_update_open_store,
+            commands::claude_update_apt,
             commands::telegram_status,
             commands::apps_traffic,
             commands::apps_open_extension,

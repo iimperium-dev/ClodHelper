@@ -951,3 +951,16 @@ export async function claudeUpdateWait(): Promise<ClaudeUpdateResult> {
 export async function claudeUpdateCancelWait(): Promise<void> {
   return invoke<void>("claude_update_cancel_wait");
 }
+/** Windows и Linux: как обновляется Claude Desktop. */
+export type ClaudeUpdateKind = "store" | "installer" | "apt" | "none";
+export async function claudeUpdateKind(): Promise<ClaudeUpdateKind> {
+  return invoke<ClaudeUpdateKind>("claude_update_kind");
+}
+/** Windows: Store - обновления (store) или поиск Claude (installer). */
+export async function claudeUpdateOpenStore(kind: ClaudeUpdateKind): Promise<void> {
+  return invoke<void>("claude_update_open_store", { kind });
+}
+/** Linux: apt через мост, окно пароля. Возвращает новую версию. */
+export async function claudeUpdateApt(): Promise<string> {
+  return invoke<string>("claude_update_apt");
+}

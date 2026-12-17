@@ -661,3 +661,31 @@ pub async fn claude_update_wait(app: tauri::AppHandle) -> Result<crate::claude_u
 pub fn claude_update_cancel_wait() {
     crate::claude_update::cancel_wait();
 }
+
+/// Windows и Linux: как обновляется Claude Desktop (store | installer | apt | none).
+#[tauri::command]
+pub async fn claude_update_kind() -> crate::claude_update_other::Kind {
+    tokio::task::spawn_blocking(crate::claude_update_other::kind)
+        .await
+        .unwrap_or(crate::claude_update_other::Kind::None)
+}
+
+/// Windows: открыть Microsoft Store - обновления (версия из Store) или поиск
+/// Claude (переход с установщика на версию из Store).
+#[tauri::command]
+pub fn claude_update_open_store(app: tauri::AppHandle, kind: crate::claude_update_other::Kind) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    app.opener()
+        .open_url(crate::claude_update_other::store_link(kind), None::<&str>)
+        .map_err(|e| format!("Не удалось открыть Microsoft Store: {e}"))
+}
+
+/// Linux: обновить claude-desktop через apt и мост (окно пароля). Версия.
+#[tauri::command]
+pub async fn claude_update_apt() -> Result<String, String> {
+    log_claude_update(
+        tokio::task::spawn_blocking(crate::claude_update_other::apt_upgrade)
+            .await
+            .map_err(|e| format!("Внутренняя ошибка: {e}"))?,
+    )
+}

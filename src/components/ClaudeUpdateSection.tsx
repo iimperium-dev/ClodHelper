@@ -2,6 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { Loader2 } from "lucide-react";
 import {
+  claudeUpdateApt,
+  claudeUpdateKind,
+  claudeUpdateOpenStore,
+  type ClaudeUpdateKind,
   claudeUpdateApply,
   claudeUpdateCancelWait,
   claudeUpdateCheck,
@@ -291,6 +295,98 @@ export function ClaudeUpdateSection() {
             Claude обновлён, но открыть его не вышло: {phase.result.launch_error}
           </p>
         )}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Windows и Ubuntu: то же «Обновление Claude Desktop», но без своей установки.
+ * - Windows, Claude из Microsoft Store: обновляет сам Store (с серверов
+ *   Microsoft, защита от утечек их не трогает) - открываем его обновления.
+ * - Windows, установщик с сайта: его обновления идут мимо прокси и не
+ *   проходят - предлагаем версию из Store.
+ * - Ubuntu: apt идёт напрямую, мимо прокси - обновляем через мост.
+ */
+export function ClaudeUpdateOther() {
+  const [kind, setKind] = useState<ClaudeUpdateKind | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [done, setDone] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    claudeUpdateKind()
+      .then((k) => alive && setKind(k))
+      .catch(() => alive && setKind("none"));
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  if (!kind || kind === "none") return null;
+
+  const run = async () => {
+    setError(null);
+    if (kind !== "apt") {
+      try {
+        await claudeUpdateOpenStore(kind);
+      } catch (e) {
+        setError(String(e));
+      }
+      return;
+    }
+    setBusy(true);
+    try {
+      setDone(await claudeUpdateApt());
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const line =
+    kind === "store"
+      ? "Claude обновляет Microsoft Store"
+      : kind === "installer"
+        ? "Обновления этой версии идут мимо прокси"
+        : busy
+          ? "Обновляю через мост…"
+          : done
+            ? `Claude обновлён до ${done}`
+            : "Обновить Claude через мост";
+  const sub =
+    kind === "store"
+      ? "Новые версии приходят из Store сами. Проверить можно в «Загрузках и обновлениях»"
+      : kind === "installer"
+        ? "Claude, поставленный с сайта, ищет обновления мимо прокси, и они не проходят. Поставьте Claude из Microsoft Store - его обновления приходят без сбоев"
+        : "Обычное обновление идёт мимо прокси и может не пройти. Clod Helper обновит Claude через мост, попросит пароль. Claude перед этим нужно закрыть";
+  const label = kind === "store" ? "Открыть Store" : kind === "installer" ? "Найти в Store" : "Обновить";
+
+  return (
+    <div className="px-4 pb-3" data-testid="claude-update">
+      <div className="mb-1.5 text-[11px] text-vb-silver-faint">Обновление Claude Desktop</div>
+      <div className="overflow-hidden rounded-xl bg-vb-surface-2/50">
+        <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+          <span className="min-w-0">
+            <span className="block text-[13px] text-vb-fg">{line}</span>
+            <span className="block text-[11px] leading-snug text-vb-silver-faint">{sub}</span>
+          </span>
+          {busy ? (
+            <Loader2 className="h-4 w-4 shrink-0 animate-spin text-vb-silver-faint" />
+          ) : (
+            <button
+              type="button"
+              disabled={!!done}
+              onClick={() => void run()}
+              className="shrink-0 rounded-md px-2.5 py-1 text-[12px] text-vb-fg ring-1 ring-vb-line hover:bg-vb-hover disabled:opacity-50"
+            >
+              {label}
+            </button>
+          )}
+        </div>
+        {error && <p className="px-3.5 pb-2.5 text-[11px] leading-snug text-vb-warn">{error}</p>}
       </div>
     </div>
   );

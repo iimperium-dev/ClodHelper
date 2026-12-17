@@ -1129,6 +1129,18 @@
         return { version: "19.28495.1", relaunched: true, launch_error: null };
       }
       if (cmd === "claude_update_cancel_wait") { window.__claudeWaitCancelled = true; return null; }
+      // Windows и Linux: как обновляется Claude. ?platform=win - Store, ?cupd=installer - установщик с сайта;
+      // ?platform=linux - apt (?cupd=aptfail - пароль не введён). window.__claudeStore - открытые ссылки Store.
+      if (cmd === "claude_update_kind") {
+        if (params.get("platform") === "linux") return "apt";
+        return params.get("cupd") === "installer" ? "installer" : "store";
+      }
+      if (cmd === "claude_update_open_store") { (window.__claudeStore ??= []).push(args.kind); return null; }
+      if (cmd === "claude_update_apt") {
+        await wait(300);
+        if (params.get("cupd") === "aptfail") throw "Обновление отменено: пароль не введён";
+        return "0.14.10";
+      }
       if (cmd === "internet_check" && params.has("netcmdfail")) throw "unknown command: internet_check";
       if (cmd === "claude_reach" && params.has("reachcmdfail")) throw "unknown command: claude_reach";
       if (cmd === "proxies_ping" && params.has("pingfail")) throw "unknown command: proxies_ping";
