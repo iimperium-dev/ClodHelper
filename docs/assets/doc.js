@@ -42,7 +42,7 @@
       $$(".toc a[data-step]").forEach((a) => a.classList.toggle("done", done.has(a.dataset.step)));
       const n = btns.filter((b) => done.has(b.dataset.step)).length;
       const pt = $(".prog .pt"), bar = $(".prog .bar i");
-      if (pt) pt.textContent = n === btns.length ? "Все шаги пройдены — готово!" : `Пройдено ${n} из ${btns.length} шагов`;
+      if (pt) pt.textContent = n === btns.length ? "Все шаги пройдены, готово" : `Пройдено ${n} из ${btns.length} шагов`;
       if (bar) bar.style.width = (n / btns.length) * 100 + "%";
     };
     btns.forEach((b) => b.addEventListener("click", () => {
@@ -85,9 +85,9 @@
   });
 
   // ---- поиск по вопросам ----
-  // Ищем по вопросу, ответу и скрытым меткам data-tags — без текста кнопки
+  // Ищем по вопросу, ответу и скрытым меткам data-tags, без текста кнопки
   // «Скопировать ссылку на ответ». Кнопка с data-tag фильтрует по метке
-  // (нажата — подсвечена), кнопка с data-q подставляет слово в поиск.
+  // (нажата, значит подсвечена), кнопка с data-q подставляет слово в поиск.
   const q = $("#faq-q");
   if (q) {
     const items = $$(".qa");

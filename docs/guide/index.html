@@ -13,12 +13,12 @@
 <meta property="og:site_name" content="Clod Helper">
 <meta property="og:locale" content="ru_RU">
 <meta name="twitter:card" content="summary_large_image">
-<link rel="canonical" href="https://clodhelper.com/guide/">
+<link rel="canonical" href="https://clodhelper.com/guide/">
 <meta name="theme-color" content="#0b0e0d">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7.5' fill='%23161c19'/%3E%3Cpath d='M 23.09 21.54 A 9 9 0 1 1 23.09 10.46' fill='none' stroke='%2322c084' stroke-width='3.1' stroke-linecap='round'/%3E%3Ccircle cx='25.2' cy='16' r='2.3' fill='%233ad897'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="../assets/site.css">
 <link rel="stylesheet" href="../assets/doc.css">
 <link rel="stylesheet" href="../assets/player.css">
@@ -47,84 +47,78 @@
 <main class="w">
   <div class="dh">
     <div class="crumbs"><a href="../">Главная</a><svg class="i" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg>Гайд</div>
-    <h1>С чего <em>начнём?</em></h1>
-    <p class="lead">Выберите, что про вас. Шаги во всех трёх путях почти одни и те же, но порядок и подсказки разные — так вы не сделаете лишнего и ничего не пропустите.</p>
+    <h1>С чего начнём?</h1>
+    <p class="lead">Выберите, что про вас. Шаги во всех трёх путях почти одни и те же, но порядок и подсказки разные. Так вы не сделаете лишнего и ничего не пропустите.</p>
   </div>
 
   <div class="pick">
     <a class="pk" href="new/">
-      <span class="pk-time">≈ 40 минут</span>
-      <span class="pk-ic"><svg class="i" viewBox="0 0 24 24"><path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"/><path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/><path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0"/><path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"/></svg></span>
-      <span class="pk-t">Только начинаю</span>
-      <span class="pk-who">Аккаунта Claude у вас ещё нет. Заведём его с нуля и сразу правильно.</span>
-      <ol><li>Свой прокси</li><li>Clod Helper</li><li>Чистый браузер</li><li>Claude Desktop</li><li>Проверка</li><li>Регистрация</li></ol>
-      <span class="pk-go">Начать<svg class="i" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></span>
+      <span class="pk-main">
+        <span class="pk-t">Только начинаю</span>
+        <span class="pk-who">Аккаунта Claude у вас ещё нет. Заведём его с нуля и сразу правильно.</span>
+        <ol class="pk-steps"><li>Свой прокси</li><li>Clod Helper</li><li>Чистый браузер</li><li>Claude Desktop</li><li>Проверка</li><li>Регистрация</li></ol>
+      </span>
+      <span class="pk-time">~40 мин</span>
+      <svg class="i" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
     </a>
-    <a class="pk main" href="upgrade/">
-      <span class="pk-time">≈ 30 минут</span>
-      <span class="pk-ic"><svg class="i" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg></span>
-      <span class="pk-t">Уже пользуюсь Claude</span>
-      <span class="pk-who">Аккаунт Claude уже есть, и вы продолжите им пользоваться. Переедем с VPN, купленного прокси или антидетекта на свой прокси.</span>
-      <ol><li>Проверка аккаунта</li><li class="hl">Убрать старую схему</li><li>Свой прокси</li><li>Clod Helper</li><li>Чистый браузер</li><li>Claude Desktop</li><li>Вход и проверка</li></ol>
-      <span class="pk-go">Начать<svg class="i" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></span>
+    <a class="pk" href="upgrade/">
+      <span class="pk-main">
+        <span class="pk-t">Уже пользуюсь Claude</span>
+        <span class="pk-who">Аккаунт Claude уже есть, и вы продолжите им пользоваться. Переедем с VPN, купленного прокси или антидетекта на свой прокси.</span>
+        <ol class="pk-steps"><li>Проверка аккаунта</li><li class="hl">Убрать старую схему</li><li>Свой прокси</li><li>Clod Helper</li><li>Чистый браузер</li><li>Claude Desktop</li><li>Вход и проверка</li></ol>
+      </span>
+      <span class="pk-time">~30 мин</span>
+      <svg class="i" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
     </a>
     <a class="pk" href="fresh/">
-      <span class="pk-time">≈ 45 минут</span>
-      <span class="pk-ic"><svg class="i" viewBox="0 0 24 24"><path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/></svg></span>
-      <span class="pk-t">С чистого листа</span>
-      <span class="pk-who">На компьютере был другой аккаунт Claude, и вы переходите на новый. Сначала сохраняем чаты и убираем следы прошлого.</span>
-      <ol><li>Clod Helper</li><li class="hl">Архив чатов</li><li class="hl">Очистка прошлого аккаунта</li><li>Свой прокси</li><li>Чистый браузер и Desktop</li><li>Вход в новый аккаунт</li></ol>
-      <span class="pk-go">Начать<svg class="i" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></span>
+      <span class="pk-main">
+        <span class="pk-t">С чистого листа</span>
+        <span class="pk-who">На компьютере был другой аккаунт Claude, и вы переходите на новый. Сначала сохраняем чаты и убираем следы прошлого.</span>
+        <ol class="pk-steps"><li>Clod Helper</li><li class="hl">Архив чатов</li><li class="hl">Очистка прошлого аккаунта</li><li>Свой прокси</li><li>Чистый браузер и Desktop</li><li>Вход в новый аккаунт</li></ol>
+      </span>
+      <span class="pk-time">~45 мин</span>
+      <svg class="i" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
     </a>
   </div>
 
-  <p class="unsure"><b>Не уверены?</b> Аккаунта Claude ещё нет — «Только начинаю». Аккаунт есть и остаётся тем же — «Уже пользуюсь Claude», второй аккаунт не регистрируйте. На этом компьютере входили в аккаунт, которым больше не будете пользоваться, — «С чистого листа».</p>
+  <p class="unsure"><b>Не уверены?</b> Аккаунта Claude ещё нет: «Только начинаю». Аккаунт есть и остаётся тем же: «Уже пользуюсь Claude», второй аккаунт не регистрируйте. На этом компьютере входили в аккаунт, которым больше не будете пользоваться: «С чистого листа».</p>
 
   <div class="vmini">
-    <div class="player" data-src="../scan/media/explainer.mp4" data-poster="../scan/media/explainer.jpg" data-title="Clod Helper — объяснение для новичка" data-note="Как это работает и с чего начать" data-dur="1:14"></div>
+    <div class="player" data-src="../scan/media/explainer.mp4" data-poster="../scan/media/explainer.jpg" data-title="Clod Helper: объяснение для новичка" data-note="Как это работает и с чего начать" data-dur="1:14"></div>
     <div class="vmini-t">
       <b>Впервые слышите про Clod Helper?</b>
       <span>Минутное видео: зачем свой прокси, что делает программа и с чего начать. Можно посмотреть до выбора пути.</span>
-      <a href="../proxy/">Где взять прокси — свой сервер за 15 минут<svg class="i" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></a>
+      <a href="../proxy/"><span>Где взять прокси: свой сервер за 15 минут</span><svg class="i" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></a>
     </div>
   </div>
 
-  <div class="doc" style="grid-template-columns:minmax(0,1fr)">
-    <article class="body" style="max-width:none">
-<!--part:idea-->
+  <div class="doc doc-one">
+    <article class="body">
       <section class="sec" id="idea">
         <h2>Как это устроено</h2>
-        <p class="sub">Пара минут теории — чтобы дальше каждое действие было понятно.</p>
-        <p>Claude видит, откуда к нему приходят: адрес (IP) и страну. Обычный VPN даёт адрес, которым одновременно пользуются тысячи чужих людей, и этот адрес то и дело меняется. Нам нужно наоборот: <b>один постоянный адрес, который принадлежит только вам</b>.</p>
-        <p>Поэтому схема такая:</p>
-        <ol class="do">
-          <li><div><b>Свой сервер за рубежом</b> — маленький арендованный компьютер с вашим личным IP. На нём работает прокси.</div></li>
-          <li><div><b>Clod Helper</b> — программа на вашем компьютере. Она отправляет через этот прокси только то, что связано с Claude: Claude Desktop, отдельный браузер и Claude Code.</div></li>
-          <li><div><b>Всё остальное</b> — банки, Госуслуги, игры, Telegram — работает напрямую, как раньше. Ничего не тормозит и не ругается на чужую страну.</div></li>
-        </ol>
-        <div class="call ok"><svg class="i" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></svg><p><b>Защита от утечек.</b> Если прокси вдруг перестанет работать, Claude Desktop и ваш браузер для Claude не уйдут в интернет с настоящего адреса — они просто подождут, пока прокси вернётся.</p></div>
+        <p>Claude видит, откуда к нему приходят: адрес (IP) и страну. У обычного VPN этот адрес общий на тысячи чужих людей и то и дело меняется. Нам нужно наоборот: <b>один постоянный адрес, который принадлежит только вам</b>.</p>
+        <p>Поэтому у вас будет свой сервер за рубежом с прокси. Clod Helper отправляет через него только Claude Desktop, отдельный браузер и Claude Code. Банки, Госуслуги, игры и Telegram работают напрямую, как раньше. Если прокси перестанет работать, программы Claude не уйдут в интернет с настоящего адреса, а подождут, пока он вернётся.</p>
       </section>
-<!--/part:idea-->
 
 <!--part:rules-->
       <section class="sec" id="rules">
         <h2>Шесть простых правил</h2>
-        <p class="sub">Вся настройка ниже — ради них. Запомните их, и большинство вопросов отпадёт само.</p>
-        <div class="rules">
-          <div class="rule"><span class="ic"><svg class="i" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2"/><rect width="20" height="8" x="2" y="14" rx="2"/><path d="M6 6h.01"/><path d="M6 18h.01"/></svg></span><div><b>Один аккаунт — один свой адрес</b><span>Свой сервер, который не делите ни с кем. Не общий VPN и не купленный «на всех» прокси.</span></div></div>
-          <div class="rule"><span class="ic"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg></span><div><b>Не прыгайте по странам</b><span>Выбрали страну — оставайтесь в ней. Частые смены адреса и страны выглядят подозрительно.</span></div></div>
-          <div class="rule"><span class="ic"><svg class="i" viewBox="0 0 24 24"><path d="M9 17H7A5 5 0 0 1 7 7h2"/><path d="M15 7h2a5 5 0 1 1 0 10h-2"/><path d="M8 12h8"/></svg></span><div><b>Claude — только через мост</b><span>Claude Desktop и браузер для Claude открывайте из Clod Helper или его ярлыками.</span></div></div>
-          <div class="rule"><span class="ic"><svg class="i" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/></svg></span><div><b>Отдельный чистый браузер</b><span>Только для Claude: без ваших аккаунтов, закладок и расширений-VPN.</span></div></div>
-          <div class="rule"><span class="ic"><svg class="i" viewBox="0 0 24 24"><rect width="14" height="20" x="5" y="2" rx="2"/><path d="M12 18h.01"/></svg></span><div><b>Компьютер, а не телефон</b><span>Clod Helper работает на компьютере. На телефоне у Claude будет совсем другой адрес.</span></div></div>
-          <div class="rule"><span class="ic"><svg class="i" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></span><div><b>Без VPN поверх моста</b><span>Когда работаете с Claude, выключайте Happ, Amnezia и любые другие VPN.</span></div></div>
-        </div>
+        <p class="sub">Вся настройка ниже нужна ради них. Запомните их, и большинство вопросов отпадёт само.</p>
+        <ol class="rules">
+          <li><b>Один аккаунт, один свой адрес</b><span>Свой сервер, который не делите ни с кем. Не общий VPN и не купленный «на всех» прокси.</span></li>
+          <li><b>Не прыгайте по странам</b><span>Выбрали страну, оставайтесь в ней. Частые смены адреса и страны выглядят подозрительно.</span></li>
+          <li><b>Claude только через мост</b><span>Claude Desktop и браузер для Claude открывайте из Clod Helper или его ярлыками.</span></li>
+          <li><b>Отдельный чистый браузер</b><span>Только для Claude: без ваших аккаунтов, закладок и расширений-VPN.</span></li>
+          <li><b>Компьютер, а не телефон</b><span>Clod Helper работает на компьютере. На телефоне у Claude будет совсем другой адрес.</span></li>
+          <li><b>Без VPN поверх моста</b><span>Когда работаете с Claude, выключайте Happ, Amnezia и любые другие VPN.</span></li>
+        </ol>
       </section>
 <!--/part:rules-->
     </article>
   </div>
 
 <script>
-/* Старые ссылки вида /guide/#s5 вели на единый гайд — теперь это путь «Уже пользуюсь Claude». */
+/* Старые ссылки вида /guide/#s5 вели на единый гайд. Теперь это путь «Уже пользуюсь Claude». */
 (function () {
   var m = { s1: "scan", s2: "proxy", s3: "helper", s4: "desktop", s5: "browser", s6: "login", s7: "check", s8: "code", daily: "daily", phone: "phone", fix: "fix", top: "top" };
   var h = location.hash.slice(1);
@@ -140,11 +134,11 @@
       <a class="sh-brand" href="../"><svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7.5" fill="#161c19"/><rect x=".5" y=".5" width="31" height="31" rx="7" fill="none" stroke="#fff" stroke-opacity=".06"/><path d="M 23.09 21.54 A 9 9 0 1 1 23.09 10.46" fill="none" stroke="#22c084" stroke-width="3.1" stroke-linecap="round"/><circle cx="25.2" cy="16" r="2.3" fill="#3ad897"/></svg>Clod Helper</a>
       <span>Бесплатные инструменты и понятные инструкции, чтобы спокойно работать с Claude: свой прокси, мост для нужных программ, проверка аккаунта.</span>
     </div>
-    <div><h4>Инструменты</h4><ul><li><a href="../helper/">Clod Helper</a></li><li><a href="../scan/">Clod Scan — проверка аккаунта</a></li><li><a href="https://github.com/iimperium-dev/ClodHelper/releases/latest">Скачать последнюю версию</a></li></ul></div>
+    <div><h4>Инструменты</h4><ul><li><a href="../helper/">Clod Helper</a></li><li><a href="../scan/">Clod Scan: проверка аккаунта</a></li><li><a href="https://github.com/iimperium-dev/ClodHelper/releases/latest">Скачать последнюю версию</a></li></ul></div>
     <div><h4>Инструкции</h4><ul><li><a href="../guide/">Гайд: от начала до конца</a></li><li><a href="../proxy/">Свой прокси за 15 минут</a></li><li><a href="../faq/">Частые вопросы</a></li></ul></div>
     <div><h4>Проект</h4><ul><li><a href="https://github.com/iimperium-dev/ClodHelper">Открытый код на GitHub</a></li><li><a href="https://github.com/iimperium-dev/ClodHelper/releases">Все версии и изменения</a></li><li><a href="https://github.com/iimperium-dev/ClodHelper/issues">Сообщить об ошибке</a></li></ul></div>
   </div>
-  <div class="sf-bot"><span>Неофициальный проект, не связан с Anthropic. Claude — товарный знак Anthropic.</span><span>Clod Helper · MIT</span></div>
+  <div class="sf-bot"><span>Неофициальный проект, не связан с Anthropic. Claude - товарный знак Anthropic.</span><span>Clod Helper · MIT</span></div>
 </footer>
 <!--/sf-->
 <script src="../assets/site.js"></script>

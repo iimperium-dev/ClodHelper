@@ -55,11 +55,11 @@ function footer(root) {
       <a class="sh-brand" href="${root || "./"}">${MARK}Clod Helper</a>
       <span>Бесплатные инструменты и понятные инструкции, чтобы спокойно работать с Claude: свой прокси, мост для нужных программ, проверка аккаунта.</span>
     </div>
-    <div><h4>Инструменты</h4><ul>${a("helper/", "Clod Helper")}${a("scan/", "Clod Scan — проверка аккаунта")}<li><a href="${RELEASES}">Скачать последнюю версию</a></li></ul></div>
+    <div><h4>Инструменты</h4><ul>${a("helper/", "Clod Helper")}${a("scan/", "Clod Scan: проверка аккаунта")}<li><a href="${RELEASES}">Скачать последнюю версию</a></li></ul></div>
     <div><h4>Инструкции</h4><ul>${a("guide/", "Гайд: от начала до конца")}${a("proxy/", "Свой прокси за 15 минут")}${a("faq/", "Частые вопросы")}</ul></div>
     <div><h4>Проект</h4><ul><li><a href="${REPO}">Открытый код на GitHub</a></li><li><a href="${REPO}/releases">Все версии и изменения</a></li><li><a href="${REPO}/issues">Сообщить об ошибке</a></li></ul></div>
   </div>
-  <div class="sf-bot"><span>Неофициальный проект, не связан с Anthropic. Claude — товарный знак Anthropic.</span><span>Clod Helper · MIT</span></div>
+  <div class="sf-bot"><span>Неофициальный проект, не связан с Anthropic. Claude - товарный знак Anthropic.</span><span>Clod Helper · MIT</span></div>
 </footer>
 <!--/sf-->`;
 }
@@ -73,12 +73,12 @@ function walk(dir, out = []) {
   return out;
 }
 
-// Общие куски гайдов (шаги, правила, «если что-то не так») — один раз в
-// scripts/site-parts/<имя>.html, а на страницах — метки
+// Общие куски гайдов (шаги, правила, «если что-то не так») - один раз в
+// scripts/site-parts/<имя>.html, а на страницах - метки
 //   <!--part:step-proxy n=3 upgrade-->…<!--/part:step-proxy-->
-// Внутри куска: {{root}} — путь к корню сайта, {{n}} и другие key=value —
-// подстановки, {{#флаг}}…{{/флаг}} — только если флаг указан в метке,
-// {{^флаг}}…{{/флаг}} — только если не указан.
+// Внутри куска: {{root}} - путь к корню сайта, {{n}} и другие key=value -
+// подстановки, {{#флаг}}…{{/флаг}} - только если флаг указан в метке,
+// {{^флаг}}…{{/флаг}} - только если не указан.
 const PARTS = fileURLToPath(new URL("./site-parts/", import.meta.url));
 function part(name, args, root) {
   const vars = { root };

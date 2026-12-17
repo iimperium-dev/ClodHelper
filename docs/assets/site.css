@@ -23,7 +23,7 @@ html,body{overflow-x:clip}
 .sh-a:hover{color:var(--fg);background:var(--surf2)}
 .sh-a[aria-current="page"]{color:var(--fg)}
 .sh-a[aria-current="page"]::after{content:"";position:absolute;left:12px;right:12px;bottom:-13px;height:2px;border-radius:2px;background:var(--em)}
-.sh-a .tag{font:600 10.5px/1 var(--sans);letter-spacing:.02em;color:var(--em);background:rgba(34,192,132,.12);border:1px solid rgba(34,192,132,.25);padding:3px 6px;border-radius:6px}
+.sh-a .tag{font:500 11px/1 var(--sans);color:var(--faint);border:1px solid var(--border2);padding:3px 6px;border-radius:6px}
 .sh-end{display:flex;align-items:center;gap:6px;margin-left:auto;flex:none}
 .sh-gh{display:grid;place-items:center;width:38px;height:38px;border-radius:9px;color:var(--dim);transition:color .15s,background .15s}
 .sh-gh:hover{color:var(--fg);background:var(--surf2)}
@@ -37,6 +37,29 @@ html,body{overflow-x:clip}
 .sh-burger .x{display:none}
 .sh.open .sh-burger .x{display:block}
 .sh.open .sh-burger .m{display:none}
+
+/* Центр страницы, где текст, чуть светлее боков и обведён тонкими линиями: на широких экранах взгляд держится середины */
+html body{background:linear-gradient(90deg,#070908 0,#070908 calc(50% - var(--wrap) / 2 - 1px),var(--bg) calc(50% - var(--wrap) / 2 - 1px),var(--bg) calc(50% + var(--wrap) / 2 + 1px),#070908 calc(50% + var(--wrap) / 2 + 1px)) fixed}
+html body::before{content:"";position:fixed;top:0;bottom:0;left:50%;width:calc(var(--wrap) + 2px);transform:translateX(-50%);border-left:1px solid var(--border);border-right:1px solid var(--border);pointer-events:none;z-index:0}
+/* Наверху лист мягко сливается с боками: край центра и боковые линии проявляются ниже шапки */
+html body::before{-webkit-mask:linear-gradient(180deg,transparent 80px,#000 620px);mask:linear-gradient(180deg,transparent 80px,#000 620px)}
+html body::after{content:"";position:fixed;left:0;right:0;top:0;height:680px;z-index:-1;pointer-events:none;background:linear-gradient(90deg,#070908 calc(50% - var(--wrap) / 2 - 160px),var(--bg) calc(50% - var(--wrap) / 2 + 80px),var(--bg) calc(50% + var(--wrap) / 2 - 80px),#070908 calc(50% + var(--wrap) / 2 + 160px));-webkit-mask:linear-gradient(180deg,#000 120px,transparent 680px);mask:linear-gradient(180deg,#000 120px,transparent 680px)}
+@media (max-width:1180px){html body{background:var(--bg)}html body::before,html body::after{display:none}}
+
+/* Шапка: фон и линия - отдельные слои. При прокрутке они плавно сжимаются от краёв
+   к середине (до ширины, где стоят кнопки) и скругляются в плавающую панель. */
+.sh{background:none;border-bottom:0;backdrop-filter:none;-webkit-backdrop-filter:none;--side:0px;--top:0px;--rad:0px}
+.sh::before,.sh::after{content:"";position:absolute;inset:0;z-index:-1;pointer-events:none;transition:clip-path .6s cubic-bezier(.22,1,.36,1)}
+.sh::before{background:linear-gradient(90deg,rgba(34,192,132,.12),rgba(58,216,151,.7) 50%,rgba(34,192,132,.12));clip-path:inset(0 0 0 0 round 0)}
+.sh::after{background:rgba(20,25,23,.92);backdrop-filter:saturate(1.4) blur(14px);-webkit-backdrop-filter:saturate(1.4) blur(14px);clip-path:inset(0 0 1px 0 round 0)}
+.sh.compact::before{clip-path:inset(6px max(6px,calc(50% - 552px)) 6px max(6px,calc(50% - 552px)) round 14px)}
+.sh.compact::after{clip-path:inset(7px calc(max(6px,calc(50% - 552px)) + 1px) 7px calc(max(6px,calc(50% - 552px)) + 1px) round 13px)}
+.sh.compact .sh-a[aria-current="page"]::after{bottom:-7px}
+@media (min-width:1181px){
+  .sh:not(.compact)::before{clip-path:inset(63px 0 0 0 round 0);background:linear-gradient(90deg,rgba(34,192,132,0) calc(50% - var(--wrap) / 2 - 200px),rgba(34,192,132,.2) calc(50% - var(--wrap) / 2),rgba(58,216,151,.7) 50%,rgba(34,192,132,.2) calc(50% + var(--wrap) / 2),rgba(34,192,132,0) calc(50% + var(--wrap) / 2 + 200px))}
+  .sh:not(.compact)::after{background:linear-gradient(90deg,rgba(20,25,23,0) calc(50% - var(--wrap) / 2 - 220px),rgba(20,25,23,.92) calc(50% - var(--wrap) / 2 + 60px),rgba(20,25,23,.92) calc(50% + var(--wrap) / 2 - 60px),rgba(20,25,23,0) calc(50% + var(--wrap) / 2 + 220px))}
+}
+@media (prefers-reduced-motion:reduce){.sh::before,.sh::after{transition:none}}
 
 @media (max-width:920px){
   .sh-in{gap:12px}
@@ -70,7 +93,7 @@ html,body{overflow-x:clip}
   .sf-bot{padding:16px 16px 30px}
 }
 
-/* «Следующий шаг» — карточка-переход между разделами портала */
+/* «Следующий шаг» - карточка-переход между разделами портала */
 .next{display:flex;align-items:center;gap:16px;padding:20px 22px;border-radius:16px;border:1px solid var(--border2);background:var(--surf);color:var(--fg);text-decoration:none;transition:border-color .2s,background .2s}
 .next:hover{border-color:rgba(34,192,132,.5);background:var(--surf2)}
 .next small{display:block;color:var(--faint);font:500 12.5px/1 var(--sans);margin-bottom:7px}
@@ -82,6 +105,12 @@ html,body{overflow-x:clip}
 /* якоря не прячутся под липкой шапкой */
 [id]{scroll-margin-top:84px}
 
-/* старые страницы (scan, proxy) задают footer{} — подвал портала главнее */
+/* старые страницы (scan, proxy) задают footer{} - подвал портала главнее */
 footer.sf{display:block;margin-top:88px;padding:0;gap:0;color:inherit;font-size:inherit;border-top:1px solid var(--border)}
 .disc{margin:56px 0 0;color:var(--faint);font-size:13px}
+
+/* Подвал на широких экранах - последний лист страницы, по ширине центра, без линии через весь экран */
+@media (min-width:1181px){
+  footer.sf{max-width:calc(var(--wrap) + 2px);margin:88px auto 0;border:1px solid var(--border);border-bottom:0;border-radius:28px 28px 0 0;background:#0a0d0c;position:relative;box-shadow:0 -24px 48px -24px rgba(0,0,0,.9)}
+  .sf-bot{border-top-color:var(--border)}
+}

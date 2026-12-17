@@ -6,7 +6,7 @@
 <title>Вопросы и ответы · Clod Helper</title>
 <meta name="description" content="Ответы на частые вопросы: VPN или свой прокси, телефон, отдельный браузер, Claude Desktop, Claude Code, ошибки и безопасность Clod Helper.">
 <meta property="og:title" content="Вопросы и ответы · Clod Helper">
-<meta property="og:description" content="VPN, телефон, браузер, Claude Desktop, Claude Code, ошибки и безопасность — коротко и по делу.">
+<meta property="og:description" content="VPN, телефон, браузер, Claude Desktop, Claude Code, ошибки и безопасность. Коротко и по делу.">
 <meta property="og:type" content="website">
 <meta property="og:image" content="https://clodhelper.com/proxy/media/video/poster.jpg">
 <meta property="og:url" content="https://clodhelper.com/faq/">
@@ -18,27 +18,62 @@
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7.5' fill='%23161c19'/%3E%3Cpath d='M 23.09 21.54 A 9 9 0 1 1 23.09 10.46' fill='none' stroke='%2322c084' stroke-width='3.1' stroke-linecap='round'/%3E%3Ccircle cx='25.2' cy='16' r='2.3' fill='%233ad897'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="../assets/site.css">
 <link rel="stylesheet" href="../assets/doc.css">
 <style>
-.search{position:relative;margin-top:28px;max-width:720px}
-.search svg{position:absolute;left:18px;top:50%;transform:translateY(-50%);color:var(--faint);width:20px;height:20px}
-.search input{width:100%;height:58px;padding:0 20px 0 52px;border-radius:16px;border:1px solid var(--border2);background:var(--surf);color:var(--fg);font:500 17px/1 var(--sans);outline:none;transition:border-color .2s,box-shadow .2s}
+/* поверх doc.css: спокойная шапка, вопросы списком с линиями */
+.dh::before{display:none}
+.dh h1{font-weight:600;letter-spacing:-.035em;font-size:clamp(34px,4.6vw,52px);line-height:1.06}
+.dh .lead{font-size:18px;line-height:1.6}
+.dh .lead a,.body a{color:var(--fg);text-decoration:underline;text-decoration-color:var(--border2);text-decoration-thickness:1px;text-underline-offset:3px;transition:text-decoration-color .15s}
+.dh .lead a:hover,.body a:hover{text-decoration-color:var(--dim)}
+.crumbs{font-size:14px;margin-bottom:16px}
+.crumbs a{color:var(--dim)}
+.search{position:relative;margin-top:32px;max-width:720px}
+.search svg{position:absolute;left:16px;top:50%;transform:translateY(-50%);color:var(--faint);width:18px;height:18px;stroke-width:1.75}
+.search input{width:100%;height:52px;padding:0 16px 0 44px;border-radius:12px;border:1px solid var(--border2);background:var(--surf);color:var(--fg);font:400 16px/1 var(--sans);outline:none;transition:border-color .15s}
 .search input::placeholder{color:var(--faint)}
-.search input:focus{border-color:rgba(34,192,132,.6);box-shadow:0 0 0 4px rgba(34,192,132,.12)}
-.chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
-.chip{height:34px;padding:0 13px;border-radius:9px;border:1px solid var(--border2);background:transparent;color:var(--dim);font:500 14px/1 var(--sans);cursor:pointer;transition:color .15s,border-color .15s,background .15s}
-.chip:hover{color:var(--fg);border-color:#3d4440;background:var(--surf)}
-.chip[aria-pressed="true"]{color:var(--fg);border-color:var(--em);background:rgba(34,192,132,.1)}
-.fgroup{padding-top:52px}
-.fgroup h2{display:flex;align-items:center;gap:12px;margin:0 0 16px;font-size:22px;letter-spacing:-.015em;font-weight:650}
-.fgroup h2 .ic{width:36px;height:36px;border-radius:10px;display:grid;place-items:center;background:var(--surf);border:1px solid var(--border2);color:var(--em)}
-.fgroup h2 .ic svg{width:18px;height:18px}
-#faq-empty{margin-top:40px;padding:26px;border-radius:16px;border:1px dashed var(--border2);color:var(--dim);text-align:center}
-.ask{margin-top:64px;display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.search input:focus{border-color:var(--dim)}
+.chips{display:flex;flex-wrap:wrap;align-items:center;gap:4px;margin-top:12px}
+.chips > span{color:var(--faint);font-size:14px;margin-right:8px}
+.chip{height:32px;padding:0 10px;border-radius:8px;border:0;background:transparent;color:var(--dim);font:400 14px/1 var(--sans);cursor:pointer;transition:color .15s,background .15s}
+.chip:hover{color:var(--fg);background:var(--surf)}
+.chip[aria-pressed="true"]{color:var(--fg);background:var(--surf2)}
+.chip:focus-visible{outline:2px solid var(--em);outline-offset:2px}
+.body{max-width:860px}
+.fgroup{padding-top:64px}
+.fgroup h2{margin:0 0 16px;font-size:22px;line-height:1.25;letter-spacing:-.02em;font-weight:600}
+#faq-empty{margin-top:48px;padding:24px 0;border-top:1px solid var(--border);border-bottom:1px solid var(--border);color:var(--dim)}
+/* вопросы: строки, а не карточки */
+.fgroup .qa{border:0;border-bottom:1px solid var(--border);border-radius:0;background:none}
+.fgroup h2 + .qa{border-top:1px solid var(--border)}
+.fgroup .qa + .qa{margin-top:0}
+.fgroup .qa[open]{background:none;border-color:var(--border)}
+.fgroup .qa summary{gap:16px;padding:20px 4px 20px 0;font:500 17px/1.45 var(--sans);transition:color .15s}
+.fgroup .qa summary:hover{color:var(--silver)}
+.fgroup .qa summary::after{width:8px;height:8px;border-color:var(--faint);border-width:0 1.5px 1.5px 0;margin-right:4px}
+.fgroup .qa summary:focus-visible{outline:2px solid var(--em);outline-offset:2px;border-radius:4px}
+.fgroup .qa .a{padding:0 0 24px;max-width:700px;font-size:16px;line-height:1.65}
+.fgroup .qa .a b{color:var(--fg);font-weight:600}
+.fgroup .qa:target summary{color:var(--fg)}
+.fgroup .qa:target{border-bottom-color:var(--border2)}
+.fgroup .qa .lnk{margin-top:16px;color:var(--faint);text-decoration:none}
+.fgroup .qa .lnk:hover{color:var(--fg)}
+/* куда дальше: две строки */
+.ask{display:grid;grid-template-columns:1fr 1fr;column-gap:48px;margin-top:80px;border-top:1px solid var(--border)}
+.ask a.row{display:flex;align-items:center;gap:16px;padding:20px 0;border-bottom:1px solid var(--border);color:var(--fg);text-decoration:none}
+.ask .row b{display:block;font-weight:500;font-size:17px}
+.ask .row small{display:block;color:var(--dim);font-size:14px;margin-top:4px}
+.ask .row svg.i{width:18px;height:18px;margin-left:auto;color:var(--faint);stroke-width:1.75;transition:transform .2s,color .2s}
+.ask .row:hover svg.i{transform:translateX(2px);color:var(--fg)}
 @media (max-width:700px){.ask{grid-template-columns:1fr}}
-.qa .a b{color:var(--fg)}
+@media (max-width:600px){
+  .fgroup{padding-top:48px}
+  .fgroup .qa summary{padding:16px 0;font-size:16px}
+  .fgroup .qa .a{padding:0 0 20px;font-size:15px}
+}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
 </head>
 <body>
@@ -65,13 +100,14 @@
 <main class="w">
   <div class="dh">
     <div class="crumbs"><a href="../">Главная</a><svg class="i" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg>Вопросы</div>
-    <h1>Вопросы и <em>ответы</em></h1>
-    <p class="lead">Собрали то, о чём спрашивают чаще всего, — коротко и по делу. Не нашли ответ — начните с <a href="../guide/">гайда</a>: там всё по шагам.</p>
+    <h1>Вопросы и ответы</h1>
+    <p class="lead">Собрали то, о чём спрашивают чаще всего. Коротко и по делу. Не нашли ответ? Начните с <a href="../guide/">гайда</a>, там всё по шагам.</p>
     <div class="search">
       <svg class="i" viewBox="0 0 24 24"><path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/></svg>
-      <input id="faq-q" type="search" placeholder="Поиск: «телефон», «VPN», «Claude Code»…" autocomplete="off" aria-label="Поиск по вопросам">
+      <input id="faq-q" type="search" placeholder="Поиск по вопросам" autocomplete="off" aria-label="Поиск по вопросам">
     </div>
     <div class="chips">
+      <span>Быстрый выбор:</span>
       <button class="chip" type="button" data-q="vpn">VPN</button>
       <button class="chip" type="button" data-q="телефон">Телефон</button>
       <button class="chip" type="button" data-q="браузер">Браузер</button>
@@ -82,52 +118,52 @@
     </div>
   </div>
 
-  <div class="body" style="max-width:860px">
+  <div class="body">
     <div id="faq-empty" hidden>Ничего не нашлось. Попробуйте другое слово или откройте <a href="../guide/">гайд</a>.</div>
 
     <section class="fgroup">
-      <h2><span class="ic"><svg class="i" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="2" rx="2"/><rect width="20" height="8" x="2" y="14" rx="2"/><path d="M6 6h.01"/><path d="M6 18h.01"/></svg></span>Прокси и VPN</h2>
+      <h2>Прокси и VPN</h2>
 
       <details class="qa" id="vpn"><summary>Можно остаться на своём VPN?</summary><div class="a">
-        <p>Для обычных сайтов — пожалуйста. Для Claude — нет. У VPN-сервиса один адрес на тысячи людей, он меняется при переподключении, а когда VPN отваливается, программы молча уходят в интернет с вашего настоящего адреса.</p>
+        <p>Для обычных сайтов можно. Для Claude нет. У VPN-сервиса один адрес на тысячи людей, он меняется при переподключении, а когда VPN отваливается, программы молча уходят в интернет с вашего настоящего адреса.</p>
         <p>Свой прокси даёт ровно противоположное: один постоянный адрес, который есть только у вас. А Clod Helper следит, чтобы Claude не ушёл мимо него.</p>
       </div></details>
 
       <details class="qa" id="vpn-off"><summary>Нужно ли выключать VPN, когда работает Clod Helper?</summary><div class="a">
-        <p>Да. Happ, Amnezia, Outline и другие VPN перехватывают весь трафик компьютера — включая соединение моста с вашим сервером. Из-за этого бывают обрывы и путаница с адресами. Пока работаете с Claude, VPN держите выключенным.</p>
+        <p>Да. Happ, Amnezia, Outline и другие VPN перехватывают весь трафик компьютера, включая соединение моста с вашим сервером. Из-за этого бывают обрывы и путаница с адресами. Пока работаете с Claude, VPN держите выключенным.</p>
       </div></details>
 
       <details class="qa" id="country"><summary>Какую страну сервера выбрать?</summary><div class="a">
-        <p>Если вы уже пользовались Claude через какую-то страну — берите сервер в ней же. Если начинаете с нуля — подойдёт рекомендуемый в <a href="../proxy/">инструкции</a> сервер в Финляндии или Нидерландах.</p>
-        <p>Главное — потом не менять. Постоянный адрес в одной стране лучше, чем «самая подходящая» страна каждую неделю.</p>
+        <p>Если вы уже пользовались Claude через какую-то страну, берите сервер в ней же. Если начинаете с нуля, подойдёт рекомендуемый в <a href="../proxy/">инструкции</a> сервер в Финляндии или Нидерландах.</p>
+        <p>Главное: потом её не менять. Постоянный адрес в одной стране лучше, чем «самая подходящая» страна каждую неделю.</p>
       </div></details>
 
       <details class="qa" id="change"><summary>Мне нужно сменить страну или сервер. Как сделать правильно?</summary><div class="a">
-        <p>Без спешки. Поднимите новый сервер, добавьте его в Clod Helper в разделе <span class="ui">Прокси</span>, закрепите за Claude и спокойно работайте. Старый сервер не удаляйте, пока не убедитесь, что новый работает, — а дальше не переключайтесь между ними туда-сюда.</p>
+        <p>Без спешки. Поднимите новый сервер, добавьте его в Clod Helper в разделе <span class="ui">Прокси</span>, закрепите за Claude и спокойно работайте. Старый сервер не удаляйте, пока не убедитесь, что новый работает. А дальше не переключайтесь между ними туда-сюда.</p>
       </div></details>
 
       <details class="qa" id="bought"><summary>Можно купить готовый прокси вместо своего сервера?</summary><div class="a">
         <p>Можно: Clod Helper принимает любой HTTP или SOCKS5 прокси с логином и паролем. Но у купленного прокси вы не знаете, кто пользовался адресом до вас и не пользуется ли кто-то сейчас. Свой сервер стоит столько же (269 ₽ в месяц), а адрес гарантированно только ваш.</p>
       </div></details>
 
-      <details class="qa" id="proto"><summary>HTTP или SOCKS5 — какой выбрать?</summary><div class="a">
-        <p>Любой — Clod Helper понимает оба. Если вы ставили прокси по нашей <a href="../proxy/">инструкции</a>, просто вставьте строку из генератора на странице: формат программа разберёт сама.</p>
+      <details class="qa" id="proto"><summary>HTTP или SOCKS5: какой выбрать?</summary><div class="a">
+        <p>Любой, Clod Helper понимает оба. Если вы ставили прокси по нашей <a href="../proxy/">инструкции</a>, просто вставьте строку из генератора на странице: формат программа разберёт сама.</p>
       </div></details>
 
       <details class="qa" id="ru-proxy" data-tags="ошибки"><summary>Clod Helper пишет «Этот прокси в России»</summary><div class="a">
-        <p>Значит, сервер находится в России, а Claude такие адреса не принимает. Нужен сервер за рубежом — например, по нашей <a href="../proxy/">инструкции</a>.</p>
+        <p>Значит, сервер находится в России, а Claude такие адреса не принимает. Нужен сервер за рубежом, например по нашей <a href="../proxy/">инструкции</a>.</p>
       </div></details>
 
-      <details class="qa" id="proxy-down" data-tags="ошибки"><summary>«Прокси не отвечает» — что делать?</summary><div class="a">
+      <details class="qa" id="proxy-down" data-tags="ошибки"><summary>«Прокси не отвечает». Что делать?</summary><div class="a">
         <ol>
           <li>Выключите VPN на компьютере, если он включён.</li>
           <li>Проверьте в панели 62yun, что сервер включён и оплачен.</li>
-          <li>Если сервер новый — подождите пару минут после установки и проверьте строку прокси: адрес, порт, логин и пароль.</li>
+          <li>Если сервер новый, подождите пару минут после установки и проверьте строку прокси: адрес, порт, логин и пароль.</li>
         </ol>
-        <p>Подробный разбор — в разделе <a href="../proxy/#faq">«Если что-то пошло не так»</a> инструкции по прокси.</p>
+        <p>Подробный разбор есть в разделе <a href="../proxy/#faq">«Если что-то пошло не так»</a> инструкции по прокси.</p>
       </div></details>
 
-      <details class="qa" id="ip-blocked" data-tags="ошибки"><summary>«Порт открыт, но прокси молчит» — что это?</summary><div class="a">
+      <details class="qa" id="ip-blocked" data-tags="ошибки"><summary>«Порт открыт, но прокси молчит». Что это?</summary><div class="a">
         <p>Сервер доступен, а ответы прокси до компьютера не доходят. Если установка на сервере закончилась строкой <b>DONE! Proxy is working</b>, прокси исправен. Скорее всего, ваш интернет-провайдер заблокировал IP этого сервера: такое бывает, если адресом раньше пользовался кто-то другой. Переустановка прокси и смена портов не помогут.</p>
         <ol>
           <li>Попросите поддержку хостинга сменить IP сервера или удалите сервер и закажите новый, лучше в другом городе.</li>
@@ -138,7 +174,7 @@
     </section>
 
     <section class="fgroup">
-      <h2><span class="ic"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg></span>Браузер</h2>
+      <h2>Браузер</h2>
 
       <details class="qa" id="browser"><summary>Зачем отдельный браузер, если есть Claude Desktop?</summary><div class="a">
         <p>Через браузер входят в аккаунт, открывают ссылки из писем Claude, меняют настройки и подписку. Если делать это в обычном браузере, Claude увидит ваш настоящий адрес и все ваши аккаунты.</p>
@@ -146,50 +182,50 @@
       </div></details>
 
       <details class="qa" id="which-browser"><summary>Какой браузер взять?</summary><div class="a">
-        <p>Любой на Chromium, которым вы не пользуетесь каждый день: <b>Google Chrome</b>, <b>Brave</b> или <b>Microsoft Edge</b>. Если ваш основной — Chrome, возьмите Brave или Edge.</p>
+        <p>Любой на Chromium, которым вы не пользуетесь каждый день: <b>Google Chrome</b>, <b>Brave</b> или <b>Microsoft Edge</b>. Если ваш основной браузер Chrome, возьмите Brave или Edge.</p>
         <p>При установке ничего не импортируйте из других браузеров и не входите в Google-аккаунт. Firefox для этого не подходит: он не понимает настройку прокси, которую передаёт Clod Helper.</p>
       </div></details>
 
       <details class="qa" id="antidetect"><summary>Нужен ли антидетект-браузер (1Browser, Dolphin)?</summary><div class="a">
-        <p>Нет. Это старая схема, когда прокси покупали и вставляли в антидетект. Со своим сервером и Clod Helper достаточно обычного чистого браузера — так проще и надёжнее.</p>
+        <p>Нет. Это старая схема, когда прокси покупали и вставляли в антидетект. Со своим сервером и Clod Helper достаточно обычного чистого браузера. Так проще и надёжнее.</p>
       </div></details>
 
       <details class="qa" id="extensions"><summary>Можно ставить расширения в браузер для Claude?</summary><div class="a">
-        <p>Обычные — можно, но лучше обойтись без лишнего. <b>Нельзя</b> VPN и прокси-расширения: FoxyProxy, SwitchyOmega, Browsec и подобные. Они перехватывают соединение. Если такое стоит, Clod Helper напишет «Прокси перехватывает …» и предложит <span class="ui">Отключить</span>.</p>
-        <p>Включите в настройках браузера в Clod Helper <span class="ui">Всегда через мост</span> — тогда расширения ничего не перебьют.</p>
+        <p>Обычные можно, но лучше обойтись без лишнего. <b>Нельзя</b> VPN и прокси-расширения: FoxyProxy, SwitchyOmega, Browsec и подобные. Они перехватывают соединение. Если такое стоит, Clod Helper напишет «Прокси перехватывает …» и предложит <span class="ui">Отключить</span>.</p>
+        <p>Включите в настройках браузера в Clod Helper <span class="ui">Всегда через мост</span>, и расширения ничего не перебьют.</p>
       </div></details>
 
       <details class="qa" id="shortcut"><summary>Можно открывать браузер или Claude с обычного ярлыка?</summary><div class="a">
-        <p>Надёжнее — из Clod Helper или ярлыками, которые он создаёт: у них в названии «(proxy)». Обычный ярлык запускает программу как раньше.</p>
-        <p>Если для браузера включено <span class="ui">Всегда через мост</span>, он идёт через прокси с любого ярлыка. Для Claude Desktop после кнопки <span class="ui">Подключить</span> прокси задан в его собственных настройках — но запуск из Clod Helper ещё и проверяет, что мост готов.</p>
+        <p>Надёжнее открывать из Clod Helper или ярлыками, которые он создаёт: у них в названии «(proxy)». Обычный ярлык запускает программу как раньше.</p>
+        <p>Если для браузера включено <span class="ui">Всегда через мост</span>, он идёт через прокси с любого ярлыка. Для Claude Desktop после кнопки <span class="ui">Подключить</span> прокси задан в его собственных настройках. Но запуск из Clod Helper ещё и проверяет, что мост готов.</p>
       </div></details>
 
       <details class="qa" id="direct" data-tags="ошибки"><summary>Пишет «Напрямую, мимо моста»</summary><div class="a">
-        <p>Программа была открыта не через Clod Helper — например, браузер уже работал. Нажмите <span class="ui">Перезапустить через мост</span> в её строке: Clod Helper закроет её и откроет заново, вкладки вернутся.</p>
+        <p>Программа была открыта не через Clod Helper. Например, браузер уже работал. Нажмите <span class="ui">Перезапустить через мост</span> в её строке: Clod Helper закроет её и откроет заново, вкладки вернутся.</p>
       </div></details>
     </section>
 
     <section class="fgroup">
-      <h2><span class="ic"><svg class="i" viewBox="0 0 24 24"><rect width="20" height="14" x="2" y="3" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/></svg></span>Claude Desktop и Claude Code</h2>
+      <h2>Claude Desktop и Claude Code</h2>
 
       <details class="qa" id="desktop"><summary>Как подключить Claude Desktop?</summary><div class="a">
-        <p><span class="ui">Приложения</span> → Claude Desktop → <span class="ui">Подключить</span> → разрешить изменения. Затем полностью закройте Claude через значок в трее (<span class="ui">Quit</span>) и откройте снова из Clod Helper. Подробно — в <a href="../guide/upgrade/#desktop">гайде</a>.</p>
+        <p>Откройте <span class="ui">Приложения</span>, у Claude Desktop нажмите <span class="ui">Подключить</span> и разрешите изменения. Затем полностью закройте Claude через значок в трее (<span class="ui">Quit</span>) и откройте снова из Clod Helper. Подробно в <a href="../guide/upgrade/#desktop">гайде</a>.</p>
       </div></details>
 
-      <details class="qa" id="desktop-running" data-tags="ошибки"><summary>«Claude Desktop уже запущен» — а окна нет</summary><div class="a">
-        <p>Claude работает в фоне. Правой кнопкой по его значку в трее у часов → <span class="ui">Quit</span> / <span class="ui">Выход</span>. Потом откройте его из Clod Helper или ярлыком «Claude Desktop (proxy)».</p>
+      <details class="qa" id="desktop-running" data-tags="ошибки"><summary>«Claude Desktop уже запущен», а окна нет</summary><div class="a">
+        <p>Claude работает в фоне. Нажмите правой кнопкой по его значку в трее у часов и выберите <span class="ui">Quit</span> или <span class="ui">Выход</span>. Потом откройте его из Clod Helper или ярлыком «Claude Desktop (proxy)».</p>
       </div></details>
 
       <details class="qa" id="desktop-login" data-tags="ошибки"><summary>Claude Desktop открыл страницу входа в моём обычном браузере</summary><div class="a">
-        <p>Не входите там. Скопируйте адрес страницы и откройте его в чистом браузере из Clod Helper. После входа браузер предложит открыть Claude — согласитесь. Ссылки для входа из писем тоже открывайте только в чистом браузере.</p>
+        <p>Не входите там. Скопируйте адрес страницы и откройте его в чистом браузере из Clod Helper. После входа браузер предложит открыть Claude, согласитесь. Ссылки для входа из писем тоже открывайте только в чистом браузере.</p>
       </div></details>
 
       <details class="qa" id="code"><summary>Как пустить Claude Code через прокси?</summary><div class="a">
-        <p>Мастер Clod Helper включает это при установке. Проверить и поменять: <span class="ui">Приложения</span> → ⚙ у Claude Desktop → блок «Claude Code в терминале и VS Code»:</p>
+        <p>Мастер Clod Helper включает это при установке. Проверить и поменять можно так: <span class="ui">Приложения</span>, затем ⚙ у Claude Desktop, блок «Claude Code в терминале и VS Code»:</p>
         <ul>
-          <li><b>Через прокси только AI</b> — Claude через прокси, npm, git и загрузки напрямую. Подходит почти всем.</li>
-          <li><b>Через прокси всё</b> — если что-то не скачивается из вашей страны.</li>
-          <li><b>Выключено</b> — терминал работает напрямую.</li>
+          <li><b>Через прокси только AI</b>: Claude через прокси, npm, git и загрузки напрямую. Подходит почти всем.</li>
+          <li><b>Через прокси всё</b>: если что-то не скачивается из вашей страны.</li>
+          <li><b>Выключено</b>: терминал работает напрямую.</li>
         </ul>
         <p>После смены режима закройте и заново откройте терминал и VS Code.</p>
       </div></details>
@@ -200,44 +236,44 @@
     </section>
 
     <section class="fgroup">
-      <h2><span class="ic"><svg class="i" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></svg></span>Clod Helper и безопасность</h2>
+      <h2>Clod Helper и безопасность</h2>
 
       <details class="qa" id="safe"><summary>Это безопасно? Вы видите мои данные?</summary><div class="a">
-        <p>Нет. Мост работает только на вашем компьютере (<code>127.0.0.1</code>) и отправляет трафик только на ваш прокси. Логин и пароль прокси хранятся у вас. Код полностью открыт на <a href="https://github.com/iimperium-dev/ClodHelper">GitHub</a>, а каждое обновление подписано — подменённую версию программа не поставит.</p>
+        <p>Нет. Мост работает только на вашем компьютере (<code>127.0.0.1</code>) и отправляет трафик только на ваш прокси. Логин и пароль прокси хранятся у вас. Код полностью открыт на <a href="https://github.com/iimperium-dev/ClodHelper">GitHub</a>, а каждое обновление подписано, и подменённую версию программа не поставит.</p>
       </div></details>
 
       <details class="qa" id="leak"><summary>Что будет, если прокси перестанет работать?</summary><div class="a">
-        <p>Claude Desktop и ваш браузер для Claude <b>не уйдут</b> в интернет с настоящего адреса — они просто будут ждать, пока прокси вернётся. Это защита от утечек: «Не пускать мимо прокси» у Claude Desktop и «Весь трафик через прокси» у браузера. В Clod Helper при этом появится «Прокси не отвечает».</p>
+        <p>Claude Desktop и ваш браузер для Claude <b>не уйдут</b> в интернет с настоящего адреса. Они просто будут ждать, пока прокси вернётся. Это защита от утечек: «Не пускать мимо прокси» у Claude Desktop и «Весь трафик через прокси» у браузера. В Clod Helper при этом появится «Прокси не отвечает».</p>
       </div></details>
 
       <details class="qa" id="bridge"><summary>Что значит «Мост активен»?</summary><div class="a">
-        <p>Что маленькая программа-мост работает на вашем компьютере. Работает ли сам прокси — показано отдельно: адрес и пинг в <span class="ui">Обзоре</span>. Полная проверка — кнопка <span class="ui">Проверить</span>: должно быть «Всё чисто».</p>
+        <p>Что маленькая программа-мост работает на вашем компьютере. Работает ли сам прокси, показано отдельно: адрес и пинг в <span class="ui">Обзоре</span>. Полная проверка запускается кнопкой <span class="ui">Проверить</span>, должно быть «Всё чисто».</p>
       </div></details>
 
       <details class="qa" id="antivirus" data-tags="ошибки"><summary>Антивирус удалил или заблокировал файл</summary><div class="a">
-        <p>Мост — программа, через которую идёт трафик, и некоторые антивирусы ошибочно считают это угрозой. Clod Helper сам вернёт мост из своей копии, а если антивирус удаляет его снова — покажет по шагам, как добавить исключение.</p>
+        <p>Мост это программа, через которую идёт трафик, и некоторые антивирусы ошибочно считают это угрозой. Clod Helper сам вернёт мост из своей копии, а если антивирус удаляет его снова, покажет по шагам, как добавить исключение.</p>
       </div></details>
 
       <details class="qa" id="smartscreen" data-tags="ошибки"><summary>Windows пишет «Система защитила ваш компьютер»</summary><div class="a">
-        <p>Программа бесплатная и не подписана платным сертификатом Microsoft. Нажмите <span class="ui">Подробнее</span> → <span class="ui">Выполнить в любом случае</span>. Если файл не запускается — правой кнопкой по нему → <span class="ui">Свойства</span> → галочка <span class="ui">Разблокировать</span> → <span class="ui">ОК</span>.</p>
-        <p>На Mac: правой кнопкой по Clod Helper в «Программах» → <span class="ui">Открыть</span>. На macOS 15 и новее: <span class="ui">Системные настройки</span> → <span class="ui">Конфиденциальность и безопасность</span> → «Всё равно открыть».</p>
+        <p>Программа бесплатная и не подписана платным сертификатом Microsoft. Нажмите <span class="ui">Подробнее</span>, затем <span class="ui">Выполнить в любом случае</span>. Если файл не запускается, нажмите по нему правой кнопкой, откройте <span class="ui">Свойства</span>, поставьте галочку <span class="ui">Разблокировать</span> и нажмите <span class="ui">ОК</span>.</p>
+        <p>На Mac нажмите правой кнопкой по Clod Helper в «Программах» и выберите <span class="ui">Открыть</span>. На macOS 15 и новее: <span class="ui">Системные настройки</span>, раздел <span class="ui">Конфиденциальность и безопасность</span>, кнопка «Всё равно открыть».</p>
       </div></details>
 
       <details class="qa" id="mac"><summary>Работает на Mac? А на Linux?</summary><div class="a">
-        <p>На macOS 11 и новее — да, на Apple Silicon и Intel. На Mac мастер сразу настраивает и Claude Desktop (macOS попросит пароль).</p>
+        <p>На macOS 11 и новее да, на Apple Silicon и Intel. На Mac мастер сразу настраивает и Claude Desktop (macOS попросит пароль).</p>
         <p>На Linux - тоже: Ubuntu 22.04 и новее, x86_64, пакет <code>.deb</code>. Поставить: <code>sudo apt install ./Clod.Helper_…_amd64.deb</code>. Защиты от утечек и запасного пути через VPN на Linux пока нет.</p>
       </div></details>
 
-      <details class="qa" id="update"><summary>Обновился — нужно что-то делать?</summary><div class="a">
-        <p>Обычно нет. Только на Windows и один раз, если обновились с версии старше 0.8.17: откройте ⚙ у Claude Desktop, выключите и снова включите <span class="ui">Не пускать мимо прокси</span> — так включится новая защита WebRTC. На Mac ничего делать не нужно.</p>
+      <details class="qa" id="update"><summary>Обновился. Нужно что-то делать?</summary><div class="a">
+        <p>Обычно нет. Только на Windows и один раз, если обновились с версии старше 0.8.17: откройте ⚙ у Claude Desktop, выключите и снова включите <span class="ui">Не пускать мимо прокси</span>. Так включится новая защита WebRTC. На Mac ничего делать не нужно.</p>
       </div></details>
     </section>
 
     <section class="fgroup">
-      <h2><span class="ic"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="8" r="5"/><path d="M20 21a8 8 0 0 0-16 0"/></svg></span>Телефон и аккаунт</h2>
+      <h2>Телефон и аккаунт</h2>
 
       <details class="qa" id="phone"><summary>Можно пользоваться Claude с телефона?</summary><div class="a">
-        <p>Не советуем. Clod Helper работает на компьютере, а на телефоне Claude пойдёт через мобильный интернет или VPN — с совсем другого адреса и часто из другой страны. Для аккаунта это выглядит как вход из двух мест сразу.</p>
+        <p>Не советуем. Clod Helper работает на компьютере, а на телефоне Claude пойдёт через мобильный интернет или VPN, с совсем другого адреса и часто из другой страны. Для аккаунта это выглядит как вход из двух мест сразу.</p>
         <p>Работайте с компьютера, а подписку оформляйте на сайте claude.ai в чистом браузере, а не в мобильном приложении.</p>
       </div></details>
 
@@ -246,17 +282,17 @@
       </div></details>
 
       <details class="qa" id="suspended"><summary>Меня выкинуло из аккаунта или пришло письмо о блокировке</summary><div class="a">
-        <p>Решения о блокировке принимает Anthropic — ни этот сайт, ни Clod Helper на них не влияют. Официальный путь — обращение в поддержку Anthropic. Если подписку вы покупали у продавца, напишите ему: он подскажет, что делать по вашему заказу.</p>
+        <p>Решения о блокировке принимает Anthropic. Ни этот сайт, ни Clod Helper на них не влияют. Официальный путь: обращение в поддержку Anthropic. Если подписку вы покупали у продавца, напишите ему: он подскажет, что делать по вашему заказу.</p>
       </div></details>
 
-      <details class="qa" id="old"><summary>Org ID, SessionKey, покупные прокси, 1Browser — это ещё актуально?</summary><div class="a">
-        <p>Нет, это старые способы, мы от них отказались. Актуальная схема одна: свой сервер → Clod Helper → Claude Desktop и чистый браузер через мост. Всё по шагам — в <a href="../guide/">гайде</a>.</p>
+      <details class="qa" id="old"><summary>Org ID, SessionKey, покупные прокси, 1Browser. Это ещё актуально?</summary><div class="a">
+        <p>Нет, это старые способы, мы от них отказались. Актуальная схема одна: свой сервер, Clod Helper на компьютере, а Claude Desktop и чистый браузер идут через мост. Всё по шагам в <a href="../guide/">гайде</a>.</p>
       </div></details>
     </section>
 
     <div class="ask">
-      <a class="jump" href="../guide/"><span class="ic"><svg class="i" viewBox="0 0 24 24"><path d="M12 7v14"/><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"/></svg></span><span><small>По шагам</small><b>Гайд от начала до конца</b></span><svg class="i go" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></a>
-      <a class="jump" href="https://github.com/iimperium-dev/ClodHelper/issues"><span class="ic"><svg class="i" viewBox="0 0 24 24"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/></svg></span><span><small>Нашли ошибку в программе?</small><b>Напишите на GitHub</b></span><svg class="i go" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></a>
+      <a class="row" href="../guide/"><span><b>Гайд от начала до конца</b><small>По шагам</small></span><svg class="i" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></a>
+      <a class="row" href="https://github.com/iimperium-dev/ClodHelper/issues"><span><b>Напишите на GitHub</b><small>Нашли ошибку в программе?</small></span><svg class="i" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></a>
     </div>
   </div>
 </main>
@@ -268,11 +304,11 @@
       <a class="sh-brand" href="../"><svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7.5" fill="#161c19"/><rect x=".5" y=".5" width="31" height="31" rx="7" fill="none" stroke="#fff" stroke-opacity=".06"/><path d="M 23.09 21.54 A 9 9 0 1 1 23.09 10.46" fill="none" stroke="#22c084" stroke-width="3.1" stroke-linecap="round"/><circle cx="25.2" cy="16" r="2.3" fill="#3ad897"/></svg>Clod Helper</a>
       <span>Бесплатные инструменты и понятные инструкции, чтобы спокойно работать с Claude: свой прокси, мост для нужных программ, проверка аккаунта.</span>
     </div>
-    <div><h4>Инструменты</h4><ul><li><a href="../helper/">Clod Helper</a></li><li><a href="../scan/">Clod Scan — проверка аккаунта</a></li><li><a href="https://github.com/iimperium-dev/ClodHelper/releases/latest">Скачать последнюю версию</a></li></ul></div>
+    <div><h4>Инструменты</h4><ul><li><a href="../helper/">Clod Helper</a></li><li><a href="../scan/">Clod Scan: проверка аккаунта</a></li><li><a href="https://github.com/iimperium-dev/ClodHelper/releases/latest">Скачать последнюю версию</a></li></ul></div>
     <div><h4>Инструкции</h4><ul><li><a href="../guide/">Гайд: от начала до конца</a></li><li><a href="../proxy/">Свой прокси за 15 минут</a></li><li><a href="../faq/">Частые вопросы</a></li></ul></div>
     <div><h4>Проект</h4><ul><li><a href="https://github.com/iimperium-dev/ClodHelper">Открытый код на GitHub</a></li><li><a href="https://github.com/iimperium-dev/ClodHelper/releases">Все версии и изменения</a></li><li><a href="https://github.com/iimperium-dev/ClodHelper/issues">Сообщить об ошибке</a></li></ul></div>
   </div>
-  <div class="sf-bot"><span>Неофициальный проект, не связан с Anthropic. Claude — товарный знак Anthropic.</span><span>Clod Helper · MIT</span></div>
+  <div class="sf-bot"><span>Неофициальный проект, не связан с Anthropic. Claude - товарный знак Anthropic.</span><span>Clod Helper · MIT</span></div>
 </footer>
 <!--/sf-->
 <script src="../assets/site.js" defer></script>

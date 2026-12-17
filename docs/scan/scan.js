@@ -1,4 +1,4 @@
-// Clod Scan — проверка аккаунта Claude (закладка).
+// Clod Scan - проверка аккаунта Claude (закладка).
 // Читает только claude.ai: /api/account и /api/organizations/{id}/kyc_status.
 // Ничего никуда не отправляет. Код открыт: https://github.com/iimperium-dev/ClodHelper
 (async () => {
@@ -59,7 +59,7 @@
   back.addEventListener('click', close);
   requestAnimationFrame(() => { back.style.opacity = '1'; });
 
-  // стили кнопок поверх карточки (живут в закрытом shadow DOM — сайт их не видит и не ломает)
+  // стили кнопок поверх карточки (живут в закрытом shadow DOM - сайт их не видит и не ломает)
   const css = el('style');
   css.textContent = `
     .z{position:absolute;visibility:hidden;cursor:pointer;border-radius:8px;transition:background .15s}
@@ -90,7 +90,7 @@
   const I_CAM = ['M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3z', 'M12 16.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7z'];
   const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 
-  // звук затвора: синтезируется на месте (без файлов) — два коротких щелчка шума
+  // звук затвора: синтезируется на месте (без файлов) - два коротких щелчка шума
   let ac;
   const shutter = () => {
     try {
@@ -117,7 +117,7 @@
   };
 
   // снимок: та же карточка в конечном состоянии → PNG. При рисовании в canvas браузер
-  // плавные анимации не проигрывает, а мгновенные <set> применяет — поэтому каждую
+  // плавные анимации не проигрывает, а мгновенные <set> применяет - поэтому каждую
   // анимацию меняем на <set> с её конечным значением, начавшийся «давно».
   const stillSvg = s => s
     .replace(/<animate\b([^>]*?)\/>/g, (m, at) => {
@@ -145,7 +145,7 @@
     im.src = svgUrl(stillSvg(svg));
   });
 
-  // показать готовую SVG-карточку; поверх — ссылки, зоны копирования и кнопка снимка
+  // показать готовую SVG-карточку; поверх - ссылки, зоны копирования и кнопка снимка
   const show = (card, o = {}) => {
     const k = Math.min(1.25, (innerHeight - 64) / card.h, (innerWidth - 48) / card.w);
     wrap.style.width = card.w * k + 'px';
@@ -173,11 +173,11 @@
       a.className = 'z'; later(a, l.at); wrap.append(a);
     }
 
-    // строка с Org ID: наведение — «Копировать», нажатие — копирует
+    // строка с Org ID: наведение - «Копировать», нажатие - копирует
     for (const c of o.copy || []) {
       const z = el('div', pos(c, 8), { role: 'button', tabindex: '0', 'aria-label': 'Скопировать ' + c.label, title: c.text });
       z.className = 'z cp';
-      // подсказка: справа от подписи строки, а у центрированного блока — над ним
+      // подсказка: справа от подписи строки, а у центрированного блока - над ним
       const tag = el('span', c.tagX != null ? `left:${(c.tagX + 16) * k}px;font-size:${11 * k}px;`
         : `left:50%;top:auto;bottom:calc(100% + ${4 * k}px);transform:translateX(-50%);font-size:${11 * k}px;`);
       tag.className = 'tag';
@@ -195,7 +195,7 @@
 
     // кнопка снимка в центре шапки
     if (o.snap) {
-      const b = el('button', `left:${card.w / 2 * k}px;top:${20 * k}px;height:${26 * k}px;padding:0 ${11 * k}px 0 ${9 * k}px;gap:${6 * k}px;font-size:${12 * k}px;`, { 'aria-label': 'Снимок результата', title: 'Снимок результата — в буфер обмена' });
+      const b = el('button', `left:${card.w / 2 * k}px;top:${20 * k}px;height:${26 * k}px;padding:0 ${11 * k}px 0 ${9 * k}px;gap:${6 * k}px;font-size:${12 * k}px;`, { 'aria-label': 'Снимок результата', title: 'Снимок результата - в буфер обмена' });
       b.className = 'snap';
       b.append(el('img', `width:${14 * k}px;height:${14 * k}px;`, { src: icon(I_CAM, C.silver, 1.9), alt: '' }), document.createTextNode('Снимок'));
       let busy = false;
@@ -207,9 +207,9 @@
         const blob = toPng(card.svg, card.w, card.h);
         try {
           await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
-          say(`Снимок в буфере — вставьте ${isMac ? '⌘V' : 'Ctrl+V'}`, I_OK);
+          say(`Снимок в буфере - вставьте ${isMac ? '⌘V' : 'Ctrl+V'}`, I_OK);
         } catch (e) {
-          console.warn('Clod Scan: буфер обмена не принял снимок —', e?.name, e?.message);
+          console.warn('Clod Scan: буфер обмена не принял снимок -', e?.name, e?.message);
           try {
             const a = el('a', '', { href: URL.createObjectURL(await blob), download: 'clod-scan.png' });
             root.append(a); a.click(); a.remove();
@@ -238,7 +238,7 @@
   };
   // Личная организация аккаунта. У человека в рабочей подписке (Team / Enterprise) организаций
   // несколько: такие у Claude помечены возможностью «raven» (или полем raven_type / тарифом *raven*).
-  // Личная — с чатом и без raven; при равенстве — та, в названии которой есть почта.
+  // Личная - с чатом и без raven; при равенстве - та, в названии которой есть почта.
   const pickOrg = acc => {
     const orgs = (acc.memberships || []).map(m => m.organization).filter(o => o?.uuid);
     const mail = String(acc.email_address || acc.email || '').toLowerCase();
@@ -254,7 +254,7 @@
     const acc = accR.data;
     const own = pickOrg(acc);
     const orgs = (acc.memberships || []).map(m => m.organization?.uuid).filter(Boolean);
-    // KYC — сначала у личной организации, а не у той, что последней открыта на сайте
+    // KYC - сначала у личной организации, а не у той, что последней открыта на сайте
     const order = own ? [own.uuid, ...orgs.filter(o => o !== own.uuid)] : orgs;
     let kyc = null;
     for (const id of order) {
@@ -336,14 +336,14 @@
     let r = '';
     y += 22; r += ln(y); const y0r = y; y += 34;
     const copy = [];
-    const fit = (v, font, room) => { // длинное значение: середину — в «…»
+    const fit = (v, font, room) => { // длинное значение: середину - в «…»
       if (tw(v, font) <= room) return v;
       let a = Math.ceil(v.length / 2), b = a;
       while (a > 3 && tw(v.slice(0, a) + '…' + v.slice(b), font) > room) { a--; b++; }
       return v.slice(0, a) + '…' + v.slice(b);
     };
 
-    // кто это: Org ID и почта — блоком по центру
+    // кто это: Org ID и почта - блоком по центру
     {
       const lab = 'Org ID', lf = `400 11px ${SANS}`, vf = `500 13px ${MONO}`;
       const val = res.org || 'нет данных', vw = tw(val, res.org ? vf : `500 13px ${SANS}`), lw = tw(lab, lf);
@@ -382,12 +382,12 @@
          t(P + 54, fy + 24, 'Clod Helper на GitHub', { size: 13, wt: 500 }) +
          t(P + 54, fy + 40, 'iimperium-dev/ClodHelper · открытый код', { size: 11, fill: C.faint }) +
          ico(w - P - 28, fy + 19, 16, ['m9 18 6-6-6-6'], C.em, 2.2);
-    // когда сделана проверка — неброско, по центру внизу (видно и на снимке)
+    // когда сделана проверка - неброско, по центру внизу (видно и на снимке)
     r += res.demo
       ? t(w / 2, fy + 54 + 24, 'ПРИМЕР · не настоящие данные', { size: 11, wt: 600, fill: C.warn, anchor: 'middle' })
       : t(w / 2, fy + 54 + 24, res.when, { size: 11, mono: 1, fill: C.faint, anchor: 'middle' });
     const H = fy + 54 + 38;
-    // пример: крупный косой штамп поверх результата — попадает и в снимок
+    // пример: крупный косой штамп поверх результата - попадает и в снимок
     if (res.demo) {
       const cy = Math.round((y0r + fy + 54) / 2);
       const stamp = (yy, sz) => `<text x='${w / 2}' y='${yy}' text-anchor='middle' font-family='${SANS}' font-size='${sz}' font-weight='800' letter-spacing='6' fill='${C.warn}' fill-opacity='.13' stroke='${C.warn}' stroke-opacity='.45' stroke-width='1.5' transform='rotate(-24 ${w / 2} ${yy})'>ПРИМЕР</text>`;
@@ -424,7 +424,7 @@
   if (d < 0) { m--; d += new Date(now.getFullYear(), now.getMonth(), 0).getDate(); }
   if (m < 0) { y--; m += 12; }
   const age = [y && `${y} ${plural(y, ['год', 'года', 'лет'])}`, m && `${m} мес.`, `${d} ${plural(d, ['день', 'дня', 'дней'])}`].filter(Boolean).join(' ');
-  // статус KYC от Claude → русская подпись и цвет; «Разрешено» — только если KYC пройден
+  // статус KYC от Claude → русская подпись и цвет; «Разрешено» - только если KYC пройден
   const KYC = {
     verified: ['верифицирован', 'ok'], not_required: ['не пройдена', 'warn'],
     pending: ['на проверке', 'warn'], in_progress: ['на проверке', 'warn'], in_review: ['на проверке', 'warn'], submitted: ['на проверке', 'warn'],

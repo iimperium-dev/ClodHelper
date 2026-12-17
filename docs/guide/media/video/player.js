@@ -129,7 +129,7 @@
   };
   const paintDur = () => {
     const d = total();
-    durEl.textContent = fmt(d); q(".vp-dur0").textContent = d ? fmt(d) : "—";
+    durEl.textContent = fmt(d); q(".vp-dur0").textContent = d ? fmt(d) : "-";
     items.forEach((it, i) => { it.dur.textContent = fmt(chEnd(i) - CH[i].t); });
     buildSegs(); paint(video.currentTime || 0); paintBuf();
   };
@@ -204,7 +204,7 @@
   let lastTap = 0, tapTimer = 0;
   video.addEventListener("click", (e) => {
     if (e.pointerType === "touch" || e.pointerType === "pen") {
-      // касание: первое показывает панель, двойное по краям — ±10 с
+      // касание: первое показывает панель, двойное по краям - ±10 с
       const now = Date.now(), x = e.offsetX / video.clientWidth;
       if (now - lastTap < 320 && (x < 0.33 || x > 0.67)) { clearTimeout(tapTimer); skip(x < 0.33 ? -10 : 10); lastTap = 0; return; }
       lastTap = now;
@@ -217,7 +217,7 @@
   video.addEventListener("dblclick", (e) => { if (e.pointerType !== "touch") fs(); });
 
   // ---- кликабельные места в кадре ----
-  // s/e — секунды ролика, x/y/w/h — доли кадра 1920×1080 (сняты с готового mp4).
+  // s/e - секунды ролика, x/y/w/h - доли кадра 1920×1080 (сняты с готового mp4).
   // Ссылка открывается в новой вкладке, ролик встаёт на паузу.
   const SPOTS = [
     { s: 15.7, e: 21.8, x: 0.224, y: 0.435, w: 0.548, h: 0.272, href: "../../proxy/#video", label: "Открыть видео «Свой прокси» в новой вкладке" },
@@ -260,7 +260,7 @@
   video.addEventListener("volumechange", () => { applyVol(); store.vol = video.volume; persist(); });
   applyVol();
 
-  // субтитры: дорожка скрыта, текст рисуем сами — так его видно над панелью и в полноэкранном режиме
+  // субтитры: дорожка скрыта, текст рисуем сами - так его видно над панелью и в полноэкранном режиме
   let ccOn = store.cc !== false;
   const track = video.textTracks && video.textTracks[0];
   const showCue = () => {
@@ -317,7 +317,7 @@
   q(".vp-close").addEventListener("click", () => setSide(false));
   if (store.side && matchMedia("(min-width:861px)").matches) setSide(true);
 
-  // во весь экран — вместе с панелью глав
+  // во весь экран - вместе с панелью глав
   const fsEl = () => document.fullscreenElement || document.webkitFullscreenElement;
   const fs = () => {
     if (fsEl()) return (document.exitFullscreen || document.webkitExitFullscreen).call(document);

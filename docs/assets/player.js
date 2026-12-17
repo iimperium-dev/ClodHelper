@@ -1,4 +1,4 @@
-// Видеоплеер портала: оживляет каждый <div class="player">. Стили — assets/player.css.
+// Видеоплеер портала: оживляет каждый <div class="player">. Стили - assets/player.css.
 (() => {
   const $ = (s, r = document) => r.querySelector(s);
   const fmt = s => { s = Math.max(0, Math.floor(s || 0)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
@@ -77,7 +77,7 @@
     const up = () => { track.classList.remove('drag'); wake(); };
     track.addEventListener('pointerup', up); track.addEventListener('pointercancel', up);
 
-    // звук: кнопка — выключить/включить, ползунок — громкость
+    // звук: кнопка - выключить/включить, ползунок - громкость
     const vpaint = () => {
       const k = v.muted ? 0 : v.volume;
       vfill.style.width = vknob.style.left = k * 100 + '%';

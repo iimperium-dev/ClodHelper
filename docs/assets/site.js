@@ -1,7 +1,10 @@
-// Общая шапка портала: меню на телефоне.
+// Общая шапка портала: меню на телефоне и плавающая панель при прокрутке.
 (() => {
   const sh = document.querySelector(".sh");
   if (!sh) return;
+  const lift = () => sh.classList.toggle("compact", scrollY > 12);
+  addEventListener("scroll", lift, { passive: true });
+  lift();
   const btn = sh.querySelector(".sh-burger");
   const set = (on) => {
     sh.classList.toggle("open", on);
