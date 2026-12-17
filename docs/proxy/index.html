@@ -42,9 +42,9 @@ kbd{font:500 12.5px var(--mono);color:var(--fg);background:var(--surf2);border:1
 
 
 /* первый экран: текст слева, что понадобится справа */
-.hero{display:grid;grid-template-columns:minmax(0,7fr) minmax(0,5fr);gap:64px;align-items:center;padding:88px 0 64px;margin:0 calc(50% - min(50vw - 24px, 640px))}
+.hero{display:grid;grid-template-columns:minmax(0,8fr) minmax(0,5fr);gap:48px;align-items:center;padding:88px 0 64px;margin:0 calc(50% - min(50vw - 24px, var(--wrap) / 2 - 24px))}
 h1{font-size:clamp(36px,4.4vw,52px);line-height:1.06;letter-spacing:-.035em;font-weight:600;margin:0;text-wrap:balance}
-h1 span{color:var(--dim)}
+h1 span{color:var(--dim);display:block}
 .lead{font-size:18px;line-height:1.6;color:var(--silver);margin:24px 0 0;max-width:560px;text-wrap:pretty}
 .cta{display:flex;flex-wrap:wrap;align-items:center;gap:12px;margin-top:32px}
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:10px;height:48px;padding:0 20px;border-radius:10px;text-decoration:none;font:600 15px/1 var(--sans);cursor:pointer;border:0;transition:background .15s,color .15s,transform .15s}
@@ -272,7 +272,7 @@ footer a:hover{color:var(--fg)}
 .tip.on{opacity:1;transform:translate(-50%,0)}
 
 /* видеоинструкция и плеер */
-.vid{margin:4px calc(50% - min(50vw - 24px, 640px)) 44px;scroll-margin-top:14px}
+.vid{margin:4px calc(50% - min(50vw - 24px, var(--wrap) / 2 - 24px)) 44px;scroll-margin-top:14px}
 .vp{position:relative;display:grid;grid-template-columns:minmax(0,1fr) 0px;border-radius:18px;border:1px solid var(--border2);background:#050706;overflow:hidden;box-shadow:0 50px 110px -50px rgba(0,0,0,.95),0 0 0 1px rgba(255,255,255,.025) inset;transition:grid-template-columns .42s cubic-bezier(.3,.75,.2,1)}
 .vp.side-on{grid-template-columns:minmax(0,1fr) 344px}
 .vp-stage{position:relative;aspect-ratio:16/9;background:#000;overflow:hidden;-webkit-user-select:none;user-select:none;min-width:0}
