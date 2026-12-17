@@ -70,6 +70,11 @@ pub struct AppProfile {
     /// None - по умолчанию: свои программы целиком, встроенные - только AI.
     #[serde(default)]
     pub full_proxy: Option<bool>,
+    /// «Без прокси»: программа открывается без переменных прокси (с ними
+    /// не запускаются антидетект-браузеры). Через мост она не идёт, о
+    /// прямых соединениях Clod Helper не предупреждает (direct_launch.rs).
+    #[serde(default)]
+    pub no_proxy: bool,
 }
 
 /// Runtime-статус профиля для UI - найдено ли приложение на этом ПК.
@@ -89,6 +94,10 @@ pub struct AppProfileStatus {
     pub location: Option<String>,
     /// Существует ли ярлык «<name> (proxy)» на рабочем столе.
     pub desktop_shortcut: bool,
+    /// Режим «Без прокси».
+    pub no_proxy: bool,
+    /// Есть ли ярлык «<name> (без прокси)» на рабочем столе.
+    pub no_proxy_shortcut: bool,
     pub process_names: Vec<String>,
     /// Своя программа из магазина Windows: как идёт через прокси.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -118,6 +127,7 @@ pub fn builtin_presets() -> Vec<AppProfile> {
             hidden: false,
             proxy: None,
             full_proxy: None,
+            no_proxy: false,
         },
         AppProfile {
             id: "codex".into(),
@@ -131,6 +141,7 @@ pub fn builtin_presets() -> Vec<AppProfile> {
             hidden: false,
             proxy: None,
             full_proxy: None,
+            no_proxy: false,
         },
         AppProfile {
             id: "antigravity".into(),
@@ -147,6 +158,7 @@ pub fn builtin_presets() -> Vec<AppProfile> {
             hidden: false,
             proxy: None,
             full_proxy: None,
+            no_proxy: false,
         },
         editor_preset(CURSOR_ID, "Cursor", find_cursor_exe(), &["Cursor", "node", "git"]),
         {
@@ -169,6 +181,7 @@ pub fn builtin_presets() -> Vec<AppProfile> {
             hidden: false,
             proxy: None,
             full_proxy: None,
+            no_proxy: false,
         },
     ]
 }
@@ -476,6 +489,7 @@ fn editor_preset(id: &str, name: &str, exe: Option<PathBuf>, process_names: &[&s
         hidden: false,
         proxy: None,
         full_proxy: None,
+        no_proxy: false,
     }
 }
 
@@ -677,6 +691,7 @@ pub fn builtin_presets() -> Vec<AppProfile> {
             hidden: false,
             proxy: None,
             full_proxy: None,
+            no_proxy: false,
         },
         AppProfile {
             id: "codex".into(),
@@ -700,6 +715,7 @@ pub fn builtin_presets() -> Vec<AppProfile> {
             hidden: false,
             proxy: None,
             full_proxy: None,
+            no_proxy: false,
         },
         AppProfile {
             id: "antigravity".into(),
@@ -720,6 +736,7 @@ pub fn builtin_presets() -> Vec<AppProfile> {
             hidden: false,
             proxy: None,
             full_proxy: None,
+            no_proxy: false,
         },
         // Как у VS Code: сам редактор + сетевые дети агента в его терминале.
         editor_preset(
@@ -752,6 +769,7 @@ pub fn builtin_presets() -> Vec<AppProfile> {
             hidden: false,
             proxy: None,
             full_proxy: None,
+            no_proxy: false,
         },
     ]
 }
@@ -1150,6 +1168,8 @@ pub fn statuses(profiles: &[AppProfile]) -> Vec<AppProfileStatus> {
                 hidden: p.hidden,
                 proxy: p.proxy,
                 full_proxy: full_proxy_of(p),
+                no_proxy: p.no_proxy,
+                no_proxy_shortcut: p.no_proxy && crate::direct_launch::has_shortcut(&p.name),
                 installed,
                 location,
                 desktop_shortcut,
@@ -1232,6 +1252,7 @@ pub fn add_store(
         hidden: false,
         proxy: None,
         full_proxy: None,
+        no_proxy: false,
     });
     Ok(id)
 }
@@ -1702,6 +1723,10 @@ pub(crate) fn kill_pids(pids: &[u32]) {
 }
 
 pub fn launch(p: &AppProfile) -> Result<(), String> {
+    // «Без прокси»: без переменных прокси и без флагов моста.
+    if p.no_proxy {
+        return crate::direct_launch::launch(p);
+    }
     // Claude Desktop или Codex обновились из Store - запрет UDP (WebRTC)
     // переезжает на новый exe до запуска, иначе новая версия ходит мимо него.
     if p.id == crate::claude_desktop::PROFILE_ID {
@@ -1868,7 +1893,7 @@ fn is_access_denied(e: &std::io::Error) -> bool {
 /// мост). Псевдонима нет, а флаги программе не нужны (`plain_ok`) -
 /// активация пакета через shell:AppsFolder.
 #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
-fn spawn_app(exe: &Path, build: impl Fn(&Path) -> Command, name: &str, plain_ok: bool) -> Result<(), String> {
+pub(crate) fn spawn_app(exe: &Path, build: impl Fn(&Path) -> Command, name: &str, plain_ok: bool) -> Result<(), String> {
     let mut first = build(exe);
     // Linux: своя группа процессов - программа живёт дальше, когда закрывают
     // Clod Helper; её вывод - не в наш журнал.
@@ -2424,7 +2449,8 @@ pub fn resolve_process_paths(enabled_profiles: &[AppProfile]) -> Vec<String> {
     let codex_enabled = enabled_profiles.iter().any(|p| p.id == "codex" && p.enabled);
     let codex_root = if codex_enabled { codex_install_root() } else { None };
 
-    for prof in enabled_profiles.iter().filter(|p| p.enabled) {
+    // «Без прокси» ходит напрямую: брандмауэр не должен его закрывать.
+    for prof in enabled_profiles.iter().filter(|p| p.enabled && !p.no_proxy) {
         if prof.id == crate::claude_desktop::PROFILE_ID {
             if let Ok(Some(installation)) = crate::claude_desktop::detect_fresh() {
                 push(installation.exe_path);
@@ -3225,6 +3251,7 @@ mod search_tests {
             hidden: false,
             proxy: Some(1),
             full_proxy: None,
+            no_proxy: false,
         }
     }
 
@@ -3780,6 +3807,7 @@ mod store_row_tests {
             hidden,
             proxy: None,
             full_proxy: None,
+            no_proxy: false,
         }
     }
 

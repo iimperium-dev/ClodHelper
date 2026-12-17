@@ -210,6 +210,7 @@ pub fn preset() -> AppProfile {
         hidden: false,
         proxy: None,
         full_proxy: None,
+        no_proxy: false,
     }
 }
 

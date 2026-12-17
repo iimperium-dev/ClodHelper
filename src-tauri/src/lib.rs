@@ -13,6 +13,7 @@ mod claude_wipe;
 mod commands;
 mod conn_log;
 mod diagnostics;
+mod direct_launch;
 mod media;
 mod notices;
 mod telemetry;
@@ -107,6 +108,11 @@ pub fn cli_mode() -> Option<i32> {
             return Some(code);
         }
         if let Some(code) = claude_desktop::launch_cli(&args) {
+            return Some(code);
+        }
+        // Ярлык «<Имя> (без прокси)»: открыть программу без переменных
+        // прокси и выйти, окно Clod Helper не открывается.
+        if let Some(code) = direct_launch::cli(&args) {
             return Some(code);
         }
         // Удаление Clod Helper (хук установщика): снять настройки прокси
@@ -307,6 +313,7 @@ pub fn run() {
             commands::apps_remove,
             commands::apps_launch,
             commands::apps_create_shortcut,
+            commands::apps_no_proxy_set,
             // Killswitch
             commands::killswitch_status,
             commands::killswitch_enable,

@@ -265,6 +265,11 @@ export async function appsCreateShortcut(
   return invoke<string>("apps_create_shortcut", { id, target });
 }
 
+/** Режим «Без прокси»: ярлык на рабочем столе ставится и убирается вместе с ним. */
+export async function appsNoProxySet(id: string, on: boolean): Promise<AppProfileStatus[]> {
+  return invoke<AppProfileStatus[]>("apps_no_proxy_set", { id, on });
+}
+
 // ─── Global proxy env (главный выключатель) ──────────────────────
 
 export async function globalProxyEnv(): Promise<GlobalProxyEnv> {

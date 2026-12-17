@@ -1736,6 +1736,7 @@ mod tests {
             hidden: false,
             proxy: None,
             full_proxy: None,
+            no_proxy: false,
         }
     }
 
@@ -1753,6 +1754,7 @@ mod tests {
             hidden: false,
             proxy: None,
             full_proxy: None,
+            no_proxy: false,
         };
         let codex = AppProfile {
             id: "codex".into(),
@@ -1766,6 +1768,7 @@ mod tests {
             hidden: false,
             proxy: None,
             full_proxy: None,
+            no_proxy: false,
         };
         let mut profiles = vec![custom, codex.clone()];
         let previous_profiles = serde_json::to_value(&profiles).unwrap();
@@ -1802,6 +1805,7 @@ mod tests {
             hidden: false,
             proxy: None,
             full_proxy: None,
+            no_proxy: false,
         }
     }
 

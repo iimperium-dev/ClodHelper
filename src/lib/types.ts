@@ -223,6 +223,10 @@ export interface AppProfileStatus {
   installed: boolean;
   location?: string;
   desktop_shortcut: boolean;
+  /** «Без прокси»: открывается без переменных прокси, мимо моста. */
+  no_proxy: boolean;
+  /** Есть ярлык «<имя> (без прокси)» на рабочем столе. */
+  no_proxy_shortcut: boolean;
   process_names: string[];
   /** Своя программа из магазина Windows: как идёт через прокси. */
   store?: StoreRow;

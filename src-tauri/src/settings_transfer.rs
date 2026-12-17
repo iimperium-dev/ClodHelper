@@ -538,6 +538,7 @@ pub fn apply(s: &mut Settings, d: &Data, mode: Mode, exists: &dyn Fn(&str) -> bo
                         hidden: a.hidden,
                         proxy,
                         full_proxy: a.full_proxy,
+                        no_proxy: false,
                     });
                     res.added.apps += 1;
                 }
@@ -577,6 +578,7 @@ pub fn apply(s: &mut Settings, d: &Data, mode: Mode, exists: &dyn Fn(&str) -> bo
             hidden: a.hidden,
             proxy,
             full_proxy: a.full_proxy,
+            no_proxy: false,
         });
         res.added.apps += 1;
     }
@@ -622,6 +624,7 @@ mod tests {
             hidden: false,
             proxy: None,
             full_proxy: None,
+            no_proxy: false,
         }
     }
 

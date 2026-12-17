@@ -272,7 +272,8 @@
   }
   const app = (id, name, kind, builtin, location, extra = {}) => ({
     id, name, kind, enabled: false, builtin, hidden: false, proxy: null,
-    full_proxy: kind === "custom", installed: true, location, desktop_shortcut: false, process_names: [], ...extra,
+    full_proxy: kind === "custom", installed: true, location, desktop_shortcut: false, no_proxy: false, no_proxy_shortcut: false,
+    process_names: [], ...extra,
   });
   // ?longapp - у браузера в списке очень длинное имя (проверка обрезки на «Обзоре»).
   const CHROME_NAME = params.has("longapp") ? "Google Chrome Beta Developer Edition для тестирования расширений" : "Google Chrome";
@@ -1527,6 +1528,16 @@
         const archive = args.includeChats && args.exportChats ? await mockExport() : null;
         await new Promise((r) => setTimeout(r, 800));
         return { removed_bytes: 2100000000, removed_items: 240, failed: [], closed_desktop: true, archive };
+      }
+      // «Без прокси»: ярлык на рабочем столе ставится и убирается вместе с режимом.
+      // window.__noProxy - вызовы [id, on]; ?noproxyfail - ярлык не создался, режим не меняется.
+      if (cmd === "apps_no_proxy_set") {
+        await wait(300);
+        (window.__noProxy ||= []).push([args.id, args.on]);
+        if (params.has("noproxyfail")) throw "Не удалось создать ярлык: нет доступа к рабочему столу";
+        const a = R.apps_list.find((x) => x.id === args.id);
+        if (a) Object.assign(a, { no_proxy: args.on, no_proxy_shortcut: args.on });
+        return structuredClone(shownApps(R.apps_list));
       }
       if (cmd === "apps_settings_set") {
         await new Promise((r) => setTimeout(r, 500));

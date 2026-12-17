@@ -335,7 +335,7 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
     let r = describeInner(app);
     // Окно на движке Edge с новым входом моста сначала ждёт разрешения
     // Windows (строка сама это пишет), перезапуск - после него.
-    if (restartPending.has(app.id) && traffic[app.id]?.running && app.store?.route !== "webview") {
+    if (restartPending.has(app.id) && traffic[app.id]?.running && app.store?.route !== "webview" && !app.no_proxy) {
       r = {
         ...r,
         status: { tone: "warn", text: "Прокси сменён - перезапустите" },
@@ -369,6 +369,20 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
     // настройке Windows, остальные - как свои программы.
     const storeRow = app.store ? describeStore(app, app.store, t, remove) : null;
     if (storeRow) return storeRow;
+    // «Без прокси»: прямые соединения тут не утечка, перезапуск через мост не нужен.
+    if (app.no_proxy) {
+      return {
+        status: { tone: "muted", text: t?.running ? "Открыт без прокси" : "Откроется без прокси" },
+        action: null,
+        menu: [
+          {
+            label: "Ярлык на рабочий стол",
+            run: () => appsCreateShortcut(app.id, "desktop").then(() => "Ярлык на рабочем столе"),
+          },
+          ...remove,
+        ],
+      };
+    }
     if (app.id === CLAUDE_ID) {
       const policy = claude?.policy;
       const menu = shortcutMenu(app);

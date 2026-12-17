@@ -14,7 +14,8 @@ const EASE = [0.22, 1, 0.36, 1] as const;
 /** Что показать в ряду: добавленные (не убранные из списка) и установленные.
     Это то же условие, что у кнопки «Открыть» в «Приложениях». Claude Desktop - первым. */
 export function launchable(apps: AppProfileStatus[]): AppProfileStatus[] {
-  const list = apps.filter((a) => !a.hidden && a.installed);
+  // «Без прокси» здесь не место: ряд открывает программы через мост.
+  const list = apps.filter((a) => !a.hidden && a.installed && !a.no_proxy);
   return [...list.filter((a) => a.id === "claude-desktop"), ...list.filter((a) => a.id !== "claude-desktop")];
 }
 

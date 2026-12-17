@@ -611,6 +611,7 @@ mod tests {
             hidden: false,
             proxy: None,
             full_proxy: None,
+            no_proxy: false,
         }
     }
 
