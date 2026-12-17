@@ -525,3 +525,10 @@ html[data-season="winter"] .surface-card {
 @media (prefers-reduced-motion: reduce) {
   .winter-crystal { animation: none; }
 }
+
+/* Перетаскивание карточек: без выделения текста на всей странице (см. AppsBoard). */
+.no-select,
+.no-select * {
+  -webkit-user-select: none !important;
+  user-select: none !important;
+}

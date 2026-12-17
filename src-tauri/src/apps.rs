@@ -1330,7 +1330,10 @@ pub fn is_chromium_browser(p: &AppProfile) -> bool {
     #[cfg(target_os = "linux")]
     return p.exe_path.as_deref().is_some_and(crate::browser_ext::is_chromium_browser);
     #[cfg(not(target_os = "linux"))]
-    p.exe_path.as_deref().and_then(crate::browser_policy::policy_domain).is_some()
+    p.exe_path
+        .as_deref()
+        .and_then(crate::browser_policy::policy_domain)
+        .is_some_and(|d| d != crate::browser_policy::FIREFOX)
 }
 
 /// Режим браузера для раздела «Сайты».
@@ -1623,7 +1626,10 @@ pub fn relaunch(p: &AppProfile) -> Result<(), String> {
     }
     // Браузер на Chromium: вернуть все окна и вкладки, как его собственный
     // перезапуск (chrome://restart), что бы ни стояло в «При запуске».
-    let restore = exe.as_deref().and_then(crate::browser_policy::policy_domain).is_some();
+    let restore = exe
+        .as_deref()
+        .and_then(crate::browser_policy::policy_domain)
+        .is_some_and(|d| d != crate::browser_policy::FIREFOX);
     if restore && matches!(p.kind, LaunchKind::ExeFlag | LaunchKind::Custom) {
         return launch_exe(p, &["--restore-last-session"]);
     }

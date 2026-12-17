@@ -10,13 +10,18 @@
 #   ProxySettings      = { ProxyMode = pac_script; ProxyPacUrl = <адрес> }
 #   (WebRTC не трогаем: через мост идут только сайты из списка)
 #
+# Firefox (org.mozilla.firefox) - свои ключи в том же файле:
+#   EnterprisePoliciesEnabled = true
+#   Preferences = строка JSON с закреплёнными настройками прокси и WebRTC
+#   (та же, что пишет программа на Windows, см. firefox_prefs в browser_policy.rs)
+#
 # Запись владения (что ключей не было) - в root-папке ClodHelper; чужие
 # значения этих ключей не перезаписываются (конфликт). Enable ставит службу
 # (LaunchDaemon), которая возвращает настройку, если macOS сотрёт Managed
 # Preferences; Disable убирает и ключи, и службу.
 #
 # Использование: sh browser-proxy-policy.sh Status|Enable|Disable|Restore <домен> [сервер]
-#   домен  - com.google.Chrome | com.brave.Browser | com.microsoft.Edge | org.chromium.Chromium
+#   домен  - com.google.Chrome | com.brave.Browser | com.microsoft.Edge | org.chromium.Chromium | org.mozilla.firefox
 #   сервер - 127.0.0.1:8890 или pac:http://127.0.0.1:8887/proxy.pac (Enable)
 # Enable/Disable/Restore требуют root. Результат - одна строка JSON в stdout.
 
@@ -24,7 +29,7 @@ ACTION="${1:-Status}"
 DOMAIN="$2"
 SERVER="$3"
 case "$DOMAIN" in
-    com.google.Chrome|com.brave.Browser|com.microsoft.Edge|org.chromium.Chromium) ;;
+    com.google.Chrome|com.brave.Browser|com.microsoft.Edge|org.chromium.Chromium|org.mozilla.firefox) ;;
     *) printf '{"ok":false,"status":null,"error":"Неизвестный браузер"}\n'; exit 1 ;;
 esac
 POLICY="/Library/Managed Preferences/$DOMAIN.plist"
@@ -45,9 +50,32 @@ owner_server() { [ -e "$OWNER" ] && sed -n 's/^ClodHelper 1 \(.*\)$/\1/p' "$OWNE
 # PAC-режим: сервер вида pac:http://127.0.0.1:порт/proxy.pac.
 is_pac() { case "$1" in pac:http://127.0.0.1:*/proxy.pac) return 0 ;; esac; return 1; }
 
+FF=false; [ "$DOMAIN" = org.mozilla.firefox ] && FF=true
+
+# Настройки Firefox для политики Preferences (ключи по алфавиту, как в программе).
+ff_json() {
+    if is_pac "$1"; then
+        printf '{"network.proxy.autoconfig_url":{"Status":"locked","Value":"%s"},"network.proxy.type":{"Status":"locked","Value":2}}' "${1#pac:}"
+        return
+    fi
+    p="${1#127.0.0.1:}"
+    printf '{"media.peerconnection.ice.proxy_only_if_behind_proxy":{"Status":"locked","Value":true},"network.proxy.http":{"Status":"locked","Value":"127.0.0.1"},"network.proxy.http_port":{"Status":"locked","Value":%s},"network.proxy.no_proxies_on":{"Status":"locked","Value":""},"network.proxy.share_proxy_settings":{"Status":"locked","Value":true},"network.proxy.ssl":{"Status":"locked","Value":"127.0.0.1"},"network.proxy.ssl_port":{"Status":"locked","Value":%s},"network.proxy.type":{"Status":"locked","Value":1}}' "$p" "$p"
+}
+
+ff_state() {
+    srv=$(owner_server)
+    if ! has Preferences && ! has Proxy; then echo absent; return; fi
+    if [ -n "$srv" ] && ! has Proxy && [ "$(get Preferences)" = "$(ff_json "$srv")" ] \
+        && [ "$(get EnterprisePoliciesEnabled)" = true ]; then
+        echo ours; return
+    fi
+    echo foreign
+}
+
 # ours - наши ключи; absent - ни одного; foreign - что-то чужое.
 # В PAC-режиме WebRtcIPHandling не наш и в счёт не идёт.
 state() {
+    if [ "$FF" = true ]; then ff_state; return; fi
     srv=$(owner_server)
     if is_pac "$srv"; then
         if ! has ProxySettings; then echo absent; return; fi
@@ -81,6 +109,15 @@ status_json() {
 
 write_ours() {
     /bin/mkdir -p "/Library/Managed Preferences"
+    if [ "$FF" = true ]; then
+        [ -f "$POLICY" ] || printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0">\n<dict/>\n</plist>\n' > "$POLICY"
+        /usr/bin/plutil -replace EnterprisePoliciesEnabled -bool YES "$POLICY" >/dev/null 2>&1
+        /usr/bin/plutil -replace Preferences -string "$(ff_json "$1")" "$POLICY" >/dev/null 2>&1
+        /usr/sbin/chown root:wheel "$POLICY" 2>/dev/null
+        /bin/chmod 644 "$POLICY" 2>/dev/null
+        /usr/bin/killall cfprefsd >/dev/null 2>&1 || true
+        return
+    fi
     "$PB" -c "Delete :ProxySettings" "$POLICY" >/dev/null 2>&1
     "$PB" -c "Add :ProxySettings dict" "$POLICY" >/dev/null 2>&1
     if is_pac "$1"; then
@@ -178,7 +215,14 @@ fi
 # Disable
 /bin/launchctl bootout "system/$LABEL" >/dev/null 2>&1
 /bin/rm -f "$DAEMON" "$DAEMON.tmp"
-if [ "$(state)" = ours ]; then
+if [ "$(state)" = ours ] && [ "$FF" = true ]; then
+    "$PB" -c "Delete :Preferences" "$POLICY" >/dev/null 2>&1
+    # EnterprisePoliciesEnabled ставили мы; остался только он - файл наш целиком.
+    case "$("$PB" -c "Print" "$POLICY" 2>/dev/null | tr -d ' \n')" in
+        "Dict{}"|"Dict{EnterprisePoliciesEnabled=true}") /bin/rm -f "$POLICY" ;;
+    esac
+    /usr/bin/killall cfprefsd >/dev/null 2>&1 || true
+elif [ "$(state)" = ours ]; then
     "$PB" -c "Delete :ProxySettings" "$POLICY" >/dev/null 2>&1
     is_pac "$(owner_server)" || "$PB" -c "Delete :WebRtcIPHandling" "$POLICY" >/dev/null 2>&1
     if [ "$("$PB" -c "Print" "$POLICY" 2>/dev/null | tr -d ' \n')" = "Dict{}" ]; then
