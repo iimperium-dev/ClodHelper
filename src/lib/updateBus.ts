@@ -1,6 +1,6 @@
 import type { UpdateInfo } from "./types";
 import whatsNew from "../whats-new.json";
-import { isMac } from "./platform";
+import { isMac, isLinux } from "./platform";
 
 /*
   Открыть окно обновления из любого места (баннер в Обзоре и Настройках,
@@ -19,7 +19,7 @@ export function onOpenUpdateDialog(fn: (info: UpdateInfo) => void): () => void {
 }
 
 /** Пункт «Что нового»: строка - для всех ОС, объект - только для своих. */
-type WhatsNewItem = string | { text: string; platforms?: ("mac" | "windows")[] };
+type WhatsNewItem = string | { text: string; platforms?: ("mac" | "windows" | "linux")[] };
 
 /** «0.9.10» → [0, 9, 10]; не версия - null. */
 function parseVer(v: string): number[] | null {
@@ -44,7 +44,7 @@ const MAX_ITEMS = 30;
 export function whatsNewItems(
   version: string,
   from: string | null = null,
-  os: "mac" | "windows" = isMac ? "mac" : "windows",
+  os: "mac" | "windows" | "linux" = isMac ? "mac" : isLinux ? "linux" : "windows",
   notes: Record<string, { items?: WhatsNewItem[] }> = whatsNew as Record<string, { items?: WhatsNewItem[] }>,
 ): string[] {
   const to = parseVer(version);

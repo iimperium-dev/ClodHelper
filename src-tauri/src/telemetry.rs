@@ -66,11 +66,14 @@ fn base() -> Option<String> {
     }
 }
 
-fn os_name() -> &'static str {
+/// Система для сервера статистики и рассылок: windows, macos или linux.
+pub(crate) fn os_name() -> &'static str {
     if cfg!(target_os = "windows") {
         "windows"
-    } else {
+    } else if cfg!(target_os = "macos") {
         "macos"
+    } else {
+        "linux"
     }
 }
 

@@ -5,7 +5,7 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { appsIcons, appsSearch } from "../lib/api";
 import type { FoundApp } from "../lib/types";
 import { cn } from "../lib/cn";
-import { isMac } from "../lib/platform";
+import { isMac, isLinux, isWindows } from "../lib/platform";
 import { NoIcon } from "./AppTile";
 
 interface Props {
@@ -24,7 +24,7 @@ interface Props {
   Клавиатура: ↑/↓, Enter, Esc.
 */
 /** Ключ сравнения путей: на Windows регистр и «/» против «\» не важны. */
-const pathKey = (p: string) => (isMac ? p : p.replace(/\//g, "\\").toLowerCase());
+const pathKey = (p: string) => (isWindows ? p.replace(/\//g, "\\").toLowerCase() : p);
 
 /** Подпись под найденной программой: папка, магазин Windows и что будет. */
 function subtitle(r: FoundApp): string {
@@ -124,8 +124,9 @@ export function AppSearchAdd({ existing, onAdd, onClose }: Props) {
     const selected = await openDialog({
       multiple: false,
       // macOS: .app - это папка-бандл, но диалог выбирает её как файл.
-      filters: [{ name: "Программа", extensions: [isMac ? "app" : "exe"] }],
-      defaultPath: isMac ? "/Applications" : undefined,
+      // Linux: у программ нет расширения - без фильтра.
+      filters: isLinux ? undefined : [{ name: "Программа", extensions: [isMac ? "app" : "exe"] }],
+      defaultPath: isMac ? "/Applications" : isLinux ? "/usr/bin" : undefined,
     });
     if (typeof selected === "string") {
       const name =

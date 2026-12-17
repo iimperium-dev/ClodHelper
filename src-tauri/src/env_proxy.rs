@@ -336,7 +336,7 @@ mod backend {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 mod backend {
     use std::path::PathBuf;
 
@@ -508,7 +508,190 @@ mod backend {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+/// Linux: три слоя, как на Mac.
+/// - `~/.config/environment.d/90-clod-helper.conf` - переменные всей сессии
+///   (GNOME, KDE и программы из меню) со следующего входа в систему;
+/// - окружение менеджера служб (`systemctl --user set-environment` и
+///   `dbus-update-activation-environment`) - сразу для того, что
+///   запускается через systemd и D-Bus;
+/// - управляемый блок в `~/.bashrc` (и `~/.zshenv`, если стоит zsh) - новые
+///   терминалы сразу.
+///
+/// «Состояние тумблера» - окружение менеджера служб: его же видят новые
+/// терминалы и программы, запущенные через D-Bus.
+#[cfg(target_os = "linux")]
+mod backend {
+    use std::path::PathBuf;
+
+    use crate::linux;
+
+    const ENV_FILE: &str = "90-clod-helper.conf";
+    const BLOCK_BEGIN: &str = "# >>> clod-helper proxy >>>";
+    const BLOCK_END: &str = "# <<< clod-helper proxy <<<";
+    const KEYS: [&str; 4] = super::MANAGED_KEYS;
+
+    /// Прокси-переменные - в обоих регистрах (curl и wget читают только
+    /// `http_proxy`), NODE_USE_ENV_PROXY Node читает только так.
+    pub(super) fn names(key: &str) -> Vec<String> {
+        if key == super::NODE_KEY {
+            vec![key.to_string()]
+        } else {
+            vec![key.to_string(), key.to_lowercase()]
+        }
+    }
+
+    pub fn read_values(keys: &[&str]) -> Vec<(String, String)> {
+        let env = current();
+        keys.iter()
+            .filter_map(|k| lookup(&env, k).map(|v| (k.to_string(), v)))
+            .collect()
+    }
+
+    pub fn read_user_env(name: &str) -> Option<String> {
+        lookup(&current(), name)
+    }
+
+    /// Значение по имени: сначала как есть, потом в нижнем регистре.
+    fn lookup(env: &std::collections::HashMap<String, String>, name: &str) -> Option<String> {
+        env.get(name)
+            .or_else(|| env.get(&name.to_lowercase()))
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    }
+
+    /// Окружение сессии. Без systemd --user (контейнер, WSL без systemd) -
+    /// наш файл environment.d: это то, что получит следующий вход.
+    fn current() -> std::collections::HashMap<String, String> {
+        linux::session_env().unwrap_or_else(|| {
+            env_file()
+                .and_then(|f| std::fs::read_to_string(f).ok())
+                .map(|t| {
+                    linux::parse_env_lines(
+                        &t.lines()
+                            .filter(|l| !l.trim_start().starts_with('#'))
+                            .map(|l| l.replace('"', ""))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    )
+                })
+                .unwrap_or_default()
+        })
+    }
+
+    fn env_file() -> Option<PathBuf> {
+        Some(dirs::config_dir()?.join("environment.d").join(ENV_FILE))
+    }
+
+    pub fn enable(proxy_url: &str, no_proxy: &str) -> Result<(), String> {
+        let pairs = [
+            ("HTTP_PROXY", proxy_url),
+            ("HTTPS_PROXY", proxy_url),
+            ("NO_PROXY", no_proxy),
+            (super::NODE_KEY, super::NODE_VALUE),
+        ];
+        let assigns: Vec<String> = pairs
+            .iter()
+            .flat_map(|(k, v)| names(k).into_iter().map(move |n| format!("{n}={v}")))
+            .collect();
+
+        // 1. Следующие входы в систему.
+        let file = env_file().ok_or_else(|| "Не нашёл папку настроек".to_string())?;
+        let body: String = pairs
+            .iter()
+            .flat_map(|(k, v)| names(k).into_iter().map(move |n| format!("{n}={}\n", linux::env_d_value(v))))
+            .collect();
+        linux::write_private(
+            &file,
+            &format!("# Добавлено Clod Helper: прокси через локальный мост.\n{body}"),
+            0o644,
+        )?;
+
+        // 2. Текущая сессия: службы и программы, которые поднимает D-Bus.
+        let args: Vec<&str> = assigns.iter().map(String::as_str).collect();
+        let (ok, out) = linux::systemctl_user(&[&["set-environment"], args.as_slice()].concat());
+        if !ok {
+            tracing::warn!("systemctl --user set-environment: {}", out.trim());
+        }
+        let _ = linux::run("dbus-update-activation-environment", &[&["--systemd"], args.as_slice()].concat());
+
+        // 3. Новые терминалы.
+        let exports: String = pairs
+            .iter()
+            .map(|(k, v)| {
+                let q = crate::macos::sh_quote(v);
+                let a: Vec<String> = names(k).iter().map(|n| format!("{n}={q}")).collect();
+                format!("export {}\n", a.join(" "))
+            })
+            .collect();
+        write_shell_blocks(Some(&exports))
+    }
+
+    pub fn disable(saved: &std::collections::HashMap<String, String>) -> Result<(), String> {
+        write_shell_blocks(None)?;
+        if let Some(file) = env_file().filter(|f| f.exists()) {
+            std::fs::remove_file(&file)
+                .map_err(|e| format!("Не удалось удалить {}: {e}", file.display()))?;
+        }
+        let mut restore: Vec<String> = Vec::new();
+        let mut unset: Vec<String> = Vec::new();
+        for key in KEYS {
+            for name in names(key) {
+                match saved.get(key) {
+                    Some(v) => restore.push(format!("{name}={v}")),
+                    None => unset.push(name),
+                }
+            }
+        }
+        if !unset.is_empty() {
+            let args: Vec<&str> = unset.iter().map(String::as_str).collect();
+            let (ok, out) = linux::systemctl_user(&[&["unset-environment"], args.as_slice()].concat());
+            if !ok && linux::session_env().is_some() {
+                return Err(format!("systemctl --user unset-environment: {}", out.trim()));
+            }
+        }
+        if !restore.is_empty() {
+            let args: Vec<&str> = restore.iter().map(String::as_str).collect();
+            let _ = linux::systemctl_user(&[&["set-environment"], args.as_slice()].concat());
+            let _ = linux::run("dbus-update-activation-environment", &[&["--systemd"], args.as_slice()].concat());
+        }
+        Ok(())
+    }
+
+    /// Блок в ~/.bashrc - всегда (оболочка Ubuntu по умолчанию), в
+    /// ~/.zshenv - если человек пользуется zsh. Снятие - из обоих.
+    fn write_shell_blocks(body: Option<&str>) -> Result<(), String> {
+        let home = dirs::home_dir().ok_or_else(|| "Не нашёл домашнюю папку".to_string())?;
+        let zsh = std::env::var("SHELL").is_ok_and(|s| s.ends_with("/zsh")) || home.join(".zshrc").exists();
+        let mut files = vec![home.join(".bashrc")];
+        if zsh || body.is_none() {
+            files.push(home.join(".zshenv"));
+        }
+        for path in files {
+            write_block(&path, body)?;
+        }
+        Ok(())
+    }
+
+    fn write_block(path: &std::path::Path, body: Option<&str>) -> Result<(), String> {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        if body.is_none() && !text.contains(BLOCK_BEGIN) {
+            return Ok(());
+        }
+        let block = body.map(|b| format!("# Добавлено Clod Helper: прокси через локальный мост.\n{b}"));
+        let out = crate::macos::replace_managed_block(&text, BLOCK_BEGIN, BLOCK_END, block.as_deref());
+        if out == text {
+            return Ok(());
+        }
+        if out.is_empty() {
+            // Файл создали мы и в нём больше ничего нет.
+            let _ = std::fs::remove_file(path);
+            return Ok(());
+        }
+        std::fs::write(path, out).map_err(|e| format!("Не удалось записать {}: {e}", path.display()))
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub use backend::{apply_env_cli, migrate_legacy_agent};
 
 #[cfg(test)]
@@ -667,14 +850,15 @@ mod tests {
 }
 
 #[cfg(all(test, not(target_os = "windows")))]
+#[test]
+fn node_flag_only_in_upper_case() {
+    assert_eq!(backend::names("NODE_USE_ENV_PROXY"), ["NODE_USE_ENV_PROXY"]);
+    assert_eq!(backend::names("HTTPS_PROXY"), ["HTTPS_PROXY", "https_proxy"]);
+}
+
+#[cfg(all(test, target_os = "macos"))]
 mod apply_env_tests {
     use super::apply_env_cli;
-
-    #[test]
-    fn node_flag_only_in_upper_case() {
-        assert_eq!(super::backend::names("NODE_USE_ENV_PROXY"), ["NODE_USE_ENV_PROXY"]);
-        assert_eq!(super::backend::names("HTTPS_PROXY"), ["HTTPS_PROXY", "https_proxy"]);
-    }
 
     #[test]
     fn not_our_flag_means_normal_launch() {

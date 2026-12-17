@@ -14,6 +14,7 @@
 */
 import { appsAddBuiltin, appsRelaunch, appsTraffic, telegramSetup, wizardConnectClaude } from "./api";
 import { BROWSER_ID, CLAUDE_ID, OPEN_FROM_APP, TELEGRAM_ID, TERMINAL_ID, offerLine } from "./wizardChoices";
+import { isLinux } from "./platform";
 import type { AppProfileStatus, AppTraffic } from "./types";
 
 export interface AddRun {
@@ -51,6 +52,9 @@ export async function addFoundApp(id: string, run: AddRun): Promise<string> {
           await choose();
           return now.running ? "Идёт через прокси" : "Откроется через прокси";
         }
+      } else if (isLinux) {
+        // Linux: без окна прав и без защиты от утечек.
+        run.note("Подключаю Claude Desktop");
       } else {
         // Подключение Claude Desktop включает и защиту от утечек - говорим честно.
         run.note(`${run.mac ? "Введите пароль Mac" : "Разрешите в окне Windows"}. Включится и защита от утечек`);

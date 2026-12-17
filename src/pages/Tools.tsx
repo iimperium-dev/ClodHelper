@@ -36,7 +36,7 @@ import {
 } from "../lib/api";
 import { fadeInUp, staggerContainer } from "../lib/motion";
 import { playWipeSound, unlockWipeSound } from "../lib/wipeSound";
-import { isMac } from "../lib/platform";
+import { isMac, isLinux } from "../lib/platform";
 import { cn } from "../lib/cn";
 import { useUiActive } from "../lib/uiLive";
 import type { ChatsArchive, WipeGroup, WipeResult, WipeScan } from "../lib/types";
@@ -1177,7 +1177,8 @@ export function Tools({ onOpenApps }: { onOpenApps: () => void }) {
         <p className="mt-1 text-[12.5px] text-vb-silver-faint">Разовые действия для Claude</p>
       </motion.header>
       <div className="mt-5">
-        <ClaudeWipeCard onOpenApps={onOpenApps} />
+        {/* Linux: очистка знает папки Claude Desktop только Windows и macOS. */}
+        {!isLinux && <ClaudeWipeCard onOpenApps={onOpenApps} />}
         <ChatsArchiveCard />
         <ClodScanCard />
       </div>

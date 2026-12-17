@@ -326,7 +326,7 @@ fn install_error(what: &str, e: &std::io::Error) -> String {
 }
 
 /// Как называть систему в текстах ошибок.
-const OS_NAME: &str = if cfg!(target_os = "windows") { "Windows" } else { "macOS" };
+use crate::OS_NAME;
 
 fn install_error_text(code: Option<i32>, kind: std::io::ErrorKind) -> String {
     // Windows: 5 - отказано в доступе, 225/226 - файл заражён или удалён
@@ -348,7 +348,9 @@ fn install_error_text(code: Option<i32>, kind: std::io::ErrorKind) -> String {
             "На диске не хватает места для моста. Освободите место и нажмите «Повторить».".into()
         }
         _ if denied => format!(
-            "{OS_NAME} не дала записать файл моста. Часто так делает антивирус: проверьте его журнал, разрешите Clod Helper и нажмите «Повторить»."
+            "{OS_NAME} {gave} записать файл моста. Часто так делает антивирус: проверьте его журнал, разрешите Clod Helper и нажмите «Повторить».",
+            // «Linux» - мужского рода.
+            gave = if cfg!(target_os = "linux") { "не дал" } else { "не дала" },
         ),
         _ => "Не получилось установить мост. Нажмите «Повторить». Не поможет - сообщите о проблеме.".into(),
     }

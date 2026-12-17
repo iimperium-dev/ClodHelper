@@ -18,7 +18,7 @@ import { DrawCheck, Spinner, WizButton, blockDelay, keepDash, rise } from "./ui"
 import { ALREADY, BROWSER_ID, OPEN_FROM_APP, TERMINAL_ID, type Outcome } from "../lib/wizardChoices";
 import type { AppView, PrivacyKey, ProxyCheckResult, ReachResult, ShimTestResult, WizardInstallResult } from "../lib/types";
 import { cn } from "../lib/cn";
-import { isMac, osName } from "../lib/platform";
+import { isWindows, osName } from "../lib/platform";
 
 interface Props {
   result: WizardInstallResult;
@@ -265,7 +265,7 @@ export function StepDone({ result, outcomes, proxyUrl, chipShown, privacy, onPri
             <p className="text-[13px] leading-[18px] text-vb-silver">Clod Helper включается сам при входе в {osName}</p>
             <TrayLegend />
             {/* Windows: тихая «Закрепить значок». Где прячется значок, показывает рисунок справа. */}
-            {!isMac && (
+            {isWindows && (
               <div className="mt-1.5 max-[639px]:mt-1">
                 <TrayPinControl pin={tray.pin} run={tray.run} msg={tray.msg} onGone={() => finishRef.current?.focus()} />
               </div>
@@ -273,7 +273,7 @@ export function StepDone({ result, outcomes, proxyUrl, chipShown, privacy, onPri
           </div>
           {/* Рисунок угла панели задач или строки меню - справа, по центру блока. В узком окне (600 px) рисунка нет. */}
           <div className="shrink-0 max-[639px]:hidden">
-            <TrayPicture mac={isMac} />
+            <TrayPicture mac={!isWindows} />
           </div>
         </div>
       )}

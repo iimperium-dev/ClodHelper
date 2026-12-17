@@ -96,9 +96,10 @@ test("артефакты сумм: только нужные и неистёкш
   const m = sumsArtifacts([
     { name: "build-sums-windows", expired: false },
     { name: "build-sums-macos", expired: true },
+    { name: "build-sums-linux", expired: false },
     { name: "clod-helper-windows" },
   ]);
-  assert.deepEqual([...m.keys()], ["build-sums-windows"]);
+  assert.deepEqual([...m.keys()], ["build-sums-windows", "build-sums-linux"]);
 });
 
 test("zip: чтение deflate и stored по центральному каталогу", () => {
@@ -199,7 +200,7 @@ test("строка сумм из CI: имя с пробелом доезжает
   assert.doesNotMatch(yml, /awk '\{ n=\$2/);
 });
 
-test("платформа и тип файла: windows - .exe, darwin - .dmg", () => {
+test("платформа и тип файла: windows - .exe, darwin - .dmg, linux - .deb", () => {
   const swapped = good();
   swapped.manifest.platforms["windows-x86_64"].file = DMG;
   swapped.built.set(DMG, A);
@@ -208,9 +209,22 @@ test("платформа и тип файла: windows - .exe, darwin - .dmg", (
   const mac = good();
   mac.manifest.platforms["darwin-universal"].file = WIN;
   assert.throws(() => verifySums(mac), /не того типа/);
+  const appimage = good();
+  appimage.manifest.platforms["linux-x86_64"] = { file: "x.AppImage", sha256: A };
+  assert.throws(() => verifySums(appimage), /не того типа/);
   const odd = good();
-  odd.manifest.platforms["linux-x86_64"] = { file: "x.AppImage", sha256: A };
+  odd.manifest.platforms["freebsd-x86_64"] = { file: "x.txz", sha256: A };
   assert.throws(() => verifySums(odd), /неизвестная платформа/);
+  const DEB = "Clod.Helper_0.9.0_amd64.deb";
+  const linux = good();
+  linux.manifest.platforms["linux-x86_64"] = { file: DEB, sha256: A };
+  linux.built.set(DEB, A);
+  linux.assets.set(DEB, A);
+  assert.equal(verifySums(linux).length, 3);
+  // .deb в черновике без строки в манифесте - лишний установщик.
+  const extra = good();
+  extra.assets.set(DEB, A);
+  assert.throws(() => verifySums(extra), /лишний установщик/);
 });
 
 test("управляющие поля: только из флагов, из черновика не берутся", () => {

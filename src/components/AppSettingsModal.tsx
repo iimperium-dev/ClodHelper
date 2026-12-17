@@ -33,7 +33,7 @@ import type { AppFolder } from "../lib/appLayout";
 import type { AntigravityStatus, BridgeApply } from "../lib/api";
 import type { AppProfileStatus, BrowserPolicyStatus, LeakGuardStatus, ProxyCheckResult } from "../lib/types";
 import { cn } from "../lib/cn";
-import { isMac } from "../lib/platform";
+import { isMac, isLinux } from "../lib/platform";
 import { ClaudeUpdateSection } from "./ClaudeUpdateSection";
 import { useStatus, type ProxyState } from "../lib/status";
 import { CODE_MODES, applyCodeMode, codeModeDone, codeModeOf, type CodeMode } from "../lib/codeMode";
@@ -41,8 +41,9 @@ import { reloadRoute } from "../lib/vpnRoute";
 import { countryName } from "../lib/shopClaim";
 
 
-/** Сервис защиты от утечек (брандмауэр: pf на macOS, Windows) по id приложения. */
-const GUARD_OF: Record<string, { id: string; sub: string }> = {
+/** Сервис защиты от утечек (брандмауэр: pf на macOS, Windows) по id приложения.
+    На Linux защиты пока нет - переключатель не показывается. */
+const GUARD_OF: Record<string, { id: string; sub: string }> = isLinux ? {} : {
   "claude-desktop": {
     id: "claude",
     sub: isMac
@@ -763,7 +764,8 @@ export function AppSettingsModal({
 
               {/* Antigravity: снять проверку региона прямо в файлах программы.
                   Выключено по умолчанию, с предупреждением. */}
-              {app.id === "antigravity" && agPatch?.installed && (
+              {/* Linux: программа в /usr/share - без прав root её файлы не поправить. */}
+              {app.id === "antigravity" && agPatch?.installed && !isLinux && (
                 <Section title="Доступ из вашей страны">
                   <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
                     <span className="min-w-0">
@@ -853,8 +855,13 @@ export function AppSettingsModal({
                   <>
                     <ActionRow label="Ярлык на рабочий стол" onClick={() => void run(() => appsCreateShortcut(app.id, "desktop"), "Ярлык на рабочем столе")} />
                     <ActionRow
-                      label={isMac ? "Ярлык в «Программы»" : "Ярлык в меню Пуск"}
-                      onClick={() => void run(() => appsCreateShortcut(app.id, "start_menu"), isMac ? "Ярлык в «Программах»" : "Ярлык в Пуске")}
+                      label={isMac ? "Ярлык в «Программы»" : isLinux ? "Ярлык в меню программ" : "Ярлык в меню Пуск"}
+                      onClick={() =>
+                        void run(
+                          () => appsCreateShortcut(app.id, "start_menu"),
+                          isMac ? "Ярлык в «Программах»" : isLinux ? "Ярлык в меню программ" : "Ярлык в Пуске",
+                        )
+                      }
                     />
                   </>
                 )}

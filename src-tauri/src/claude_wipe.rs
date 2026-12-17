@@ -512,6 +512,7 @@ fn read_dir(d: &Path) -> impl Iterator<Item = std::fs::DirEntry> {
 // ─── Где искать ─────────────────────────────────────────────────────
 
 /// Похожа ли папка на userData Claude Desktop (а не на папку программы).
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn looks_like_user_data(d: &Path) -> bool {
     ["Local State", "config.json", "Network", "Local Storage", "claude_desktop_config.json"]
         .iter()
@@ -1859,6 +1860,7 @@ mod tests {
 
     /// Что закрыла бы очистка на этом компьютере (только смотрит, никого не закрывает).
     #[test]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     #[ignore = "только чтение: список настоящих процессов Claude на этом ПК"]
     fn processes_real_machine() {
         use sysinfo::Pid;

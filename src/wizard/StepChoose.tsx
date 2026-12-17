@@ -38,7 +38,7 @@ import { FallbackOffer } from "./FallbackOffer";
 import { BackLink, DrawCheck, Spinner, WizButton, WizSwitch, blockDelay, keepDash, mainThread, rise } from "./ui";
 import { AV_HINT } from "../lib/winSecurity";
 import { cn } from "../lib/cn";
-import { isMac } from "../lib/platform";
+import { isMac, isWindows } from "../lib/platform";
 
 interface Props {
   install: WizardInstaller;
@@ -362,7 +362,7 @@ export function StepChoose({ install, proxyUrl, picks, onPicks, onBack, onRetryI
             </span>
           </p>
           {/* Антивирус или Smart App Control не дали записать или запустить мост: сразу в «Безопасность Windows». */}
-          {!isMac && AV_HINT.test(failed) && (
+          {isWindows && AV_HINT.test(failed) && (
             <WizButton
               size="sm"
               variant="secondary"

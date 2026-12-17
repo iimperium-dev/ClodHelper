@@ -45,7 +45,7 @@ import type {
   TelegramStatus,
 } from "../lib/types";
 import { fadeInUp, staggerContainer } from "../lib/motion";
-import { isMac } from "../lib/platform";
+import { isMac, isLinux } from "../lib/platform";
 import { cn } from "../lib/cn";
 import { trafficText } from "../lib/trafficText";
 import { useStatus } from "../lib/status";
@@ -63,7 +63,9 @@ const TELEGRAM_ID = "telegram";
 /** Как полностью перезапустить Claude Desktop, чтобы он перечитал прокси. */
 const RESTART_CLAUDE = isMac
   ? "Перезапустите Claude Desktop (Cmd+Q и открыть снова)."
-  : "Перезапустите Claude Desktop (закройте его через значок в трее и откройте снова).";
+  : isLinux
+    ? "Перезапустите Claude Desktop (меню Claude - Выход и открыть снова)."
+    : "Перезапустите Claude Desktop (закройте его через значок в трее и откройте снова).";
 
 /** «Перезапустить WhatsApp?»: что будет. */
 const STORE_RESTART_NOTE = "Закроется и откроется снова. Идущий звонок прервётся";
@@ -312,10 +314,14 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
       run: () => appsCreateShortcut(app.id, "desktop").then(() => "Ярлык на рабочем столе"),
     },
     {
-      label: isMac ? "Ярлык в «Программы»" : "Ярлык в меню Пуск",
+      label: isMac ? "Ярлык в «Программы»" : isLinux ? "Ярлык в меню программ" : "Ярлык в меню Пуск",
       run: () =>
         appsCreateShortcut(app.id, "start_menu").then(() =>
-          isMac ? "Ярлык в «Программах» - перетащите его в Dock" : "Ярлык в Пуске",
+          isMac
+            ? "Ярлык в «Программах» - перетащите его в Dock"
+            : isLinux
+              ? "Ярлык в меню программ - его можно закрепить в доке"
+              : "Ярлык в Пуске",
         ),
     },
   ];

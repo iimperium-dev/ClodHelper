@@ -666,8 +666,9 @@ pub fn reveal_in_folder(path: String) -> Result<(), String> {
             .map(|_| ())
             .map_err(|e| format!("Не удалось открыть папку: {e}"))
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     {
-        Err("Не поддерживается".into())
+        crate::linux::reveal_in_files(std::path::Path::new(&path));
+        Ok(())
     }
 }

@@ -1,7 +1,7 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Minus, Square, X } from "lucide-react";
 import type { ReactNode } from "react";
-import { isMac } from "../lib/platform";
+import { isLinux, isMac, isWindows } from "../lib/platform";
 import { BrandMark } from "./BrandMark";
 import { NotificationBell } from "./NotificationBell";
 
@@ -18,6 +18,10 @@ import { NotificationBell } from "./NotificationBell";
   только drag-областью той же высоты.
   title - подпись слева (мастер): знак программы и «Настройка Clod Helper»;
   на Mac - после «светофора». Подпись не ловит мышь: тянуть окно можно и за неё.
+
+  Linux: у окна родная рамка (tauri.linux.conf.json): кнопки, заголовок и
+  перетаскивание - её, здесь только колокольчик, как на macOS. Без
+  колокольчика (мастер) полосы нет совсем: пустая была бы лишней.
 */
 export function Titlebar({ bell = true, title }: { bell?: boolean; title?: ReactNode }) {
   const win = getCurrentWindow();
@@ -28,14 +32,16 @@ export function Titlebar({ bell = true, title }: { bell?: boolean; title?: React
     </span>
   ) : null;
 
-  if (isMac) {
+  if (isLinux && !bell) return null;
+
+  if (!isWindows) {
     return (
       <header
         data-tauri-drag-region
         className="z-sticky flex h-9 shrink-0 select-none items-stretch justify-end border-b border-vb-border/60 bg-vb-bg/90"
       >
         {caption && (
-          <div data-tauri-drag-region className="flex min-w-0 flex-1 items-center pl-20">
+          <div data-tauri-drag-region className={`flex min-w-0 flex-1 items-center ${isMac ? "pl-20" : "pl-3.5"}`}>
             {caption}
           </div>
         )}

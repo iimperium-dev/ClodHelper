@@ -15,7 +15,7 @@ import { useSwitchedOff } from "../lib/restore";
 import { useStatus } from "../lib/status";
 import { autostartGet, autostartSet, bridgeTaskRegister, openLoginItems, openWindowsSecurity } from "../lib/api";
 import { fadeInUp, staggerContainer } from "../lib/motion";
-import { isMac } from "../lib/platform";
+import { isMac, isLinux, isWindows, osName } from "../lib/platform";
 import { AV_HINT } from "../lib/winSecurity";
 import { cn } from "../lib/cn";
 import { isWinterSeason, setWinterMode, useWinterMode, type WinterMode } from "../lib/season";
@@ -68,7 +68,9 @@ export function Settings() {
       setAutostartError(
         isMac
           ? "Не получилось изменить автозапуск. Можно вручную: в Системных настройках откройте «Объекты входа»."
-          : "Не получилось изменить автозапуск: нет прав в Windows. Можно вручную: откройте Пуск, затем «Автозагрузка».",
+          : isLinux
+            ? "Не получилось изменить автозапуск. Можно вручную: в программе «Автозапуск» или в папке ~/.config/autostart."
+            : "Не получилось изменить автозапуск: нет прав в Windows. Можно вручную: откройте Пуск, затем «Автозагрузка».",
       );
     } finally {
       setAutostartBusy(false);
@@ -115,7 +117,7 @@ export function Settings() {
               <div className="min-w-0">
                 <div className="text-[13px] text-vb-fg">Открывать при входе</div>
                 <div className="text-[12px] text-vb-silver-faint">
-                  Значок в {isMac ? "строке меню" : "трее"}. Мост работает и без этого
+                  Значок в {isMac ? "строке меню" : isLinux ? "верхней панели" : "трее"}. Мост работает и без этого
                 </div>
               </div>
               {autostart === null ? (
@@ -146,7 +148,7 @@ export function Settings() {
             <div className="flex items-center justify-between gap-3">
               <div className="min-w-0">
                 <div className="text-[13px] text-vb-fg">Мост запускается сам</div>
-                <div className="text-[12px] text-vb-silver-faint">Вместе с {isMac ? "macOS" : "Windows"}, даже без значка</div>
+                <div className="text-[12px] text-vb-silver-faint">Вместе с {osName}, даже без значка</div>
               </div>
               <span className="flex items-center gap-2">
                 <span
@@ -171,7 +173,7 @@ export function Settings() {
               </p>
             )}
             {/* Планировщику мешает антивирус: сразу в «Безопасность Windows», как в мастере. */}
-            {!isMac && taskError && AV_HINT.test(taskError) && (
+            {isWindows && taskError && AV_HINT.test(taskError) && (
               <Button size="sm" variant="secondary" className="mt-2" onClick={() => void openWindowsSecurity().catch(() => {})}>
                 <ShieldAlert className="h-3.5 w-3.5" aria-hidden />
                 Безопасность Windows

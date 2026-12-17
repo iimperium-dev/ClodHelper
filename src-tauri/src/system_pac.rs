@@ -465,12 +465,164 @@ mod mac {
 #[cfg(target_os = "macos")]
 pub use mac::{read, write};
 
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+/// Linux: системный прокси GNOME («Настройки», раздел «Сеть», «Прокси»,
+/// org.gnome.system.proxy) - через gsettings, без пароля. Chrome, Chromium,
+/// Firefox («системные настройки прокси»), программы на Electron и сам GNOME
+/// берут прокси отсюда и сами следят за изменениями. Без GNOME (KDE и
+/// другие, сервер без рабочего стола) - не поддерживается.
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod gnome {
+    use super::{ProxyConf, AUTO_DETECT, AUTO_URL, DIRECT, MANUAL};
+    use std::process::Command;
+
+    const SCHEMA: &str = "org.gnome.system.proxy";
+
+    fn gsettings(args: &[&str]) -> Result<String, String> {
+        let out = Command::new("gsettings")
+            .args(args)
+            .output()
+            .map_err(|e| format!("Нет настроек прокси GNOME (gsettings): {e}"))?;
+        let err = String::from_utf8_lossy(&out.stderr);
+        // Без сеанса D-Bus gsettings пишет «в память» и молча всё теряет.
+        if !out.status.success() || err.contains("memory") {
+            return Err(format!("Не прочитать настройки прокси GNOME: {}", err.trim()));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    fn get(schema: &str, key: &str) -> Result<String, String> {
+        gsettings(&["get", schema, key]).map(|v| unquote(&v))
+    }
+
+    fn set(schema: &str, key: &str, value: &str) -> Result<(), String> {
+        gsettings(&["set", schema, key, value]).map(|_| ())
+    }
+
+    /// `'текст'` из GVariant - просто текст.
+    pub fn unquote(v: &str) -> String {
+        let v = v.trim();
+        v.strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+            .map(|s| s.replace("\\'", "'"))
+            .unwrap_or_else(|| v.to_string())
+    }
+
+    /// Строка в GVariant: `'…'` с экранированием.
+    pub fn quote(v: &str) -> String {
+        format!("'{}'", v.replace('\\', "\\\\").replace('\'', "\\'"))
+    }
+
+    /// `['localhost', '127.0.0.0/8']` - это «localhost;127.0.0.0/8».
+    pub fn parse_list(v: &str) -> Vec<String> {
+        let v = v.trim().trim_start_matches("@as").trim();
+        let inner = v.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or("");
+        inner.split(',').map(unquote).filter(|s| !s.is_empty()).collect()
+    }
+
+    /// Из значений gsettings - в форму, общую с Windows и macOS.
+    pub fn conf_from(
+        mode: &str,
+        pac: &str,
+        http: (&str, &str),
+        https: (&str, &str),
+        socks: (&str, &str),
+        ignore: &[String],
+    ) -> ProxyConf {
+        let addr = |(h, p): (&str, &str)| {
+            let port = p.parse::<u16>().unwrap_or(0);
+            (!h.is_empty() && port > 0).then(|| format!("{h}:{port}"))
+        };
+        let mut conf = ProxyConf { flags: DIRECT, ..Default::default() };
+        match mode {
+            "auto" if !pac.is_empty() => {
+                conf.flags |= AUTO_URL;
+                conf.pac_url = Some(pac.to_string());
+            }
+            "auto" => conf.flags |= AUTO_DETECT,
+            "manual" => {
+                let (h, s, k) = (addr(http), addr(https), addr(socks));
+                conf.server = if h.is_some() && h == s && k.is_none() {
+                    h
+                } else {
+                    let parts: Vec<String> = [("http", h), ("https", s), ("socks", k)]
+                        .into_iter()
+                        .filter_map(|(kind, a)| a.map(|a| format!("{kind}={a}")))
+                        .collect();
+                    (!parts.is_empty()).then(|| parts.join(";"))
+                };
+                if conf.server.is_some() {
+                    conf.flags |= MANUAL;
+                }
+                conf.bypass = (!ignore.is_empty()).then(|| ignore.join(";"));
+            }
+            _ => {}
+        }
+        conf
+    }
+
+    pub fn read() -> Result<ProxyConf, String> {
+        let mode = get(SCHEMA, "mode")?;
+        let pac = get(SCHEMA, "autoconfig-url")?;
+        let hp = |kind: &str| -> Result<(String, String), String> {
+            let schema = format!("{SCHEMA}.{kind}");
+            Ok((get(&schema, "host")?, get(&schema, "port")?))
+        };
+        let (http, https, socks) = (hp("http")?, hp("https")?, hp("socks")?);
+        let ignore = parse_list(&gsettings(&["get", SCHEMA, "ignore-hosts"])?);
+        Ok(conf_from(
+            &mode,
+            &pac,
+            (&http.0, &http.1),
+            (&https.0, &https.1),
+            (&socks.0, &socks.1),
+            &ignore,
+        ))
+    }
+
+    pub fn write(conf: &ProxyConf) -> Result<(), String> {
+        if let Some(url) = conf.pac_url.as_deref().filter(|u| conf.flags & AUTO_URL != 0 && !u.is_empty()) {
+            set(SCHEMA, "autoconfig-url", &quote(url))?;
+            return set(SCHEMA, "mode", "'auto'");
+        }
+        let entries = conf
+            .server
+            .as_deref()
+            .filter(|_| conf.flags & MANUAL != 0)
+            .map(super::manual_entries)
+            .unwrap_or_default();
+        if !entries.is_empty() {
+            for kind in ["http", "https", "socks"] {
+                let schema = format!("{SCHEMA}.{kind}");
+                match entries.iter().find(|(k, _, _)| *k == kind) {
+                    Some((_, host, port)) => {
+                        set(&schema, "host", &quote(host))?;
+                        set(&schema, "port", &port.to_string())?;
+                    }
+                    None => set(&schema, "host", "''")?,
+                }
+            }
+            if let Some(b) = conf.bypass.as_deref().filter(|b| !b.is_empty()) {
+                let list: Vec<String> =
+                    b.split(';').map(str::trim).filter(|d| !d.is_empty()).map(quote).collect();
+                set(SCHEMA, "ignore-hosts", &format!("[{}]", list.join(", ")))?;
+            }
+            return set(SCHEMA, "mode", "'manual'");
+        }
+        set(SCHEMA, "autoconfig-url", "''")?;
+        set(SCHEMA, "mode", if conf.flags & AUTO_DETECT != 0 { "'auto'" } else { "'none'" })
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use gnome::{read, write};
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 pub fn read() -> Result<ProxyConf, String> {
     Err("Не поддерживается на этой системе".into())
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 pub fn write(_: &ProxyConf) -> Result<(), String> {
     Err("Не поддерживается на этой системе".into())
 }
@@ -647,5 +799,36 @@ mod tests {
     #[ignore]
     fn live_system_proxy() {
         println!("{:?}", read());
+    }
+}
+
+#[cfg(test)]
+mod gnome_tests {
+    use super::gnome::{conf_from, parse_list, quote, unquote};
+    use super::{ProxyConf, PAC_BASE};
+
+    #[test]
+    fn gvariant_strings_and_lists() {
+        assert_eq!(unquote("'http://127.0.0.1:8887/proxy.pac'"), "http://127.0.0.1:8887/proxy.pac");
+        assert_eq!(unquote("''"), "");
+        assert_eq!(quote("a'b"), "'a\\'b'");
+        assert_eq!(parse_list("['localhost', '127.0.0.0/8', '::1']"), ["localhost", "127.0.0.0/8", "::1"]);
+        assert!(parse_list("@as []").is_empty());
+    }
+
+    #[test]
+    fn modes_map_to_common_conf() {
+        let none = ("", "0");
+        let pac = format!("{PAC_BASE}?v=1");
+        let ours = conf_from("auto", &pac, none, none, none, &[]);
+        assert!(ours.is_ours());
+        assert_eq!(conf_from("none", "", none, none, none, &[]), ProxyConf { flags: 1, ..Default::default() });
+        assert_eq!(conf_from("auto", "", none, none, none, &[]).flags, 1 | 8);
+        let corp = conf_from("manual", "", ("corp", "3128"), ("corp", "3128"), none, &["localhost".into()]);
+        assert_eq!(corp.server.as_deref(), Some("corp:3128"));
+        assert_eq!(corp.bypass.as_deref(), Some("localhost"));
+        assert_eq!(corp.foreign().as_deref(), Some("прокси corp:3128"));
+        let split = conf_from("manual", "", ("h", "1"), ("s", "2"), ("k", "3"), &[]);
+        assert_eq!(split.server.as_deref(), Some("http=h:1;https=s:2;socks=k:3"));
     }
 }

@@ -57,8 +57,10 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const RETRY_PAUSES: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(15)];
 
 /// Платформа этой сборки в манифесте.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 const PLATFORM: &str = "darwin-universal";
+#[cfg(target_os = "linux")]
+const PLATFORM: &str = "linux-x86_64";
 #[cfg(target_os = "windows")]
 const PLATFORM: &str = "windows-x86_64";
 
@@ -71,7 +73,7 @@ pub struct UpdateInfo {
     pub version: String,
     #[serde(default)]
     pub notes: String,
-    /// Установщик для этой ОС (.dmg или -setup.exe).
+    /// Установщик для этой ОС (.dmg, -setup.exe или .deb).
     pub url: String,
     /// SHA-256 установщика из подписанного манифеста.
     #[serde(default)]
@@ -880,7 +882,7 @@ pub const NOT_FROM_APPLICATIONS: &str = "Обновить на месте не �
 /// Частая причина - программу открыли прямо из «Загрузок» или из образа:
 /// macOS запускает такую копию из временной папки только для чтения
 /// (App Translocation).
-#[cfg_attr(target_os = "windows", allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn mac_update_place_problem(bundle: &str, writable: bool) -> Option<String> {
     let moved = "перетащите Clod Helper в папку «Программы», откройте его оттуда и обновите снова";
     if bundle.contains("/AppTranslocation/") || bundle.starts_with("/Volumes/") {
@@ -959,7 +961,7 @@ pub async fn install(
     Ok(())
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 /// Путь программы, которую запустит скрипт после установки (отладка:
 /// CLOD_UPDATE_RESTART_EXE - для живой проверки из тестового процесса).
 fn restart_exe() -> Result<PathBuf, String> {
@@ -971,12 +973,12 @@ fn restart_exe() -> Result<PathBuf, String> {
 }
 
 /// Сколько ждём выхода программы перед заменой (macOS), секунд.
-#[cfg_attr(target_os = "windows", allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const SWAP_WAIT_SECS: u32 = 120;
 
 /// Скрипт замены `.app` после выхода программы (macOS). Ждёт выхода не
 /// дольше SWAP_WAIT_SECS, пишет журнал, оставляет одну резервную копию.
-#[cfg_attr(target_os = "windows", allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 struct SwapScript<'a> {
     pid: u32,
     log: &'a str,
@@ -987,7 +989,7 @@ struct SwapScript<'a> {
     silent: bool,
 }
 
-#[cfg_attr(target_os = "windows", allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl SwapScript<'_> {
     /// Пути уже в кавычках (sh_quote).
     fn render(&self) -> String {
@@ -1019,7 +1021,7 @@ impl SwapScript<'_> {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn platform_install(run: &Path, dmg: &Path, info: &UpdateInfo, silent: bool, how: &str) -> Result<(), String> {
     // Где стоит текущее приложение: …/Clod Helper.app/Contents/MacOS/clod-helper
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -1110,6 +1112,85 @@ fn platform_install(run: &Path, dmg: &Path, info: &UpdateInfo, silent: bool, how
     }
     Ok(())
 }
+
+/// Linux: пакет .deb ставит apt с правами администратора - через pkexec
+/// (системное окно пароля). Ставим, пока программа открыта: человек видит
+/// и окно пароля, и наш прогресс, а отказ от пароля - не сбой, программа
+/// остаётся как была. Запущенный файл apt заменяет на ходу (старая копия
+/// живёт до выхода); новую версию запускает скрипт после выхода этой.
+#[cfg(target_os = "linux")]
+fn platform_install(run: &Path, deb: &Path, info: &UpdateInfo, silent: bool, how: &str) -> Result<(), String> {
+    let exe = restart_exe()?;
+    if !exe.starts_with("/usr/") && std::env::var_os("CLOD_UPDATE_RESTART_EXE").is_none() {
+        return Err(LINUX_NOT_FROM_DEB.into());
+    }
+    // apt сам ставит зависимости нового пакета (dpkg -i их не тянет).
+    // Путь - абсолютный: иначе apt искал бы пакет в репозиториях.
+    crate::auto_update::mark_attempt(&info.version, how, Some(run));
+    let out = std::process::Command::new("pkexec")
+        .args(["apt-get", "install", "-y", "--allow-downgrades"])
+        .arg(deb)
+        .env("DEBIAN_FRONTEND", "noninteractive")
+        .stdin(std::process::Stdio::null())
+        .output();
+    let out = match out {
+        Ok(o) => o,
+        Err(e) => {
+            crate::auto_update::clear_attempt();
+            return Err(if e.kind() == std::io::ErrorKind::NotFound {
+                "Не удалось поставить обновление: в системе нет pkexec. Установите пакет вручную со страницы релиза".into()
+            } else {
+                format!("Не удалось запустить установку: {e}")
+            });
+        }
+    };
+    if !out.status.success() {
+        crate::auto_update::clear_attempt();
+        return Err(match out.status.code() {
+            // 126 - окно пароля закрыли, 127 - пароль не принят.
+            Some(126) | Some(127) => LINUX_NO_PASSWORD.into(),
+            code => match last_line(&out.stderr).or_else(|| last_line(&out.stdout)) {
+                Some(why) => format!("Не удалось поставить обновление: {why}"),
+                None => format!("Не удалось поставить обновление: код {}", code.unwrap_or(-1)),
+            },
+        });
+    }
+    // Новая версия - после выхода этой: с одной копией программы вторая,
+    // запущенная раньше, сразу закрылась бы.
+    let open = if silent { format!("{} --tray", crate::macos::sh_quote(&exe.to_string_lossy())) } else {
+        crate::macos::sh_quote(&exe.to_string_lossy())
+    };
+    let script = format!(
+        "pid={pid}\ni=0\nwhile kill -0 $pid 2>/dev/null; do\n  i=$((i+1))\n  [ $i -gt 400 ] && exit 1\n  sleep 0.3\ndone\nexec {open}\n",
+        pid = std::process::id(),
+    );
+    let sh = run.join("restart.sh");
+    std::fs::write(&sh, script).map_err(|e| e.to_string())?;
+    let spawned = {
+        use std::os::unix::process::CommandExt;
+        std::process::Command::new("/bin/sh")
+            .arg(&sh)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            // Своя группа процессов: выход программы скрипт не задевает.
+            .process_group(0)
+            .spawn()
+    };
+    if let Err(e) = spawned {
+        // Новая версия уже стоит - откроется при следующем запуске.
+        tracing::warn!("обновление: не удалось запустить перезапуск: {e}");
+    }
+    Ok(())
+}
+
+/// Linux: программа не из пакета .deb (собрана сама, распакована вручную).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub const LINUX_NOT_FROM_DEB: &str =
+    "Обновить на месте не получится: Clod Helper установлен не из пакета .deb. Скачайте новую версию со страницы релиза";
+/// Linux: окно пароля закрыли - обновление отменено, программа как была.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub const LINUX_NO_PASSWORD: &str = "Пароль не ввели - обновление отменено. Нажмите «Обновить» ещё раз, когда будет удобно";
 
 /// Ключи NSIS-установщика Tauri (как у его штатного апдейтера): /S - без
 /// окон (белое окно /P выглядело чужеродно - вместо него наша заставка,

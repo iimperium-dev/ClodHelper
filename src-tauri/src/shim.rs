@@ -680,6 +680,7 @@ pub fn install_bridge_binary(src: &std::path::Path, dst: &std::path::Path) -> st
         return Err(e);
     }
     crate::macos::set_mode(&tmp, 0o755);
+    #[cfg(target_os = "macos")]
     crate::macos::strip_quarantine(&tmp);
     std::fs::rename(&tmp, dst)
 }

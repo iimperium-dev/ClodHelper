@@ -10,6 +10,7 @@
   переменные прокси, свой прокси у Claude Desktop) - одна строка почему.
 */
 import { PROGRAM_ORDER, chosenElsewhere } from "./appChoice";
+import { isLinux } from "./platform";
 import type {
   AppProfileStatus,
   AppTraffic,
@@ -79,10 +80,14 @@ const CLAUDE_EARLY = "Открыт до настройки, перезапуст
 export function offerLine(id: string, o: { running: boolean; mac: boolean; configured?: boolean }): string {
   if (id === CLAUDE_ID) {
     if (o.configured) return o.running ? CLAUDE_EARLY : "Откроется через прокси";
+    // Linux: настройка без прав администратора - окна прав нет.
+    if (isLinux) return o.running ? "Перезапустится через прокси" : "Откроется через прокси";
     const ask = o.mac ? "Спросит пароль macOS" : "Спросит разрешение Windows";
     return o.running ? `${ask} и перезапустится` : ask;
   }
   // После «Подключить» в окне Telegram включается защита от утечек - второе окно прав.
+  // На Linux защиты от утечек нет - и окна прав тоже.
+  if (id === TELEGRAM_ID && isLinux) return "Покажет окно прокси";
   if (id === TELEGRAM_ID) return `Покажет окно прокси и спросит ${o.mac ? "пароль" : "разрешение"}`;
   return o.running ? "Перезапустится через прокси" : OPEN_FROM_APP;
 }

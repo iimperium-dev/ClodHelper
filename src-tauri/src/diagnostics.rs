@@ -493,7 +493,7 @@ fn build(redact: bool) -> String {
         let _ = writeln!(
             r,
             "Системный прокси {}: флаги={} PAC={} прокси={}",
-            if cfg!(target_os = "macos") { "macOS" } else { "Windows" },
+            crate::OS_NAME,
             c.flags,
             c.pac_url
                 .as_deref()

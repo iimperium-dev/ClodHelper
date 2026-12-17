@@ -40,7 +40,7 @@ fn app_stem(app_path: &str) -> Option<&str> {
 }
 
 /// macOS: папка в ~/Library/Application Support по имени бандла.
-#[cfg_attr(target_os = "windows", allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn mac_data_rel(stem: &str) -> Option<&'static str> {
     Some(match stem {
         "Google Chrome" => "Google/Chrome",
@@ -74,10 +74,27 @@ fn windows_data_rel(stem: &str, app_path: &str) -> Option<&'static str> {
     })
 }
 
+/// Linux: папка в ~/.config по имени файла браузера (пакеты .deb кладут
+/// браузер в /opt/<производитель>/…, имя файла у каждого своё).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn linux_data_rel(stem: &str) -> Option<&'static str> {
+    Some(match stem {
+        "chrome" | "google-chrome" | "google-chrome-stable" => "google-chrome",
+        "chromium" | "chromium-browser" => "chromium",
+        "brave" | "brave-browser" => "BraveSoftware/Brave-Browser",
+        "msedge" | "microsoft-edge" | "microsoft-edge-stable" => "microsoft-edge",
+        "yandex-browser" | "yandex_browser" => "yandex-browser",
+        "vivaldi" | "vivaldi-bin" | "vivaldi-stable" => "vivaldi",
+        _ => return None,
+    })
+}
+
 /// Папка данных браузера (профили Default, Profile N) по пути к нему.
 fn data_dir(app_path: &str) -> Option<PathBuf> {
     let stem = app_stem(app_path)?;
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    return Some(dirs::config_dir()?.join(linux_data_rel(stem)?));
+    #[cfg(target_os = "macos")]
     return Some(dirs::home_dir()?.join("Library/Application Support").join(mac_data_rel(stem)?));
     #[cfg(target_os = "windows")]
     return Some(dirs::data_local_dir()?.join(windows_data_rel(stem, app_path)?));
@@ -90,6 +107,7 @@ fn data_dir(app_path: &str) -> Option<PathBuf> {
 /// любом - та же, что выставляют расширения против утечки WebRTC. Пишем,
 /// только пока браузер закрыт: открытый перезапишет файл при выходе.
 /// Возвращает, сколько профилей изменено.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn guard_webrtc_prefs(app_path: &str) -> usize {
     let Some(dir) = data_dir(app_path) else { return 0 };
     let Ok(entries) = std::fs::read_dir(&dir) else { return 0 };
@@ -115,6 +133,7 @@ pub fn guard_webrtc_prefs(app_path: &str) -> usize {
 }
 
 /// Выставить защиту WebRTC в настройках профиля. true - что-то изменилось.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn apply_webrtc_guard(prefs: &mut Value) -> bool {
     let Some(root) = prefs.as_object_mut() else { return false };
     let webrtc = root.entry("webrtc").or_insert_with(|| Value::Object(Default::default()));
@@ -273,7 +292,24 @@ pub fn installed_browsers() -> Vec<(String, String)> {
             }
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    {
+        let candidates: &[(&str, &str)] = &[
+            ("Google Chrome", "/opt/google/chrome/chrome"),
+            ("Chromium", "/usr/lib/chromium/chromium"),
+            ("Chromium", "/usr/lib/chromium-browser/chromium-browser"),
+            ("Microsoft Edge", "/opt/microsoft/msedge/msedge"),
+            ("Brave", "/opt/brave.com/brave/brave"),
+            ("Яндекс Браузер", "/opt/yandex/browser/yandex-browser"),
+            ("Vivaldi", "/opt/vivaldi/vivaldi"),
+        ];
+        for (name, exe) in candidates {
+            if Path::new(exe).is_file() && !out.iter().any(|(n, _)| n == name) {
+                out.push((name.to_string(), exe.to_string()));
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
     {
         let dirs: Vec<PathBuf> = [Some(PathBuf::from("/Applications")), dirs::home_dir().map(|h| h.join("Applications"))]
             .into_iter()
@@ -310,13 +346,13 @@ pub struct BypassApp {
 pub fn app_dir(exe: &str) -> Option<String> {
     // macOS: программа - это бандл .app целиком (исполняемые файлы и
     // помощники браузера лежат внутри него).
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
         let i = exe.find(".app/").map(|i| i + 4).or_else(|| exe.trim_end_matches('/').ends_with(".app").then(|| exe.trim_end_matches('/').len()))?;
         let bundle = &exe[..i];
         return (Path::new(bundle).components().count() >= 3).then(|| bundle.to_string());
     }
-    #[cfg_attr(not(target_os = "windows"), allow(unreachable_code))]
+    #[cfg_attr(target_os = "macos", allow(unreachable_code))]
     let p = Path::new(exe);
     let mut dir = p.parent()?.to_path_buf();
     if dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Application")) {
@@ -386,7 +422,7 @@ pub fn bypass_candidates() -> Vec<BypassApp> {
     // macOS: установленные браузеры и запущенные программы, которые
     // зарегистрированы как браузер (открывают ссылки http) - так находятся и
     // антидетект-браузеры, которых нет в списке известных.
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
         let running: Vec<String> = std::process::Command::new("/bin/ps")
             .args(["-axo", "comm="])
@@ -417,8 +453,37 @@ pub fn bypass_candidates() -> Vec<BypassApp> {
     out
 }
 
+/// Linux: браузер на Chromium из известных (по имени файла). Запущен ли -
+/// по процессам этой программы.
+#[cfg(target_os = "linux")]
+pub fn is_chromium_browser(app: &str) -> bool {
+    app_stem(app).and_then(linux_data_rel).is_some()
+}
+
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+pub fn bundle_running(app: &str) -> bool {
+    !crate::apps::program_pids(Path::new(app)).is_empty()
+}
+
+/// Linux: адрес аргументом самого браузера, как на Windows - открытый
+/// браузер покажет новую вкладку.
+#[cfg(target_os = "linux")]
+pub fn open_extension_page(app_path: &str, ext_id: &str) -> Result<(), String> {
+    let url = extension_page_url(app_path, ext_id)?;
+    let child = std::process::Command::new(app_path)
+        .arg(&url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|_| format!("Откройте в браузере {url} и отключите расширение"))?;
+    crate::linux::reap(child);
+    Ok(())
+}
+
 /// macOS: запущен ли какой-то процесс из этого бандла.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 pub fn bundle_running(app: &str) -> bool {
     let Some(bundle) = app_dir(app) else { return false };
     let prefix = format!("{bundle}/Contents/");
@@ -431,7 +496,7 @@ pub fn bundle_running(app: &str) -> bool {
 
 /// macOS: бандл - Chromium-браузер (известный или открывающий ссылки http
 /// и собранный на Chromium: внутри есть «… Framework.framework»).
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 pub fn is_chromium_browser(app: &str) -> bool {
     let Some(bundle) = app_dir(app) else { return false };
     if installed_browsers().iter().any(|(_, a)| a.trim_end_matches('/') == bundle) {
@@ -444,7 +509,7 @@ pub fn is_chromium_browser(app: &str) -> bool {
 }
 
 /// macOS: бандл объявляет схему http в CFBundleURLTypes - это браузер.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn opens_http(bundle: &str) -> bool {
     let plist = Path::new(bundle).join("Contents/Info.plist");
     std::process::Command::new("/usr/bin/plutil")
@@ -486,7 +551,7 @@ pub fn extension_page_url(app_path: &str, ext_id: &str) -> Result<String, String
 }
 
 /// Открыть в браузере страницу расширения, чтобы его отключить.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 pub fn open_extension_page(app_path: &str, ext_id: &str) -> Result<(), String> {
     let app = Path::new(app_path.trim_end_matches('/'))
         .file_stem()

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::regval::{RegStore, RegValue};
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 const SCRIPT: &str = include_str!("../resources/browser-proxy-policy.sh");
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -26,6 +26,7 @@ pub struct BrowserPolicyStatus {
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 struct ScriptResult {
     ok: bool,
     status: Option<BrowserPolicyStatus>,
@@ -36,6 +37,11 @@ struct ScriptResult {
 /// бандла) - он же ключ браузера на Windows (по имени exe). None - браузер
 /// без политик. Разбор пути без учёта ОС: тесты гоняются и на macOS.
 pub fn policy_domain(app_path: &str) -> Option<&'static str> {
+    // Linux: политик браузеров пока нет (нужен root и /etc/opt/chrome) -
+    // переключатель «Всегда через мост» не показывается.
+    if cfg!(target_os = "linux") {
+        return None;
+    }
     let leaf = app_path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next()?;
     let lower = leaf.to_ascii_lowercase();
     let stem = lower
@@ -69,6 +75,7 @@ fn valid_server(srv: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn parse(payload: &str) -> Result<BrowserPolicyStatus, String> {
     let r: ScriptResult = serde_json::from_str(payload.trim())
         .map_err(|e| format!("Некорректный ответ политики браузера: {e}"))?;
@@ -78,7 +85,25 @@ fn parse(payload: &str) -> Result<BrowserPolicyStatus, String> {
     r.status.ok_or_else(|| "Политика браузера: нет состояния".into())
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+pub fn status(_domain: &str) -> Result<BrowserPolicyStatus, String> {
+    Ok(BrowserPolicyStatus::default())
+}
+
+#[cfg(target_os = "linux")]
+pub fn set(_domain: &str, _server: Option<&str>) -> Result<BrowserPolicyStatus, String> {
+    Err("Политики браузеров на Linux пока недоступны".into())
+}
+
+#[cfg(target_os = "linux")]
+pub fn apply_pac(enable: &[&str], _disable: &[&str]) -> Result<(), String> {
+    if enable.is_empty() {
+        return Ok(());
+    }
+    Err("Политики браузеров на Linux пока недоступны".into())
+}
+
+#[cfg(target_os = "macos")]
 pub fn status(domain: &str) -> Result<BrowserPolicyStatus, String> {
     use std::io::Write;
     let mut child = std::process::Command::new("/bin/sh")
@@ -98,7 +123,7 @@ pub fn status(domain: &str) -> Result<BrowserPolicyStatus, String> {
 /// Включить/снять с правами администратора (одно системное окно пароля).
 /// Enable кладёт копию скрипта в root-папку - её запускает служба
 /// автовосстановления; пользовательский процесс подменить её не может.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 pub fn set(domain: &str, server: Option<&str>) -> Result<BrowserPolicyStatus, String> {
     use base64::Engine;
     if policy_domain_known(domain).is_none() {
@@ -136,6 +161,7 @@ pub fn set(domain: &str, server: Option<&str>) -> Result<BrowserPolicyStatus, St
     Ok(BrowserPolicyStatus { notice: r.notice, ..real })
 }
 
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn policy_domain_known(domain: &str) -> Option<()> {
     matches!(
         domain,
@@ -422,7 +448,7 @@ pub fn apply_pac(enable: &[&str], disable: &[&str]) -> Result<(), String> {
 /// macOS: «Сайты только в выбранных браузерах» - PAC моста политикой
 /// одним браузерам и снятие с других за ОДНО окно пароля. Результат
 /// проверяется по фактическим Managed Preferences, а не по выводу root.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 pub fn apply_pac(enable: &[&str], disable: &[&str]) -> Result<(), String> {
     use base64::Engine;
     if enable.is_empty() && disable.is_empty() {
@@ -517,9 +543,14 @@ pub fn set(domain: &str, server: Option<&str>) -> Result<BrowserPolicyStatus, St
 mod tests {
     use super::*;
 
+    /// Linux: политик браузеров нет - домена нет ни у кого.
+    fn want(domain: &'static str) -> Option<&'static str> {
+        (!cfg!(target_os = "linux")).then_some(domain)
+    }
+
     #[test]
     fn domains_and_parse() {
-        assert_eq!(policy_domain("/Applications/Google Chrome.app"), Some("com.google.Chrome"));
+        assert_eq!(policy_domain("/Applications/Google Chrome.app"), want("com.google.Chrome"));
         assert_eq!(policy_domain("/Applications/Telegram.app"), None);
         let ok = r#"{"ok":true,"status":{"configured":true,"managed":true,"conflict":null,"auto_restore":true,"server":"127.0.0.1:8890","notice":null},"error":null}"#;
         assert!(parse(ok).unwrap().configured);
@@ -529,13 +560,13 @@ mod tests {
     #[test]
     fn windows_browsers_by_exe() {
         let d = policy_domain;
-        assert_eq!(d("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"), Some("com.google.Chrome"));
-        assert_eq!(d("C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"), Some("com.microsoft.Edge"));
+        assert_eq!(d("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"), want("com.google.Chrome"));
+        assert_eq!(d("C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"), want("com.microsoft.Edge"));
         assert_eq!(
             d("C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe"),
-            Some("com.brave.Browser")
+            want("com.brave.Browser")
         );
-        assert_eq!(d("C:\\Users\\u\\AppData\\Local\\Chromium\\Application\\CHROME.EXE"), Some("org.chromium.Chromium"));
+        assert_eq!(d("C:\\Users\\u\\AppData\\Local\\Chromium\\Application\\CHROME.EXE"), want("org.chromium.Chromium"));
         assert_eq!(d("C:\\Program Files\\Mozilla Firefox\\firefox.exe"), None);
         assert_eq!(d("D:\\Telegram Desktop\\Telegram.exe"), None);
     }

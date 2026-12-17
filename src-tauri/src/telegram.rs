@@ -36,7 +36,7 @@ pub struct TelegramStatus {
     pub guarded: bool,
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 pub fn status() -> TelegramStatus {
     let app_path = crate::macos::find_app(&["Telegram.app", "Telegram Desktop.app"])
         .map(|p| p.to_string_lossy().to_string());
@@ -52,9 +52,10 @@ pub fn status() -> TelegramStatus {
     }
 }
 
-/// Windows: Telegram Desktop, соединения - из общего снимка (netstat). Путь -
-/// из профиля (его видит и меняет пользователь), иначе детект.
-#[cfg(target_os = "windows")]
+/// Windows и Linux: Telegram Desktop, соединения - из общего снимка
+/// (таблица TCP системы, на Linux - ss). Путь - из профиля (его видит и
+/// меняет пользователь), иначе детект.
+#[cfg(not(target_os = "macos"))]
 pub fn status() -> TelegramStatus {
     let profile = crate::settings::load_with_presets()
         .app_profiles
@@ -140,8 +141,24 @@ fn ready() -> Result<TelegramStatus, String> {
     Ok(st)
 }
 
+/// Linux: ссылка аргументом самого Telegram, как на Windows (`Telegram --
+/// tg://…`): запущенному Telegram её передаёт новый процесс.
+#[cfg(target_os = "linux")]
+fn open_proxy_window(main: &str) -> Result<(), String> {
+    let url = format!("tg://socks?server=127.0.0.1&port={SOCKS_PORT}");
+    let child = std::process::Command::new(main)
+        .args(["--", &url])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Не удалось открыть Telegram: {e}"))?;
+    crate::linux::reap(child);
+    Ok(())
+}
+
 /// Окно «Добавить прокси» в Telegram по штатной ссылке tg://socks.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn open_proxy_window(_app: &str) -> Result<(), String> {
     let url = format!("tg://socks?server=127.0.0.1&port={SOCKS_PORT}");
     let ok = std::process::Command::new("/usr/bin/open")
@@ -187,15 +204,16 @@ fn mark_prompted() {
 
 /// Запущен ли Telegram - по общему снимку процессов, без своего перебора.
 /// Имя то же, по которому его узнаёт полный статус: «Telegram».
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn running_now() -> bool {
     crate::apps::running_processes().iter().any(|p| is_telegram_process(&p.name))
 }
 
-#[cfg_attr(target_os = "windows", allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn is_telegram_process(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    n.strip_suffix(".exe").unwrap_or(&n) == "telegram"
+    // Linux: пакет telegram-desktop; имя процесса ядро режет до 15 знаков.
+    n.strip_suffix(".exe").unwrap_or(&n) == "telegram" || n.starts_with("telegram-deskto")
 }
 
 #[cfg_attr(target_os = "windows", allow(dead_code))]
@@ -205,7 +223,7 @@ fn socks_listening() -> bool {
 }
 
 /// (запущен?, соединений через мост, соединений мимо моста) по lsof.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn connections() -> (bool, u32, u32) {
     // Запущен ли - по общему снимку процессов (раньше - отдельный pgrep).
     if !running_now() {
@@ -222,7 +240,7 @@ fn connections() -> (bool, u32, u32) {
 }
 
 /// Разбор `lsof -Fn`: строки «n<локальный>-><удалённый>».
-#[cfg_attr(target_os = "windows", allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn count_connections(lsof_fn: &str) -> (u32, u32) {
     let bridge = format!("127.0.0.1:{SOCKS_PORT}");
     let (mut via, mut direct) = (0, 0);
@@ -246,7 +264,7 @@ mod tests {
 
     #[test]
     fn telegram_process_names() {
-        for n in ["Telegram.exe", "telegram.exe", "Telegram"] {
+        for n in ["Telegram.exe", "telegram.exe", "Telegram", "telegram-deskto", "telegram-desktop"] {
             assert!(is_telegram_process(n), "{n}");
         }
         for n in ["Telegram Helper", "Vtoroy-Acc.exe", "TelegramUpdater.exe", ""] {

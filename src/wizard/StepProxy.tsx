@@ -15,7 +15,7 @@ import {
   type QuickVerdict,
 } from "../lib/wizardProxy";
 import { cn } from "../lib/cn";
-import { isMac } from "../lib/platform";
+import { isLinux, isMac } from "../lib/platform";
 import { DrawCheck, Measure, ProxyChip, Spinner, WizButton, WizCheck, blockDelay, chipOf, mainThread, rise, type ChipGeo } from "./ui";
 
 /** Инструкция «Свой прокси» на сайте проекта. */
@@ -527,7 +527,8 @@ export function StepProxy({ initialUrl, restore = false, onNext, onSkipToTools, 
             {/* Человек уже вставил строку - вопрос про другой аккаунт лишний: тихо гаснет,
                 а «Нет прокси?» плавно встаёт по центру высоты кнопки (не прыгает). */}
             <AnimatePresence initial={false} mode="popLayout">
-              {onSkipToTools && (!hasInput || input === opened) && (
+              {/* Linux: очистки Claude нет - и вопроса про другой аккаунт тоже. */}
+              {onSkipToTools && !isLinux && (!hasInput || input === opened) && (
                 <motion.div
                   key="clean"
                   initial={reduce ? false : { opacity: 0 }}

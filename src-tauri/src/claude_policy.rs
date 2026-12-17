@@ -1,7 +1,7 @@
 //! Claude's native fixed proxy policy. This routes cooperating clients; it is
 //! not a network boundary or a claim that all Claude traffic is protected.
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
@@ -10,7 +10,7 @@ use crate::regval::{RegStore, RegValue};
 
 pub const PROXY_URL: &str = "http://127.0.0.1:8890";
 /// macOS: `/Library/Managed Preferences/com.anthropic.claudefordesktop.plist`.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 const POLICY_SCRIPT: &str = include_str!("../resources/claude-proxy-policy.sh");
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -30,6 +30,7 @@ pub struct ClaudePolicyStatus {
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 struct PolicyResult {
     ok: bool,
     status: Option<ClaudePolicyStatus>,
@@ -211,7 +212,7 @@ const NOT_CONFIRMED: &str =
 /// Окно прав закрыли без разрешения (и при подключении, и при отключении).
 #[cfg(target_os = "windows")]
 const CANCELLED: &str = "В окне Windows не дали разрешения, Claude Desktop остался как был.";
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 const CANCELLED: &str = "Пароль Mac не ввели, Claude Desktop остался как был.";
 
 /// Explicit user action only: this can present a Windows UAC prompt.
@@ -223,7 +224,7 @@ pub fn enable() -> Result<ClaudePolicyStatus, String> {
     }
     // macOS: уже настроенным без службы автовосстановления повторный Enable
     // её доставит (политика при этом не меняется - значение уже наше).
-    if current.configured && current.managed && (current.auto_restore || cfg!(target_os = "windows")) {
+    if current.configured && current.managed && (current.auto_restore || cfg!(not(target_os = "macos"))) {
         return Ok(current);
     }
     mutate("Enable")
@@ -279,8 +280,48 @@ fn elevate(action: &str) -> Result<ClaudePolicyStatus, String> {
     parse_elevated_result(&outcome)
 }
 
+/// Linux: у бета-версии Claude Desktop для Linux нет штатной политики
+/// прокси. Подключение - это запуск через строгий вход моста (флаг
+/// --proxy-server у «Открыть» и ярлыка) и переменные окружения. Здесь -
+/// только отметка, что человек подключил Claude: интерфейс показывает
+/// честное состояние, а «Вернуть как было» её снимает. Прав не нужно.
+#[cfg(target_os = "linux")]
+fn linux_mark() -> Option<std::path::PathBuf> {
+    Some(crate::settings::data_dir()?.join("claude-proxy-linux"))
+}
+
+#[cfg(target_os = "linux")]
+pub fn status() -> Result<ClaudePolicyStatus, String> {
+    let on = linux_mark().is_some_and(|m| m.exists());
+    Ok(ClaudePolicyStatus {
+        configured: on,
+        managed: on,
+        conflict: None,
+        proxy_url: on.then(|| PROXY_URL.to_string()),
+        pac_configured: false,
+        notice: None,
+        auto_restore: false,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn elevate(action: &str) -> Result<ClaudePolicyStatus, String> {
+    let mark = linux_mark().ok_or("Не нашёл папку настроек Clod Helper")?;
+    if action == "Enable" {
+        if let Some(dir) = mark.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("Не удалось сохранить настройку Claude: {e}"))?;
+        }
+        std::fs::write(&mark, PROXY_URL).map_err(|e| format!("Не удалось сохранить настройку Claude: {e}"))?;
+    } else if let Err(e) = std::fs::remove_file(&mark) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("Не удалось снять настройку Claude: {e}"));
+        }
+    }
+    status()
+}
+
 /// macOS: the shell script reads Managed Preferences without elevation.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 pub fn status() -> Result<ClaudePolicyStatus, String> {
     use std::io::Write;
     let mut child = Command::new("/bin/sh")
@@ -304,7 +345,7 @@ pub fn status() -> Result<ClaudePolicyStatus, String> {
 /// (no root-executed file a user process could swap) and always exits 0, so
 /// its JSON reaches stdout even on failure - osascript drops stdout of a
 /// failing command.
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
 fn elevate(action: &str) -> Result<ClaudePolicyStatus, String> {
     use base64::Engine;
     let encoded = base64::engine::general_purpose::STANDARD.encode(POLICY_SCRIPT);
@@ -352,6 +393,7 @@ fn elevate(action: &str) -> Result<ClaudePolicyStatus, String> {
     parse_result(&stdout)
 }
 
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn parse_result(payload: &str) -> Result<ClaudePolicyStatus, String> {
     let result: PolicyResult = serde_json::from_str(payload.trim().trim_start_matches('\u{feff}'))
         .map_err(|e| format!("Некорректный ответ проверки политики Claude: {e}"))?;
@@ -365,6 +407,7 @@ fn parse_result(payload: &str) -> Result<ClaudePolicyStatus, String> {
 }
 
 /// Процесс с правами администратора не справился: подробности - в журнал.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 const ELEVATED_FAILED: &str =
     "Системе не удалось сохранить настройку Claude Desktop. Повторите или перезагрузите компьютер.";
 

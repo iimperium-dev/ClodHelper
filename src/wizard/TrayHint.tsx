@@ -9,7 +9,7 @@ import trayDown from "../../src-tauri/icons/tray-down.png";
 import trayMacOk from "../../src-tauri/icons/tray-mac-ok-dark.png";
 import trayMacWarn from "../../src-tauri/icons/tray-mac-warn-dark.png";
 import trayMacDown from "../../src-tauri/icons/tray-mac-down-dark.png";
-import { isMac } from "../lib/platform";
+import { isMac, isLinux, isWindows } from "../lib/platform";
 import { DrawCheck, Spinner, WizButton, mainThread } from "./ui";
 import { cn } from "../lib/cn";
 
@@ -66,7 +66,7 @@ export function TrayPinControl({ pin, run, msg, onGone }: { pin: PinState; run: 
   useEffect(() => {
     if (pin === "err" || pin === "missing") gone.current?.();
   }, [pin]);
-  if (isMac) return null;
+  if (!isWindows) return null;
   // «Уменьшить движение» - сразу; иначе затухание в JS (без мигания в конце).
   const fade = { duration: reduce ? 0 : 0.18, ease: [0.22, 1, 0.36, 1] as const };
   const cls = "text-[12px] leading-snug";
@@ -146,7 +146,7 @@ export function TrayPinControl({ pin, run, msg, onGone }: { pin: PinState; run: 
 export function TrayLegend() {
   return (
     <span className="mt-1 flex flex-wrap items-center gap-x-3 text-[12px] leading-snug text-vb-silver-dim">
-      <span>{isMac ? "В строке меню:" : "Значок у часов:"}</span>
+      <span>{isMac ? "В строке меню:" : isLinux ? "В верхней панели:" : "Значок у часов:"}</span>
       <span role="list" className="flex flex-wrap gap-x-3" aria-label="Цвет значка">
         <Legend src={isMac ? trayMacOk : trayOk}>работает</Legend>
         <Legend src={isMac ? trayMacWarn : trayWarn}>перебои</Legend>
@@ -178,6 +178,7 @@ function Legend({ src, children }: { src: string; children: React.ReactNode }) {
   кольце, остальные значки серые. Windows 11: «^», затем значки программ (наш),
   затем сеть и звук, потом часы.
 */
+/** mac - панель сверху (строка меню macOS, верхняя панель Linux), иначе панель задач Windows. */
 export function TrayPicture({ mac }: { mac: boolean }) {
   const h = mac ? 24 : 34;
   return (
@@ -188,7 +189,9 @@ export function TrayPicture({ mac }: { mac: boolean }) {
       role="img"
       aria-label={
         mac
-          ? "Угол строки меню macOS справа вверху: значок Clod Helper рядом с часами"
+          ? isLinux
+            ? "Угол верхней панели справа: значок Clod Helper рядом с часами"
+            : "Угол строки меню macOS справа вверху: значок Clod Helper рядом с часами"
           : "Угол панели задач Windows справа внизу: значок Clod Helper после стрелки, перед значками сети и звука"
       }
       className="shrink-0"

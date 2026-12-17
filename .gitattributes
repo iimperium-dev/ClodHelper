@@ -2,5 +2,8 @@
 # только LF, CRLF ломает /bin/sh.
 *.sh text eol=lf
 
+# Шаблон ярлыка Linux попадает в пакет .deb как есть - только LF.
+*.desktop text eol=lf
+
 # git-хуки исполняются через /bin/sh — только LF.
 .githooks/* text eol=lf
