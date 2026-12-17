@@ -114,3 +114,14 @@ footer.sf{display:block;margin-top:88px;padding:0;gap:0;color:inherit;font-size:
   footer.sf{max-width:calc(var(--wrap) + 2px);margin:88px auto 0;border:1px solid var(--border);border-bottom:0;border-radius:28px 28px 0 0;background:#0a0d0c;position:relative;box-shadow:0 -24px 48px -24px rgba(0,0,0,.9)}
   .sf-bot{border-top-color:var(--border)}
 }
+
+/* Стопка листов (main.stack > .sheet): каждый блок - лист, следующий наезжает на предыдущий, тот уходит вглубь.
+   .sheet.end - последний лист с зелёной кромкой, финал маршрута. Включает site.js от 900px.
+   Лист не ниже экрана под шапкой: иначе под коротким листом видно предыдущий. */
+@media (min-width:900px){
+  main.stack>.sheet{position:sticky;top:var(--st,80px);min-height:calc(100vh - 80px);margin:24px -24px 0;padding:64px 24px 72px;background:#0c0f0e;border:1px solid var(--border);border-bottom:0;border-radius:28px 28px 0 0;box-shadow:0 -24px 48px -24px rgba(0,0,0,.9);transform-origin:50% 0;transform:scale(calc(1 - var(--c,0) * .06))}
+  main.stack>.sheet::after{content:"";position:absolute;inset:0;border-radius:inherit;background:#000;opacity:calc(var(--c,0) * .55);pointer-events:none}
+  main.stack>.sheet.end{padding:72px 48px;background:radial-gradient(120% 80% at 50% 0,rgba(34,192,132,.07),transparent 60%),#0c0f0e}
+  main.stack>.sheet.end::before{content:"";position:absolute;left:28px;right:28px;top:-1px;height:1px;background:linear-gradient(90deg,transparent,rgba(58,216,151,.7) 50%,transparent)}
+}
+@media (prefers-reduced-motion:reduce){main.stack>.sheet{transform:none}main.stack>.sheet::after{display:none}}

@@ -144,14 +144,9 @@ h1 span{color:var(--dim)}
 
 /* ---- стопка листов: каждый блок - лист, следующий наезжает на предыдущий, тот уходит вглубь ---- */
 @media (min-width:900px){
-  .stack .blk{position:sticky;top:var(--st,80px);margin:24px -24px 0;padding:64px 24px 72px;background:#0c0f0e;border:1px solid var(--border);border-bottom:0;border-radius:28px 28px 0 0;box-shadow:0 -24px 48px -24px rgba(0,0,0,.9);transform-origin:50% 0;transform:scale(calc(1 - var(--c,0) * .06))}
-  .stack .blk::after{content:"";position:absolute;inset:0;border-radius:inherit;background:#000;opacity:calc(var(--c,0) * .55);pointer-events:none}
   .stack .hero{margin-bottom:40px}
   /* последний лист - финал маршрута: зелёная кромка, как у шапки */
-  .stack .final{margin-top:24px;padding:72px 48px 72px;border-radius:28px 28px 0 0;background:radial-gradient(120% 80% at 50% 0,rgba(34,192,132,.07),transparent 60%),#0c0f0e}
-  .stack .final::before{content:"";position:absolute;left:28px;right:28px;top:-1px;height:1px;background:linear-gradient(90deg,transparent,rgba(58,216,151,.7) 50%,transparent)}
 }
-@media (prefers-reduced-motion:reduce){.stack .blk{transform:none}.stack .blk::after{display:none}}
 
 /* ---- видео ---- */
 .vid{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:56px;align-items:center}
@@ -316,7 +311,7 @@ h1 span{color:var(--dim)}
 </header>
 <!--/sh-->
 
-<main class="w">
+<main class="w stack">
   <section class="hero">
     <div>
       <h1>Claude через ваш прокси. <span>Остальное напрямую</span></h1>
@@ -357,7 +352,7 @@ h1 span{color:var(--dim)}
     </figure>
   </section>
 
-  <section class="how" aria-label="Как идёт трафик">
+  <section class="how sheet" aria-label="Как идёт трафик">
     <p class="kick">Как это устроено</p>
     <div class="lane">
       <span class="lane-name">Через мост</span>
@@ -379,7 +374,7 @@ h1 span{color:var(--dim)}
     </div>
   </section>
 
-  <section id="video">
+  <section class="sheet" id="video">
     <div class="vid">
       <div>
         <p class="kick">Видео · 1 минута</p>
@@ -391,7 +386,7 @@ h1 span{color:var(--dim)}
     </div>
   </section>
 
-  <section id="paths" class="side">
+  <section class="side sheet" id="paths">
     <div>
       <p class="kick">Гайд</p>
       <h2>Какой у вас случай?</h2>
@@ -404,7 +399,7 @@ h1 span{color:var(--dim)}
     </div>
   </section>
 
-  <section id="start">
+  <section class="sheet" id="start">
     <p class="kick">С чего начать</p>
     <h2>Из чего состоит путь</h2>
     <p class="sub">Четыре шага, на которых держится вся схема. У каждого своя страница, а у прокси есть ещё и видео.</p>
@@ -416,7 +411,7 @@ h1 span{color:var(--dim)}
     </ol>
   </section>
 
-  <section id="tools">
+  <section class="sheet" id="tools">
     <p class="kick">Инструменты</p>
     <h2>Три инструмента, все бесплатные</h2>
     <div class="tools">
@@ -446,7 +441,7 @@ h1 span{color:var(--dim)}
     </div>
   </section>
 
-  <section id="why">
+  <section class="sheet" id="why">
     <p class="kick">Почему не обычный VPN</p>
     <h2>VPN решает одну задачу. Нам нужна другая</h2>
     <p class="sub">VPN прячет весь интернет за общим адресом, который делят тысячи людей. Для работы с Claude важнее другое: один постоянный адрес, который принадлежит только вам.</p>
@@ -461,7 +456,7 @@ h1 span{color:var(--dim)}
     </table>
   </section>
 
-  <section id="faq-top">
+  <section class="sheet" id="faq-top">
     <p class="kick">Частые вопросы</p>
     <h2>Об этом спрашивают чаще всего</h2>
     <div class="qs">
@@ -475,7 +470,7 @@ h1 span{color:var(--dim)}
     <a class="go allq" href="faq/">Все вопросы и ответы<svg class="i" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></a>
   </section>
 
-  <div class="final">
+  <div class="final sheet end">
     <div class="final-row">
     <div>
       <h2>Начните с гайда, он проведёт по всем шагам</h2>
@@ -527,30 +522,6 @@ h1 span{color:var(--dim)}
     io.disconnect();
   }, { threshold: 0.3 });
   io.observe(how);
-})();
-</script>
-<script>
-// стопка листов: где лист прилипает и насколько его накрыл следующий
-(() => {
-  const main = document.querySelector("main");
-  if (!main || !matchMedia("(min-width:900px)").matches) return;
-  main.classList.add("stack");
-  const bl = [...main.querySelectorAll(":scope>section:not(.hero),:scope>.final")];
-  const foot = document.querySelector("footer.sf");
-  bl.forEach(b => b.classList.add("blk"));
-  const fit = () => { bl.forEach(b => b.style.setProperty("--st", Math.min(80, innerHeight - b.offsetHeight - 24) + "px")); tick(); };
-  const tick = () => {
-    const H = innerHeight;
-    bl.forEach((b, i) => {
-      const n = bl[i + 1] || foot;
-      const st = bl[i + 1] ? parseFloat(n.style.getPropertyValue("--st")) || 80 : 0;
-      const c = Math.max(0, Math.min(1, (H - n.getBoundingClientRect().top) / (H - st)));
-      b.style.setProperty("--c", (c * c).toFixed(3));
-    });
-  };
-  let q = 0;
-  addEventListener("scroll", () => { if (!q) { q = 1; requestAnimationFrame(() => { q = 0; tick(); }); } }, { passive: true });
-  addEventListener("resize", fit); addEventListener("load", fit); fit();
 })();
 </script>
 </body>
