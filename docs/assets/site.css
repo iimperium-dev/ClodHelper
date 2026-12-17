@@ -125,3 +125,33 @@ footer.sf{display:block;margin-top:88px;padding:0;gap:0;color:inherit;font-size:
   main.stack>.sheet.end::before{content:"";position:absolute;left:28px;right:28px;top:-1px;height:1px;background:linear-gradient(90deg,transparent,rgba(58,216,151,.7) 50%,transparent)}
 }
 @media (prefers-reduced-motion:reduce){main.stack>.sheet{transform:none}main.stack>.sheet::after{display:none}}
+
+/* Наверх. На широких экранах справа от листа рельс маршрута: остановка на каждый раздел, по нему едет пакет,
+   клик по остановке ведёт к разделу, стрелка сверху поднимает наверх. Уже 1400px - круглая кнопка с кольцом прочитанного.
+   Оба появляются, когда прокручено больше 35% страницы. */
+.rail{position:fixed;z-index:58;top:50%;left:calc(50% + var(--wrap) / 2 + 36px);transform:translate(12px,-50%);opacity:0;pointer-events:none;transition:opacity .4s ease,transform .6s cubic-bezier(.22,1,.36,1);display:flex;flex-direction:column;align-items:flex-start;gap:14px}
+.rail.on{opacity:1;transform:translate(0,-50%);pointer-events:auto}
+.rail .top{display:grid;place-items:center;width:34px;height:34px;margin-left:-11px;border:0;border-radius:50%;background:rgba(20,25,23,.92);box-shadow:0 0 0 1px var(--border2);color:var(--fg);cursor:pointer;transition:box-shadow .2s,transform .3s cubic-bezier(.22,1,.36,1)}
+.rail .top:hover{box-shadow:0 0 0 1px rgba(58,216,151,.6);transform:translateY(-2px)}
+.rail svg,.up svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.rail ol{position:relative;list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:22px}
+.rail ol::before{content:"";position:absolute;left:5px;top:6px;bottom:6px;width:1px;background:repeating-linear-gradient(180deg,var(--border2) 0 4px,transparent 4px 8px)}
+.rail ol::after{content:"";position:absolute;left:5px;top:6px;width:1px;height:calc((100% - 12px) * var(--rp,0));background:var(--em)}
+.rail li{position:relative;z-index:1}
+.rail a{display:flex;align-items:center;gap:12px;text-decoration:none;color:var(--faint);font:500 13px/1 var(--sans);white-space:nowrap}
+.rail a i{flex:none;width:11px;height:11px;border-radius:50%;background:var(--bg);border:1.5px solid var(--border2);transition:background-color .3s,border-color .3s}
+.rail a span{max-width:calc(50vw - var(--wrap) / 2 - 90px);overflow:hidden;text-overflow:ellipsis;opacity:0;transform:translateX(-4px);transition:opacity .25s,transform .25s,color .2s}
+.rail:hover a span,.rail:focus-within a span,.rail a.cur span{opacity:1;transform:none}
+.rail a:hover span{color:var(--fg)}
+.rail a.done i{background:var(--em);border-color:var(--emB)}
+.rail a.cur span{color:var(--fg)}
+.rail .pk{position:absolute;left:2px;top:calc(6px + (100% - 12px) * var(--rp,0) - 3.5px);width:7px;height:7px;border-radius:50%;background:#c9f7e2;box-shadow:0 0 10px 2px rgba(58,216,151,.7);z-index:2;pointer-events:none}
+.rail a:focus-visible,.rail .top:focus-visible,.up:focus-visible{outline:2px solid var(--emB);outline-offset:3px}
+.up{position:fixed;z-index:59;right:28px;bottom:28px;width:52px;height:52px;border:0;border-radius:50%;display:grid;place-items:center;cursor:pointer;color:var(--fg);background:rgba(20,25,23,.92);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);box-shadow:0 0 0 1px var(--border2),0 16px 32px -16px rgba(0,0,0,.9);opacity:0;transform:translateY(16px) scale(.8);pointer-events:none;transition:opacity .35s ease,transform .5s cubic-bezier(.22,1,.36,1)}
+.up .ring{position:absolute;inset:-1px;width:54px;height:54px;transform:rotate(-90deg)}
+.up .ring circle{fill:none;stroke:var(--em);stroke-width:2;stroke-linecap:round;stroke-dasharray:163.4;stroke-dashoffset:calc(163.4 * (1 - var(--pg,0)))}
+.up.on{opacity:1;transform:none;pointer-events:auto}
+@media (min-width:1400px){.rail~.up{display:none}}
+@media (max-width:1399px){.rail{display:none}}
+@media (max-width:600px){.up{right:16px;bottom:16px}}
+@media (prefers-reduced-motion:reduce){.rail,.up{transition:none}}
