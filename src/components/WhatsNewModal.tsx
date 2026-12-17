@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { AnimatePresence, motion } from "framer-motion";
+import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import {
   Check,
   ChevronDown,
@@ -41,6 +41,11 @@ export function WhatsNewModal({
   const cards = items.filter((i) => i.title);
   const rest = items.filter((i) => !i.title);
   const [open, setOpen] = useState<string | null>(null);
+  // Картинки - заранее: к раскрытию карточки они уже готовы, высота не прыгает.
+  const imagesKey = cards.map((c) => c.image ?? "").join("|");
+  useEffect(() => {
+    for (const src of imagesKey.split("|")) if (src) new Image().src = src;
+  }, [imagesKey]);
 
   useEffect(() => {
     if (version) void playChime().catch(() => {});
@@ -195,19 +200,24 @@ function Card({
   const panelId = useId();
   const [imgOk, setImgOk] = useState(true);
   const ref = useRef<HTMLLIElement>(null);
-  // Раскрыли - подробности целиком в окне (после того как панель выросла).
-  useEffect(() => {
-    if (!open) return;
-    const t = window.setTimeout(() => ref.current?.scrollIntoView({ block: "nearest", behavior: "smooth" }), 240);
-    return () => window.clearTimeout(t);
-  }, [open]);
+  const reduce = useReducedMotion();
+  // Одна пружина на всё: высота, стрелка, соседние карточки. Без отскока, как в iOS.
+  const spring = reduce ? { duration: 0 } : { type: "spring" as const, bounce: 0, duration: 0.5 };
+  // Раскрылась - если низ ушёл за край, мягко докрутить, когда высота устоялась.
+  const reveal = () => {
+    const el = ref.current;
+    const box = el?.closest(".overflow-y-auto");
+    if (!el || !box) return;
+    const over = el.getBoundingClientRect().bottom - box.getBoundingClientRect().bottom + 8;
+    if (over > 0) box.scrollBy({ top: Math.min(over, el.getBoundingClientRect().top - box.getBoundingClientRect().top), behavior: reduce ? "auto" : "smooth" });
+  };
   return (
     <motion.li
       ref={ref}
       initial={{ opacity: 0, y: 6 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ delay: 0.35 + Math.min(index, 8) * 0.06, duration: 0.28 }}
-      className={`overflow-hidden rounded-xl border transition-colors duration-150 ${
+      className={`overflow-hidden rounded-xl border transition-colors duration-300 ${
         open ? "border-vb-border-strong bg-vb-surface-2/60" : "border-vb-border/70 bg-vb-surface-2/30 hover:bg-vb-surface-2/55"
       }`}
     >
@@ -225,29 +235,40 @@ function Card({
           <span className="block text-[13.5px] font-medium leading-snug text-vb-fg">{item.title}</span>
           <span className="mt-0.5 block text-[12.5px] leading-snug text-vb-silver-dim">{item.text}</span>
         </span>
-        <ChevronDown
-          aria-hidden
-          className={`mt-2 h-4 w-4 shrink-0 text-vb-silver-faint transition-transform duration-200 motion-reduce:transition-none ${
-            open ? "rotate-180" : ""
-          }`}
-        />
+        <motion.span aria-hidden className="mt-2 shrink-0" animate={{ rotate: open ? 180 : 0 }} transition={spring}>
+          <ChevronDown className="h-4 w-4 text-vb-silver-faint" />
+        </motion.span>
       </button>
       <AnimatePresence initial={false}>
         {open && (
           <motion.div
             id={panelId}
             key="panel"
-            initial={{ height: 0, opacity: 0 }}
-            animate={{ height: "auto", opacity: 1 }}
-            exit={{ height: 0, opacity: 0 }}
-            transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+            initial={{ height: 0 }}
+            animate={{ height: "auto", transition: spring }}
+            exit={{ height: 0, transition: reduce ? { duration: 0 } : { type: "spring", bounce: 0, duration: 0.42 } }}
+            onAnimationComplete={(def) => {
+              if (open && (def as { height?: unknown }).height === "auto") reveal();
+            }}
           >
-            <div className="space-y-2.5 px-3 pb-3 pl-14">
+            {/* Содержимое проявляется чуть позже высоты и уходит раньше неё - без «шторки». */}
+            <motion.div
+              className="space-y-2.5 px-3 pb-3 pl-14"
+              initial={{ opacity: 0, y: -6, filter: "blur(2px)" }}
+              animate={{
+                opacity: 1,
+                y: 0,
+                filter: "blur(0px)",
+                transition: reduce ? { duration: 0 } : { duration: 0.35, delay: 0.08, ease: [0.25, 0.1, 0.25, 1] },
+              }}
+              exit={{ opacity: 0, y: -4, filter: "blur(2px)", transition: { duration: reduce ? 0 : 0.16, ease: "easeOut" } }}
+            >
               {item.image && imgOk && (
                 <img
                   src={item.image}
                   alt=""
                   onError={() => setImgOk(false)}
+                  decoding="async"
                   className="w-full rounded-lg border border-vb-border/70"
                 />
               )}
@@ -262,7 +283,7 @@ function Card({
                   <span>Где найти: {item.where}</span>
                 </p>
               )}
-            </div>
+            </motion.div>
           </motion.div>
         )}
       </AnimatePresence>
