@@ -613,3 +613,51 @@ pub async fn browser_policy_set(id: String, enable: bool) -> Result<crate::brows
         .await
         .map_err(|e| format!("Внутренняя ошибка: {e}"))?
 }
+
+/// macOS: есть ли новая версия Claude Desktop (спрашиваем через мост).
+#[tauri::command]
+pub async fn claude_update_check() -> Result<crate::claude_update::ClaudeUpdateInfo, String> {
+    crate::claude_update::check().await
+}
+
+fn claude_update_progress(app: tauri::AppHandle) -> crate::claude_update::ProgressFn {
+    use tauri::Emitter;
+    std::sync::Arc::new(move |p| {
+        let _ = app.emit("claude-update:progress", p);
+    })
+}
+
+fn log_claude_update<T>(r: Result<T, String>) -> Result<T, String> {
+    if let Err(e) = &r {
+        tracing::warn!("обновление Claude: {e}");
+    }
+    r
+}
+
+/// macOS: скачать и проверить новую версию Claude Desktop; заодно понять,
+/// идёт ли в Claude работа (next: install | countdown | ask). Claude не трогает.
+/// Ход - событие `claude-update:progress`.
+#[tauri::command]
+pub async fn claude_update_prepare(app: tauri::AppHandle) -> Result<crate::claude_update::PrepareResult, String> {
+    log_claude_update(crate::claude_update::prepare(claude_update_progress(app)).await)
+}
+
+/// macOS: поставить скачанное. mode: closed | if_quiet | now (человек подтвердил).
+#[tauri::command]
+pub async fn claude_update_apply(
+    app: tauri::AppHandle,
+    mode: crate::claude_update::ApplyMode,
+) -> Result<crate::claude_update::InstallResult, String> {
+    log_claude_update(crate::claude_update::apply(mode, claude_update_progress(app)).await)
+}
+
+/// macOS: поставить, когда в Claude 2 минуты тихо или его закроют.
+#[tauri::command]
+pub async fn claude_update_wait(app: tauri::AppHandle) -> Result<crate::claude_update::InstallResult, String> {
+    crate::claude_update::wait(claude_update_progress(app)).await
+}
+
+#[tauri::command]
+pub fn claude_update_cancel_wait() {
+    crate::claude_update::cancel_wait();
+}

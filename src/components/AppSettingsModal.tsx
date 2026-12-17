@@ -34,6 +34,7 @@ import type { AntigravityStatus, BridgeApply } from "../lib/api";
 import type { AppProfileStatus, BrowserPolicyStatus, LeakGuardStatus, ProxyCheckResult } from "../lib/types";
 import { cn } from "../lib/cn";
 import { isMac } from "../lib/platform";
+import { ClaudeUpdateSection } from "./ClaudeUpdateSection";
 import { useStatus, type ProxyState } from "../lib/status";
 import { CODE_MODES, applyCodeMode, codeModeDone, codeModeOf, type CodeMode } from "../lib/codeMode";
 import { reloadRoute } from "../lib/vpnRoute";
@@ -699,6 +700,9 @@ export function AppSettingsModal({
                   )}
                 </Section>
               )}
+
+              {/* macOS: встроенный обновлятор Claude идёт мимо прокси - обновляем сами */}
+              {app.id === "claude-desktop" && isMac && <ClaudeUpdateSection />}
 
               {/* Claude: Claude Code вне приложения - системные переменные + режим моста */}
               {app.id === "claude-desktop" && env && (
