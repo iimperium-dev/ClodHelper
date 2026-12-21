@@ -1086,8 +1086,15 @@
       // ?claudebusy - идёт работа (вопрос), ?claudeclosed - закрыт (ставим сразу).
       // ?claudeupdated - уже последняя, ?claudeupdatefail - подпись не прошла,
       // ?claudebecamebusy - к концу отсчёта началась работа. window.__claudeApplied - режимы установки.
+      // Для снимков: ?claudecheckfail - мост не отвечает при проверке, ?claudedlfail - загрузка оборвалась,
+      // ?claudeclosefail - Claude не закрылся, ?claudelaunchfail - обновлён, но не открылся,
+      // ?claudehold=download|verify|install|wait - застыть на этом этапе (window.__claudeRelease() - дальше).
+      const hold = async (stage) => {
+        if (params.get("claudehold") === stage) await new Promise((r) => (window.__claudeRelease = r));
+      };
       if (cmd === "claude_update_check") {
         await wait(50);
+        if (params.has("claudecheckfail")) throw "Мост Claude не отвечает - подключите Claude в Clod Helper и попробуйте ещё раз";
         return params.has("claudeupdated")
           ? { installed: "19.28495.1", latest: "19.28495.1", available: false }
           : { installed: "4.16336.0", latest: "19.28495.1", available: true };
@@ -1097,9 +1104,14 @@
         for (const done of [0, total / 2, total]) {
           window.__emit("claude-update:progress", { stage: "download", done, total });
           await wait(150);
+          if (done === total / 2) {
+            await hold("download");
+            if (params.has("claudedlfail")) throw "Загрузка Claude не удалась: сервер не отвечает";
+          }
         }
         window.__emit("claude-update:progress", { stage: "verify", done: 0, total: 0 });
         await wait(150);
+        await hold("verify");
         if (params.has("claudeupdatefail")) throw "Claude из загрузки не прошёл проверку (подписан не Anthropic) - не ставлю";
         const busy = params.has("claudebusy");
         const running = !params.has("claudeclosed");
@@ -1111,11 +1123,15 @@
         if (args.mode === "if_quiet" && params.has("claudebecamebusy"))
           throw "В Claude началась работа - обновление не ставлю, чтобы её не прервать";
         const closing = args.mode !== "closed";
+        if (closing && params.has("claudeclosefail"))
+          throw "Claude Desktop не закрылся - закройте его и нажмите «Обновить» ещё раз";
         for (const stage of closing ? ["close", "install", "launch"] : ["install"]) {
           window.__emit("claude-update:progress", { stage, done: 0, total: 0 });
           await wait(100);
+          if (stage === "install") await hold("install");
         }
-        return { version: "19.28495.1", relaunched: closing, launch_error: null };
+        const launchError = closing && params.has("claudelaunchfail") ? "приложение не ответило за 30 с" : null;
+        return { version: "19.28495.1", relaunched: closing && !launchError, launch_error: launchError };
       }
       if (cmd === "claude_update_wait") {
         window.__claudeWaitCancelled = false;
@@ -1123,6 +1139,7 @@
           if (window.__claudeWaitCancelled) throw "Ожидание отменено";
           window.__emit("claude-update:progress", { stage: "wait", done, total: 120 });
           await wait(400);
+          if (done === 5) await hold("wait");
         }
         if (window.__claudeWaitCancelled) throw "Ожидание отменено";
         if (window.__claudeWaitHold) { while (!window.__claudeWaitCancelled) await wait(100); throw "Ожидание отменено"; }
@@ -1131,15 +1148,23 @@
       }
       if (cmd === "claude_update_cancel_wait") { window.__claudeWaitCancelled = true; return null; }
       // Windows и Linux: как обновляется Claude. ?platform=win - Store, ?cupd=installer - установщик с сайта;
-      // ?platform=linux - apt (?cupd=aptfail - пароль не введён). window.__claudeStore - открытые ссылки Store.
+      // ?platform=linux - apt (?cupd=aptfail - пароль не введён, aptopen - Claude открыт, aptcode - apt с ошибкой,
+      // apthold - застыть на вводе пароля); ?cupd=storefail - Store не открылся. window.__claudeStore - открытые ссылки Store.
       if (cmd === "claude_update_kind") {
         if (params.get("platform") === "linux") return "apt";
         return params.get("cupd") === "installer" ? "installer" : "store";
       }
-      if (cmd === "claude_update_open_store") { (window.__claudeStore ??= []).push(args.kind); return null; }
+      if (cmd === "claude_update_open_store") {
+        if (params.get("cupd") === "storefail") throw "Не удалось открыть Microsoft Store";
+        (window.__claudeStore ??= []).push(args.kind);
+        return null;
+      }
       if (cmd === "claude_update_apt") {
         await wait(300);
+        if (params.get("cupd") === "apthold") await new Promise((r) => (window.__claudeRelease = r));
         if (params.get("cupd") === "aptfail") throw "Обновление отменено: пароль не введён";
+        if (params.get("cupd") === "aptopen") throw "Claude открыт - закройте его и нажмите «Обновить» ещё раз";
+        if (params.get("cupd") === "aptcode") throw "Не удалось обновить Claude: код 100";
         return "0.14.10";
       }
       if (cmd === "internet_check" && params.has("netcmdfail")) throw "unknown command: internet_check";

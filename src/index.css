@@ -525,3 +525,9 @@ html[data-season="winter"] .surface-card {
 @media (prefers-reduced-motion: reduce) {
   .winter-crystal { animation: none; }
 }
+
+/* Обновление Claude: бегущая линия по нижнему краю строки (ClaudeUpdateSection) */
+@keyframes claude-upd-run {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(300%); }
+}
