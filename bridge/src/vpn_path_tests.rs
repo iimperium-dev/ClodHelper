@@ -222,7 +222,8 @@ async fn silent_tls_and_socks_go_through_vpn() {
 async fn proxy_refusals_never_go_through_vpn() {
     for (answer, ok) in [
         (R407, false),
-        (&b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n"[..], false),
+        // 429 - лимит соединений у поставщика: прокси жив, путь доказан.
+        (&b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n"[..], true),
         (b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n", false),
         (b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n", true),
     ] {

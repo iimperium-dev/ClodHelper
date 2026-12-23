@@ -193,6 +193,9 @@ struct UpHealth {
     /// Мост ≥1.5: false только после серии отказов подряд, а не после
     /// единичного сбоя - уведомление больше не дёргается от каждого флапа.
     healthy: bool,
+    /// Отказов 429 с запуска моста (мост ≥1.20.1; у старых - 0).
+    #[serde(default)]
+    busy: u64,
 }
 
 /// Дебаунс уведомлений: не чаще чем раз в min на каждый тип события.
@@ -235,6 +238,10 @@ fn run(app: AppHandle, h: TrayHandles) {
     let mut prev_tooltip = String::new();
     let mut prev_icon: Option<u8> = None;
     let mut nf_ping = Debounce::new(Duration::from_secs(600));
+    // Лимит соединений у поставщика: не чаще раза в час, иначе уведомление
+    // будет мелькать, пока человек закрывает лишние программы.
+    let mut nf_busy = Debounce::new(Duration::from_secs(3600));
+    let mut busy = BusyTracker::default();
     // Сколько замеров подряд пинг высокий / тиков подряд прокси нездоров.
     // Тревожим только затяжные проблемы: единичный потерянный пакет при
     // TCP-коннекте - это повтор SYN через 1-2с, а не «медленный прокси».
@@ -353,6 +360,19 @@ fn run(app: AppHandle, h: TrayHandles) {
         // прокси реально пропускал трафик.
         if health.as_ref().is_some_and(|hh| hh.active > 0 && hh.upstreams.iter().any(|u| u.healthy)) {
             crate::telemetry::note_used();
+        }
+
+        // Поставщик прокси упёрся в лимит одновременных соединений (429).
+        // Счётчики прокси общие для всех входов моста.
+        if let Some(hh) = &health {
+            let counts: Vec<(&str, u64)> = hh.upstreams.iter().map(|u| (u.url.as_str(), u.busy)).collect();
+            if let Some(url) = busy.tick(&counts) {
+                if nf_busy.ready() {
+                    let name = health_proxy_name(tick_settings.get(), Some(url));
+                    let (title, sub) = busy_toast_text(name.as_deref());
+                    corner_toast(&app, "proxy-busy", &title, &sub);
+                }
+            }
         }
 
         // Латентность до upstream - раз в LATENCY_EVERY_TICKS. Сам замер идёт
@@ -728,6 +748,51 @@ fn pool_log_events(
         logged_down.retain(|n| current.contains(n));
     }
     out
+}
+
+/// Сколько тиков подряд должны расти отказы 429, чтобы сказать человеку:
+/// 3 тика = 15 секунд. Пара отказов на всплеске - не повод для уведомления.
+const BUSY_ALERT_TICKS: u32 = 3;
+
+/// Следит за счётчиками 429 у прокси моста (`busy`): рост несколько тиков
+/// подряд - поставщик держит лимит одновременных соединений.
+#[derive(Default)]
+struct BusyTracker {
+    last: std::collections::HashMap<String, u64>,
+    streak: std::collections::HashMap<String, u32>,
+}
+
+impl BusyTracker {
+    /// Прокси, о котором пора сказать (ровно на пороге, не каждый тик).
+    /// Первый взгляд на счётчик только запоминает его: после запуска
+    /// программы старые отказы моста - не новость. Счётчик меньше прежнего -
+    /// мост перезапустился, считаем заново.
+    fn tick<'a>(&mut self, counts: &[(&'a str, u64)]) -> Option<&'a str> {
+        let mut due = None;
+        for (url, n) in counts {
+            let grew = self.last.insert(url.to_string(), *n).is_some_and(|prev| *n > prev);
+            let s = self.streak.entry(url.to_string()).or_insert(0);
+            *s = if grew { *s + 1 } else { 0 };
+            if *s == BUSY_ALERT_TICKS && due.is_none() {
+                due = Some(*url);
+            }
+        }
+        due
+    }
+}
+
+/// Текст уведомления о лимите соединений: заголовок и строка (до ~70 знаков).
+fn busy_toast_text(name: Option<&str>) -> (String, String) {
+    const MAX: usize = 70;
+    let base = "Лимит соединений у поставщика - закройте лишние программы";
+    let sub = match name.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(n) => {
+            let with = format!("{n}. {base}");
+            if with.chars().count() <= MAX { with } else { base.to_string() }
+        }
+        None => base.to_string(),
+    };
+    ("Прокси перегружен".to_string(), sub)
 }
 
 /// Наше уведомление в углу экрана (прокси, мост, медленная связь). «Не
@@ -1169,6 +1234,51 @@ mod tests {
         }
         let (t, s) = proxy_toast_text(true, 1, None);
         assert_eq!((t.as_str(), s.as_str()), ("Прокси снова работает", "Соединения идут как обычно"));
+    }
+
+    /// Лимит соединений: говорим, только когда отказы 429 растут
+    /// BUSY_ALERT_TICKS тиков подряд, один раз на волну; старые отказы при
+    /// первом взгляде и перезапуск моста - не новость.
+    #[test]
+    fn busy_alert_needs_a_streak_and_fires_once() {
+        use super::{BusyTracker, BUSY_ALERT_TICKS};
+        let mut b = BusyTracker::default();
+        assert_eq!(b.tick(&[("a", 500)]), None, "старые отказы с запуска моста");
+        let mut n = 500;
+        for _ in 1..BUSY_ALERT_TICKS {
+            n += 7;
+            assert_eq!(b.tick(&[("a", n)]), None);
+        }
+        n += 7;
+        assert_eq!(b.tick(&[("a", n)]), Some("a"));
+        n += 7;
+        assert_eq!(b.tick(&[("a", n)]), None, "не на каждом тике");
+        // Затишье обнуляет серию.
+        assert_eq!(b.tick(&[("a", n)]), None);
+        // Мост перезапустился: счётчик с нуля.
+        assert_eq!(b.tick(&[("a", 0)]), None);
+        assert_eq!(b.tick(&[("a", 2)]), None);
+        // Отказы через тик, без серии - молчим.
+        let mut c = BusyTracker::default();
+        c.tick(&[("x", 0)]);
+        for v in [1, 1, 2, 2, 3, 3] {
+            assert_eq!(c.tick(&[("x", v)]), None);
+        }
+    }
+
+    #[test]
+    fn busy_toast_text_is_short_and_plain() {
+        use super::busy_toast_text;
+        let (t, s) = busy_toast_text(Some("CLAUDE"));
+        assert_eq!(t, "Прокси перегружен");
+        assert_eq!(s, "CLAUDE. Лимит соединений у поставщика - закройте лишние программы");
+        let long = "оооооооооооооооооооооооооооооо";
+        let (_, s) = busy_toast_text(Some(long));
+        assert!(!s.contains(long));
+        for x in [busy_toast_text(None).1, s] {
+            assert!(x.chars().count() <= 70, "{x}");
+            assert!(!x.contains('\u{2014}') && !x.contains('\u{2013}') && !x.contains('\u{2192}'), "{x}");
+        }
     }
 
     /// Сбой на пороге: журнал (общий сбой и отдельные прокси) и уведомление
