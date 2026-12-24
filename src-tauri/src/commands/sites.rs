@@ -132,7 +132,7 @@ pub struct SitesScope {
 
 pub(crate) fn scope_browsers() -> Vec<ScopeBrowser> {
     let mut out: Vec<ScopeBrowser> = Vec::new();
-    for (name, exe) in crate::browser_ext::installed_browsers() {
+    for (name, exe) in crate::browser_ext::installed_browsers().into_iter().chain(crate::browser_ext::installed_firefox()) {
         let Some(domain) = crate::browser_policy::policy_domain(&exe) else { continue };
         if out.iter().any(|b| b.domain == domain) {
             continue;
@@ -526,6 +526,15 @@ mod tests {
             ("bad domain.com", None),
         ] {
             assert_eq!(normalize_domain(input).as_deref(), want, "{input}");
+        }
+    }
+
+    /// Живой список (ничего не меняет): cargo test live_scope_browsers -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live_scope_browsers() {
+        for b in super::scope_browsers() {
+            println!("{} | {} | {} | {}", b.name, b.domain, b.state, b.exe);
         }
     }
 }

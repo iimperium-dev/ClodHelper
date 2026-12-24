@@ -630,7 +630,13 @@ fn has_menu_shortcut(dir: &Path) -> bool {
 
 /// Браузеры, которым программа ставит политику (домены управляемых настроек
 /// macOS, они же ключи браузеров на Windows).
-const BROWSERS: [&str; 4] = ["com.google.Chrome", "com.brave.Browser", "com.microsoft.Edge", "org.chromium.Chromium"];
+const BROWSERS: [&str; 5] = [
+    "com.google.Chrome",
+    "com.brave.Browser",
+    "com.microsoft.Edge",
+    "org.chromium.Chromium",
+    crate::browser_policy::FIREFOX,
+];
 
 fn env_on_bridge() -> bool {
     let needle = format!("127.0.0.1:{}", crate::shim::LISTEN_PORT);
@@ -1505,7 +1511,7 @@ mod tests {
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn browsers_are_the_ones_policies_know() {
-        for app in ["Google Chrome.app", "brave.exe", "msedge.exe", "Chromium.app"] {
+        for app in ["Google Chrome.app", "brave.exe", "msedge.exe", "Chromium.app", "Firefox.app", "firefox.exe"] {
             let domain = crate::browser_policy::policy_domain(app).unwrap();
             assert!(BROWSERS.contains(&domain), "{domain}");
         }

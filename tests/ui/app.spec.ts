@@ -545,6 +545,26 @@ test("браузер: расширение снимает защиту WebRTC - 
   expect(errors).toEqual([]);
 });
 
+test("браузер открыт мимо Clod Helper: «Закрепить» ставит «Всегда через мост»", async ({ page }) => {
+  await page.addInitScript(() => {
+    (window as unknown as { __mockOverrides: unknown }).__mockOverrides = {
+      apps_traffic: [{ id: "custom-1", running: true, via_bridge: 0, direct: 9 }],
+    };
+  });
+  const errors = await open(page);
+  await go(page, "Приложения");
+  const row = page.locator('[data-app-id="custom-1"]');
+  await expect(row.getByText("Напрямую, мимо моста")).toBeVisible();
+  await expect(row.getByText("«Закрепить» - всегда через мост")).toBeVisible();
+  await row.getByRole("button", { name: "Закрепить", exact: true }).click();
+  await expect(page.getByText("Готово. Перезапустите браузер.")).toBeVisible();
+  expect(await page.evaluate(() => (window as unknown as { __policySets: unknown }).__policySets)).toEqual([{ id: "custom-1", enable: true }]);
+  // Политика стоит - дальше нужен только перезапуск.
+  await expect(row.getByRole("button", { name: "Перезапустить", exact: true })).toBeVisible();
+  await expect(row.getByRole("button", { name: "Закрепить", exact: true })).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
 test("первый запуск: «Сначала очистка» открывает Инструменты без прокси и ведёт обратно в мастер", async ({ page }) => {
   const errors: string[] = [];
   page.on("pageerror", (e) => errors.push(e.message));

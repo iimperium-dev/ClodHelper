@@ -531,3 +531,10 @@ html[data-season="winter"] .surface-card {
   from { transform: translateX(-100%); }
   to { transform: translateX(300%); }
 }
+
+/* Перетаскивание карточек: без выделения текста на всей странице (см. AppsBoard). */
+.no-select,
+.no-select * {
+  -webkit-user-select: none !important;
+  user-select: none !important;
+}

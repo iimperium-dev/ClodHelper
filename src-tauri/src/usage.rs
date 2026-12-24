@@ -95,7 +95,8 @@ pub fn collect() -> ProxyUsage {
     for p in &profiles {
         let shortcut = crate::apps::desktop_shortcut_path(&p.name).is_some_and(|x| x.exists());
         let on = p.enabled || shortcut || via_bridge(&p.id);
-        if crate::apps::is_chromium_browser(p) {
+        let firefox = p.exe_path.as_deref().and_then(crate::browser_policy::policy_domain) == Some(crate::browser_policy::FIREFOX);
+        if crate::apps::is_chromium_browser(p) || firefox {
             let policy = p
                 .exe_path
                 .as_deref()

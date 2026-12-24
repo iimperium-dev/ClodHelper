@@ -528,7 +528,8 @@ fn build(redact: bool) -> String {
     for p in s.app_profiles.iter().filter(|p| !p.hidden) {
         let browser = crate::apps::is_chromium_browser(p);
         let mode = if browser { format!(" браузер: {}", crate::apps::browser_mode(p)) } else { String::new() };
-        let policy = if browser {
+        // Политика есть и у Firefox (без режима «Сайты» - он только у Chromium).
+        let policy = if browser || p.exe_path.as_deref().and_then(crate::browser_policy::policy_domain).is_some() {
             p.exe_path
                 .as_deref()
                 .and_then(crate::browser_policy::policy_domain)

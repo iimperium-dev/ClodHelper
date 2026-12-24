@@ -29,6 +29,8 @@ import {
   appsStoreOrphansClear,
   appsStoreRouteApply,
   appsTraffic,
+  browserPolicySet,
+  browserPolicyStatus,
   claudeProxyDisable,
   claudeProxyEnable,
   claudeProxyStatus,
@@ -39,6 +41,7 @@ import {
 import type {
   AppProfileStatus,
   AppTraffic,
+  BrowserPolicyStatus,
   ClaudeProxyStatus,
   StoreOrphan,
   StoreRow,
@@ -98,6 +101,8 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
   const [launchNote, setLaunchNote] = useState<{ id: string; text: string; restart: boolean } | null>(null);
 
   const [traffic, setTraffic] = useState<Record<string, AppTraffic>>({});
+  /** «Всегда через мост» у браузеров в списке (null - политики у программы нет). */
+  const [policies, setPolicies] = useState<Record<string, BrowserPolicyStatus | null>>({});
   const [claude, setClaude] = useState<ClaudeProxyStatus | null>(null);
   const [telegram, setTelegram] = useState<TelegramStatus | null>(null);
   /** «Подключить» Telegram ждёт, пока в его окне нажмут «Подключить». */
@@ -229,6 +234,20 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
     appsIcons(need)
       .then((got) => setIcons((old) => ({ ...old, ...got })))
       .catch(() => {});
+  }, [apps]);
+
+  // Политику спрашиваем один раз на программу: у браузера, открытого мимо
+  // Clod Helper, строка предлагает закрепить его за мостом.
+  const askedPolicy = useRef(new Set<string>());
+  useEffect(() => {
+    if (!apps) return;
+    for (const a of apps.filter(isChosen)) {
+      if (a.id === CLAUDE_ID || a.id === TELEGRAM_ID || a.store || askedPolicy.current.has(a.id)) continue;
+      askedPolicy.current.add(a.id);
+      browserPolicyStatus(a.id)
+        .then((st) => setPolicies((old) => ({ ...old, [a.id]: st })))
+        .catch(() => {});
+    }
   }, [apps]);
 
   const loadTraffic = useCallback(async () => {
@@ -490,6 +509,23 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
       };
     }
     const st = trafficStatus(t, "Откроется через мост");
+    // Браузер открыли не из Clod Helper (ярлык, ссылка) - перезапуск
+    // поможет до следующего раза. Политика держит его на мосту всегда.
+    const policy = policies[app.id];
+    if (st.tone === "warn" && policy && !policy.configured && !policy.conflict) {
+      return {
+        status: { ...st, note: "«Закрепить» - всегда через мост" },
+        action: {
+          label: "Закрепить",
+          run: async () => {
+            const next = await after(browserPolicySet(app.id, true));
+            setPolicies((old) => ({ ...old, [app.id]: next }));
+            return next.notice ?? "Готово. Перезапустите браузер";
+          },
+        },
+        menu: [relaunch, ...shortcutMenu(app), ...remove],
+      };
+    }
     return { status: st, action: st.tone === "warn" ? relaunch : null, menu: [...shortcutMenu(app), ...remove] };
   };
 
@@ -933,7 +969,15 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
               void loadSetup();
               void loadTraffic();
             }}
-            onClose={() => setSettingsId(null)}
+            onClose={() => {
+              // В настройках могли включить или снять «Всегда через мост».
+              if (app && app.id in policies) {
+                browserPolicyStatus(app.id)
+                  .then((st) => setPolicies((old) => ({ ...old, [app.id]: st })))
+                  .catch(() => {});
+              }
+              setSettingsId(null);
+            }}
           />
         );
       })()}

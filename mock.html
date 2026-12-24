@@ -1419,6 +1419,11 @@
       if (cmd === "clear_global_proxy_env") return (R.global_proxy_env = { present: false, points_to_bridge: false, values: [] });
       if (cmd === "bridge_set_route_mode") { health.mode = args.mode; return null; }
       if (cmd === "browser_policy_status") return args.id === "custom-1" ? structuredClone(R.browser_policy_status) : null;
+      if (cmd === "browser_policy_set") {
+        (window.__policySets ||= []).push({ id: args.id, enable: args.enable });
+        R.browser_policy_status = { ...R.browser_policy_status, configured: args.enable, managed: args.enable, notice: args.enable ? "Готово. Перезапустите браузер." : "Политика снята. Перезапустите браузер." };
+        return structuredClone(R.browser_policy_status);
+      }
       if (cmd === "apps_remove" && apps.find((x) => x.id === args.id)?.store?.ours) {
         // Своя настройка Windows снимается окном прав; отказ - строка остаётся.
         await wait(params.has("still") ? 60 : 600);

@@ -17,6 +17,19 @@ import { moveApp, newFolderId, type AppsLayout } from "../lib/appLayout";
 import { cn } from "../lib/cn";
 import type { AppProfileStatus } from "../lib/types";
 
+// Пока палец или мышь держат карточку, страница не выделяется: на macOS WebKit
+// иначе тянет выделение через заголовки папок и промежутки между карточками.
+const blockSelect = (e: Event) => e.preventDefault();
+function lockSelection(on: boolean) {
+  document.documentElement.classList.toggle("no-select", on);
+  if (on) {
+    window.getSelection()?.removeAllRanges();
+    document.addEventListener("selectstart", blockSelect);
+  } else {
+    document.removeEventListener("selectstart", blockSelect);
+  }
+}
+
 export interface RowInfo {
   status: RowStatus | null;
   action: RowAction | null;
@@ -196,6 +209,7 @@ export function AppsBoard({
   }).current;
 
   const stopListening = () => {
+    lockSelection(false);
     window.removeEventListener("pointermove", stable.move);
     window.removeEventListener("pointerup", stable.up);
     window.removeEventListener("pointercancel", stable.up);
@@ -292,6 +306,7 @@ export function AppsBoard({
     }
     press.current = p;
     pointer.current = { x: e.clientX, y: e.clientY };
+    lockSelection(true);
     window.addEventListener("pointermove", stable.move);
     window.addEventListener("pointerup", stable.up);
     window.addEventListener("pointercancel", stable.up);

@@ -1,5 +1,6 @@
 //! «Всегда через мост» для Chromium-браузеров: политика ProxySettings +
-//! WebRtcIPHandling. Главнее параметров запуска и расширений - браузер идёт
+//! WebRtcIPHandling. Firefox - своя политика Preferences: закреплённые
+//! настройки прокси и WebRTC одной строкой JSON (см. `firefox_prefs`). Главнее параметров запуска и расширений - браузер идёт
 //! через мост, даже открытый из Dock или меню «Пуск».
 //!   - macOS: управляемые настройки (resources/browser-proxy-policy.sh),
 //!     одна системная просьба пароля, как у Claude;
@@ -56,8 +57,38 @@ pub fn policy_domain(app_path: &str) -> Option<&'static str> {
         "brave browser" | "brave" => "com.brave.Browser",
         "microsoft edge" | "msedge" => "com.microsoft.Edge",
         "chromium" => "org.chromium.Chromium",
+        "firefox" => FIREFOX,
         _ => return None,
     })
+}
+
+/// Домен политики Firefox (у него политики свои, не как у Chromium).
+pub const FIREFOX: &str = "org.mozilla.firefox";
+
+/// Настройки Firefox для политики Preferences - одна строка JSON. Все
+/// закреплены (Status locked): настройки Firefox и user.js их не перебивают.
+/// Прокси задан и для HTTPS: Firefox сам переводит сайты на HTTPS, и без
+/// этого они шли бы мимо моста. WebRTC - только через прокси.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub(crate) fn firefox_prefs(server: &str) -> String {
+    let lock = |v: serde_json::Value| serde_json::json!({"Status": "locked", "Value": v});
+    let mut m = std::collections::BTreeMap::new();
+    if let Some(url) = server.strip_prefix("pac:") {
+        m.insert("network.proxy.autoconfig_url", lock(url.into()));
+        m.insert("network.proxy.type", lock(2.into()));
+    } else {
+        let (host, port) = server.rsplit_once(':').unwrap_or((server, "0"));
+        let port: u16 = port.parse().unwrap_or(0);
+        m.insert("media.peerconnection.ice.proxy_only_if_behind_proxy", lock(true.into()));
+        m.insert("network.proxy.http", lock(host.into()));
+        m.insert("network.proxy.http_port", lock(port.into()));
+        m.insert("network.proxy.no_proxies_on", lock("".into()));
+        m.insert("network.proxy.share_proxy_settings", lock(true.into()));
+        m.insert("network.proxy.ssl", lock(host.into()));
+        m.insert("network.proxy.ssl_port", lock(port.into()));
+        m.insert("network.proxy.type", lock(1.into()));
+    }
+    serde_json::to_string(&m).unwrap_or_default()
 }
 
 /// PAC моста для режима «Сайты только в выбранных браузерах».
@@ -165,7 +196,7 @@ pub fn set(domain: &str, server: Option<&str>) -> Result<BrowserPolicyStatus, St
 fn policy_domain_known(domain: &str) -> Option<()> {
     matches!(
         domain,
-        "com.google.Chrome" | "com.brave.Browser" | "com.microsoft.Edge" | "org.chromium.Chromium"
+        "com.google.Chrome" | "com.brave.Browser" | "com.microsoft.Edge" | "org.chromium.Chromium" | FIREFOX
     )
     .then_some(())
 }
@@ -179,6 +210,7 @@ fn policy_key(domain: &str) -> Option<&'static str> {
         "com.brave.Browser" => r"SOFTWARE\Policies\BraveSoftware\Brave",
         "com.microsoft.Edge" => r"SOFTWARE\Policies\Microsoft\Edge",
         "org.chromium.Chromium" => r"SOFTWARE\Policies\Chromium",
+        FIREFOX => FF_KEY,
         _ => return None,
     })
 }
@@ -281,6 +313,9 @@ pub fn status(domain: &str) -> Result<BrowserPolicyStatus, String> {
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn status_in(store: &dyn RegStore, domain: &str) -> Result<BrowserPolicyStatus, String> {
+    if domain == FIREFOX {
+        return ff_status_in(store);
+    }
     let key = policy_key(domain).ok_or_else(|| "Неизвестный браузер".to_string())?;
     let legacy = LEGACY_PROXY.iter().any(|name| store.read(key, name).exists());
     status_from(
@@ -316,6 +351,9 @@ pub(crate) fn apply(
 fn enable_one(store: &dyn RegStore, domain: &str, server: &str) -> Result<BrowserPolicyStatus, String> {
     if valid_server(server).is_err() {
         return Err("Ожидался вход моста 127.0.0.1:порт или PAC моста.".into());
+    }
+    if domain == FIREFOX {
+        return ff_enable(store, server);
     }
     if let Some(conflict) = status_in(store, domain)?.conflict {
         return Err(conflict);
@@ -373,6 +411,9 @@ fn enable_one(store: &dyn RegStore, domain: &str, server: &str) -> Result<Browse
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn disable_one(store: &dyn RegStore, domain: &str) -> Result<BrowserPolicyStatus, String> {
+    if domain == FIREFOX {
+        return ff_disable(store);
+    }
     let key = policy_key(domain).ok_or_else(|| "Неизвестный браузер".to_string())?;
     let Some((server, orig_proxy, orig_webrtc)) = owned(&store.read(OWNER_KEY, domain))? else {
         return status_in(store, domain);
@@ -403,6 +444,135 @@ fn disable_one(store: &dyn RegStore, domain: &str) -> Result<BrowserPolicyStatus
         "Политика изменена вне Clod Helper и сохранена без изменений. Перезапустите браузер.".into()
     } else {
         "Политика снята. Перезапустите браузер.".into()
+    });
+    Ok(status)
+}
+
+// ── Firefox на Windows: HKLM\SOFTWARE\Policies\Mozilla\Firefox, значение
+// Preferences (REG_SZ, JSON). Запись владения - та же, что у Chromium
+// (OWNER_KEY, имя = домен), с исходным значением Preferences.
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const FF_KEY: &str = r"SOFTWARE\Policies\Mozilla\Firefox";
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const FF_VALUE: &str = "Preferences";
+/// Политика Proxy (своя у Firefox): если её кто-то задал - это чужая настройка.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const FF_PROXY_KEY: &str = r"SOFTWARE\Policies\Mozilla\Firefox\Proxy";
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const FF_PROXY_NAMES: [&str; 6] = ["Mode", "Locked", "HTTPProxy", "SSLProxy", "AutoConfigURL", "UseHTTPProxyForAllProtocols"];
+
+/// Запись владения Firefox: (вход моста, исходный Preferences).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn ff_owned(owner: &RegValue) -> Result<Option<(String, RegValue)>, String> {
+    let damaged = || "Запись владения политикой браузера повреждена; политика не изменена.".to_string();
+    match owner {
+        RegValue::Absent => Ok(None),
+        RegValue::Other(_) => Err(damaged()),
+        RegValue::Str(json) => {
+            let v: serde_json::Value = serde_json::from_str(json).map_err(|_| damaged())?;
+            let server = v["server"].as_str().unwrap_or_default().to_string();
+            let original = RegValue::from_backup(&v["original"][FF_VALUE]).ok_or_else(damaged)?;
+            if v["owner"] != "ClodHelper" || v["version"].as_i64() != Some(1) || valid_server(&server).is_err() || !original_ok(&original, true) {
+                return Err(damaged());
+            }
+            Ok(Some((server, original)))
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn ff_status_in(store: &dyn RegStore) -> Result<BrowserPolicyStatus, String> {
+    let legacy = FF_PROXY_NAMES.iter().any(|name| store.read(FF_PROXY_KEY, name).exists());
+    let prefs = store.read(FF_KEY, FF_VALUE);
+    let state = ff_owned(&store.read(OWNER_KEY, FIREFOX))?;
+    let ours = state.as_ref().is_some_and(|(server, _)| prefs.is_str(&firefox_prefs(server)));
+    let conflict = if legacy {
+        Some(FOREIGN.to_string())
+    } else {
+        match &state {
+            None if !original_ok(&prefs, true) => Some(FOREIGN.to_string()),
+            Some((_, original)) if !ours && prefs != *original => {
+                Some("Политика прокси браузера изменена вне Clod Helper. Она сохранена без изменений.".to_string())
+            }
+            _ => None,
+        }
+    };
+    Ok(BrowserPolicyStatus {
+        configured: ours && !legacy,
+        managed: state.is_some(),
+        conflict,
+        auto_restore: false,
+        server: state.map(|(server, _)| server).unwrap_or_default(),
+        notice: None,
+    })
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn ff_enable(store: &dyn RegStore, server: &str) -> Result<BrowserPolicyStatus, String> {
+    if let Some(conflict) = ff_status_in(store)?.conflict {
+        return Err(conflict);
+    }
+    let prefs = store.read(FF_KEY, FF_VALUE);
+    let state = ff_owned(&store.read(OWNER_KEY, FIREFOX))?;
+    if state.as_ref().map(|(saved, _)| saved.as_str()) != Some(server) {
+        // Новый вход моста у той же записи - исходное значение прежнее.
+        let original = state.map(|(_, o)| o).unwrap_or_else(|| prefs.clone());
+        let record = serde_json::json!({
+            "owner": "ClodHelper",
+            "version": 1,
+            "server": server,
+            "original": {FF_VALUE: original.backup_json()},
+        })
+        .to_string();
+        // Сначала запись владения, потом политика - сбой записи восстановим.
+        store.write_str(OWNER_KEY, FIREFOX, &record)?;
+        if store.read(OWNER_KEY, FIREFOX) != RegValue::Str(record) {
+            return Err("Не удалось сохранить запись владения. Политика браузера не изменена.".into());
+        }
+    }
+    if store.read(FF_KEY, FF_VALUE) != prefs {
+        return Err("Политика браузера изменилась во время настройки. Проверьте её перед повторной попыткой.".into());
+    }
+    store.write_str(FF_KEY, FF_VALUE, &firefox_prefs(server))?;
+    let mut status = ff_status_in(store)?;
+    if !status.configured {
+        return Err("Не удалось подтвердить политику браузера. Запись владения сохранена.".into());
+    }
+    status.notice = Some(if server == PAC_SERVER {
+        "Готово. Перезапустите Firefox - сайты из списка пойдут через прокси.".into()
+    } else {
+        "Готово. Перезапустите Firefox - дальше он всегда идёт через мост.".into()
+    });
+    Ok(status)
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn ff_disable(store: &dyn RegStore) -> Result<BrowserPolicyStatus, String> {
+    let Some((server, original)) = ff_owned(&store.read(OWNER_KEY, FIREFOX))? else {
+        return ff_status_in(store);
+    };
+    let current = store.read(FF_KEY, FF_VALUE);
+    let mut changed_externally = false;
+    if current.is_str(&firefox_prefs(&server)) {
+        store.restore(FF_KEY, FF_VALUE, &original)?;
+        if store.read(FF_KEY, FF_VALUE) != original {
+            return Err("Не удалось восстановить политику браузера. Запись владения сохранена.".into());
+        }
+    } else if current != original {
+        changed_externally = true;
+    }
+    store.remove_key_if_empty(FF_KEY)?;
+    store.remove_key_if_empty(r"SOFTWARE\Policies\Mozilla")?;
+    store.remove(OWNER_KEY, FIREFOX)?;
+    if ff_owned(&store.read(OWNER_KEY, FIREFOX))?.is_some() {
+        return Err("Не удалось удалить запись владения политикой браузера.".into());
+    }
+    let mut status = ff_status_in(store)?;
+    status.notice = Some(if changed_externally {
+        "Политика изменена вне Clod Helper и сохранена без изменений. Перезапустите Firefox.".into()
+    } else {
+        "Политика снята. Перезапустите Firefox.".into()
     });
     Ok(status)
 }
@@ -567,8 +737,74 @@ mod tests {
             want("com.brave.Browser")
         );
         assert_eq!(d("C:\\Users\\u\\AppData\\Local\\Chromium\\Application\\CHROME.EXE"), want("org.chromium.Chromium"));
-        assert_eq!(d("C:\\Program Files\\Mozilla Firefox\\firefox.exe"), None);
+        assert_eq!(d("C:\\Program Files\\Mozilla Firefox\\firefox.exe"), want(FIREFOX));
+        assert_eq!(d("/Applications/Firefox.app"), want(FIREFOX));
         assert_eq!(d("D:\\Telegram Desktop\\Telegram.exe"), None);
+    }
+
+    /// Firefox: строка политики Preferences - и прокси для HTTPS, и WebRTC,
+    /// всё закреплено. Тот же текст собирает скрипт macOS (ff_json).
+    #[test]
+    fn firefox_prefs_lock_http_https_and_webrtc() {
+        let v: serde_json::Value = serde_json::from_str(&firefox_prefs("127.0.0.1:8889")).unwrap();
+        let o = v.as_object().unwrap();
+        assert!(o.values().all(|x| x["Status"] == "locked"));
+        assert_eq!(v["network.proxy.type"]["Value"], 1);
+        assert_eq!(v["network.proxy.ssl"]["Value"], "127.0.0.1");
+        assert_eq!(v["network.proxy.ssl_port"]["Value"], 8889);
+        assert_eq!(v["network.proxy.http_port"]["Value"], 8889);
+        assert_eq!(v["media.peerconnection.ice.proxy_only_if_behind_proxy"]["Value"], true);
+        let pac: serde_json::Value = serde_json::from_str(&firefox_prefs(PAC_SERVER)).unwrap();
+        assert_eq!(pac["network.proxy.type"]["Value"], 2);
+        assert_eq!(pac["network.proxy.autoconfig_url"]["Value"], "http://127.0.0.1:8887/proxy.pac");
+        // Скрипт macOS собирает ту же строку байт в байт.
+        let script = include_str!("../resources/browser-proxy-policy.sh");
+        let expected = firefox_prefs("127.0.0.1:8889").replace("8889", "%s");
+        assert!(script.contains(&expected), "ff_json в скрипте разошёлся с firefox_prefs");
+    }
+
+    #[test]
+    fn firefox_enable_disable_in_registry() {
+        use crate::regval::mem::MemReg;
+        let reg = MemReg::default();
+        let st = ff_status_in(&reg).unwrap();
+        assert!(!st.configured && !st.managed && st.conflict.is_none());
+
+        let st = apply(&reg, &[FIREFOX.into()], &[], "127.0.0.1:8889").unwrap();
+        assert!(st.configured && st.managed);
+        assert_eq!(st.server, "127.0.0.1:8889");
+        assert!(reg.read(FF_KEY, FF_VALUE).is_str(&firefox_prefs("127.0.0.1:8889")));
+        assert!(status_in(&reg, FIREFOX).unwrap().configured);
+
+        // Другой вход моста - та же запись, исходное значение прежнее.
+        assert!(apply(&reg, &[FIREFOX.into()], &[], "127.0.0.1:8890").unwrap().configured);
+
+        let st = apply(&reg, &[], &[FIREFOX.into()], "").unwrap();
+        assert!(!st.configured && !st.managed);
+        assert_eq!(reg.read(FF_KEY, FF_VALUE), RegValue::Absent);
+        assert_eq!(reg.read(OWNER_KEY, FIREFOX), RegValue::Absent);
+    }
+
+    #[test]
+    fn firefox_foreign_policy_is_left_alone() {
+        use crate::regval::mem::MemReg;
+        // Чужие Preferences - не трогаем.
+        let reg = MemReg::default();
+        reg.set(FF_KEY, FF_VALUE, RegValue::Str(r#"{"browser.startup.homepage":"x"}"#.into()));
+        assert_eq!(ff_status_in(&reg).unwrap().conflict.as_deref(), Some(FOREIGN));
+        assert_eq!(apply(&reg, &[FIREFOX.into()], &[], "127.0.0.1:8889").unwrap_err(), FOREIGN);
+        assert!(reg.read(FF_KEY, FF_VALUE).is_str(r#"{"browser.startup.homepage":"x"}"#));
+        // Своя политика Proxy у Firefox - тоже чужая настройка.
+        let reg = MemReg::default();
+        reg.set(FF_PROXY_KEY, "Mode", RegValue::Str("system".into()));
+        assert_eq!(apply(&reg, &[FIREFOX.into()], &[], "127.0.0.1:8889").unwrap_err(), FOREIGN);
+        // Нашу строку поменяли вне программы - снятие её не трогает.
+        let reg = MemReg::default();
+        apply(&reg, &[FIREFOX.into()], &[], "127.0.0.1:8889").unwrap();
+        reg.set(FF_KEY, FF_VALUE, RegValue::Str("{}".into()));
+        let st = apply(&reg, &[], &[FIREFOX.into()], "").unwrap();
+        assert!(st.notice.unwrap().contains("вне Clod Helper"));
+        assert!(reg.read(FF_KEY, FF_VALUE).is_str("{}"));
     }
 
     /// Статус из реестра - те же случаи, что были в tests/browser-proxy-policy.Tests.ps1.

@@ -835,7 +835,7 @@ export function Sites({ onOpenApps }: { onOpenApps: () => void }) {
                     <Loader2 className="h-4 w-4 animate-spin text-vb-silver-dim" />
                   </div>
                 ) : scope.browsers.length === 0 ? (
-                  <p className="px-4 py-3 text-[12px] text-vb-silver-faint">Не нашёл Chrome, Edge, Brave или Chromium</p>
+                  <p className="px-4 py-3 text-[12px] text-vb-silver-faint">Не нашёл Chrome, Edge, Firefox или Brave</p>
                 ) : (
                   scope.browsers.map((b) => {
                     const locked = b.state === "bridge" || b.state === "conflict";
