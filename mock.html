@@ -593,7 +593,11 @@
       : ["http://u:p@185.68.187.138:8000", "socks5://u:p@93.1.2.3:1080"],
     proxy_labels_get: { "http://u:p@185.68.187.138:8000": "Claude main" },
     proxy_assignments_get: { anthropic: 0 },
-    apps_search: [{ name: "WeChat", path: win ? "C:\\Program Files\\Tencent\\Weixin\\Weixin.exe" : "/Applications/WeChat.app" }],
+    apps_search: [
+      { name: "WeChat", path: win ? "C:\\Program Files\\Tencent\\Weixin\\Weixin.exe" : "/Applications/WeChat.app" },
+      // Браузер: после добавления - вопрос «весь трафик или только AI».
+      ...(win ? [{ name: "Microsoft Edge", path: "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe" }] : []),
+    ],
     check_proxy: { reachable: true, latency_ms: 74, status_code: 200, error: null, ip: "185.68.187.138", country_code: "FI", country_name: "Finland", isp: "Global Connectivity Solutions" },
     browser_policy_status: { configured: false, managed: false, conflict: null, auto_restore: false, server: "", notice: null },
     privacy_check: {
@@ -1516,8 +1520,12 @@
           return structuredClone(shownApps(apps));
         }
         const a = apps.find((x) => x.hidden && x.location === args.exePath);
+        const leaf = String(args.exePath).split(/[\\/]/).pop().toLowerCase();
+        // Как бэкенд (apps::browser_leaf): тот же браузер второй строкой не добавляется.
+        const BROWSERS = ["msedge.exe", "chrome.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "browser.exe"];
+        const sameBrowser = BROWSERS.includes(leaf) && apps.some((x) => !x.hidden && (x.process_names.includes(leaf) || String(x.location || "").toLowerCase().endsWith("\\" + leaf)));
         if (a) Object.assign(a, a.builtin && a.id !== "claude-desktop" && a.id !== "telegram" ? { hidden: false, enabled: true } : { hidden: false });
-        else apps.push(app(nextCustomId(), args.name, "custom", false, args.exePath));
+        else if (!sameBrowser) apps.push(app(nextCustomId(), args.name, "custom", false, args.exePath, { process_names: [leaf] }));
         return structuredClone(shownApps(apps));
       }
       // Инструменты → очистка Claude и архив чатов.

@@ -200,6 +200,14 @@ fn add_custom_blocking(name: String, exe_path: String) -> Result<Vec<AppProfileS
     }) {
         return Ok(apps::statuses(&s.app_profiles));
     }
+    // Тот же браузер уже в списке, но найден по другому пути (ярлык «Пуска»,
+    // папка x86, своя строка рядом со встроенной): вторая строка не нужна.
+    // Edge и Firefox так попадали в список дважды (обращение 30).
+    if apps::browser_leaf(&exe_path).is_some_and(|leaf| {
+        s.app_profiles.iter().any(|p| !p.hidden && p.process_names.iter().any(|n| n.eq_ignore_ascii_case(leaf)))
+    }) {
+        return Ok(apps::statuses(&s.app_profiles));
+    }
     // Новое своё приложение - только настоящий файл.
     if !std::path::Path::new(&exe_path).exists() {
         return Err("Файл не найден по указанному пути".into());
@@ -523,11 +531,15 @@ pub(crate) fn report_launch_failure(r: &Result<(), String>, builtin: bool, place
 ///   или запущена от администратора, закрыть её может только человек;
 /// - мост Claude не готов / штатный прокси Claude не настроен: прокси не
 ///   задан или Claude ещё не подключали («Подключить» в его карточке).
-///   Падение самого моста отдельно сообщает сторож моста.
+///   Падение самого моста отдельно сообщает сторож моста;
+/// - «X не найден на этом ПК»: программы нет или её удалили;
+/// - совет включить псевдоним запуска для пакета Microsoft Store.
 pub(crate) fn is_expected_launch_error(e: &str) -> bool {
     e.contains("не закрылся - закройте")
         || e.contains("не подтвердил работу без DIRECT")
         || e.starts_with("Штатный прокси Claude ещё не настроен")
+        || e.ends_with("не найден на этом ПК")
+        || e.starts_with("Windows не даёт открыть")
 }
 
 #[cfg(test)]
@@ -542,6 +554,8 @@ mod launch_report_tests {
             "RiotClientServices не закрылся - закройте его и нажмите «Открыть»",
             "Мост Claude на 127.0.0.1:8890 не подтвердил работу без DIRECT. Откройте Clod Helper → Приложения → Claude Desktop → «Подключить».",
             "Штатный прокси Claude ещё не настроен или изменён другой программой. Откройте Clod Helper → Приложения → Claude Desktop → «Подключить».",
+            "ChatGPT Codex не найден на этом ПК",
+            "Windows не даёт открыть ChatGPT Codex из Microsoft Store напрямую. Включите для него псевдоним в «Параметры → Приложения → Дополнительные параметры → Псевдонимы выполнения приложений» и нажмите «Открыть» снова",
         ] {
             assert!(is_expected_launch_error(e), "{e}");
         }

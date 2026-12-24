@@ -452,6 +452,30 @@ test("windows: умное добавление - программы из мен�
   expect(errors).toEqual([]);
 });
 
+test("windows: добавленный браузер - вопрос «весь трафик или только AI»", async ({ page }) => {
+  const errors = await open(page, "still&platform=win");
+  await go(page, "Приложения");
+  await page.getByRole("button", { name: "Своя программа" }).click();
+  await page.getByPlaceholder("Название программы").fill("edge");
+  await page.getByText("Microsoft Edge", { exact: true }).click();
+  const ask = page.getByTestId("browser-traffic-ask");
+  await expect(ask).toContainText("Microsoft Edge: весь трафик через прокси");
+  await page.screenshot({ path: "test-results/windows-browser-traffic-ask.png" });
+  await ask.getByRole("button", { name: "Только AI и сайты" }).click();
+  await expect(ask).toHaveCount(0);
+  const edge = await page.evaluate(async () => {
+    const list = (await (window as any).__TAURI_INTERNALS__.invoke("apps_list")) as { name: string; full_proxy: boolean }[];
+    return list.filter((a) => a.name === "Microsoft Edge").map((a) => a.full_proxy);
+  });
+  expect(edge).toEqual([false]);
+  // Не браузер - без вопроса.
+  await page.getByRole("button", { name: "Своя программа" }).click();
+  await page.getByPlaceholder("Название программы").fill("wec");
+  await page.getByText("WeChat", { exact: true }).click();
+  await expect(page.getByTestId("browser-traffic-ask")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
 test("windows: Telegram через чужой локальный прокси - честный статус и «Подключить»", async ({ page }) => {
   const errors = await open(page, "still&platform=win&tg=other");
   await go(page, "Приложения");
