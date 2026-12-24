@@ -81,6 +81,9 @@ const UNHEALTHY_STREAK: u64 = 3;
 const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// Отлёжка упавшего upstream'а перед повторной попыткой.
 const UPSTREAM_COOLDOWN: Duration = Duration::from_secs(30);
+/// Как часто писать в журнал отказ 429: при забитом лимите он идёт на
+/// каждый запрос и вытеснял бы из «последних ошибок» всё остальное.
+const BUSY_LOG_EVERY: Duration = Duration::from_secs(60);
 
 /// AI-домены по умолчанию для режима smart (матч точный или по суффиксу
 /// ".domain"). Лучше перебдеть: лишний домен через upstream - копейки, а
@@ -1298,6 +1301,11 @@ struct Upstream {
     fail: AtomicU64,
     /// Отказов подряд (сбрасывается первым успехом).
     streak: AtomicU64,
+    /// Ответов 429 на CONNECT: прокси жив, но поставщик не пускает больше
+    /// соединений разом. Программа по росту счётчика показывает уведомление.
+    busy: AtomicU64,
+    /// Когда последний раз писали 429 в журнал (не чаще BUSY_LOG_EVERY).
+    busy_logged: Mutex<Option<Instant>>,
     /// Отлёжка после фейла коннекта: до этого момента upstream пропускается
     /// (passive failover). None - здоров.
     bad_until: Mutex<Option<Instant>>,
@@ -1334,6 +1342,18 @@ impl Upstream {
         if let Ok(mut g) = self.bad_until.lock() {
             *g = Some(Instant::now() + UPSTREAM_COOLDOWN);
         }
+    }
+    /// Поставщик отказал из-за лимита соединений (429). Здоровье не трогаем:
+    /// прокси жив, и отлёжка уводила бы трафик с работающего прокси. true -
+    /// пора записать в журнал (раз в BUSY_LOG_EVERY, а не на каждый запрос).
+    fn mark_busy(&self) -> bool {
+        self.busy.fetch_add(1, Ordering::Relaxed);
+        let Ok(mut g) = self.busy_logged.lock() else { return false };
+        let due = g.map_or(true, |t| t.elapsed() >= BUSY_LOG_EVERY);
+        if due {
+            *g = Some(Instant::now());
+        }
+        due
     }
     fn mark_fail(&self) {
         self.fail.fetch_add(1, Ordering::Relaxed);
@@ -1605,6 +1625,8 @@ fn parse_upstream(raw: &str) -> Result<Upstream, String> {
         ok: AtomicU64::new(0),
         fail: AtomicU64::new(0),
         streak: AtomicU64::new(0),
+        busy: AtomicU64::new(0),
+        busy_logged: Mutex::new(None),
         bad_until: Mutex::new(None),
         route: vpn_route::Route::default(),
     })
@@ -1630,7 +1652,8 @@ async fn probe_loop(state: Arc<State>) {
                 continue;
             }
             let alive = match attempt_upstream(&state, &rules, i, PROBE_HEAD, true).await {
-                Ok(conn) => matches!(conn.reply.as_deref().map(status_code), None | Some(Some(200..=299))),
+                // 429 - прокси жив, просто занят лимитом соединений.
+                Ok(conn) => matches!(conn.reply.as_deref().map(status_code), None | Some(Some(200..=299 | 429))),
                 Err(_) => false,
             };
             if alive {
@@ -2406,8 +2429,9 @@ fn outcome_of(u: &Upstream, res: &Result<UpstreamConn, AttemptErr>) -> Option<vp
             None if u.scheme == "http" => None,
             None => Some(Outcome::Ok),
             Some(r) => Some(match status_code(r) {
-                // 5xx - прокси жив, не дошёл до сайта.
-                Some(200..=299 | 500..=599) => Outcome::Ok,
+                // 5xx - прокси жив, не дошёл до сайта. 429 - прокси жив,
+                // но поставщик упёрся в лимит соединений: путь доказан.
+                Some(200..=299 | 429 | 500..=599) => Outcome::Ok,
                 // Настоящий прокси на CONNECT редиректом не отвечает: так
                 // подменяет ответ провайдер или страница входа в сеть.
                 Some(300..=399) => Outcome::Blocked(vpn_route::stage::INTERCEPTED),
@@ -2700,6 +2724,17 @@ async fn try_upstream(
                         let host = parse_request(head).map(|r| r.host).unwrap_or_default();
                         state.log(&format!("прокси {}: {host} недоступен ({code})", u.masked));
                     }
+                    // 429 - поставщик не пускает больше соединений разом. Прокси
+                    // жив: здоровье не трогаем и не повторяем (повтор только
+                    // добавит нагрузки), ответ отдаём клиенту как есть.
+                    Some(Some(429)) => {
+                        if u.mark_busy() {
+                            state.log_err(&format!(
+                                "прокси {} упёрся в лимит одновременных соединений у поставщика (429)",
+                                u.masked
+                            ));
+                        }
+                    }
                     // Прокси отказал сам (407 - логин/пароль и т.п.) - это его беда.
                     Some(code) => {
                         u.mark_fail();
@@ -2924,6 +2959,8 @@ fn healthz_json(state: &State) -> String {
                 "ok": u.ok.load(Ordering::Relaxed),
                 "fail": u.fail.load(Ordering::Relaxed),
                 "fail_streak": u.streak.load(Ordering::Relaxed),
+                // Отказов 429 с запуска (мост ≥1.20.1): лимит соединений поставщика.
+                "busy": u.busy.load(Ordering::Relaxed),
                 "latency_ms": u.ewma_ms.load(Ordering::Relaxed),
                 "backups": rules.fallbacks.backups(i),
                 // Запасной путь: путь к прокси сейчас и итоги путей - коды, без
@@ -4877,6 +4914,34 @@ mod tests {
         assert!(u.healthy(), "сайт недоступен - прокси здоров");
         assert_eq!(u.fail.load(Ordering::Relaxed), 0);
         assert!(state.last_errors.lock().unwrap().is_empty(), "не «перебои» в дашборде");
+    }
+
+    /// Прокси ответил 429 - поставщик упёрся в лимит одновременных
+    /// соединений. Прокси жив: не «нездоров», без отлёжки и повтора, ответ
+    /// клиенту как есть. В журнал - одна понятная строка, а не на каждый
+    /// запрос; счётчик busy растёт для уведомления программы.
+    #[tokio::test]
+    async fn connection_limit_429_keeps_proxy_healthy_and_is_counted() {
+        let (addr, accepted) = scripted_proxy(vec![Some(b"HTTP/1.1 429 Too Many Requests\r\n\r\n"); 5]).await;
+        let state = Arc::new(test_state(
+            RoutingPolicy::UpstreamOnly,
+            vec![parse_upstream(&format!("http://u:p@{addr}")).unwrap()],
+        ));
+        for _ in 0..5 {
+            let response = single_request(state.clone(), "CONNECT claude.ai:443 HTTP/1.1\r\n\r\n".into()).await;
+            assert!(response.starts_with(b"HTTP/1.1 429"));
+        }
+        assert_eq!(accepted.load(Ordering::Relaxed), 5, "429 не повторяем");
+        let u = &state.upstreams[0];
+        assert!(u.healthy());
+        assert!(!u.cooling());
+        assert_eq!(u.fail.load(Ordering::Relaxed), 0);
+        let errors = state.last_errors.lock().unwrap().clone();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].1.contains("лимит одновременных соединений"), "{errors:?}");
+        let health: serde_json::Value = serde_json::from_str(&healthz_json(&state)).unwrap();
+        assert_eq!(health["upstreams"][0]["busy"], 5);
+        assert_eq!(health["upstreams"][0]["healthy"], true);
     }
 
     #[tokio::test]

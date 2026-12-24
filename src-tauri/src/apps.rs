@@ -1323,6 +1323,29 @@ pub fn launch_proxy_url(p: &AppProfile) -> String {
     }
 }
 
+/// Имена файлов браузеров: один браузер - одна строка в «Приложениях»,
+/// с какого бы пути его ни добавили.
+const BROWSER_LEAVES: &[&str] = &[
+    "msedge.exe", "chrome.exe", "firefox.exe", "brave.exe", "opera.exe",
+    "vivaldi.exe", "browser.exe", "chromium.exe", "arc.exe", "comet.exe",
+];
+
+/// Имя файла браузера из пути, если это браузер (без учёта регистра).
+pub fn browser_leaf(path: &str) -> Option<&'static str> {
+    let leaf = path.rsplit(['\\', '/']).next()?;
+    BROWSER_LEAVES.iter().copied().find(|b| b.eq_ignore_ascii_case(leaf))
+}
+
+#[cfg(test)]
+mod browser_leaf_tests {
+    #[test]
+    fn same_browser_from_any_path() {
+        assert_eq!(super::browser_leaf(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"), Some("msedge.exe"));
+        assert_eq!(super::browser_leaf(r"C:\Program Files\Mozilla Firefox\FIREFOX.EXE"), Some("firefox.exe"));
+        assert_eq!(super::browser_leaf(r"C:\Tools\notepad.exe"), None);
+    }
+}
+
 /// Профиль - Chromium-браузер (Chrome, Edge, Brave, Chromium).
 pub fn is_chromium_browser(p: &AppProfile) -> bool {
     // Linux: политик браузеров нет, домена политики нет ни у кого - браузер
@@ -1330,7 +1353,10 @@ pub fn is_chromium_browser(p: &AppProfile) -> bool {
     #[cfg(target_os = "linux")]
     return p.exe_path.as_deref().is_some_and(crate::browser_ext::is_chromium_browser);
     #[cfg(not(target_os = "linux"))]
-    p.exe_path.as_deref().and_then(crate::browser_policy::policy_domain).is_some()
+    p.exe_path
+        .as_deref()
+        .and_then(crate::browser_policy::policy_domain)
+        .is_some_and(|d| d != crate::browser_policy::FIREFOX)
 }
 
 /// Режим браузера для раздела «Сайты».
@@ -1623,7 +1649,10 @@ pub fn relaunch(p: &AppProfile) -> Result<(), String> {
     }
     // Браузер на Chromium: вернуть все окна и вкладки, как его собственный
     // перезапуск (chrome://restart), что бы ни стояло в «При запуске».
-    let restore = exe.as_deref().and_then(crate::browser_policy::policy_domain).is_some();
+    let restore = exe
+        .as_deref()
+        .and_then(crate::browser_policy::policy_domain)
+        .is_some_and(|d| d != crate::browser_policy::FIREFOX);
     if restore && matches!(p.kind, LaunchKind::ExeFlag | LaunchKind::Custom) {
         return launch_exe(p, &["--restore-last-session"]);
     }
@@ -1925,10 +1954,11 @@ pub(crate) fn spawn_app(exe: &Path, build: impl Fn(&Path) -> Command, name: &str
             if let Some(alias) = &store.alias {
                 match build(alias).spawn() {
                     Ok(_) => return Ok(()),
-                    // 1920 «нет доступа к файлу из системы»: псевдоним есть,
-                    // но выключен в параметрах (или пакет обновляется) - как
-                    // если бы его не было, человеку нужен совет включить.
-                    Err(e) if e.raw_os_error() == Some(1920) => {}
+                    // 1920 «нет доступа к файлу из системы» и 26 «нет доступа
+                    // к диску»: псевдоним есть, но выключен в параметрах (или
+                    // пакет обновляется) - как если бы его не было, человеку
+                    // нужен совет включить, а не системная ошибка.
+                    Err(e) if alias_unusable(&e) => {}
                     Err(e) => via_alias = Some(e),
                 }
             }
@@ -1944,6 +1974,26 @@ pub(crate) fn spawn_app(exe: &Path, build: impl Fn(&Path) -> Command, name: &str
         }
     }
     Err(format!("Не удалось запустить {name}: {err}"))
+}
+
+/// Псевдоним запуска пакета Store есть, но не работает: выключен в
+/// параметрах или пакет обновляется. Windows отвечает 1920 («нет доступа к
+/// файлу из системы») или 26 («нет доступа к диску»).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn alias_unusable(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(1920 | 26))
+}
+
+#[cfg(test)]
+mod alias_tests {
+    #[test]
+    fn disabled_alias_errors_lead_to_advice() {
+        use std::io::Error;
+        assert!(super::alias_unusable(&Error::from_raw_os_error(1920)));
+        assert!(super::alias_unusable(&Error::from_raw_os_error(26)));
+        assert!(!super::alias_unusable(&Error::from_raw_os_error(5)));
+        assert!(super::store_denied_text("ChatGPT Codex", None).starts_with("Windows не даёт открыть"));
+    }
 }
 
 /// Текст, когда пакет Store не дал запустить программу с прокси.

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { motion } from "framer-motion";
-import { AlertTriangle, LayoutGrid, List, Loader2, Plus, X } from "lucide-react";
+import { AlertTriangle, Globe, LayoutGrid, List, Loader2, Plus, X } from "lucide-react";
 import { Button } from "../components/Button";
 import { type RowAction, type RowStatus } from "../components/AppRow";
 import { AppSearchAdd } from "../components/AppSearchAdd";
@@ -13,7 +13,7 @@ import { ConfirmRow } from "../components/ConfirmStrip";
 import { removeNote } from "../lib/removeApp";
 import { isRestartOffer } from "../lib/launch";
 import { moveApp } from "../lib/appLayout";
-import { reconcile, type AppsLayout, type AppsView } from "../lib/appLayout";
+import { reconcile, smartFolderId, type AppsLayout, type AppsView } from "../lib/appLayout";
 import {
   appsAddCustom,
   appsCreateShortcut,
@@ -25,10 +25,13 @@ import {
   appsList,
   appsRelaunch,
   appsRemove,
+  appsSettingsSet,
   appsStoreOrphans,
   appsStoreOrphansClear,
   appsStoreRouteApply,
   appsTraffic,
+  browserPolicySet,
+  browserPolicyStatus,
   claudeProxyDisable,
   claudeProxyEnable,
   claudeProxyStatus,
@@ -39,6 +42,7 @@ import {
 import type {
   AppProfileStatus,
   AppTraffic,
+  BrowserPolicyStatus,
   ClaudeProxyStatus,
   StoreOrphan,
   StoreRow,
@@ -98,6 +102,8 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
   const [launchNote, setLaunchNote] = useState<{ id: string; text: string; restart: boolean } | null>(null);
 
   const [traffic, setTraffic] = useState<Record<string, AppTraffic>>({});
+  /** «Всегда через мост» у браузеров в списке (null - политики у программы нет). */
+  const [policies, setPolicies] = useState<Record<string, BrowserPolicyStatus | null>>({});
   const [claude, setClaude] = useState<ClaudeProxyStatus | null>(null);
   const [telegram, setTelegram] = useState<TelegramStatus | null>(null);
   /** «Подключить» Telegram ждёт, пока в его окне нажмут «Подключить». */
@@ -132,6 +138,22 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
   // Добавили из «Есть на компьютере», а перезапуск через прокси не вышел:
   // программа уже в списке (там же «Перезапустить»), причина - здесь.
   const [addNote, setAddNote] = useState<{ id: string; text: string; full: string } | null>(null);
+  // Только что добавленный браузер: спросить, весь трафик или только AI
+  // (обращение 30: человек не знал, что выбрано, и не находил переключатель).
+  const [browserAsk, setBrowserAsk] = useState<{ id: string; name: string; full: boolean } | null>(null);
+  const [browserAskBusy, setBrowserAskBusy] = useState(false);
+  const setBrowserTraffic = async (ask: { id: string; full: boolean }) => {
+    setBrowserAskBusy(true);
+    try {
+      const row = apps?.find((a) => a.id === ask.id);
+      setApps(await appsSettingsSet(ask.id, row?.proxy ?? null, !ask.full));
+      setBrowserAsk(null);
+    } catch {
+      /* строка останется, можно нажать ещё раз */
+    } finally {
+      setBrowserAskBusy(false);
+    }
+  };
   // В поиске «Своя программа» выбрали найденную встроенную: её добавляет
   // «Есть на компьютере» - тем же путём, что «Добавить» (окно Telegram, права).
   const [startFound, setStartFound] = useState<{ id: string; n: number } | null>(null);
@@ -229,6 +251,20 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
     appsIcons(need)
       .then((got) => setIcons((old) => ({ ...old, ...got })))
       .catch(() => {});
+  }, [apps]);
+
+  // Политику спрашиваем один раз на программу: у браузера, открытого мимо
+  // Clod Helper, строка предлагает закрепить его за мостом.
+  const askedPolicy = useRef(new Set<string>());
+  useEffect(() => {
+    if (!apps) return;
+    for (const a of apps.filter(isChosen)) {
+      if (a.id === CLAUDE_ID || a.id === TELEGRAM_ID || a.store || askedPolicy.current.has(a.id)) continue;
+      askedPolicy.current.add(a.id);
+      browserPolicyStatus(a.id)
+        .then((st) => setPolicies((old) => ({ ...old, [a.id]: st })))
+        .catch(() => {});
+    }
   }, [apps]);
 
   const loadTraffic = useCallback(async () => {
@@ -490,6 +526,23 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
       };
     }
     const st = trafficStatus(t, "Откроется через мост");
+    // Браузер открыли не из Clod Helper (ярлык, ссылка) - перезапуск
+    // поможет до следующего раза. Политика держит его на мосту всегда.
+    const policy = policies[app.id];
+    if (st.tone === "warn" && policy && !policy.configured && !policy.conflict) {
+      return {
+        status: { ...st, note: "«Закрепить» - всегда через мост" },
+        action: {
+          label: "Закрепить",
+          run: async () => {
+            const next = await after(browserPolicySet(app.id, true));
+            setPolicies((old) => ({ ...old, [app.id]: next }));
+            return next.notice ?? "Готово. Перезапустите браузер";
+          },
+        },
+        menu: [relaunch, ...shortcutMenu(app), ...remove],
+      };
+    }
     return { status: st, action: st.tone === "warn" ? relaunch : null, menu: [...shortcutMenu(app), ...remove] };
   };
 
@@ -775,6 +828,14 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
             // Новая строка (или вернувшаяся из убранных) - подсветить.
             const fresh = list.find((a) => isChosen(a) && !before.has(a.id));
             if (fresh) setAdded({ id: fresh.id, n: -Date.now() });
+            // Браузер: новый или уже бывший в списке (второй строкой он не добавляется).
+            const leaf = path.split(/[\\/]/).pop()?.toLowerCase() ?? "";
+            const browser =
+              fresh ??
+              list.find((a) => isChosen(a) && a.process_names.some((n) => n.toLowerCase() === leaf));
+            if (browser && smartFolderId(browser.name) === "browsers" && !browser.store) {
+              setBrowserAsk({ id: browser.id, name: browser.name, full: browser.full_proxy });
+            }
             const now = await appsTraffic().catch(() => [] as AppTraffic[]);
             setTraffic(Object.fromEntries(now.map((t) => [t.id, t])));
             fastTicks.current = FAST_TICKS;
@@ -786,6 +847,29 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
           }}
           onClose={() => setAdding(false)}
         />
+      )}
+
+      {browserAsk && (
+        <div
+          role="status"
+          data-testid="browser-traffic-ask"
+          className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-vb-border bg-vb-surface px-3.5 py-2.5 text-[13px] leading-snug text-vb-silver"
+        >
+          <Globe className="h-4 w-4 shrink-0 text-vb-silver-faint" aria-hidden />
+          <span className="min-w-0 flex-1">
+            {browserAsk.full
+              ? `${browserAsk.name}: весь трафик через прокси`
+              : `${browserAsk.name}: через прокси только AI и сайты из «Сайтов»`}
+          </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Button size="sm" variant="secondary" disabled={browserAskBusy} onClick={() => void setBrowserTraffic(browserAsk)}>
+              {browserAsk.full ? "Только AI и сайты" : "Весь трафик"}
+            </Button>
+            <Button size="sm" variant="ghost" disabled={browserAskBusy} onClick={() => setBrowserAsk(null)}>
+              Так и оставить
+            </Button>
+          </div>
+        </div>
       )}
 
       {addNote && (
@@ -933,7 +1017,15 @@ export function Apps({ focus }: { focus?: { id: string; n: number } | null }) {
               void loadSetup();
               void loadTraffic();
             }}
-            onClose={() => setSettingsId(null)}
+            onClose={() => {
+              // В настройках могли включить или снять «Всегда через мост».
+              if (app && app.id in policies) {
+                browserPolicyStatus(app.id)
+                  .then((st) => setPolicies((old) => ({ ...old, [app.id]: st })))
+                  .catch(() => {});
+              }
+              setSettingsId(null);
+            }}
           />
         );
       })()}

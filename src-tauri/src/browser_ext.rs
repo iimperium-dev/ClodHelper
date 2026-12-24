@@ -324,6 +324,32 @@ pub fn installed_browsers() -> Vec<(String, String)> {
     out
 }
 
+/// Установленный Firefox (имя, путь к .exe / .app) - для режима «Сайты только
+/// в выбранных браузерах»: PAC моста ему ставится политикой, как Chromium.
+/// Отдельно от installed_browsers: расширения и флаги Chromium к нему не относятся.
+pub fn installed_firefox() -> Option<(String, String)> {
+    #[cfg(target_os = "windows")]
+    {
+        let found = ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
+            .iter()
+            .filter_map(|v| std::env::var_os(v).map(PathBuf::from))
+            .map(|b| b.join("Mozilla Firefox\\firefox.exe"))
+            .find(|p| p.is_file());
+        return found.map(|exe| ("Firefox".to_string(), exe.to_string_lossy().to_string()));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let found = [Some(PathBuf::from("/Applications")), dirs::home_dir().map(|h| h.join("Applications"))]
+            .into_iter()
+            .flatten()
+            .map(|d| d.join("Firefox.app"))
+            .find(|p| p.exists());
+        return found.map(|app| ("Firefox".to_string(), app.to_string_lossy().to_string()));
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
 /// Программа, которую «Сайты» не трогают (см. мост: bypass_apps).
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BypassApp {

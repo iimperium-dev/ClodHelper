@@ -142,6 +142,19 @@ pub fn cli_mode() -> Option<i32> {
     None
 }
 
+/// Программа не смогла стартовать. Без WebView2 на Windows раньше было
+/// молчаливое падение: человек жал на ярлык, и ничего не происходило.
+/// Теперь сначала окно с объяснением и ссылкой на установку. Паника после
+/// него - тем же текстом, что раньше давал expect: сбой по-прежнему уходит
+/// в отчёт той же группой.
+fn startup_failed(e: tauri::Error) -> ! {
+    #[cfg(target_os = "windows")]
+    if win::is_webview_startup_error(&e.to_string()) {
+        win::webview_missing_box();
+    }
+    panic!("error while running tauri application: {e:?}")
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Из Dock/Finder приложение получает PATH без Homebrew/nvm - node, npm и
@@ -553,7 +566,7 @@ pub fn run() {
                     // Close-to-tray: крестик прячет окно, не закрывает приложение.
                     // Полный выход - только через меню трея "Выход".
                     api.prevent_close();
-                    webview_vis::hide_by_label(window.app_handle(), window.label());
+                    webview_vis::defer_hide(window.app_handle(), window.label());
                     if window.label() == "main" {
                         set_dock_visible(window.app_handle(), false);
                     }
@@ -561,26 +574,26 @@ pub fn run() {
                 // Трей-попап: light dismiss - потерял фокус → спрятался
                 // (паттерн Tailscale/WARP).
                 WindowEvent::Focused(false) if window.label() == "tray" => {
-                    webview_vis::hide_by_label(window.app_handle(), "tray");
+                    webview_vis::defer_hide(window.app_handle(), "tray");
                     #[cfg(target_os = "macos")]
                     mac_highlight_tray(window.app_handle(), false);
                 }
                 // Свернули или развернули главное окно (кнопка в заголовке,
                 // панель задач, Win+M): свёрнутое - без страницы.
                 WindowEvent::Resized(_) if window.label() == "main" => {
-                    webview_vis::on_resized(window.app_handle(), "main");
+                    webview_vis::defer_sync(window.app_handle(), "main");
                 }
                 // Страховка: окно получило фокус, а страница почему-то
                 // спрятана (его показали в обход webview_vis) - вернуть её,
                 // а не держать пустое окно.
                 WindowEvent::Focused(true) => {
-                    webview_vis::on_resized(window.app_handle(), window.label());
+                    webview_vis::defer_sync(window.app_handle(), window.label());
                 }
                 _ => {}
             }
         })
         .build(context)
-        .expect("error while running tauri application")
+        .unwrap_or_else(|e| startup_failed(e))
         .run(|app, event| {
             // macOS: окно спрятано в трей (close-to-tray), а клик по иконке
             // в Dock должен вернуть его, как у любого mac-приложения.
