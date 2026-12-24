@@ -305,6 +305,52 @@ pub fn message_box(title: &str, text: &str) {
     unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING | MB_SETFOREGROUND) };
 }
 
+/// Официальная ссылка Microsoft на установщик WebView2 Runtime (Evergreen).
+pub const WEBVIEW2_DOWNLOAD: &str = "https://go.microsoft.com/fwlink/p/?LinkId=2124703";
+
+/// Ошибка старта - про WebView2: его нет на ПК или он не создал окно.
+pub fn is_webview_startup_error(text: &str) -> bool {
+    text.to_ascii_lowercase().contains("webview")
+}
+
+/// Текст окна, когда WebView2 нет или он сломан.
+pub fn webview_missing_text() -> &'static str {
+    "Для окна Clod Helper нужен компонент Microsoft Edge WebView2. \
+     На этом компьютере его нет или он повреждён.\n\n\
+     Установите WebView2 с сайта Microsoft и запустите Clod Helper снова. \
+     Если он уже установлен, установка его починит.\n\n\
+     Скачать установщик WebView2?"
+}
+
+/// Окно вместо молчаливого падения при старте без WebView2: объяснение и
+/// кнопка «Да» - открыть официальную загрузку в браузере.
+pub fn webview_missing_box() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONWARNING, MB_SETFOREGROUND, MB_YESNO};
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (title, text) = (wide("Clod Helper"), wide(webview_missing_text()));
+    // SAFETY: строки с нулём живут до конца вызова; окна-владельца нет.
+    let answer = unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND) };
+    if answer == IDYES {
+        // explorer открывает ссылку в браузере по умолчанию, без консоли.
+        let _ = std::process::Command::new("explorer").arg(WEBVIEW2_DOWNLOAD).spawn();
+    }
+}
+
+#[cfg(test)]
+mod webview_box_tests {
+    #[test]
+    fn webview_errors_are_recognized_and_text_is_plain() {
+        assert!(super::is_webview_startup_error(
+            "runtime error: Could not find the webview runtime, make sure it is installed"
+        ));
+        assert!(super::is_webview_startup_error("failed to create webview: WebView2 error: WindowsError"));
+        assert!(!super::is_webview_startup_error("failed to bind tray icon"));
+        let t = super::webview_missing_text();
+        assert!(!t.contains('\u{2014}') && !t.contains('\u{2013}') && !t.contains('\u{2192}'));
+        assert!(super::WEBVIEW2_DOWNLOAD.starts_with("https://go.microsoft.com/"));
+    }
+}
+
 /// Установленные программы из «Приложений и возможностей» (ключи Uninstall
 /// пользователя и машины, включая 32-битные): (имя, DisplayIcon). Системные
 /// компоненты и обновления пропускаем.

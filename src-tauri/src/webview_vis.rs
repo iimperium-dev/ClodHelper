@@ -108,6 +108,27 @@ pub fn on_resized(app: &tauri::AppHandle, label: &str) {
     let _ = (app, label);
 }
 
+/// Из `on_window_event` - не сразу, а следующим шагом цикла окна.
+///
+/// Windows: обработчик события окна выполняется внутри цикла сообщений
+/// библиотеки окна (tao). Спрятать или показать webview - это ShowWindow у
+/// окна WebView2, а он синхронно шлёт сообщения тому же потоку. Библиотека
+/// окна получает их, пока её обработчик ещё не вернулся, и падает: «either
+/// event handler is re-entrant» (сбой rs-a75c9, 1.0.0 и 1.1.0, стек через
+/// SendMessageW). `run_on_main_thread` ставит действие в очередь цикла:
+/// оно выполнится, когда текущий обработчик уже закончился.
+pub fn defer_hide(app: &tauri::AppHandle, label: &str) {
+    let (handle, label) = (app.clone(), label.to_string());
+    // Ошибка - цикл уже останавливается (выход): прятать нечего.
+    let _ = app.run_on_main_thread(move || hide_by_label(&handle, &label));
+}
+
+/// `on_resized` следующим шагом цикла окна (см. `defer_hide`).
+pub fn defer_sync(app: &tauri::AppHandle, label: &str) {
+    let (handle, label) = (app.clone(), label.to_string());
+    let _ = app.run_on_main_thread(move || on_resized(&handle, &label));
+}
+
 /// Кнопки трей-попапа прячут его сами (вместо `getCurrentWindow().hide()`,
 /// который прятал только рамку).
 #[tauri::command]
