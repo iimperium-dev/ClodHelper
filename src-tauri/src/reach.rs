@@ -220,10 +220,23 @@ pub async fn claude_reach() -> ReachResult {
         Ok(c) => c,
         Err(e) => return fail(format!("Не получилось начать проверку: {e}")),
     };
+    // Тайм-аут повторяем один раз: прокси, на миг замерший под нагрузкой,
+    // иначе давал «Claude не открывается», хотя Claude в ту же минуту
+    // работал через этот же прокси (обращение 31).
+    let (mut outcome, mut ms) = reach_once(&client, port).await;
+    if matches!(outcome, Outcome::Timeout) {
+        (outcome, ms) = reach_once(&client, port).await;
+    }
+    let (ok, error) = classify_claude(&outcome);
+    ReachResult { ok, ms, error }
+}
+
+/// Одна попытка открыть claude.ai через мост: итог и время ответа.
+async fn reach_once(client: &reqwest::Client, port: u16) -> (Outcome, Option<u64>) {
     let started = Instant::now();
     // Сроки - свои: ответ ждём CLAUDE_TIMEOUT, а начало страницы читаем с
     // проверкой на замирание (общий тайм-аут клиента их не различил бы).
-    let (outcome, ms) = match tokio::time::timeout(CLAUDE_TIMEOUT, client.get(CLAUDE_URL).send()).await {
+    match tokio::time::timeout(CLAUDE_TIMEOUT, client.get(CLAUDE_URL).send()).await {
         Err(_) => (Outcome::Timeout, None),
         Ok(Ok(resp)) => {
             let ms = started.elapsed().as_millis() as u64;
@@ -246,9 +259,7 @@ pub async fn claude_reach() -> ReachResult {
             }
             o => (o, None),
         },
-    };
-    let (ok, error) = classify_claude(&outcome);
-    ReachResult { ok, ms, error }
+    }
 }
 
 /// Начало тела страницы (не больше BODY_PEEK): отказ по региону виден сразу.

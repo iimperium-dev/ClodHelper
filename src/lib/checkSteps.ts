@@ -159,6 +159,19 @@ async function stepBridge(ctx: Ctx): Promise<Outcome> {
         "all",
       );
     }
+    // Нет ни одного прокси - мост и не может работать. «Запустить мост»
+    // тут не поможет, нужен прокси.
+    const list = await proxiesGet().catch(() => null);
+    if (list && list.length === 0) {
+      ctx.proxyBad = true;
+      return bad(
+        "Прокси не добавлен",
+        "нет прокси",
+        "Мост не запускается без прокси. Добавьте прокси, и мост запустится сам.",
+        { kind: "addProxy", label: "Добавить прокси" },
+        "all",
+      );
+    }
     const pause = await bridgePauseGet().catch(() => null);
     const action: StepAction = { kind: "startBridge", label: "Запустить мост" };
     if (pause) {
