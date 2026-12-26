@@ -2080,6 +2080,13 @@ fn launch_msix(p: &AppProfile) -> Result<(), String> {
     // апдейт Store не ломает. Тест: 4 соединения к мосту, 0 прямых.
     // Вход - как у остальных: выбранный прокси, «весь трафик» или умный.
     let proxy = launch_proxy_url(p);
+    // Аргументы приложения из манифеста: Skydive - тот же ChatGPT.exe
+    // с `--open-skydive`.
+    let app_args: Vec<String> = if crate::store_apps::is_store_row(p) {
+        p.app_id.as_deref().and_then(crate::store_apps::route_of).map(|i| i.args).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     // У части людей Windows не даёт открыть exe из WindowsApps напрямую
     // (os error 5) - тогда spawn_app запускает его через псевдоним пакета
@@ -2091,6 +2098,7 @@ fn launch_msix(p: &AppProfile) -> Result<(), String> {
                 let mut cmd = Command::new(prog);
                 cmd.arg(format!("--proxy-server={proxy}"));
                 cmd.args(WEBRTC_FLAGS);
+                cmd.args(&app_args);
                 // env - на случай если рантайм внутри (node/codex) читает их.
                 cmd.env("HTTP_PROXY", &proxy);
                 cmd.env("HTTPS_PROXY", &proxy);
