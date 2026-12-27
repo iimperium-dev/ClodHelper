@@ -1,0 +1,155 @@
+/* Живое окно Clod Helper на сайте (главная и /helper/). Экраны и тексты как в программе, данные подставные.
+   Рамка под систему посетителя: data-os = win | mac | linux (ставит строчка сразу после окна).
+   Экран «Обзор» лежит в HTML, остальные дорисовывает app.js, когда окно показалось на экране. */
+.app{--ab:#0b0e0d;--ar:#0d110f;margin:0;border-radius:12px;border:1px solid var(--border2);background:var(--ab);overflow:hidden;box-shadow:0 40px 80px -40px rgba(0,0,0,.9);font:14px/1.4 var(--sans);color:var(--fg);user-select:none;text-align:left}
+.app[data-os=mac]{border-radius:14px}
+.app button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer}
+.app [hidden]{display:none!important}
+.app svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round;flex:none}
+
+/* ---- рамка ---- */
+.ab{position:relative;display:flex;align-items:stretch;height:36px;border-bottom:1px solid var(--border);background:rgba(11,14,13,.9);color:var(--faint);font:500 12px/1 var(--sans)}
+.ab-t{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);color:var(--dim);white-space:nowrap;pointer-events:none;display:none}
+.ab-l{display:none;align-items:center;gap:8px;padding:0 14px}
+.ab-l i{width:12px;height:12px;border-radius:50%;background:#3a3f3d}
+.ab-r{margin-left:auto;display:flex;align-items:stretch}
+.ab-r>*{display:grid;place-items:center;width:44px;color:var(--dim);transition:background-color .15s,color .15s}
+.ab-r>button:hover{background:rgba(255,255,255,.06);color:var(--fg)}
+.ab-r>.x:hover{background:#c42b1c;color:#fff}
+.ab-r svg{width:14px;height:14px;stroke-width:2}
+.ab-r .mx svg{width:11px;height:11px}
+/* macOS: три кружка слева, название по центру, справа только колокольчик */
+.app[data-os=mac] .ab-l{display:flex}
+.app[data-os=mac] .ab-t,.app[data-os=linux] .ab-t{display:block}
+.app[data-os=mac] .ab-r .wb{display:none}
+.app[data-os=mac] .ab-l .x{background:#ff5f57}.app[data-os=mac] .ab-l .n{background:#febc2e}.app[data-os=mac] .ab-l .z{background:#28c840}
+.app[data-os=mac] .ab-l button{width:12px;height:12px;border-radius:50%}
+/* Linux: родная рамка GNOME - название по центру, круглые кнопки справа */
+.app[data-os=linux] .ab-r>.wb{width:24px;height:24px;margin:6px 4px;border-radius:50%;background:rgba(255,255,255,.06)}
+.app[data-os=linux] .ab-r>.x{margin-right:8px}
+.app[data-os=linux] .ab-r>.x:hover{background:rgba(255,255,255,.14);color:var(--fg)}
+.app[data-os=linux] .ab-r svg{width:12px;height:12px}
+
+/* ---- тело: полоса иконок и экран ---- */
+.ap{display:grid;grid-template-columns:56px minmax(0,1fr);height:452px}
+.ar{position:relative;z-index:2;display:flex;flex-direction:column;align-items:center;gap:6px;padding:12px 0;border-right:1px solid var(--border);background:var(--ar)}
+.ar .bm{width:30px;height:30px;margin-bottom:10px;stroke:none}
+.ar [role=tab]{position:relative;display:grid;place-items:center;width:36px;height:36px;border-radius:9px;color:var(--faint);transition:background-color .15s,color .15s}
+.ar [role=tab]:hover{color:var(--fg);background:rgba(255,255,255,.04)}
+.ar [role=tab][aria-selected=true]{color:var(--em);background:var(--surf2);box-shadow:inset 0 0 0 1px var(--border2)}
+.ar [role=tab]::after{content:attr(aria-label);position:absolute;left:calc(100% + 10px);top:50%;transform:translateY(-50%);padding:6px 9px;border-radius:7px;background:#1d2220;border:1px solid var(--border2);color:var(--fg);font:500 12px/1 var(--sans);white-space:nowrap;opacity:0;pointer-events:none;transition:opacity .15s;z-index:3}
+.ar [role=tab]:hover::after,.ar [role=tab]:focus-visible::after{opacity:1}
+.ar .sd{margin-top:auto;width:8px;height:8px;border-radius:50%;background:var(--em);box-shadow:0 0 0 4px rgba(34,192,132,.14)}
+.ar .sd.off{background:var(--faint);box-shadow:0 0 0 4px rgba(127,133,130,.14)}
+.am{overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--border2) transparent;padding:22px 24px 24px}
+.am>section{max-width:470px;margin:0 auto;padding:0;display:flex;flex-direction:column;gap:14px}
+.am>section[hidden]{display:none}
+.app .h{display:flex;align-items:flex-start;gap:12px}
+.app .h b{display:block;font-size:19px;font-weight:600;letter-spacing:-.01em}
+.app .h small{display:block;color:var(--faint);font-size:12px;margin-top:3px;line-height:1.45}
+.app .h .r{margin-left:auto;display:flex;gap:4px;flex:none}
+.app .ib{display:grid;place-items:center;width:30px;height:30px;border-radius:8px;color:var(--dim);transition:background-color .15s,color .15s}
+.app .ib:hover,.app .ib[aria-pressed=true]{background:var(--surf2);color:var(--fg)}
+.app .bt{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 11px;border-radius:8px;border:1px solid var(--border2);background:var(--surf2);color:var(--silver);font-size:12.5px;white-space:nowrap;transition:border-color .15s,color .15s}
+.app .bt:hover{border-color:#3d4440;color:var(--fg)}
+.app .bt svg{width:14px;height:14px}
+.app .bt.red{color:var(--bad);border-color:rgba(229,100,90,.35);background:rgba(229,100,90,.08)}
+
+/* точка статуса с тонким кольцом */
+.app .dt{position:relative;width:8px;height:8px;border-radius:50%;background:var(--em);flex:none}
+.app .dt::after{content:"";position:absolute;inset:-4px;border-radius:50%;border:1px solid rgba(34,192,132,.4)}
+.app .dt.big{width:12px;height:12px;margin:5px 4px 0}
+.app .dt.big::after{inset:-6px}
+.app .dt.off{background:var(--faint)}.app .dt.off::after{border-color:rgba(127,133,130,.35)}
+
+.app .cd{border-radius:12px;border:1px solid var(--border);background:var(--surf)}
+.app .cd>*+*{border-top:1px solid var(--border)}
+.app .gl{color:var(--faint);font-size:12px;margin:4px 0 -6px 2px}
+.app .rw{display:flex;align-items:center;gap:12px;padding:12px 14px;min-height:56px}
+.app .rw>div{min-width:0;flex:1}
+.app .rw b{display:block;font-weight:500;font-size:13.5px}
+.app .rw small{display:block;color:var(--faint);font-size:12px;margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.app .rw small.ok{color:var(--em)}
+.app .rw.off b,.app .rw.off small{opacity:.5}
+.app code{font-family:var(--mono);background:none;border:0;padding:0;border-radius:0;color:inherit}
+
+/* Обзор */
+.app .ex{display:flex;align-items:center;gap:12px;padding:14px 16px}
+.app .ex small{display:block;color:var(--faint);font-size:11.5px}
+.app .ex code{font-size:15px;white-space:nowrap}
+.app .ex code span{color:var(--faint);font-size:11.5px;margin-left:6px}
+.app .ex .bt{margin-left:auto}
+.app .ck{padding:12px 16px 14px;display:grid;gap:9px}
+.app .ck>b{color:var(--em);font-size:13px;font-weight:600}
+.app .ck p{display:flex;gap:10px;margin:0;color:var(--silver);font-size:13px}
+.app .ck p svg{color:var(--em);margin-top:1px}
+.app .ck p small{display:block;color:var(--faint);font-size:11.5px}
+.app .ck.wait>b{color:var(--dim)}
+.app .ck p{transition:opacity .3s}
+.app .ck.wait p{opacity:.25}
+.app .sp .br{display:flex;height:5px;border-radius:3px;overflow:hidden;background:var(--surf2)}
+.app .sp .br i{width:59%;background:var(--em);transition:width .6s ease}
+.app .sp p{display:flex;gap:18px;margin:9px 0 0;color:var(--faint);font-size:12.5px}
+.app .sp p b{color:var(--fg);font-weight:500;font-variant-numeric:tabular-nums;margin-right:4px}
+.app .ch{display:flex;flex-wrap:wrap;gap:8px}
+.app .ch button{display:inline-flex;align-items:center;gap:7px;height:28px;padding:0 10px;border-radius:8px;border:1px solid var(--border2);background:var(--surf);font-size:12.5px;color:var(--silver);transition:border-color .15s}
+.app .ch button:hover{border-color:#3d4440}
+.app .ch em{font-style:normal;color:var(--em);font-variant-numeric:tabular-nums}
+.app .lg{width:14px;height:14px;border-radius:50%;flex:none;background:var(--c,#888);box-shadow:inset 0 0 0 3px rgba(0,0,0,.25)}
+.app.paused .ex,.app.paused .ck,.app.paused .sp,.app.paused .ch{opacity:.45}
+
+/* переключатель и выбор */
+.app .tg{position:relative;width:34px;height:20px;border-radius:10px;background:#2a302d;flex:none;transition:background-color .2s}
+.app .tg::after{content:"";position:absolute;left:3px;top:3px;width:14px;height:14px;border-radius:50%;background:#cfd5d2;transition:transform .2s}
+.app .tg[aria-checked=true]{background:var(--em)}
+.app .tg[aria-checked=true]::after{transform:translateX(14px);background:#fff}
+.app .sl{display:inline-flex;align-items:center;gap:6px;justify-content:space-between;min-width:92px;height:30px;padding:0 10px;border-radius:8px;border:1px solid var(--border2);background:var(--surf2);font-size:12.5px;color:var(--silver)}
+.app .seg{display:inline-flex;padding:2px;border-radius:8px;border:1px solid var(--border2);background:var(--ab)}
+.app .seg button{height:24px;padding:0 9px;border-radius:6px;font-size:12px;color:var(--faint)}
+.app .seg button[aria-pressed=true]{background:var(--surf2);color:var(--fg)}
+.app .in{display:flex;align-items:center;gap:8px;height:38px;padding:0 12px;border-radius:10px;border:1px solid var(--border2);background:var(--surf);color:var(--faint)}
+.app .in input{flex:1;min-width:0;height:100%;border:0;background:none;color:var(--fg);font:13px var(--sans);outline:none}
+.app .in:focus-within{border-color:rgba(58,216,151,.5)}
+.app .hint{margin:-6px 2px 0;font-size:12px;color:var(--dim)}
+.app .hint b{font-weight:500;color:var(--em)}
+.app .hint b.d{color:var(--silver)}
+
+/* Приложения плиткой */
+.app [data-k=apps]{display:flex;flex-direction:column;gap:14px}
+.app .grid .cd{display:grid;grid-template-columns:1fr 1fr}
+.app .grid .cd>*+*{border-top:0}
+.app .grid .rw{border:0;border-top:1px solid var(--border)}
+.app .grid .rw:nth-child(-n+2){border-top:0}
+.app .grid .rw:nth-child(even){border-left:1px solid var(--border)}
+.app .grid .rw .r{display:none}
+
+.app .nt{margin-top:2px;padding:10px 12px;border-radius:10px;border:1px solid var(--border);color:var(--dim);font-size:12.5px;display:flex;gap:10px;align-items:center}
+.app .nt .bt{margin-left:auto}
+
+/* свёрнуто кнопкой рамки */
+.app .gone{display:none;height:100%;flex-direction:column;align-items:center;justify-content:center;gap:14px;color:var(--dim);font-size:13px;text-align:center;padding:24px}
+.app.min .ap>*{display:none}
+.app.min .ap{display:block}
+.app.min .gone{display:flex}
+
+/* окно встаёт на место один раз при загрузке */
+@media (prefers-reduced-motion:no-preference){.app{animation:arise 1s cubic-bezier(.22,1,.36,1) .12s both}.am>section:not([hidden]){animation:afade .25s ease both}}
+@keyframes arise{from{opacity:0;transform:translateY(16px)}to{opacity:1;transform:none}}
+@keyframes afade{from{opacity:0}to{opacity:1}}
+@media (prefers-reduced-motion:reduce){.app,.app *,.app *::after{transition:none!important;animation:none!important}}
+
+@media (max-width:1180px) and (min-width:1001px){.am{padding:20px 16px}}
+/* телефон: полоса иконок ложится строкой над экраном, рамка без мелких кнопок */
+@media (max-width:600px){
+  .ap{grid-template-columns:1fr;grid-template-rows:auto minmax(0,1fr);height:460px}
+  .ar{flex-direction:row;justify-content:space-around;gap:0;padding:6px 8px;border-right:0;border-bottom:1px solid var(--border)}
+  .ar .bm,.ar .sd{display:none}
+  .ar [role=tab]{width:44px;height:40px}
+  .ar [role=tab]::after{display:none}
+  .am{padding:18px 14px 20px}
+  .ab-r .wb,.app[data-os=mac] .ab-l button{pointer-events:none}
+  .app .ex{flex-wrap:wrap}
+  .app .grid .cd{grid-template-columns:1fr}
+  .app .grid .rw:nth-child(even){border-left:0}
+  .app .grid .rw:nth-child(2){border-top:1px solid var(--border)}
+}
