@@ -81,3 +81,21 @@
   addEventListener("scroll", () => { if (!q) { q = 1; requestAnimationFrame(() => { q = 0; tick(); }); } }, { passive: true });
   addEventListener("resize", tick); addEventListener("load", tick); tick();
 })();
+// Живое окно программы (главная и /helper/): его скрипт грузится, только когда окно показалось на экране
+// или к нему потянулись мышью, пальцем, клавиатурой. До этого видна обычная вёрстка экрана «Обзор».
+(() => {
+  const f = document.querySelector("figure.app");
+  if (!f || !document.currentScript) return;
+  const src = new URL("app.js", document.currentScript.src).href;
+  const idle = window.requestIdleCallback || ((fn) => setTimeout(fn, 200));
+  let io, done = false;
+  const go = () => {
+    if (done) return;
+    done = true; if (io) io.disconnect();
+    const s = document.createElement("script"); s.src = src; s.async = true; document.head.append(s);
+  };
+  ["pointerenter", "focusin", "touchstart"].forEach((t) => f.addEventListener(t, go, { once: true, passive: true }));
+  if (!("IntersectionObserver" in window)) return go();
+  io = new IntersectionObserver((es) => { if (es[0].isIntersecting) idle(go); });
+  io.observe(f);
+})();
