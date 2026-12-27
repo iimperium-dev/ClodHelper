@@ -12,7 +12,7 @@ const RELEASES = "https://github.com/iimperium-dev/ClodHelper/releases/latest";
 const REPO = "https://github.com/iimperium-dev/ClodHelper";
 
 const NAV = [
-  { id: "helper", href: "helper/", label: "Clod Helper" },
+  { id: "helper", href: "helper/", label: "Программа" },
   { id: "guide", href: "guide/", label: "Гайд", tag: "старт" },
   { id: "proxy", href: "proxy/", label: "Свой прокси" },
   { id: "scan", href: "scan/", label: "Clod Scan" },

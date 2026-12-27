@@ -52,7 +52,6 @@
     rail.className = "rail"; rail.setAttribute("aria-label", "Разделы страницы");
     rail.innerHTML = '<button class="top" type="button" aria-label="Наверх">' + arrow + "</button><ol>" + heads.map(() => '<li><a href="#"><i></i><span></span></a></li>').join("") + '</ol>';
     ol = rail.querySelector("ol");
-    const pk = document.createElement("span"); pk.className = "pk"; ol.append(pk);
     as = [...rail.querySelectorAll("a")];
     as.forEach((a, k) => {
       a.querySelector("span").textContent = name(heads[k]);
