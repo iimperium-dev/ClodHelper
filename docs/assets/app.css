@@ -31,7 +31,7 @@
 .app[data-os=linux] .ab-r svg{width:12px;height:12px}
 
 /* ---- тело: полоса иконок и экран ---- */
-.ap{display:grid;grid-template-columns:56px minmax(0,1fr);height:452px}
+.ap{display:grid;grid-template-columns:56px minmax(0,1fr);height:468px}
 .ar{position:relative;z-index:2;display:flex;flex-direction:column;align-items:center;gap:6px;padding:12px 0;border-right:1px solid var(--border);background:var(--ar)}
 .ar .bm{width:30px;height:30px;margin-bottom:10px;stroke:none}
 .ar [role=tab]{position:relative;display:grid;place-items:center;width:36px;height:36px;border-radius:9px;color:var(--faint);transition:background-color .15s,color .15s}
@@ -41,7 +41,12 @@
 .ar [role=tab]:hover::after,.ar [role=tab]:focus-visible::after{opacity:1}
 .ar .sd{margin-top:auto;width:8px;height:8px;border-radius:50%;background:var(--em);box-shadow:0 0 0 4px rgba(34,192,132,.14)}
 .ar .sd.off{background:var(--faint);box-shadow:0 0 0 4px rgba(127,133,130,.14)}
-.am{overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--border2) transparent;padding:22px 24px 24px}
+.am{overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:transparent transparent;padding:22px 24px 24px}
+/* полоса прокрутки тонкая в цвет окна и видна, только когда на окно навели или в нём фокус */
+.am:hover,.am:focus-within{scrollbar-color:var(--border2) transparent}
+.am::-webkit-scrollbar{width:6px}
+.am::-webkit-scrollbar-thumb{border-radius:3px;background:transparent}
+.am:hover::-webkit-scrollbar-thumb,.am:focus-within::-webkit-scrollbar-thumb{background:var(--border2)}
 .am>section{max-width:470px;margin:0 auto;padding:0;display:flex;flex-direction:column;gap:14px}
 .am>section[hidden]{display:none}
 .app .h{display:flex;align-items:flex-start;gap:12px}
