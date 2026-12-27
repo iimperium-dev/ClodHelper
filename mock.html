@@ -413,11 +413,14 @@
         { name: "Камера", path: "Microsoft.WindowsCamera_8wekyb3d8bbwe!App", store: "no", why: "container", icon: ICO("#9aa6b4", "#3f4a58") },
         { name: "Блокнот", path: "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App", store: "no", why: "no_method", icon: ICO("#c7cdd4", "#59636e") },
         { name: "Slack", path: "91750D7E.Slack_8she8kybcnzg4!Slack", store: "ok", icon: ICO("#f6c77a", "#6b2f7f") },
+        // Skydive - второе приложение пакета ChatGPT (1.1.2): своя строка, ChatGPT с --open-skydive.
+        { name: "Skydive", path: "OpenAI.Codex_2p2nqsd0c76g0!Skydive", store: "ok", icon: ICO("#9fd8ff", "#3b6cf0") },
       ]
     : [{ name: "WhatsApp", path: "/Applications/WhatsApp.app", store: "no", why: "mac", icon: ICO("#8ef0a8", "#1fa855"), aliases: WA_ALIASES }];
   const STORE_ROUTE = {
     [WA_AUMID]: { route: "webview", calls_direct: true, group: "whatsapp", exe: "WhatsApp.Root.exe" },
     "91750D7E.Slack_8she8kybcnzg4!Slack": { route: "exe", calls_direct: false, exe: "slack.exe" },
+    "OpenAI.Codex_2p2nqsd0c76g0!Skydive": { route: "exe", calls_direct: false, exe: "ChatGPT.exe" },
   };
   for (const f of STORE_FOUND) APP_ICONS[f.path] = f.icon;
   const storeRow = (over) => ({ route: "webview", state: "needs_apply", calls_direct: true, group: "whatsapp", blocked: [], forbidden: false, ours: false, ...over });
