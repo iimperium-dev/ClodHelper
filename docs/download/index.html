@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Скачать Clod Helper - Windows, macOS, Ubuntu</title>
+<meta name="description" content="Скачайте последнюю версию Clod Helper для Windows, macOS или Ubuntu. Бесплатно, без регистрации, с открытым кодом. Что нового, системные требования и установка за пару минут.">
+<meta property="og:title" content="Скачать Clod Helper">
+<meta property="og:description" content="Последняя версия для Windows, macOS и Ubuntu. Бесплатно, без регистрации, с открытым кодом.">
+<meta property="og:type" content="website">
+<meta property="og:image" content="https://clodhelper.com/proxy/media/video/poster.jpg">
+<meta property="og:url" content="https://clodhelper.com/download/">
+<meta property="og:site_name" content="Clod Helper">
+<meta property="og:locale" content="ru_RU">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="canonical" href="https://clodhelper.com/download/">
+<meta name="theme-color" content="#0b0e0d">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7.5' fill='%23161c19'/%3E%3Cpath d='M 23.09 21.54 A 9 9 0 1 1 23.09 10.46' fill='none' stroke='%2322c084' stroke-width='3.1' stroke-linecap='round'/%3E%3Ccircle cx='25.2' cy='16' r='2.3' fill='%233ad897'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="preconnect" href="https://api.github.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/site.css">
+<link rel="stylesheet" href="../assets/doc.css">
+<style>
+main svg.i{width:18px;height:18px;stroke-width:1.75}
+.kick{color:var(--faint);font:500 14px/1.4 var(--sans);margin:0 0 12px}
+.h2{font-size:clamp(26px,3vw,34px);line-height:1.15;letter-spacing:-.025em;font-weight:600;margin:0;text-wrap:balance}
+.blk{padding-top:112px}
+
+/* первый экран: слева заголовок, справа панель скачивания */
+.top{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,468px);gap:64px;align-items:center;padding:64px 0 0}
+.top h1{font-size:clamp(38px,4.6vw,56px);line-height:1.04;letter-spacing:-.035em;font-weight:600;margin:0;text-wrap:balance}
+.top .lead{font-size:18px;line-height:1.6;color:var(--silver);margin:24px 0 0;max-width:480px;text-wrap:pretty}
+.pts{list-style:none;margin:32px 0 0;padding:0;display:grid;gap:14px}
+.pts li{display:flex;align-items:flex-start;gap:12px;color:var(--dim);font-size:15px;line-height:1.5}
+.pts li b{color:var(--fg);font-weight:500}
+.pts svg.i{color:var(--em);margin-top:2px}
+
+.pan{position:relative;padding:28px;border-radius:20px;border:1px solid var(--border2);background:radial-gradient(120% 70% at 50% 0,rgba(34,192,132,.08),transparent 62%),var(--surf);box-shadow:0 48px 96px -48px rgba(0,0,0,.9)}
+.pan::before{content:"";position:absolute;left:32px;right:32px;top:-1px;height:1px;background:linear-gradient(90deg,transparent,rgba(58,216,151,.7) 50%,transparent)}
+.seg{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px;padding:4px;border-radius:12px;background:var(--bg);border:1px solid var(--border)}
+.seg button{display:flex;align-items:center;justify-content:center;gap:8px;min-width:0;height:40px;padding:0 8px;border:0;border-radius:9px;background:transparent;color:var(--dim);font:500 14px/1 var(--sans);cursor:pointer;transition:color .15s,background .15s,box-shadow .15s}
+.seg button:hover{color:var(--fg)}
+.seg button[aria-selected="true"]{background:var(--surf2);color:var(--fg);box-shadow:0 0 0 1px var(--border2)}
+.seg svg.i{width:16px;height:16px}
+.os-h{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;margin:28px 0 0}
+.os-h h2{margin:0;font-size:22px;line-height:1.2;letter-spacing:-.02em;font-weight:600}
+.you{font:500 12px/1 var(--sans);color:var(--emB);border:1px solid rgba(58,216,151,.35);background:rgba(34,192,132,.08);padding:5px 8px;border-radius:999px}
+.you[hidden]{display:none}
+.os-r{margin:8px 0 0;color:var(--faint);font-size:14px;line-height:1.5}
+.get{display:flex;align-items:center;justify-content:center;gap:10px;width:100%;height:56px;margin-top:24px;border-radius:12px;background:var(--em);color:#04120b;font:600 16px/1 var(--sans);text-decoration:none!important;transition:background .15s,transform .15s}
+.get:hover{background:var(--emB)}
+.get:active{transform:scale(.99)}
+.get svg.i{width:20px;height:20px;stroke-width:2.2}
+.get.off{background:var(--surf2);color:var(--dim);pointer-events:none}
+.file{margin:12px 0 0;min-height:20px;color:var(--faint);font:400 12.5px/1.6 var(--mono);text-align:center;overflow-wrap:anywhere}
+.went{display:none;align-items:flex-start;gap:10px;margin:16px 0 0;padding:14px 16px;border-radius:12px;border:1px solid rgba(58,216,151,.3);background:rgba(34,192,132,.06);color:var(--silver);font-size:14px;line-height:1.55}
+.went.on{display:flex}
+.went svg.i{color:var(--emB);margin-top:1px}
+.went a{color:var(--emB)}
+.ver{display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 16px;margin:24px 0 0;padding:16px 0 0;border-top:1px solid var(--border);color:var(--faint);font-size:13.5px;line-height:1.5}
+.ver b{color:var(--silver);font-weight:500}
+.upd{margin:8px 0 0;color:var(--faint);font-size:13.5px;line-height:1.5}
+.mob{display:none;margin:0 0 16px;padding:14px 16px;border-radius:12px;border:1px solid var(--border2);background:var(--bg);color:var(--silver);font-size:14px;line-height:1.55}
+.mob.on{display:block}
+.mob button{margin-top:10px;display:inline-flex;align-items:center;gap:8px;height:36px;padding:0 14px;border-radius:9px;border:1px solid var(--border2);background:var(--surf2);color:var(--fg);font:500 14px/1 var(--sans);cursor:pointer}
+.mob button svg.i{width:16px;height:16px}
+
+/* установка и что нового */
+.two{display:grid;grid-template-columns:minmax(0,7fr) minmax(0,5fr);gap:56px;align-items:start;margin-top:40px}
+.steps{list-style:none;margin:0;padding:0;display:grid;gap:0;counter-reset:s}
+.steps li{position:relative;display:grid;grid-template-columns:32px minmax(0,1fr);gap:18px;padding:0 0 28px}
+.steps li::before{counter-increment:s;content:counter(s);display:grid;place-items:center;width:32px;height:32px;border-radius:50%;background:var(--bg);border:1px solid var(--border2);color:var(--silver);font:500 13px/1 var(--mono);position:relative;z-index:1}
+.steps li:not(:last-child)::after{content:"";position:absolute;left:15.5px;top:36px;bottom:4px;width:1px;background:var(--border2)}
+.steps b{display:block;font-weight:500;font-size:17px;line-height:1.4;padding-top:4px}
+.steps p{margin:6px 0 0;color:var(--dim);font-size:15px;line-height:1.6;text-wrap:pretty}
+.steps .ui{white-space:normal}
+.cmd{display:flex;align-items:center;gap:8px;margin:12px 0 0;padding:6px 6px 6px 14px;border-radius:10px;border:1px solid var(--border);background:var(--bg);max-width:100%}
+.cmd code{flex:1;min-width:0;background:none;border:0;padding:0;font-size:13px;color:var(--silver);overflow-x:auto;white-space:nowrap;scrollbar-width:none}
+.cmd button{flex:none;height:32px;padding:0 12px;border-radius:8px;border:1px solid var(--border2);background:var(--surf2);color:var(--fg);font:500 13px/1 var(--sans);cursor:pointer}
+.cmd button:hover{border-color:var(--faint)}
+.oss>[data-for]{display:none}
+.oss>[data-for].on{display:block}
+
+.news{padding:24px;border-radius:16px;border:1px solid var(--border);background:var(--surf)}
+.news h3{margin:0;font-size:17px;font-weight:600;line-height:1.3}
+.news .d{margin:4px 0 0;color:var(--faint);font-size:13.5px}
+.news ul{list-style:none;margin:16px 0 0;padding:0;display:grid;gap:12px}
+.news li{position:relative;padding-left:18px;color:var(--silver);font-size:14.5px;line-height:1.55;text-wrap:pretty}
+.news li::before{content:"";position:absolute;left:0;top:.72em;width:8px;height:1px;background:var(--faint)}
+.news li[hidden]{display:none}
+.news .more{margin:16px 0 0;padding:0;border:0;background:none;color:var(--em);font:500 14px/1.4 var(--sans);cursor:pointer}
+.news .more:hover{text-decoration:underline;text-underline-offset:3px}
+.news .wait{margin:16px 0 0;color:var(--faint);font-size:14px}
+.news .sk{display:block;height:12px;border-radius:6px;background:var(--surf2);margin-top:14px}
+.news .sk:nth-child(2){width:86%}.news .sk:nth-child(3){width:72%}
+
+/* требования */
+.rq{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;margin-top:40px}
+.rq>div{min-width:0;padding:24px;border-radius:16px;border:1px solid var(--border);background:var(--surf)}
+.rq h3{display:flex;align-items:center;gap:10px;margin:0 0 16px;font-size:17px;font-weight:600}
+.rq h3 svg.i{color:var(--dim)}
+.rq dl{margin:0;display:grid;gap:0}
+.rq dl>div{display:grid;grid-template-columns:96px minmax(0,1fr);gap:12px;padding:10px 0;border-top:1px solid var(--border)}
+.rq dt{color:var(--faint);font-size:13.5px;line-height:1.5}
+.rq dd{margin:0;color:var(--silver);font-size:14px;line-height:1.5}
+
+/* исходный код: скромная строка */
+.src{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;margin-top:72px;padding:20px 0;border-top:1px solid var(--border);border-bottom:1px solid var(--border);color:var(--faint);font-size:14px;line-height:1.5}
+.src svg{width:16px;height:16px;fill:currentColor;flex:none}
+.src a{color:var(--dim)}
+.src a:hover{color:var(--fg)}
+.nx{margin-top:40px}
+
+@media (prefers-reduced-motion:no-preference){
+  .top>div{animation:rise .8s cubic-bezier(.22,1,.36,1) both}
+  .top>div+div{animation-delay:.08s}
+}
+@keyframes rise{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
+@media (max-width:1000px){
+  .top{grid-template-columns:1fr;gap:40px;padding-top:40px}
+  .top .lead{max-width:640px}
+  .pan{max-width:560px}
+  .two{grid-template-columns:1fr;gap:40px}
+  .rq{grid-template-columns:1fr}
+}
+@media (max-width:600px){
+  .w{padding:0 16px}
+  .blk{padding-top:80px}
+  .pan{padding:20px}
+  .pan::before{left:20px;right:20px}
+  .seg button{gap:6px;font-size:13.5px}
+  .rq>div,.news{padding:20px}
+}
+@media (max-width:380px){
+  .seg svg.i{display:none}
+  .rq dl>div{grid-template-columns:1fr;gap:2px}
+}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+</style>
+</head>
+<body>
+<!--sh-->
+<header class="sh">
+  <div class="sh-in">
+    <a class="sh-brand" href="../"><svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7.5" fill="#161c19"/><rect x=".5" y=".5" width="31" height="31" rx="7" fill="none" stroke="#fff" stroke-opacity=".06"/><path d="M 23.09 21.54 A 9 9 0 1 1 23.09 10.46" fill="none" stroke="#22c084" stroke-width="3.1" stroke-linecap="round"/><circle cx="25.2" cy="16" r="2.3" fill="#3ad897"/></svg>Clod Helper</a>
+    <nav class="sh-nav" id="sh-nav" aria-label="Разделы">
+      <a class="sh-a" href="../helper/">Программа</a>
+      <a class="sh-a" href="../guide/">Гайд <span class="tag">старт</span></a>
+      <a class="sh-a" href="../proxy/">Свой прокси</a>
+      <a class="sh-a" href="../scan/">Clod Scan</a>
+      <a class="sh-a" href="../faq/">Вопросы</a>
+    </nav>
+    <div class="sh-end">
+      <a class="sh-gh" href="https://github.com/iimperium-dev/ClodHelper" aria-label="Исходный код на GitHub"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg></a>
+      <a class="sh-dl" href="../download/" aria-label="Скачать Clod Helper"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V3"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/></svg><span>Скачать</span></a>
+      <button class="sh-burger" type="button" aria-label="Меню" aria-controls="sh-nav" aria-expanded="false"><svg class="m" viewBox="0 0 24 24"><path d="M4 7h16"/><path d="M4 12h16"/><path d="M4 17h16"/></svg><svg class="x" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
+    </div>
+  </div>
+</header>
+<!--/sh-->
+
+<main class="w">
+  <div class="top">
+    <div>
+      <div class="crumbs"><a href="../">Главная</a><svg class="i" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg>Скачать</div>
+      <h1>Скачать Clod Helper</h1>
+      <p class="lead">Последняя версия для Windows, macOS и Ubuntu. Установка займёт пару минут, дальше программа сама проведёт по настройке.</p>
+      <ul class="pts">
+        <li><svg class="i" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg><span><b>Бесплатно и без регистрации.</b> Ни аккаунта, ни почты не нужно.</span></li>
+        <li><svg class="i" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg><span><b>Обновляется сама.</b> Новую версию программа предложит без визита сюда.</span></li>
+        <li><svg class="i" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg><span><b>Открытый код.</b> Каждую строку можно проверить.</span></li>
+      </ul>
+    </div>
+
+    <div>
+      <div class="mob" id="mob">Clod Helper работает на компьютере. Откройте эту страницу на нём или скачайте файл сейчас и перенесите.<br><button type="button" id="share"><svg class="i" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg><span>Скопировать ссылку</span></button></div>
+      <section class="pan" aria-label="Скачивание">
+        <div class="seg" role="tablist" aria-label="Система">
+          <button type="button" role="tab" id="t-win" data-os="win" aria-selected="true" aria-controls="pan-os"><svg class="i" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 12h18"/><path d="M12 3v18"/></svg>Windows</button>
+          <button type="button" role="tab" id="t-mac" data-os="mac" aria-selected="false" aria-controls="pan-os" tabindex="-1"><svg class="i" viewBox="0 0 24 24"><path d="M12 20.94c1.5 0 2.75 1.06 4 1.06 3 0 6-8 6-12.22A4.91 4.91 0 0 0 17 5c-2.22 0-4 1.44-5 2-1-.56-2.78-2-5-2a4.9 4.9 0 0 0-5 4.78C2 14 5 22 8 22c1.25 0 2.5-1.06 4-1.06Z"/><path d="M10 2c1 .5 2 2 2 5"/></svg>macOS</button>
+          <button type="button" role="tab" id="t-linux" data-os="linux" aria-selected="false" aria-controls="pan-os" tabindex="-1"><svg class="i" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6"/><path d="M12 19h8"/></svg>Ubuntu</button>
+        </div>
+        <div id="pan-os" role="tabpanel" aria-labelledby="t-win">
+          <div class="os-h"><h2 id="os-name">Clod Helper для Windows</h2><span class="you" id="you" hidden>ваша система</span></div>
+          <p class="os-r" id="os-req">Windows 10 или 11, 64-бит</p>
+          <a class="get" id="get" href="https://github.com/iimperium-dev/ClodHelper/releases/latest"><svg class="i" viewBox="0 0 24 24"><path d="M12 15V3"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/></svg><span id="get-t">Скачать для Windows</span></a>
+          <p class="file" id="file">Установщик .exe</p>
+          <div class="went" id="went" role="status"><svg class="i" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg><span>Загрузка началась. Не началась? <a id="again" href="#">Скачать ещё раз</a>. Как поставить - <a href="#install">ниже</a>.</span></div>
+        </div>
+        <div class="ver"><span id="ver">Последняя версия</span><span id="date"></span></div>
+        <p class="upd">Уже установлен? Программа сама предложит обновление.</p>
+      </section>
+    </div>
+  </div>
+
+  <section class="blk" id="install">
+    <p class="kick">Установка</p>
+    <h2 class="h2">Как поставить</h2>
+    <div class="two">
+      <div class="oss">
+        <ol class="steps on" data-for="win">
+          <li><div><b>Запустите скачанный файл</b><p>Он называется <code>Clod.Helper_<span data-v>…</span>_x64-setup.exe</code> и лежит в папке «Загрузки». Права администратора не нужны.</p></div></li>
+          <li><div><b>Если Windows предупредит</b><p>Появилось синее окно «Система Windows защитила ваш компьютер» - нажмите <span class="ui">Подробнее</span>, затем <span class="ui">Выполнить в любом случае</span>. У программы нет платной подписи Microsoft, поэтому Windows осторожничает. Если файл совсем не запускается: правой кнопкой по нему, <span class="ui">Свойства</span>, галочка <span class="ui">Разблокировать</span>, <span class="ui">ОК</span>.</p></div></li>
+          <li><div><b>Пройдите мастер</b><p>После установки откроется мастер. Вставьте строку прокси, дальше программа всё настроит сама, обычно меньше чем за минуту.</p></div></li>
+        </ol>
+        <ol class="steps" data-for="mac">
+          <li><div><b>Перенесите в «Программы»</b><p>Откройте скачанный образ <code>Clod.Helper_<span data-v>…</span>_universal.dmg</code> и перетащите Clod Helper в папку «Программы».</p></div></li>
+          <li><div><b>Если macOS предупредит</b><p>При первом запуске нажмите по Clod Helper в «Программах» правой кнопкой, выберите <span class="ui">Открыть</span> и ещё раз <span class="ui">Открыть</span>. На macOS 15 и новее, если такой кнопки нет: <span class="ui">Системные настройки</span>, раздел <span class="ui">Конфиденциальность и безопасность</span>, кнопка <span class="ui">Всё равно открыть</span>. Приложение не заверено Apple, поэтому система переспрашивает.</p></div></li>
+          <li><div><b>Пройдите мастер</b><p>Вставьте строку прокси, дальше программа всё настроит сама. Значок появится в строке меню вверху экрана.</p></div></li>
+        </ol>
+        <ol class="steps" data-for="linux">
+          <li><div><b>Установите пакет</b><p>Откройте терминал в папке с файлом и выполните команду. Можно и двойным щелчком по файлу, если система предложит установку.</p><div class="cmd"><code id="apt">sudo apt install ./Clod.Helper_*_amd64.deb</code><button type="button" id="copy">Копировать</button></div></div></li>
+          <li><div><b>Откройте Clod Helper</b><p>Программа появится в меню приложений. Значок будет в верхней панели: в Ubuntu он виден сразу, в чистом GNOME нужно расширение AppIndicator.</p></div></li>
+          <li><div><b>Пройдите мастер</b><p>Вставьте строку прокси, дальше программа всё настроит сама. Обновления она тоже ставит сама, система только спросит пароль.</p></div></li>
+        </ol>
+      </div>
+      <aside class="news" id="news" aria-live="polite">
+        <h3 id="news-h">Что нового</h3>
+        <p class="d" id="news-d">В последней версии</p>
+        <div id="news-sk" aria-hidden="true"><span class="sk"></span><span class="sk"></span><span class="sk"></span></div>
+        <ul id="news-l" hidden></ul>
+        <button class="more" type="button" id="news-more" hidden></button>
+      </aside>
+    </div>
+  </section>
+
+  <section class="blk" id="req">
+    <p class="kick">Системные требования</p>
+    <h2 class="h2">Подойдёт почти любой компьютер</h2>
+    <div class="rq">
+      <div>
+        <h3><svg class="i" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 12h18"/><path d="M12 3v18"/></svg>Windows</h3>
+        <dl>
+          <div><dt>Система</dt><dd>Windows 10 или 11</dd></div>
+          <div><dt>Процессор</dt><dd>64-бит (x64)</dd></div>
+          <div><dt>Права</dt><dd>Администратор не нужен</dd></div>
+          <div><dt>Файл</dt><dd>Установщик .exe<span data-size="win"></span></dd></div>
+        </dl>
+      </div>
+      <div>
+        <h3><svg class="i" viewBox="0 0 24 24"><path d="M12 20.94c1.5 0 2.75 1.06 4 1.06 3 0 6-8 6-12.22A4.91 4.91 0 0 0 17 5c-2.22 0-4 1.44-5 2-1-.56-2.78-2-5-2a4.9 4.9 0 0 0-5 4.78C2 14 5 22 8 22c1.25 0 2.5-1.06 4-1.06Z"/><path d="M10 2c1 .5 2 2 2 5"/></svg>macOS</h3>
+        <dl>
+          <div><dt>Система</dt><dd>macOS 11 и новее</dd></div>
+          <div><dt>Процессор</dt><dd>Apple Silicon и Intel, один файл для обоих</dd></div>
+          <div><dt>Установка</dt><dd>Перетащить в «Программы»</dd></div>
+          <div><dt>Файл</dt><dd>Образ .dmg<span data-size="mac"></span></dd></div>
+        </dl>
+      </div>
+      <div>
+        <h3><svg class="i" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6"/><path d="M12 19h8"/></svg>Ubuntu</h3>
+        <dl>
+          <div><dt>Система</dt><dd>Ubuntu 22.04 и новее, а также похожие системы с пакетами .deb</dd></div>
+          <div><dt>Процессор</dt><dd>64-бит (x86_64)</dd></div>
+          <div><dt>Права</dt><dd>Пароль при установке</dd></div>
+          <div><dt>Файл</dt><dd>Пакет .deb<span data-size="linux"></span></dd></div>
+        </dl>
+      </div>
+    </div>
+  </section>
+
+  <p class="src"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg><span>Кому интересно, как всё устроено: <a href="https://github.com/iimperium-dev/ClodHelper">исходный код на GitHub</a>. Там же все прошлые версии.</span></p>
+
+  <a class="next nx" href="../guide/"><div><small>Поставили?</small><b>Дальше гайд: от начала до конца</b><span class="d">Настроить Claude Desktop, отдельный браузер и Claude Code. По шагам, около 10 минут.</span></div><svg class="go" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></a>
+</main>
+
+<!--sf-->
+<footer class="sf">
+  <div class="sf-in">
+    <div class="sf-about">
+      <a class="sh-brand" href="../"><svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7.5" fill="#161c19"/><rect x=".5" y=".5" width="31" height="31" rx="7" fill="none" stroke="#fff" stroke-opacity=".06"/><path d="M 23.09 21.54 A 9 9 0 1 1 23.09 10.46" fill="none" stroke="#22c084" stroke-width="3.1" stroke-linecap="round"/><circle cx="25.2" cy="16" r="2.3" fill="#3ad897"/></svg>Clod Helper</a>
+      <span>Бесплатные инструменты и понятные инструкции, чтобы спокойно работать с Claude: свой прокси, мост для нужных программ, проверка аккаунта.</span>
+    </div>
+    <div><h4>Инструменты</h4><ul><li><a href="../helper/">Clod Helper</a></li><li><a href="../scan/">Clod Scan: проверка аккаунта</a></li><li><a href="../download/">Скачать последнюю версию</a></li></ul></div>
+    <div><h4>Инструкции</h4><ul><li><a href="../guide/">Гайд: от начала до конца</a></li><li><a href="../proxy/">Свой прокси за 15 минут</a></li><li><a href="../faq/">Частые вопросы</a></li></ul></div>
+    <div><h4>Проект</h4><ul><li><a href="https://github.com/iimperium-dev/ClodHelper">Открытый код на GitHub</a></li><li><a href="https://github.com/iimperium-dev/ClodHelper/releases">Все версии и изменения</a></li><li><a href="https://github.com/iimperium-dev/ClodHelper/issues">Сообщить об ошибке</a></li></ul></div>
+  </div>
+  <div class="sf-bot"><span>Неофициальный проект, не связан с Anthropic. Claude - товарный знак Anthropic.</span><span>Clod Helper · MIT</span></div>
+</footer>
+<!--/sf-->
+<script src="../assets/site.js" defer></script>
+<script src="dl.js" defer></script>
+</body>
+</html>

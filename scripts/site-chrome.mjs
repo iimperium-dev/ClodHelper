@@ -8,7 +8,6 @@ import { join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const DOCS = fileURLToPath(new URL("../docs/", import.meta.url));
-const RELEASES = "https://github.com/iimperium-dev/ClodHelper/releases/latest";
 const REPO = "https://github.com/iimperium-dev/ClodHelper";
 
 const NAV = [
@@ -38,7 +37,7 @@ ${links}
     </nav>
     <div class="sh-end">
       <a class="sh-gh" href="${REPO}" aria-label="Исходный код на GitHub">${GH}</a>
-      <a class="sh-dl" href="${RELEASES}" aria-label="Скачать Clod Helper">${DL}<span>Скачать</span></a>
+      <a class="sh-dl" href="${root}download/" aria-label="Скачать Clod Helper">${DL}<span>Скачать</span></a>
       <button class="sh-burger" type="button" aria-label="Меню" aria-controls="sh-nav" aria-expanded="false"><svg class="m" viewBox="0 0 24 24"><path d="M4 7h16"/><path d="M4 12h16"/><path d="M4 17h16"/></svg><svg class="x" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
     </div>
   </div>
@@ -55,7 +54,7 @@ function footer(root) {
       <a class="sh-brand" href="${root || "./"}">${MARK}Clod Helper</a>
       <span>Бесплатные инструменты и понятные инструкции, чтобы спокойно работать с Claude: свой прокси, мост для нужных программ, проверка аккаунта.</span>
     </div>
-    <div><h4>Инструменты</h4><ul>${a("helper/", "Clod Helper")}${a("scan/", "Clod Scan: проверка аккаунта")}<li><a href="${RELEASES}">Скачать последнюю версию</a></li></ul></div>
+    <div><h4>Инструменты</h4><ul>${a("helper/", "Clod Helper")}${a("scan/", "Clod Scan: проверка аккаунта")}${a("download/", "Скачать последнюю версию")}</ul></div>
     <div><h4>Инструкции</h4><ul>${a("guide/", "Гайд: от начала до конца")}${a("proxy/", "Свой прокси за 15 минут")}${a("faq/", "Частые вопросы")}</ul></div>
     <div><h4>Проект</h4><ul><li><a href="${REPO}">Открытый код на GitHub</a></li><li><a href="${REPO}/releases">Все версии и изменения</a></li><li><a href="${REPO}/issues">Сообщить об ошибке</a></li></ul></div>
   </div>
