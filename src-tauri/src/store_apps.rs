@@ -54,22 +54,40 @@ impl PackageId {
 const SYSTEM_PUBLISHER: &str = "cw5n1h2txyewy";
 
 /// Пакеты встроенных строк: их находит своя строка (Claude Desktop, Codex,
-/// Telegram), второй строкой из магазина они не показываются.
-const BUILTIN_PACKAGES: [(&str, &str); 4] = [
-    ("AnthropicPBC.Claude", "claude-desktop"),
+/// Telegram), второй строкой из магазина они не показываются. Третье -
+/// приложение пакета, которое и есть встроенная строка: остальные
+/// приложения такого пакета (Skydive в пакете ChatGPT) ищутся как обычные.
+/// None - весь пакет.
+const BUILTIN_PACKAGES: [(&str, &str, Option<&str>); 4] = [
+    ("AnthropicPBC.Claude", "claude-desktop", None),
     // Старые сборки Claude Desktop из магазина (claude_desktop::detect_fresh).
-    ("Claude", "claude-desktop"),
-    ("OpenAI.Codex", "codex"),
-    ("TelegramMessengerLLP.TelegramDesktop", "telegram"),
+    ("Claude", "claude-desktop", None),
+    ("OpenAI.Codex", "codex", Some("App")),
+    ("TelegramMessengerLLP.TelegramDesktop", "telegram", None),
 ];
 
 /// Встроенная строка для пакета (по имени пакета или AppID «Семейство!Id»).
+/// По AppID другого приложения того же пакета - None.
 pub fn builtin_for(name_or_aumid: &str) -> Option<&'static str> {
     let name = name_or_aumid.split(['_', '!']).next()?;
+    let app = name_or_aumid.split_once('!').map(|(_, a)| a);
     BUILTIN_PACKAGES
         .iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case(name))
-        .map(|(_, id)| *id)
+        .find(|(n, _, main)| {
+            n.eq_ignore_ascii_case(name)
+                && match (main, app) {
+                    (Some(main), Some(app)) => main.eq_ignore_ascii_case(app),
+                    _ => true,
+                }
+        })
+        .map(|(_, id, _)| *id)
+}
+
+/// Весь пакет - встроенная строка: в поиске из него нечего показывать.
+fn builtin_whole(package_name: &str) -> bool {
+    BUILTIN_PACKAGES
+        .iter()
+        .any(|(n, _, main)| main.is_none() && n.eq_ignore_ascii_case(package_name))
 }
 
 /// Группы адресов программ из магазина (как tasks::SERVICE_GROUPS): их
@@ -146,6 +164,9 @@ pub struct ManifestApp {
     pub startup_task: bool,
     /// Открывается кликом по своему уведомлению (активатор уведомлений).
     pub toast_activation: bool,
+    /// Аргументы запуска из манифеста (uap10:Parameters): Skydive - это
+    /// ChatGPT.exe с `--open-skydive`.
+    pub parameters: String,
 }
 
 /// Открывающие теги с этим именем без префикса пространства имён:
@@ -235,6 +256,7 @@ pub fn parse_manifest(xml: &str) -> Option<Manifest> {
         let body = &xml[*pos..end];
         let Some(id) = attr(tag, "Id") else { continue };
         let executable = attr(tag, "Executable").unwrap_or_default();
+        let parameters = attr(tag, "Parameters").unwrap_or_default();
         let visual = start_tags(body, "VisualElements").first().map(|(_, t)| *t);
         apps.push(ManifestApp {
             id,
@@ -249,6 +271,7 @@ pub fn parse_manifest(xml: &str) -> Option<Manifest> {
             toast_activation: !start_tags(body, "ToastNotificationActivation").is_empty()
                 || has_extension(body, "windows.toastNotificationActivation"),
             executable,
+            parameters,
         });
     }
     Some(Manifest {
@@ -450,18 +473,19 @@ pub fn classify(m: &Manifest, app: &ManifestApp, disk: &Disk) -> Route {
 }
 
 /// Пакет годится для поиска: обычный (не ресурсы, не библиотека, не часть
-/// Windows) и не встроенная строка.
+/// Windows) и не целиком встроенная строка.
 pub fn package_listable(id: &PackageId, m: &Manifest) -> bool {
     id.resource.is_empty()
         && !m.framework
         && !m.resource
         && !id.publisher.eq_ignore_ascii_case(SYSTEM_PUBLISHER)
-        && builtin_for(&id.name).is_none()
+        && !builtin_whole(&id.name)
 }
 
-/// Приложение пакета видно человеку в «Пуске» и у него есть exe.
-pub fn app_listable(app: &ManifestApp) -> bool {
-    !app.hidden && !app.executable.is_empty()
+/// Приложение пакета видно человеку в «Пуске», у него есть exe и это не
+/// встроенная строка (ChatGPT в пакете Codex).
+pub fn app_listable(id: &PackageId, app: &ManifestApp) -> bool {
+    !app.hidden && !app.executable.is_empty() && builtin_for(&format!("{}!{}", id.family(), app.id)).is_none()
 }
 
 /// Новейший пакет каждого семейства среди годных (отбор - до выбора
@@ -503,6 +527,8 @@ pub struct StoreItem {
     pub executable: String,
     /// Запасные ключи поиска (search_keys).
     pub keys: Vec<String>,
+    /// Аргументы запуска из манифеста (`--open-skydive`).
+    pub args: Vec<String>,
 }
 
 impl StoreItem {
@@ -517,6 +543,7 @@ impl StoreItem {
             root: PathBuf::new(),
             executable: executable.to_string(),
             keys: search_keys(package, executable),
+            args: Vec::new(),
         }
     }
 }
@@ -570,7 +597,7 @@ mod os {
             let Some(id) = PackageId::parse(&p.full_name) else { continue };
             if !id.resource.is_empty()
                 || id.publisher.eq_ignore_ascii_case(SYSTEM_PUBLISHER)
-                || builtin_for(&id.name).is_some()
+                || builtin_whole(&id.name)
             {
                 continue;
             }
@@ -630,7 +657,7 @@ mod os {
         let disk = Disk { has: &has, root_names: &root_names, engine_data: &engine };
         let mut complete = true;
         let mut out = Vec::new();
-        for app in m.apps.iter().filter(|a| app_listable(a)) {
+        for app in m.apps.iter().filter(|a| app_listable(id, a)) {
             let (name, sure) = display_name(id, full_name, &m, app);
             complete &= sure;
             out.push(item(id, root, &m, app, name, &disk));
@@ -646,6 +673,7 @@ mod os {
         let aumid = format!("{}!{}", id.family(), app.id);
         let mut item = StoreItem::new(&name, &aumid, classify(m, app, disk), &app.executable);
         item.alias = app.alias.clone();
+        item.args = app.parameters.split_whitespace().map(str::to_string).collect();
         item.root = root.to_path_buf();
         item
     }
@@ -1530,7 +1558,8 @@ mod tests {
         assert!(!main.startup_task && !main.toast_activation);
         let helper = &m.apps[1];
         assert!(helper.hidden && full_trust(helper), "mediumIL - полное доверие");
-        assert!(app_listable(main) && !app_listable(helper));
+        let notion = PackageId::parse("Notion.Notion_1.0.0.0_x64__abcdefghijklm").unwrap();
+        assert!(app_listable(&notion, main) && !app_listable(&notion, helper));
         // Файлы Chromium рядом с exe (в app\), не в корне.
         let has = |f: &str| f == "app\\resources\\app.asar";
         assert_eq!(classify(&m, main, &disk(&has, &[], NO_DATA)), Route::ExeFlag);
@@ -1603,7 +1632,7 @@ mod tests {
         assert!(!package_listable(&pkg("Microsoft.VCLibs_14.0.0.0_x64__8wekyb3d8bbwe"), &framework));
         assert!(!package_listable(&pkg("A.B_1.0.0.0_x64__8wekyb3d8bbwe"), &resource));
         assert!(!package_listable(&pkg("Microsoft.Windows.Search_1.0.0.0_neutral__cw5n1h2txyewy"), &normal));
-        assert!(!package_listable(&pkg("OpenAI.Codex_26.1.0.0_x64__2p2nqsd0c76g0"), &normal), "встроенная строка");
+        assert!(package_listable(&pkg("OpenAI.Codex_26.1.0.0_x64__2p2nqsd0c76g0"), &normal), "в пакете есть Skydive");
         assert!(!package_listable(&pkg("AnthropicPBC.Claude_1.0.0.0_x64__fnn82j28hfe8t"), &normal));
         assert!(!package_listable(&pkg("Claude_0.9.0.0_x64__pzs8sxrjxfjjc"), &normal), "старая сборка Claude Desktop");
         assert!(!package_listable(&pkg("TelegramMessengerLLP.TelegramDesktop_6.0.0.0_x64__t4vj0pshhgkwm"), &normal));
@@ -1618,6 +1647,24 @@ mod tests {
         assert_eq!(got, ["new", "other"], "1.10 новее 1.2 - по числам, не по строке");
     }
 
+    /// Пакет ChatGPT (Codex): ChatGPT - встроенная строка, Skydive из того
+    /// же пакета ищется как обычная программа и запускается с аргументом.
+    #[test]
+    fn skydive_in_codex_package() {
+        let xml = r#"<Package xmlns:uap10="x"><Properties><DisplayName>ChatGPT</DisplayName></Properties><Applications>
+<Application Id="App" Executable="app/ChatGPT.exe" EntryPoint="Windows.FullTrustApplication"><uap:VisualElements DisplayName="ChatGPT"/></Application>
+<Application Id="Skydive" Executable="app/ChatGPT.exe" EntryPoint="Windows.FullTrustApplication" uap10:Parameters="--open-skydive"><uap:VisualElements DisplayName="Skydive"/></Application>
+<Application Id="CodexChromeNativeHost" Executable="app\host.exe" EntryPoint="Windows.FullTrustApplication"><uap:VisualElements DisplayName="host" AppListEntry="none"/></Application>
+</Applications></Package>"#;
+        let m = parse_manifest(xml).unwrap();
+        let id = PackageId::parse("OpenAI.Codex_26.1215.8310.0_x64__2p2nqsd0c76g0").unwrap();
+        assert!(package_listable(&id, &m));
+        let listed: Vec<&str> = m.apps.iter().filter(|a| app_listable(&id, a)).map(|a| a.id.as_str()).collect();
+        assert_eq!(listed, ["Skydive"]);
+        assert_eq!(m.apps[1].parameters, "--open-skydive");
+        assert!(m.apps[0].parameters.is_empty());
+    }
+
     #[test]
     fn builtin_packages_and_groups() {
         assert_eq!(builtin_for("OpenAI.Codex_2p2nqsd0c76g0!App"), Some("codex"));
@@ -1625,6 +1672,8 @@ mod tests {
         assert_eq!(builtin_for("Claude_pzs8sxrjxfjjc!Claude"), Some("claude-desktop"), "старое имя пакета");
         assert_eq!(builtin_for("TelegramMessengerLLP.TelegramDesktop"), Some("telegram"));
         assert_eq!(builtin_for("5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App"), None);
+        assert_eq!(builtin_for("OpenAI.Codex_2p2nqsd0c76g0!Skydive"), None, "Skydive - своя строка");
+        assert_eq!(builtin_for("OpenAI.Codex"), Some("codex"));
         assert_eq!(group_for("5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App"), Some("whatsapp"));
         assert_eq!(group_for("Notion.Notion_abc!Notion"), None);
         assert!(group_domains("whatsapp").contains(&"whatsapp.net"));

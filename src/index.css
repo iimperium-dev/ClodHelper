@@ -125,9 +125,23 @@
     font-feature-settings: "tnum";
   }
 
+  /* Окно программы - не страница сайта: щелчки и Ctrl+A не красят
+     подписи и меню. Выделяется только то, что человек вводит сам,
+     и места с классом select-text. */
+  body {
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  input,
+  textarea,
+  [contenteditable="true"] {
+    -webkit-user-select: text;
+    user-select: text;
+  }
+
   ::selection {
-    background: var(--color-vb-emerald);
-    color: #000;
+    background: color-mix(in srgb, var(--color-vb-emerald) 32%, transparent);
+    color: inherit;
   }
 
   input,

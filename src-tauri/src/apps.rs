@@ -2080,27 +2080,47 @@ fn launch_msix(p: &AppProfile) -> Result<(), String> {
     // апдейт Store не ломает. Тест: 4 соединения к мосту, 0 прямых.
     // Вход - как у остальных: выбранный прокси, «весь трафик» или умный.
     let proxy = launch_proxy_url(p);
+    // Аргументы приложения из манифеста: Skydive - тот же ChatGPT.exe
+    // с `--open-skydive`.
+    let app_args: Vec<String> = if crate::store_apps::is_store_row(p) {
+        p.app_id.as_deref().and_then(crate::store_apps::route_of).map(|i| i.args).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     // У части людей Windows не даёт открыть exe из WindowsApps напрямую
     // (os error 5) - тогда spawn_app запускает его через псевдоним пакета
     // с теми же флагами, а без псевдонима отвечает, что включить.
     if let Some(exe) = msix_main_exe(p) {
+        let build = |prog: &Path| {
+            let mut cmd = Command::new(prog);
+            cmd.arg(format!("--proxy-server={proxy}"));
+            cmd.args(WEBRTC_FLAGS);
+            cmd.args(&app_args);
+            // env - на случай если рантайм внутри (node/codex) читает их.
+            cmd.env("HTTP_PROXY", &proxy);
+            cmd.env("HTTPS_PROXY", &proxy);
+            cmd.env("http_proxy", &proxy);
+            cmd.env("https_proxy", &proxy);
+            cmd.env("NO_PROXY", crate::env_proxy::NO_PROXY_LOCAL);
+            cmd.env(crate::env_proxy::NODE_KEY, "1");
+            apply_no_window(&mut cmd);
+            cmd
+        };
+        // Сначала - через псевдоним пакета: так программа запущена «как
+        // приложение из магазина» и может открывать свои части. Запущенный
+        // напрямую из папки ChatGPT не открывает Skydive («Процесс не имеет
+        // идентификатора пакета»). Аргументы и переменные псевдоним передаёт.
+        #[cfg(target_os = "windows")]
+        if let Some(alias) = crate::win::store_launch_for(&exe).and_then(|s| s.alias) {
+            match build(&alias).spawn() {
+                Ok(_) => return Ok(()),
+                Err(e) => tracing::info!("{}: псевдоним пакета не сработал ({e}), запускаю exe напрямую", p.name),
+            }
+        }
         return spawn_app(
             &exe,
-            |prog| {
-                let mut cmd = Command::new(prog);
-                cmd.arg(format!("--proxy-server={proxy}"));
-                cmd.args(WEBRTC_FLAGS);
-                // env - на случай если рантайм внутри (node/codex) читает их.
-                cmd.env("HTTP_PROXY", &proxy);
-                cmd.env("HTTPS_PROXY", &proxy);
-                cmd.env("http_proxy", &proxy);
-                cmd.env("https_proxy", &proxy);
-                cmd.env("NO_PROXY", crate::env_proxy::NO_PROXY_LOCAL);
-                cmd.env(crate::env_proxy::NODE_KEY, "1");
-                apply_no_window(&mut cmd);
-                cmd
-            },
+            build,
             &p.name,
             // Без прокси Codex пошёл бы мимо моста: лучше понятный отказ.
             false,
@@ -2384,10 +2404,20 @@ pub fn create_shortcut(
             // Store пользователь пересоздаёт (или запускает через «Открыть»).
             let exe = msix_main_exe(p)
                 .ok_or_else(|| "Не нашёл exe пакета для ярлыка".to_string())?;
-            (
-                exe.to_string_lossy().to_string(),
-                format!("--proxy-server={proxy} {WEBRTC_GUARD}"),
-            )
+            // Псевдоним пакета - если есть: программа запущена «из магазина»
+            // (ChatGPT открывает Skydive) и путь не меняется с обновлением.
+            let target = crate::win::store_launch_for(&exe).and_then(|s| s.alias).unwrap_or(exe);
+            let app_args: Vec<String> = if crate::store_apps::is_store_row(p) {
+                p.app_id.as_deref().and_then(crate::store_apps::route_of).map(|i| i.args).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let mut arguments = format!("--proxy-server={proxy} {WEBRTC_GUARD}");
+            for a in app_args {
+                arguments.push(' ');
+                arguments.push_str(&a);
+            }
+            (target.to_string_lossy().to_string(), arguments)
         }
     };
 
