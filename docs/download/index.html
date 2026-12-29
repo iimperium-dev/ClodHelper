@@ -29,9 +29,9 @@ main svg.i{width:18px;height:18px;stroke-width:1.75}
 .blk{padding-top:112px}
 
 /* первый экран: слева заголовок, справа панель скачивания */
-.top{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,468px);gap:64px;align-items:center;padding:64px 0 0}
-.top h1{font-size:clamp(38px,4.6vw,56px);line-height:1.04;letter-spacing:-.035em;font-weight:600;margin:0;text-wrap:balance}
-.top .lead{font-size:18px;line-height:1.6;color:var(--silver);margin:24px 0 0;max-width:480px;text-wrap:pretty}
+.dl-top{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,468px);gap:64px;align-items:center;padding:64px 0 0}
+.dl-top h1{font-size:clamp(38px,4.6vw,56px);line-height:1.04;letter-spacing:-.035em;font-weight:600;margin:0;text-wrap:balance}
+.dl-top .lead{font-size:18px;line-height:1.6;color:var(--silver);margin:24px 0 0;max-width:480px;text-wrap:pretty}
 .pts{list-style:none;margin:32px 0 0;padding:0;display:grid;gap:14px}
 .pts li{display:flex;align-items:flex-start;gap:12px;color:var(--dim);font-size:15px;line-height:1.5}
 .pts li b{color:var(--fg);font-weight:500}
@@ -114,13 +114,13 @@ main svg.i{width:18px;height:18px;stroke-width:1.75}
 .nx{margin-top:40px}
 
 @media (prefers-reduced-motion:no-preference){
-  .top>div{animation:rise .8s cubic-bezier(.22,1,.36,1) both}
-  .top>div+div{animation-delay:.08s}
+  .dl-top>div{animation:rise .8s cubic-bezier(.22,1,.36,1) both}
+  .dl-top>div+div{animation-delay:.08s}
 }
 @keyframes rise{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
 @media (max-width:1000px){
-  .top{grid-template-columns:1fr;gap:40px;padding-top:40px}
-  .top .lead{max-width:640px}
+  .dl-top{grid-template-columns:1fr;gap:40px;padding-top:40px}
+  .dl-top .lead{max-width:640px}
   .pan{max-width:560px}
   .two{grid-template-columns:1fr;gap:40px}
   .rq{grid-template-columns:1fr}
@@ -162,7 +162,7 @@ main svg.i{width:18px;height:18px;stroke-width:1.75}
 <!--/sh-->
 
 <main class="w">
-  <div class="top">
+  <div class="dl-top">
     <div>
       <div class="crumbs"><a href="../">Главная</a><svg class="i" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg>Скачать</div>
       <h1>Скачать Clod Helper</h1>
